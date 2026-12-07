@@ -74,6 +74,61 @@ cmake --build build-q4lite-gfx1100 --target strata
 
 > All fork optimizations above are opt-in via environment variables; leaving them unset keeps upstream behavior.
 
+## Benchmarks (RX 7900 XTX · Qwen4-35B-A3B IQ3_S · 256K INT8 KV)
+
+Measured on an RX 7900 XTX (`gfx1100`, 24 GiB VRAM) with `Qwen4-35B-A3B-GSQ-RCO-IQ3_S`, 256K INT8 KV cache, and the recommended DFlash-2 (`cap=8`, coupled `min_p=0.30`) environment above. **Real-world sampled `<think>` reasoning (`temp=1.0`)** is reported separately from **greedy (`temp=0`, `off`) / suffix-boosted** benchmarks so speculative acceptance inflation is never conflated with everyday thinking speed.
+
+### 1. Real-World Sampled `<think>` Decode (`temp=1.0`, Coupled DFlash-2)
+
+| Workload | Context | Sample Size | Median / Mean Decode | Notes |
+|---|---:|---:|---:|---|
+| Open-ended `<think>` (`think4` suite) | 54–78K | 4 prompts × 900 tok | **197.6 tok/s** | 2.34 tok/window, 33–45% draft acc |
+| Live agentic sessions (`20K+` ctx) | 20K–205K | 236 turns (`≥200` tok) | **193.1** median / **194.3** mean | p10 `144.3` – p90 `254.2` tok/s |
+| Live agentic sessions (`50K–150K`) | 50K–150K | 133 turns | **194.6** median / **196.8** mean | Sustained mid-context speed |
+| Live agentic sessions (`150K–205K`) | 150K–205K | 65 turns | **193.3** median / **188.4** mean | Virtually flat out to 205K |
+| C++20 Code Gen (`low`, `temp=1.0`) | Short | 700 tok | **209.8 tok/s** | Coupled DFlash-2 (`budget=1024`) |
+| Technical Prose (`off`, `temp=0.7`, `pp=1.5`) | Short | 500 tok | **166.3 tok/s** | Non-thinking sampled prose |
+| OpenAI Tool Calling (`off`, `temp=0.0`) | Short | 5/5 (100%) | **176.5 tok/s** | Short ~30-tok JSON tool calls |
+
+### 2. Apples-to-Apples Engine Comparison (Greedy `temp=0`, `off`, 400 tok)
+
+Identical prompts (`prose`, `code`, and templated step-by-step `arith`metic) and cold prefill prompts run on the same RX 7900 XTX and `IQ3_S` quant:
+
+| Engine | Prose | Code | Arith (greedy)* | Mean Decode | Cold Prefill (~3–4K) | Cold Prefill (~12–13K) |
+|---|---:|---:|---:|---:|---:|---:|
+| `llama.cpp` ROCm (no spec) | 95.8 | 96.5 | — | 96.2 t/s | — | — |
+| `llama.cpp` ROCm (`DFlash-2 n=3`) | 96.2 | 135.1 | 185.4 | 138.9 t/s | 2,742 t/s | 3,028 t/s |
+| `llama.cpp` Vulkan (`DFlash-2 n=3`, Q8 256K) | 106.8 | 146.5 | 201.6 | 151.6 t/s | 2,488 t/s | 2,603 t/s |
+| Stock Strata (`0.1.75.2` IQ3_S baseline) | 159.3 | 186.5 | 191.7 | 179.2 t/s | 2,262 t/s | 2,560 t/s |
+| **Strata-7900XTX (`q4-turbo-gfx1100`)** | **171.4** | **246.9** | **369.1** | **262.4 t/s** | **5,751 t/s** | **6,109 t/s** |
+
+*\*`Arith (greedy)` is non-thinking (`off`, `temp=0.0`) repetitive Markdown arithmetic where DFlash-2 (`cap=8`) achieves 74.5% acceptance (5.13 tok/window). Likewise, greedy JSON extraction reaches **349.8 tok/s** and greedy Python code gen reaches **301.4 tok/s**.*
+
+### 3. Long-Context Cold Prefill, Decode & NIAH Scaling (`1.4K → 170K`)
+
+Exact C++ engine timings (`strata serve: prompt ...`), cold prefill + 280-token summary + Needle-in-a-Haystack retrieval:
+
+| Context | Cold Prefill | Cold TTFT | Decode at Depth | NIAH Recall |
+|---:|---:|---:|---:|:---:|
+| 1,395 tok | 3,853 tok/s | 0.36 s | 207.1 tok/s | Pass |
+| 5,308 tok | 5,694 tok/s | 0.93 s | 193.4 tok/s | Pass |
+| 10,551 tok | 5,265 tok/s | 2.00 s | 184.1 tok/s | Pass |
+| 21,369 tok | 5,965 tok/s | 3.58 s | 250.1 tok/s | Pass |
+| 42,744 tok | **6,036 tok/s** | 7.08 s | 217.2 tok/s | Pass |
+| 85,521 tok | 5,901 tok/s | 14.49 s | 221.6 tok/s | Pass |
+| 169,993 tok | **5,591 tok/s** | 30.41 s | **189.9 tok/s** | Pass |
+| **Warm KV Cache (42,798 tok)** | 42,775 reused | **0.20 s** (`35.6×` faster) | 288.7 tok/s | Pass |
+
+### 4. Third-Party Evaluation Scorecard (Official Upstream Datasets)
+
+| Benchmark | Split / Setup | Score | Mean Decode | Notes |
+|---|---|---:|---:|---|
+| **OpenAI HumanEval** | 20 stratified (`0..152`), `low` (`budget=768`, `temp=0.2`) | **20/20 (100.0%)** | 397.0 t/s* | *Suffix-match drafting boosts speed when echoing prompt docstrings (`91/91`–`173/175` suffix acc) |
+| **OpenAI GSM8K** | First 25 test problems, `low` (`budget=1024`, `temp=0.6`) | **24/25 (96.0%)** | 332.8 t/s* | *Short structured math (`avg 46` think tok); 1 miss (`#12`: 12 vs 13) |
+| **AllenAI ARC-Challenge** | First 30 test problems, `off` (direct 1-letter MCQ) | **29/30 (96.7%)** | 127.1 t/s | 1–2 token replies (single verify window overhead) |
+| **NIAH (1.4K–170K)** | 7 depths, exact archival code recall | **7/7 (100.0%)** | 209.1 t/s | Zero retrieval drops out to 170K tokens |
+| **OpenAI Tool Calling** | 5 multi-tool schema/argument checks (`off`, `temp=0.0`) | **5/5 (100.0%)** | 176.5 t/s | Exact function name & typed JSON arguments |
+
 ## Syncing With Upstream
 
 ```bash
