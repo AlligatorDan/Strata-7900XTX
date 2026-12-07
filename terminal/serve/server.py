@@ -331,7 +331,8 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
+                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, remember_call_order,
+                            require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
@@ -4745,6 +4746,7 @@ class Service:
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
         self.family = family
+        self.wrap_up = qwen4_dialect.REASONING_WRAP_UP if family == "qwen4" else None
         if family == "hy4-flash":
             # hy4-flash writes `<think:TK>` and `<tool_call:TK>NAME<arg_key:TK>...`, and TK is set by the TEMPLATE
             # (`{%- set HYTK = ':6124c78e' %}`) rather than by the grammar - so it is read from the template
@@ -4771,6 +4773,12 @@ class Service:
         _frontend.use_family(family)
 
     _force_text = None
+    wrap_up = None          # the family's own wrap-up of a thinking budget (set_family); None: the Qwen form's
+
+    def wrap_up_text(self, parser) -> str:
+        """What closes the thinking when its budget is spent: the parser's own (Inkling), the family's (Qwen4), else the Qwen form's.  It has to
+        end the thinking the way the chat template renders it: the next turn's history then continues the stream the engine holds."""
+        return getattr(parser, "wrap_up", None) or self.wrap_up or REASONING_WRAP_UP.replace(THINK_END, self.think_end)
 
     def force_text(self, force):
         """forced_call's opening of the call the reply must make, in this model's spelling."""
@@ -6434,7 +6442,14 @@ class Service:
                 gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+            events = self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+            try:
+                for item in events:
+                    if item[0] == "event" and item[1].kind == "tool_call":
+                        remember_call_order(item[1].call)   # #8394: the history that echoes it back renders it in this order
+                    yield item
+            finally:
+                events.close()
         finally:
             if counted:
                 gate.release(getattr(cancel, "_strata_key", None))
@@ -7008,7 +7023,7 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            text = self.wrap_up_text(parser) + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
