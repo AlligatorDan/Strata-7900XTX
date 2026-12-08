@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
+  <a href="#hardware">Hardware</a> · <a href="#tuning-for-an-rx-7900-xt">Tuning</a> · <a href="#tools">Tools</a> ·
   <a href="#help">Help</a> · <a href="#support-strata">Support</a>
 </p>
 
@@ -24,6 +24,12 @@
 <p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+
+> **About this branch.** This is the RX 7900 XTX / XT (`gfx1100`, RDNA3) branch of the engine. The fork's own description,
+> benchmarks and recommended configuration are in **[README-7900XTX.md](README-7900XTX.md)** and stay the reference for
+> what the fork claims. This README adds the tuning guide, the list of extra default-off switches, an independent
+> measurement set with noise levels, the limits of those measurements and a [knowledge base](#knowledge-base) tool.
+> Everything added here is off unless you set it.
 
 ## Models
 
@@ -109,6 +115,8 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 
 <a id="option-a-the-strata-app"></a>
 
+> On this branch the installers below are upstream's. To run the `gfx1100` engine of this branch, build it from source: [Build from source](docs/SOURCE_INSTALL.md) and the build command in [README-7900XTX.md](README-7900XTX.md#building-on-windows-rocm--hip-gfx1100).
+
 ### Desktop app
 
 **[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
@@ -184,6 +192,107 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 **Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
 
 Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
+
+## Tuning for an RX 7900 XT
+
+Labels used below: **MEASURED** = a paired A/B on real hardware with a stated noise level; **SCREEN** = one or two runs,
+a lead and not a result; **CLAIMED** = a number taken from a document or commit message and not reproduced by us;
+**UNVERIFIED** = reasoned or read from code only. Our hardware for every MEASURED number: RX 7900 XT 20 GB (`gfx1100`),
+Ryzen 9 5950X, Linux, ROCm 10.2, Qwen4-35B-A3B `UD-IQ4_XS`, `q4_lite` engine, the fork's drafter and prefill settings.
+
+1. **Start from the fork's configuration.** [README-7900XTX.md](README-7900XTX.md) lists the environment set, `--kv`,
+   `--spec` and lookup flags. In our paired runs that set with the fork's engine was faster than our delivered engine (see the evidence table).
+2. **hipBLASLt table.** The prompt path picks a GEMM solution per shape from `terminal/tools/hip/<arch>-hipblaslt-<version>.txt`
+   (or the file named in `STRATA_HIPBLASLT_TUNING`). Solution ids belong to one hipBLASLt library build, so a table made on
+   one build can be slower on another: on Linux ROCm 10.2 the fork's table loaded and cost prefill on the fork's own build
+   (-6 %, MEASURED) and more on ours (-23.6 %, MEASURED). Re-tune on the ROCm you will run (`terminal/tools/hip/tune_hipblaslt.cpp`,
+   steps in [AMD_HIP.md](docs/AMD_HIP.md)) and compare prefill with and without the table. This branch also carries a
+   second, opt-in table `terminal/tools/hip/gfx1100-hipblaslt-100500-q4.txt` (the same rows plus the Qwen4 `q4_lite` shapes,
+   tuned on ROCm 10.2); it is only used if you point `STRATA_HIPBLASLT_TUNING` at it and we have not shown that it is faster.
+3. **`--prefill` chunk.** The fork recommends 4096; our paired runs used 8192 for both engines. We did not measure the
+   difference (UNVERIFIED).
+4. **Drafter.** Use the drafter runtime the fork documents; every arm of our runs used the same one.
+5. **Measure before you keep a switch** with the method below. The [extra switches](docs/EXTRA_SWITCHES.md) are all off.
+
+## Extra switches (all default off)
+
+This branch adds 62 `STRATA_*` switches and a few build options on top of the fork; they are registered in
+`terminal/data/settings-register.json` and described one by one in [docs/EXTRA_SWITCHES.md](docs/EXTRA_SWITCHES.md).
+Where the fork's code and ours do the same job, the fork's version is the default and ours is reachable only through its
+switch. Groups: the verify window and CPU experts (`STRATA_VERIFY_ECAP`, `STRATA_VERIFY_DEFER_CPU*`, `STRATA_LOOKAHEAD_GPU`,
+`STRATA_WAIT_FUSE`, `STRATA_ROUTE_PUBLISH`, `STRATA_COMBINE_CPU`), the adaptive expert tier and prompt cache
+(`STRATA_ADAPT_*`, `STRATA_PROMPT_TAIL*`, `STRATA_MSG_CKPT_TAIL`, `STRATA_CACHE_STATS`, `STRATA_REQ_TIMELINE`), decode and
+prefill kernels (`STRATA_Q36_*`, `STRATA_RDNA_MMVQ_WAVE`, `STRATA_HIP_RAW_BUFFER_WEIGHTS`, `STRATA_GR_DOWN_PF`,
+`STRATA_DQ_FAST`, `STRATA_HIPBLASLT_DESC_CACHE`) and the Inkling HIP engine (`STRATA_INK_*`). Build options: `-DSTRATA_MMQ=ON`
+(HIP only, default OFF) compiles llama.cpp's MMQ kernels for the dense prompt projections; a default build compiles no MMQ
+source and links no ggml. A grammar-constrained decoding library (`--grammar`, CPU only, off by default) is also included.
+
+A switch that changes the text is called **lossy** in its register note and needs a quality check first
+(a token-forcing comparison and a task gate); exact switches are checked by a bitwise or statistical parity test.
+
+## Evidence
+
+Paired A/B, same box, same pack, same drafter, same table. "Noise" is the spread of a repeat of the reference arm
+(the null); a difference inside it is no difference. Percentages are higher-is-faster.
+
+| Comparison | short decode | edit decode | prefill 3K | prefill 10K | prefill 64K | Label |
+|---|---|---|---|---|---|---|
+| The fork's engine + the fork's environment set, against our delivered engine (n=2, noise 0.07 / 0.05 / 1.07 / 0.72 / 0.16 %) | +8.5 % | +37.0 % | +83.5 % | +47.3 % | +29.6 % | MEASURED |
+| The same comparison in an earlier card (edit-decode noise 23 %) | +7.5 % | +24.2 % (noise 23 %: not reliable) | +83.6 % | +46.8 % | +29.5 % | MEASURED, edit decode SCREEN; the later card (tight noise) is the reliable one |
+| A third card (n=4): the fork's head + the fork's environment against our delivered engine (arm spread 2.19 / 17.8 / 0.65 %) | +7.39 % (every rep above) | +27.51 % (reps 287.6, 287.9, 244.4, 251.2 against 210.1, 210.0, 209.8, 210.1; bimodal) | +82.16 % | not run | not run | MEASURED |
+| The same without `STRATA_SUFFIX_V2`, `STRATA_SUFFIX_SHADOW` and the lookup arguments (`--lookup-max-t 16 --lookup-sizes 10,12,16`), against our delivered engine (n=4) | +10.43 % | +5.76 % (reps 218.7, 218.5, 218.6, 232.6) | +84.52 % | not run | not run | MEASURED |
+| Fork's full set against the same without suffix/lookup (n=4) | -2.75 % | +20.57 % (spread 17.8 %) | -1.28 % | not run | not run | MEASURED: the suffix/lookup set carries about +20.6 % of the edit-decode gain and costs about 2.75 % on short decode; prefill is unaffected |
+| **Our changes on the fork's kernels**, merged tree with the fork's environment against the fork's head (n=2, noise 0.06 / 0.14 / 0.92 / 0.42 / 0.13 %) | +0.2 % | +0.3 % | +0.6 % | +0.5 % | +0.05 % | MEASURED: costs nothing |
+| Two extra settings from our own default set (`STRATA_HIP_QUEUE_PRIME=nn`, `STRATA_EXP_MODE=8`) on top of the fork's set (noise 0.13 / 0.14 / 0.92 / 0.08 / 0.13 %) | -0.03 % | -0.05 % | -0.7 % | -0.2 % | -0.04 % | MEASURED: no gain (redundant next to the fork's set) |
+| `STRATA_GDN_CHUNKED=1` instead of the fork's 2 (noise 0.58 / 0.14 / 0.92 / 0.08 / 0.13 %) | +0.45 % | +0.03 % | +0.25 % | -0.3 % | -0.02 % | MEASURED: no gain (redundant) |
+
+So on this card the fork's engine with the fork's environment is faster than our delivered engine by the amounts above,
+and the changes in this branch do not slow it down. This is consistent with the fork's claim of a large prefill and a clear decode advantage; we saw it on a different card class (RX 7900 XT 20 GB), which is an independent check, not a reproduction of the fork's own numbers.
+
+Other results, all from our box:
+
+| Result | Value | Label |
+|---|---|---|
+| The fork's hipBLASLt table on Linux ROCm 10.2 | -6 % prefill on the fork's build, -23.6 % on ours | MEASURED |
+| `STRATA_HEAD_Q4` (Q4_0 LM head) | marginal speed; 10 of 25 requests changed text against 8 of 25 for a repeat of the same run | SCREEN |
+| The fork's own 8 decode-only switches (`STRATA_GDN_AB_HIP`, `STRATA_GDN_BV8`, `STRATA_GR_DOWN_HIP`, `STRATA_GR_UP_HIP`, `STRATA_MTP_FUSE_PICK_HIP`, `STRATA_MULTI_BLOCK_ARGMAX`, `STRATA_ROUTER_HIP`, `STRATA_VERIFY_ASYNC_SAMPLE`) set alone, without the rest of the fork's environment, against our delivered engine | short decode -12.3 %, edit decode -18.2 % (noise 0.07 / 0.35 %); against the fork's head with no environment at all: edit +14.9 %. These switches pay off only together with the rest of the fork's set | MEASURED (n=2) |
+| Greedy text, 25 requests, merged tree with the fork's environment against our delivered engine (latest card) | 8 of 25 differ; a repeat of our delivered engine against itself: 0 of 25 | MEASURED: more than the null |
+| Greedy text, 25 requests, the fork's head with the fork's environment against our delivered engine (earlier card) | 4 of 25 differ; the null of that card was 8 of 25 | MEASURED: within the null |
+| Qwen4 history task gate (100 tasks x 3 reps, temperature 0.2, margin 5 pts), the fork's engine against our delivered engine as reference | PASS: -1.3 pts, interval [-3.2, +0.3]; the fork reaches a successful answer sooner (time-AUC +0.060) | MEASURED (a gate shows "no measurable loss", not equality) |
+| Repeat of the same engine twice | 25 of 25 requests identical | MEASURED |
+
+Items carried here with **no measured gain on RX 7900 XT / Qwen4 IQ4_XS**: the two extra settings and
+`STRATA_GDN_CHUNKED=1` above. Every other switch was not part of this comparison; it is carried default off and was
+not shown to be faster here (UNVERIFIED on this card). Any item can be dropped from this change on request.
+
+## Limits
+
+- One pack (Qwen4-35B-A3B `UD-IQ4_XS`), one card (RX 7900 XT 20 GB), one OS (Linux, ROCm 10.2), n=2 per arm in the latest card.
+  Windows, the RX 7900 XTX 24 GB, other models (Qwen3.6, Inkling) and other quantisations were not measured in this comparison.
+- In the latest card one engine start of the fork's head could not be matched against its expected launch line by the
+  automatic environment check (the other starts and the process-environment check passed).
+- Edit decode is the noisiest case; use the number with its noise (the earlier card's 23 % noise made its +24 % unreliable).
+- **The large edit-decode gain depends on the suffix/lookup drafter settings** (`STRATA_SUFFIX_V2`, `STRATA_SUFFIX_SHADOW`, `--lookup-max-t`, `--lookup-sizes`) and varies a lot between engine starts (244 to 288 tok/s in one arm); the prefill and short-decode gains do not depend on them. The register notes describe `STRATA_SUFFIX_V2` / `_SHADOW` as not acting on HIP unless the NVIDIA bundle is requested, but in this HIP build removing them (together with the two lookup arguments) changed edit decode: observed, worth documenting. We removed the two switches and the lookup arguments together, so we have not separated which of the three acts.
+- **Text is not bit-identical.** The greedy answers of the two engines differ on some requests (above), and the null (the same engine against itself) differs between cards (0 of 25 and 8 of 25: batching and drafting are not deterministic), so we do not call either engine exact against the other. The task gate above found no measurable loss.
+- On a Windows PC with ROCm 6.2 the tree compiles for `gfx1100` with `-DSTRATA_GEOMETRY=q4_lite`, except
+  `native_router.cu`, which needs the compiler of ROCm 10.2 (a DPP intrinsic); it was built and run on ROCm 10.2.
+- The GPU parity tests of the added kernels were not part of this comparison (UNVERIFIED here).
+
+## How to reproduce
+
+Run two builds (or one build with two environments) as a paired A/B: reference, candidate, candidate, reference (forward and
+reverse order) and a late repeat of the reference arm; the difference between the two reference runs is the noise level.
+Use the same pack, drafter, table and `--prefill`, one request at a time, and cases of short decode, a code edit and
+prompts of 3K, 10K and 64K tokens. Keep only fast-regime starts (discard a start whose cold prefill is far below your
+normal one). Report each case as a percentage with its noise, and call a difference real only if it is clearly above the noise.
+For a lossy switch also compare text against a repeat of the reference and run a token-forcing check. More in
+[docs/EXTRA_SWITCHES.md](docs/EXTRA_SWITCHES.md#how-to-measure-a-switch).
+
+## Knowledge base
+
+`tools/kb/fork_kb.py` builds a SQLite knowledge base of the public commits and READMEs of every fork of the upstream repository
+(read-only GitHub API; `--help` and `--dry-run` make no network call), and `tools/kb/engine/` holds the method for the wider
+engine ecosystem. See [docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md).
 
 <a id="guides"></a>
 <a id="how-fast-is-it"></a>
