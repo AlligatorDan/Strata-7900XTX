@@ -181,6 +181,10 @@ bool native_mmvq_triple(int ggml_type,
                         const void* w2, int n_out2, float* y2,
                         const void* w3, int n_out3, float* y3,
                         const void* x_q8_1, int n_in, int ncols, void* stream);
+/// Paired MMVQ supporting unequal row counts (n_out1 != n_out2) and 1 <= ncols <= 8 for same ggml_type / n_in / input,
+/// bitwise equal per output to two native_mmvq calls. Returns false cleanly if unsupported.
+bool native_mmvq_pair2(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
+                       float* y1, float* y2, int n_in, int n_out1, int n_out2, int ncols, void* stream);
 
 // Fork F4 (Eddoursul): 2..4 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns) or 4 (3-4), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32 pm[8][nb][CP]

@@ -880,6 +880,7 @@ Verifier::~Verifier() {
     if (h_commitd_) cudaFreeHost(h_commitd_);
     if (qcnt_) cudaFree(qcnt_);
     if (d_spec_) cudaFree(d_spec_);
+    if (router_done_) cudaFree(router_done_);
     if (tap_file_) std::fclose(tap_file_);
 #if !defined(STRATA_GPU_METAL)   // (on Metal tap_dev_ is the window's unified-memory buffer, not an allocation of this object)
     if (tap_dev_) cudaFree(tap_dev_);
@@ -1595,6 +1596,18 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             qcnt_ = nullptr;
         }
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_GPU_METAL)
+    if (strata::kernels::router_fused_plan_on() && router_done_ == nullptr) {
+        const size_t n_rd = (size_t) std::max<int64_t>(40, g.n_layers);
+        if (cudaMalloc((void**) &router_done_, n_rd * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMemset(router_done_, 0, n_rd * sizeof(uint32_t)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (router_done_) { cudaFree(router_done_); router_done_ = nullptr; }
+            err = "verify: router_done counter allocation failed";
+            return false;
+        }
+    }
+#endif
     if (all_resident_ || device_plan_ || device_hits_) {
         bool ok2 = true;
         if (device_plan_)
@@ -2365,26 +2378,42 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem, (long) side_proj, (long) br);
 #endif
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
+#if !defined(STRATA_GPU_METAL)
+                static const bool pair_qkvz_on = [] {
+                    const char* v = std::getenv("STRATA_GDN_PAIR_QKVZ");
+                    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+                }();
 #ifdef STRATA_WITH_LOOP
+                const bool eff_side_proj = gdn_side_proj;
+                const bool eff_br = gdn_br;
+#else
+                const bool eff_side_proj = side_proj;
+                const bool eff_br = br;
+#endif
                 static const bool fuse_dense_mmvq = [] {
                     const char* v = std::getenv("STRATA_FUSE_DENSE_MMVQ");
                     return v != nullptr && v[0] != '\0' && v[0] != '0';
                 }();
                 bool gdn_z_fused = false;
-                if (!gdn_side_proj) {
-                    if (fuse_dense_mmvq && !gdn_br && dt(wqkv) == dt(wg) &&
-                        strata::kernels::native_mmvq_pair_diff(
-                            dt(wqkv), dw(wqkv), (int) C, dw(wg), (int) ZV,
-                            xq_, qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, (int) N, n, cs)) {
-                        gdn_z_fused = true;
-                    } else {
-                        mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
-                    }
+                if (pair_qkvz_on && !eff_side_proj && !eff_br &&
+                    wqkv->native_type >= 0 && wqkv->native_type == wg->native_type) {
+                    gdn_z_fused = strata::kernels::native_mmvq_pair2(
+                        wqkv->native_type, wqkv->native_data, wg->native_data, xq_,
+                        qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, (int) N, (int) C, (int) ZV, n, cs);
                 }
+                if (!gdn_z_fused && fuse_dense_mmvq && !eff_side_proj && !eff_br && dt(wqkv) == dt(wg)) {
+                    gdn_z_fused = strata::kernels::native_mmvq_pair_diff(
+                        dt(wqkv), dw(wqkv), (int) C, dw(wg), (int) ZV,
+                        xq_, qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, (int) N, n, cs);
+                }
+#else
+                constexpr bool gdn_z_fused = false;
+#endif
+#ifdef STRATA_WITH_LOOP
+                if (!gdn_side_proj && !gdn_z_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
 #else
-                bool gdn_z_fused = false;
-                if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!side_proj && !gdn_z_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
 #endif
                 stamp(l, 2, grp);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -3453,57 +3482,76 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
 #endif
             try {
-#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
-                static const bool router_fuse_plan = [] {
-                    const char* v = std::getenv("STRATA_ROUTER_FUSE_PLAN");
-                    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
-                }();
-                const uint16_t* sgi_w = (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
-                                            ? (const uint16_t*) w_sgi->data : nullptr;
-                if (router_fuse_plan && NE == 256 && K == 8 && n >= 1 && n <= 16 && ar_on() && !rs_on_ &&
-                    hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
-                    int32_t* pl_slot = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
-                    uint32_t* done_cnt = reinterpret_cast<uint32_t*>(pl_slot + plan_i32_ + 8);
-                    if (router_gemv_plan_256x8_hip(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                   logits_ + tb * NE, sgi_w, sh_g_ + tb, 1, (int) N, n,
-                                                   ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert,
-                                                   hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                                   pl_slot, (long long) max_t_ * K, done_cnt, cs, m_plan_err_)) {
-                        sg_ready = (sgi_w != nullptr);
-                        plan_fused = true;
-                    }
+                bool router_plan_fused = false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_GPU_METAL)
+                if (NE == 256 && K == 8 && n <= 8 && N == 2048 && ar_on() && !rs_on_ && hits_.d_res != nullptr &&
+                    router_done_ != nullptr && strata::kernels::router_fused_plan_on() &&
+                    w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr && w_router->native_type < 0 &&
+                    (w_sgi == nullptr || (w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr && w_sgi->native_type < 0)) &&
+                    bf16_router_fused_plan_256x8(mixed_ + tb * N, w_router->data,
+                                                 w_sgi != nullptr ? w_sgi->data : nullptr,
+                                                 w_sgi != nullptr ? (sh_g_ + tb) : nullptr,
+                                                 logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                                 hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
+                                                 (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                                 (long long) max_t_ * K, router_done_ + l, cs, m_plan_err_)) {
+                    router_plan_fused = true;
+                    plan_fused = true;
+                    sg_ready = (w_sgi != nullptr);
                 }
-                if (!plan_fused) {
 #endif
-                if (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
-                    sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                             logits_ + tb * NE, NE, N, NE, n,
-                                                             (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
-                if (!sg_ready)
-                bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
-                                          NE, n, cs);
-#ifdef STRATA_Q4_OPT
-                if (NE == 256) {   // qwen4-opt: top-8 on the logits; with every expert resident the plan rides in the same launch
-                    static const bool route_w64_on = [] {
-                        const char* v = std::getenv("STRATA_ROUTE_W64");
-                        return v == nullptr || v[0] == '\0' || v[0] != '0';
+#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
+                if (!router_plan_fused) {
+                    static const bool router_fuse_plan = [] {
+                        const char* v = std::getenv("STRATA_ROUTER_FUSE_PLAN");
+                        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
                     }();
-                    const int route_plan_max_n = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on) ? 64 : 8;
-                    if (ar_on() && K == 8 && n <= route_plan_max_n && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
-                        route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
-                                             hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
-                                             (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
-                                             (long long) max_t_ * K, cs, m_plan_err_);
-                        plan_fused = true;
-                    } else {
-                        native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                    const uint16_t* sgi_w = (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
+                                                ? (const uint16_t*) w_sgi->data : nullptr;
+                    if (router_fuse_plan && NE == 256 && K == 8 && n >= 1 && n <= 16 && ar_on() && !rs_on_ &&
+                        hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
+                        int32_t* pl_slot = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                        uint32_t* done_cnt = reinterpret_cast<uint32_t*>(pl_slot + plan_i32_ + 8);
+                        if (router_gemv_plan_256x8_hip(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                       logits_ + tb * NE, sgi_w, sh_g_ + tb, 1, (int) N, n,
+                                                       ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert,
+                                                       hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                                       pl_slot, (long long) max_t_ * K, done_cnt, cs, m_plan_err_)) {
+                            sg_ready = (sgi_w != nullptr);
+                            router_plan_fused = true;
+                            plan_fused = true;
+                        }
                     }
-                } else
-#endif
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
-#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
                 }
 #endif
+                if (!router_plan_fused) {
+                    if (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
+                        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                                 logits_ + tb * NE, NE, N, NE, n,
+                                                                 (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                    if (!sg_ready)
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                              NE, n, cs);
+#ifdef STRATA_Q4_OPT
+                    if (NE == 256) {   // qwen4-opt: top-8 on the logits; with every expert resident the plan rides in the same launch
+                        static const bool route_w64_on = [] {
+                            const char* v = std::getenv("STRATA_ROUTE_W64");
+                            return v == nullptr || v[0] == '\0' || v[0] != '0';
+                        }();
+                        const int route_plan_max_n = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on) ? 64 : 8;
+                        if (ar_on() && K == 8 && n <= route_plan_max_n && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
+                            route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                                 hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
+                                                 (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                                 (long long) max_t_ * K, cs, m_plan_err_);
+                            plan_fused = true;
+                        } else {
+                            native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                        }
+                    } else
+#endif
+                    native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
             // a router the native one does not take (it is 512 x 10 only: the Coder's 256 experts) for the whole
@@ -3611,15 +3659,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // native_quantize_q8_1 write the same bytes)
             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
-            // Wide-64 (T>=9) zero-copy Q8_1 reuse: when gr_read_group(1) already wrote nat_xq_ on cs before ev_fork_
-            // and this layer has no Hadamard rotation (f.had_gu == false), nat_xq_ is read-only for the entire layer
-            // on both sh_stream and cs (eliminates 40 redundant native_quantize_q8_1 launches per verify step!).
+            // Wide-64 (T>=9) zero-copy Q8_1 reuse on CUDA, or opt-in STRATA_SH_Q8_REUSE=1: when gr_read_group(1)
+            // already wrote nat_xq_ on cs before ev_fork_ and this layer has no Hadamard rotation (f.had_gu == false),
+            // nat_xq_ is read-only for the entire layer on both sh_stream and cs.
+#if !defined(STRATA_GPU_METAL)
+            static const bool sh_q8_reuse_on = [] {
+                const char* v = std::getenv("STRATA_SH_Q8_REUSE");
+                return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+            }();
+            const bool sh_q8_ok = q8_ffn && strata::kernels::cpu::expert_layout().native &&
+                                  (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
+                                  !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu;
+#endif
             const bool sh_reuse_q8 =
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                q8_ffn && n >= 9 && strata::kernels::cpu::expert_layout().native &&
-                (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
-                !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu &&
-                strata::kernels::shared_expert_w64_tc_enabled();
+#if !defined(STRATA_GPU_METAL)
+                sh_q8_ok && sh_q8_reuse_on;
 #else
                 false;
 #endif
