@@ -113,7 +113,10 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
 /// SMALLER index - the same total order, so `sampler_parity` and C1 see no change.
 __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab,
                                       const int* __restrict__ history, int history_len, const SamplerParams p,
-                                      int pmin, int plen, int* __restrict__ out) {
+                                      int pmin, int plen, int* __restrict__ out,
+                                      const int32_t* __restrict__ tok = nullptr,
+                                      const int32_t* __restrict__ tree_parent = nullptr,
+                                      int n_tokens_all = 0, float* __restrict__ out_gaps = nullptr) {
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
     (void) pmin;
@@ -176,7 +179,32 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
             if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
         }
         // A tie between two `-inf` candidates leaves `wi == n_vocab`, and the serial version answered 0.
-        if (lane == 0) out[t] = (wi < n_vocab) ? wi : 0;
+        if (lane == 0) {
+            out[t] = (wi < n_vocab) ? wi : 0;
+            if (out_gaps != nullptr && tok != nullptr && isfinite(wv)) {
+                if (tree_parent != nullptr) {
+                    for (int c = t + 1; c < n_tokens_all; ++c) {
+                        if (tree_parent[c] == t) {
+                            const int d = tok[c];
+                            float gap = 1.0e30f;
+                            if (d >= 0 && d < n_vocab) {
+                                const float vd = apply_penalties(p.logit_bias ? l[d] + p.logit_bias[d] : l[d], hit_count(d), p);
+                                if (isfinite(vd)) gap = wv - vd;
+                            }
+                            ((volatile float*) out_gaps)[c] = gap;
+                        }
+                    }
+                } else if (t + 1 < n_tokens_all) {
+                    const int d = tok[t + 1];
+                    float gap = 1.0e30f;
+                    if (d >= 0 && d < n_vocab) {
+                        const float vd = apply_penalties(p.logit_bias ? l[d] + p.logit_bias[d] : l[d], hit_count(d), p);
+                        if (isfinite(vd)) gap = wv - vd;
+                    }
+                    ((volatile float*) out_gaps)[t] = gap;
+                }
+            }
+        }
     }
 }
 
@@ -524,17 +552,18 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
     __syncwarp();
     if (lane == 0) {
+        const uint64_t row_ctr = p.counter + (p.use_tree_depths ? ((p.tree_depths_packed >> (4 * t)) & 15ull) : (uint64_t) t);
         int pi = n_keep > 0 ? n_keep - 1 : 0;
         int pick = sel_ids[pi];
         if (p.gumbel) {
             double best = -1.0;
             for (int i = 0; i < n_keep; ++i) {
                 const int id = sub_to_id != nullptr ? sub_to_id[sel_ids[i]] : sel_ids[i];
-                const double r = ex[i] / gumbel_exp(p.seed, p.counter + (uint64_t) t, (uint32_t) id);
+                const double r = ex[i] / gumbel_exp(p.seed, row_ctr, (uint32_t) id);
                 if (r > best) { best = r; pick = sel_ids[i]; pi = i; }
             }
         } else {
-            const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
+            const float u = philox_uniform(p.seed, row_ctr);
             double cum = 0.0;
             for (int i = 0; i < n_keep; ++i) {
                 cum += ex[i];
@@ -543,6 +572,136 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
         }
         out[t] = pick;
         if constexpr (kProb) *prob_out = n_keep > 0 ? (float) ex[pi] : 1.0f;
+    }
+}
+
+// Opt-in STRATA_SAMPLER_FAST=1: exact 32-lane parallel FP64 Gumbel-max reduction (0-ULP bit-exact to sampled_tail_warp).
+// When kRelax=true, also emits up to kSpecRelaxMaxK accepted post-filter support token IDs per row into `relax_out`.
+template <bool kProb = false, bool kRelax = false>
+__device__ void sampled_tail_warp_fast(const int* sel_ids, const float* sel_logit, int k, const SamplerParams& p, int t,
+                                       int* __restrict__ out, double* ex, float* prob_out = nullptr,
+                                       const int32_t* __restrict__ sub_to_id = nullptr,
+                                       int32_t* __restrict__ relax_out = nullptr,
+                                       float relax_tau = 0.0f, float relax_minp = 0.0f,
+                                       float relax_eps = 0.0f, float relax_delta = 0.0f, int relax_k = 0) {
+    const int lane = (int) (threadIdx.x & 31);
+    const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
+    int n_keep = k;
+    float mx = sel_logit[0];
+    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    if (p.top_p < 1.0f) {
+        for (int i = lane; i < k; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
+        __syncwarp();
+        double sum = 0.0;
+        if (lane == 0)
+            for (int i = 0; i < k; ++i) sum += ex[i];
+        sum = __shfl_sync(kFullMask, sum, 0);
+        __syncwarp();
+        for (int i = lane; i < k; i += 32) ex[i] = ex[i] / sum;
+        __syncwarp();
+        int cut = k;
+        if (lane == 0) {
+            double cum = 0.0;
+            for (int i = 0; i < k; ++i) {
+                cum += ex[i];
+                if (cum >= (double) p.top_p) { cut = i + 1; break; }
+            }
+        }
+        cut = __shfl_sync(kFullMask, cut, 0);
+        if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
+        n_keep = cut;
+        __syncwarp();
+    }
+    if (p.min_p > 0.0f) {
+        const float thresh = sel_logit[0] + logf(p.min_p);
+        for (int i = 0; i < n_keep; ++i)
+            if (sel_logit[i] < thresh) { n_keep = i; break; }
+    }
+    float smx = sel_logit[0] * inv_t;
+    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+    for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
+    __syncwarp();
+    double sum = 0.0;
+    if (lane == 0)
+        for (int i = 0; i < n_keep; ++i) sum += ex[i];
+    sum = __shfl_sync(kFullMask, sum, 0);
+    __syncwarp();
+    for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
+    __syncwarp();
+    const uint64_t row_ctr = p.counter + (p.use_tree_depths ? ((p.tree_depths_packed >> (4 * t)) & 15ull) : (uint64_t) t);
+    if (p.gumbel) {
+        double best_r = -1.0;
+        int best_i = n_keep;
+        for (int i = lane; i < n_keep; i += 32) {
+            const int id = sub_to_id != nullptr ? sub_to_id[sel_ids[i]] : sel_ids[i];
+            const double r = ex[i] / gumbel_exp(p.seed, row_ctr, (uint32_t) id);
+            if (r > best_r || (r == best_r && i < best_i)) { best_r = r; best_i = i; }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint64_t bits = (uint64_t) __double_as_longlong(best_r);
+            const uint32_t rlo = __shfl_xor_sync(kFullMask, (uint32_t) (bits & 0xffffffffull), off);
+            const uint32_t rhi = __shfl_xor_sync(kFullMask, (uint32_t) (bits >> 32), off);
+            const double or_ = __longlong_as_double((long long) (((uint64_t) rhi << 32) | (uint64_t) rlo));
+            const int oi = __shfl_xor_sync(kFullMask, best_i, off);
+            if (or_ > best_r || (or_ == best_r && oi < best_i)) { best_r = or_; best_i = oi; }
+        }
+        if (lane == 0) {
+            const int pi = best_i < n_keep ? best_i : (n_keep > 0 ? n_keep - 1 : 0);
+            out[t] = sel_ids[pi];
+            if constexpr (kProb) *prob_out = n_keep > 0 ? (float) ex[pi] : 1.0f;
+        }
+    } else if (lane == 0) {
+        int pi = n_keep > 0 ? n_keep - 1 : 0;
+        int pick = sel_ids[pi];
+        const float u = philox_uniform(p.seed, row_ctr);
+        double cum = 0.0;
+        for (int i = 0; i < n_keep; ++i) {
+            cum += ex[i];
+            if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
+        }
+        out[t] = pick;
+        if constexpr (kProb) *prob_out = n_keep > 0 ? (float) ex[pi] : 1.0f;
+    }
+    if constexpr (kRelax) {
+        double h_part = 0.0;
+        if (relax_delta > 0.0f) {
+            for (int i = lane; i < n_keep; i += 32) {
+                const double q = ex[i];
+                if (q > 1e-12) h_part -= q * log(q);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const uint64_t b = (uint64_t) __double_as_longlong(h_part);
+                const uint32_t lo = __shfl_xor_sync(kFullMask, (uint32_t) (b & 0xffffffffull), off);
+                const uint32_t hi = __shfl_xor_sync(kFullMask, (uint32_t) (b >> 32), off);
+                h_part += __longlong_as_double((long long) (((uint64_t) hi << 32) | (uint64_t) lo));
+            }
+        }
+        if (lane == 0 && relax_out != nullptr) {
+            float thresh = 1.0f;
+            bool have_rule = false;
+            if (relax_eps > 0.0f || relax_delta > 0.0f) {
+                const float te = relax_eps > 0.0f ? relax_eps : 1.0f;
+                const float td = relax_delta > 0.0f ? (relax_delta * expf((float) (-h_part))) : 1.0f;
+                thresh = fminf(te, td);
+                have_rule = true;
+            }
+            if (relax_tau > 0.0f || relax_minp > 0.0f) {
+                const float tr = fmaxf(relax_minp, relax_tau * (n_keep > 0 ? (float) ex[0] : 1.0f));
+                thresh = have_rule ? fmaxf(thresh, tr) : tr;
+                have_rule = true;
+            }
+            int32_t* rout = relax_out + (size_t) t * kSpecRelaxMaxK;
+            const int lim = (relax_k > 0 && relax_k < kSpecRelaxMaxK) ? relax_k : kSpecRelaxMaxK;
+            int cnt = 0;
+            if (have_rule) {
+                for (int i = 0; i < n_keep && cnt < lim; ++i) {
+                    if ((float) ex[i] >= thresh) rout[cnt++] = sel_ids[i];
+                }
+            }
+            for (int r = cnt; r < kSpecRelaxMaxK; ++r) rout[r] = -1;
+        }
     }
 }
 
@@ -879,6 +1038,41 @@ sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vo
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
 }
 
+// Direct L2-read merge (no 32 KB LDS list copy) + 32-lane parallel FP64 Gumbel tail (STRATA_SAMPLER_FAST=1).
+__global__ void __launch_bounds__(32)
+sampler_split_merge_fast_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k,
+                                int* __restrict__ out) {
+    const int t = blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    __shared__ double ex[kSelMax];
+    const int2* src = cand + (size_t) t * n_blocks * k;
+    warp_merge_lists(src, n_blocks, k, k, n_vocab, [&](int i, float v, int id) {
+        if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
+    });
+    __syncwarp();
+    sampled_tail_warp_fast(sel_ids, sel_logit, k, p, t, out, ex);
+}
+
+__global__ void __launch_bounds__(32)
+sampler_split_merge_fast_relax_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k,
+                                      int* __restrict__ out, int32_t* __restrict__ relax_out,
+                                      float relax_tau, float relax_minp, float relax_eps, float relax_delta, int relax_k) {
+    const int t = blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    __shared__ double ex[kSelMax];
+    const int2* src = cand + (size_t) t * n_blocks * k;
+    warp_merge_lists(src, n_blocks, k, k, n_vocab, [&](int i, float v, int id) {
+        if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
+    });
+    __syncwarp();
+    sampled_tail_warp_fast<false, true>(sel_ids, sel_logit, k, p, t, out, ex, nullptr, nullptr,
+                                        relax_out, relax_tau, relax_minp, relax_eps, relax_delta, relax_k);
+}
+
 #if !defined(__HIPCC__)
 __global__ void __launch_bounds__(32)
 sampler_slots_merge_kernel(const int2* cand, int n_blocks, int n_vocab, const SamplerSlotRow* rows,
@@ -986,6 +1180,367 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
         *out_id = id;
         *out_prob = prob[0];
         ring[cap + j] = id;
+    }
+}
+
+// Opt-in STRATA_SAMPLER_FAST=1: 2-kernel 64-CTA effective-k fused-penalty coupled draft sampler (0-ULP bit-exact).
+constexpr int kFastPerLane = 5;
+constexpr int kFastWarpSpan = 32 * kFastPerLane;            // 160 logits/warp
+constexpr int kFastBlockSpan = kSplitWarps * kFastWarpSpan; // 640 logits/CTA -> 64 CTAs cover 40,960 logits
+
+__global__ void __launch_bounds__(kSplitWarps * 32)
+coupled_fast_part_kernel(const float* __restrict__ logits, int nv, const int32_t* __restrict__ sub_to_id,
+                         const int32_t* __restrict__ id_to_sub, int id_vocab, const SamplerParams* __restrict__ dp,
+                         const int32_t* __restrict__ ring, int cap, int j, int2* __restrict__ cand) {
+    const SamplerParams p = *dp;
+    const int k = sampled_k(p.top_k, nv);
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int blo = (int) blockIdx.x * kFastBlockSpan;
+    const int h = strata::core::coupled_hist_len(p.penalty_last_n, cap);
+    const bool has_pen = h > 0 && (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
+    const int* hrow = has_pen ? (ring + strata::core::coupled_hist_start(cap, j, h)) : nullptr;
+
+    __shared__ unsigned int bits[kFastBlockSpan / 32];   // 20 words = 80 B
+    if (has_pen) {
+        if (threadIdx.x < kFastBlockSpan / 32) bits[threadIdx.x] = 0u;
+        __syncthreads();
+        for (int i = threadIdx.x; i < h; i += blockDim.x) {
+            const int v = hrow[i];
+            if (v < 0 || v >= id_vocab) continue;
+            const int sub = id_to_sub != nullptr ? id_to_sub[v] : v;
+            if (sub >= blo && sub < blo + kFastBlockSpan && sub < nv)
+                atomicOr(&bits[(sub - blo) >> 5], 1u << ((sub - blo) & 31));
+        }
+        __syncthreads();
+    }
+
+    const int lo = blo + warp * kFastWarpSpan;
+    float s[kFastPerLane];
+#pragma unroll
+    for (int m = 0; m < kFastPerLane; ++m) {
+        const int v = lo + 32 * m + lane;
+        s[m] = v < nv ? logits[v] : __int_as_float(0xff800000);
+    }
+    if (has_pen) {
+#pragma unroll
+        for (int m = 0; m < kFastPerLane; ++m) {
+            const int v = lo + 32 * m + lane, b = v - blo;
+            if (v < nv && (bits[b >> 5] & (1u << (b & 31)))) {
+                const int gid = sub_to_id != nullptr ? sub_to_id[v] : v;
+                s[m] = apply_penalties(s[m], history_count(hrow, h, gid), p);
+            }
+        }
+    }
+
+    __shared__ int2 wl[kSplitWarps][kSelMax];
+    float prev_v = __int_as_float(0x7f800000);
+    int prev_i = -1;
+    int i = 0;
+    for (; i < k; ++i) {
+        float bv = __int_as_float(0xff800000);
+        int bi = nv;
+#pragma unroll
+        for (int m = 0; m < kFastPerLane; ++m) {
+            const int v = lo + 32 * m + lane;
+            const float x = s[m];
+            if ((x < prev_v || (x == prev_v && v > prev_i)) && x > bv) { bv = x; bi = v; }
+        }
+        warp_first(bv, bi);
+        if (bi >= nv) break;
+        if (lane == 0) wl[warp][i] = make_int2(bi, __float_as_int(bv));
+        prev_v = bv;
+        prev_i = bi;
+    }
+    for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(nv, (int) 0xff800000u);
+    __syncthreads();
+    if (warp == 0) {
+        int2* dst = cand + (size_t) blockIdx.x * kSelMax;
+        warp_merge_lists(&wl[0][0], kSplitWarps, kSelMax, k, nv, [&](int r, float v, int id) {
+            if (lane == 0) dst[r] = make_int2(id, __float_as_int(v));
+        });
+    }
+}
+
+__global__ void __launch_bounds__(32)
+coupled_fast_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int stride,
+                          const SamplerParams* __restrict__ dp, const int* __restrict__ step_rec,
+                          const int* __restrict__ sub_to_id, int* __restrict__ ring, int cap, int j,
+                          int* __restrict__ out_id, float* __restrict__ out_prob) {
+    const int lane = (int) threadIdx.x;
+    SamplerParams p = *dp;
+    p.counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
+    const int k = sampled_k(p.top_k, nv);
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    __shared__ double ex[kSelMax];
+    __shared__ int pick[1];
+    __shared__ float prob[1];
+    warp_merge_lists(cand, n_blocks, stride, k, nv, [&](int i, float v, int id) {
+        if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
+    });
+    __syncwarp();
+    if (p.greedy || p.temperature <= 0.0f) {
+        if (lane == 0) { pick[0] = sel_ids[0]; prob[0] = 1.0f; }
+    } else {
+        sampled_tail_warp_fast<true>(sel_ids, sel_logit, k, p, 0, pick, ex, prob, sub_to_id);
+    }
+    __syncwarp();
+    if (lane == 0) {
+        const int s = pick[0];
+        const int id = sub_to_id != nullptr ? sub_to_id[s] : s;
+        *out_id = id;
+        *out_prob = prob[0];
+        ring[cap + j] = id;
+    }
+}
+
+// ---- Exact Coupled Gumbel-Max / Greedy Top-B Tree Draft Sampler (STRATA_MTP_TREE=1) ----
+template <bool FAST_SPAN>
+__global__ void __launch_bounds__(kSplitWarps * 32)
+coupled_tree_part_kernel(const float* __restrict__ logits, int nv, const int32_t* __restrict__ sub_to_id,
+                         const int32_t* __restrict__ id_to_sub, int id_vocab, const SamplerParams* __restrict__ dp,
+                         const int32_t* __restrict__ ring, int cap, const int32_t* __restrict__ extra_tok,
+                         int n_extra, uint32_t extra_nodes_packed, bool force_greedy, int B, int2* __restrict__ cand) {
+    SamplerParams p{};
+    if (!force_greedy && dp != nullptr) p = *dp;
+    else { p.greedy = true; p.temperature = 0.0f; p.top_k = B; }
+    const bool greedy = force_greedy || p.greedy || p.temperature <= 0.0f;
+    const int k = greedy ? (B < nv ? B : nv) : sampled_k(p.top_k, nv);
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    constexpr int kSpan = FAST_SPAN ? kFastBlockSpan : kSplitBlockSpan;
+    constexpr int kWSpan = kSpan / kSplitWarps;
+    const int blo = (int) blockIdx.x * kSpan;
+
+    const int h = (!greedy && ring != nullptr) ? strata::core::coupled_hist_len(p.penalty_last_n, cap) : 0;
+    const bool has_pen = h > 0 && (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
+    // Effective penalty window of length h: last (h - n_extra) entries of ring[0..cap) + n_extra tree ancestor tokens
+    const int n_ex = has_pen ? (n_extra < h ? n_extra : h) : 0;
+    const int n_base = has_pen ? (h - n_ex) : 0;
+    const int* hbase = has_pen ? (ring + (cap - n_base)) : nullptr;
+
+    __shared__ int s_extra[8];
+    __shared__ unsigned int bits[(kSpan + 31) / 32];
+    if (has_pen) {
+        if (threadIdx.x < (unsigned) n_ex) {
+            const int node = (int) ((extra_nodes_packed >> (4 * threadIdx.x)) & 15u);
+            s_extra[threadIdx.x] = extra_tok != nullptr ? extra_tok[node] : -1;
+        }
+        for (int i = threadIdx.x; i < (kSpan + 31) / 32; i += blockDim.x) bits[i] = 0u;
+        __syncthreads();
+        for (int i = threadIdx.x; i < h; i += blockDim.x) {
+            const int v = (i < n_base) ? hbase[i] : s_extra[i - n_base];
+            if (v < 0 || v >= id_vocab) continue;
+            const int sub = id_to_sub != nullptr ? id_to_sub[v] : v;
+            if (sub >= blo && sub < blo + kSpan && sub < nv)
+                atomicOr(&bits[(sub - blo) >> 5], 1u << ((sub - blo) & 31));
+        }
+        __syncthreads();
+    }
+
+    auto count_tree_hist = [&](int gid) -> int {
+        int c = history_count(hbase, n_base, gid);
+        for (int e = 0; e < n_ex; ++e) if (s_extra[e] == gid) ++c;
+        return c;
+    };
+
+    const int lo = blo + warp * kWSpan;
+    __shared__ int2 wl[kSplitWarps][kSelMax];
+    if constexpr (FAST_SPAN) {
+        float s[kFastPerLane];
+#pragma unroll
+        for (int m = 0; m < kFastPerLane; ++m) {
+            const int v = lo + 32 * m + lane;
+            s[m] = v < nv ? logits[v] : __int_as_float(0xff800000);
+        }
+        if (has_pen) {
+#pragma unroll
+            for (int m = 0; m < kFastPerLane; ++m) {
+                const int v = lo + 32 * m + lane, b = v - blo;
+                if (v < nv && (bits[b >> 5] & (1u << (b & 31)))) {
+                    const int gid = sub_to_id != nullptr ? sub_to_id[v] : v;
+                    s[m] = apply_penalties(s[m], count_tree_hist(gid), p);
+                }
+            }
+        }
+        float prev_v = __int_as_float(0x7f800000);
+        int prev_i = -1;
+        int i = 0;
+        for (; i < k; ++i) {
+            float bv = __int_as_float(0xff800000);
+            int bi = nv;
+#pragma unroll
+            for (int m = 0; m < kFastPerLane; ++m) {
+                const int v = lo + 32 * m + lane;
+                const float x = s[m];
+                if ((x < prev_v || (x == prev_v && v > prev_i)) && x > bv) { bv = x; bi = v; }
+            }
+            warp_first(bv, bi);
+            if (bi >= nv) break;
+            if (lane == 0) wl[warp][i] = make_int2(bi, __float_as_int(bv));
+            prev_v = bv;
+            prev_i = bi;
+        }
+        for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(nv, (int) 0xff800000u);
+    } else {
+        const int hi = lo + kWSpan < nv ? lo + kWSpan : nv;
+        float prev_v = __int_as_float(0x7f800000);
+        int prev_i = -1;
+        int i = 0;
+        for (; i < k; ++i) {
+            float bv = __int_as_float(0xff800000);
+            int bi = nv;
+            for (int v = lo + lane; v < hi; v += 32) {
+                float x = logits[v];
+                if (has_pen) {
+                    const int b = v - blo;
+                    if (bits[b >> 5] & (1u << (b & 31))) {
+                        const int gid = sub_to_id != nullptr ? sub_to_id[v] : v;
+                        x = apply_penalties(x, count_tree_hist(gid), p);
+                    }
+                }
+                if ((x < prev_v || (x == prev_v && v > prev_i)) && x > bv) { bv = x; bi = v; }
+            }
+            warp_first(bv, bi);
+            if (bi >= nv) break;
+            if (lane == 0) wl[warp][i] = make_int2(bi, __float_as_int(bv));
+            prev_v = bv;
+            prev_i = bi;
+        }
+        for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(nv, (int) 0xff800000u);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        int2* dst = cand + (size_t) blockIdx.x * kSelMax;
+        warp_merge_lists(&wl[0][0], kSplitWarps, kSelMax, k, nv, [&](int r, float v, int id) {
+            if (lane == 0) dst[r] = make_int2(id, __float_as_int(v));
+        });
+    }
+}
+
+__global__ void __launch_bounds__(32)
+coupled_tree_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int stride,
+                          const SamplerParams* __restrict__ dp, const int* __restrict__ step_rec,
+                          const int* __restrict__ sub_to_id, int B, bool force_greedy,
+                          int* __restrict__ out_ids, int* __restrict__ m_out_ids, float* __restrict__ out_probs) {
+    const int lane = (int) threadIdx.x;
+    SamplerParams p{};
+    if (!force_greedy && dp != nullptr) p = *dp;
+    else { p.greedy = true; p.temperature = 0.0f; p.top_k = B; }
+    const bool greedy = force_greedy || p.greedy || p.temperature <= 0.0f;
+    if (!greedy) p.counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
+    const int k = greedy ? (B < nv ? B : nv) : sampled_k(p.top_k, nv);
+
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    __shared__ double ex[kSelMax];
+    warp_merge_lists(cand, n_blocks, stride, k, nv, [&](int i, float v, int id) {
+        if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
+    });
+    __syncwarp();
+
+    if (greedy) {
+        if (lane == 0) {
+            for (int b = 0; b < B; ++b) {
+                const int s = (b < k) ? sel_ids[b] : sel_ids[0];
+                const int id = sub_to_id != nullptr ? sub_to_id[s] : s;
+                if (out_ids != nullptr) out_ids[b] = id;
+                if (m_out_ids != nullptr) m_out_ids[b] = id;
+                if (out_probs != nullptr) out_probs[b] = (b == 0) ? 1.0f : 0.0f;
+            }
+        }
+        return;
+    }
+
+    // Exact target sampling chain (top_p -> min_p -> temperature -> softmax)
+    const float inv_t = 1.0f / p.temperature;
+    int n_keep = k;
+    float mx = sel_logit[0];
+    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    if (p.top_p < 1.0f) {
+        for (int i = lane; i < k; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
+        __syncwarp();
+        double sum = 0.0;
+        if (lane == 0) for (int i = 0; i < k; ++i) sum += ex[i];
+        sum = __shfl_sync(kFullMask, sum, 0);
+        __syncwarp();
+        for (int i = lane; i < k; i += 32) ex[i] = ex[i] / sum;
+        __syncwarp();
+        int cut = k;
+        if (lane == 0) {
+            double cum = 0.0;
+            for (int i = 0; i < k; ++i) {
+                cum += ex[i];
+                if (cum >= (double) p.top_p) { cut = i + 1; break; }
+            }
+        }
+        cut = __shfl_sync(kFullMask, cut, 0);
+        if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
+        n_keep = cut;
+        __syncwarp();
+    }
+    if (p.min_p > 0.0f) {
+        const float thresh = sel_logit[0] + logf(p.min_p);
+        for (int i = 0; i < n_keep; ++i)
+            if (sel_logit[i] < thresh) { n_keep = i; break; }
+    }
+    if (n_keep < 1) n_keep = 1;
+    float smx = sel_logit[0] * inv_t;
+    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+    for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
+    __syncwarp();
+    double sum = 0.0;
+    if (lane == 0) for (int i = 0; i < n_keep; ++i) sum += ex[i];
+    sum = __shfl_sync(kFullMask, sum, 0);
+    __syncwarp();
+    for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
+    __syncwarp();
+
+    // Rank survivors by coupled Gumbel-Max score r[i] = ex[i] / gumbel_exp(seed, counter, id) (exact same noise as verifier!)
+    __shared__ double rscore[kSelMax];
+    for (int i = lane; i < n_keep; i += 32) {
+        if (p.gumbel) {
+            const int id = sub_to_id != nullptr ? sub_to_id[sel_ids[i]] : sel_ids[i];
+            rscore[i] = ex[i] / gumbel_exp(p.seed, p.counter, (uint32_t) id);
+        } else {
+            rscore[i] = ex[i];
+        }
+    }
+    __syncwarp();
+
+    uint64_t used = 0ull;
+    for (int b = 0; b < B; ++b) {
+        double best_r = -1.0;
+        int best_i = k;
+        for (int i = lane; i < n_keep; i += 32) {
+            if ((used >> i) & 1ull) continue;
+            const double r = rscore[i];
+            if (r > best_r || (r == best_r && i < best_i)) { best_r = r; best_i = i; }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint64_t bits = (uint64_t) __double_as_longlong(best_r);
+            const uint32_t rlo = __shfl_xor_sync(kFullMask, (uint32_t) (bits & 0xffffffffull), off);
+            const uint32_t rhi = __shfl_xor_sync(kFullMask, (uint32_t) (bits >> 32), off);
+            const double or_ = __longlong_as_double((long long) (((uint64_t) rhi << 32) | (uint64_t) rlo));
+            const int oi = __shfl_xor_sync(kFullMask, best_i, off);
+            if (or_ > best_r || (or_ == best_r && oi < best_i)) { best_r = or_; best_i = oi; }
+        }
+        int pi = best_i;
+        if (pi >= n_keep) {
+            // Fewer than B survivors after top_p/min_p: fill distinct siblings from remaining top-k list
+            pi = 0;
+            for (int i = 0; i < k; ++i) {
+                if (!((used >> i) & 1ull)) { pi = i; break; }
+            }
+        }
+        used |= (1ull << pi);
+        if (lane == 0) {
+            const int s = sel_ids[pi];
+            const int id = sub_to_id != nullptr ? sub_to_id[s] : s;
+            if (out_ids != nullptr) out_ids[b] = id;
+            if (m_out_ids != nullptr) m_out_ids[b] = id;
+            if (out_probs != nullptr) out_probs[b] = (pi < n_keep) ? (float) ex[pi] : 0.0f;
+        }
     }
 }
 
@@ -1440,11 +1995,16 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
         if (scratch != nullptr) {
+            static const bool sfast = [] { const char* v = std::getenv("STRATA_SAMPLER_FAST"); return v != nullptr && v[0] != '\0' && v[0] != '0'; }();
             sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
                                         (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k,
                                                                  n_blocks, scratch);
-            sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
-                scratch, n_blocks, n_vocab, p, k, out);
+            if (sfast)
+                sampler_split_merge_fast_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+                    scratch, n_blocks, n_vocab, p, k, out);
+            else
+                sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+                    scratch, n_blocks, n_vocab, p, k, out);
         } else {
             sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, out);
@@ -1458,8 +2018,66 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     if (stream == nullptr) cudaDeviceSynchronize();
 }
 
+bool sample_tokens_relax(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                         const SamplerParams& p_in, int* out, int32_t* relax_out,
+                         float relax_tau, float relax_minp, float relax_eps, float relax_delta, int relax_k,
+                         void* stream) {
+    SamplerParams p = p_in;
+    p.gumbel = p_in.gumbel || gumbel_env();
+    if (n_tokens <= 0 || n_vocab <= 0 || p.greedy || p.temperature <= 0.0f || relax_out == nullptr) return false;
+    if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) return false;
+    const int k = sampled_k(p.top_k, n_vocab);
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    if (sampled_path() != SampledPath::Split || n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows ||
+        stream_capturing(stream))
+        return false;
+    int2* scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
+    if (scratch == nullptr) return false;
+    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
+                                (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k,
+                                                         n_blocks, scratch);
+    sampler_split_merge_fast_relax_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+        scratch, n_blocks, n_vocab, p, k, out, relax_out, relax_tau, relax_minp, relax_eps, relax_delta, relax_k);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "sample_tokens_relax launch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    if (stream == nullptr) cudaDeviceSynchronize();
+    return true;
+}
+
+void sample_tokens_greedy_gaps(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                               const SamplerParams& p_in, int* out, const int32_t* tok, const int32_t* tree_parent,
+                               float* out_gaps, void* stream) {
+    if (n_tokens <= 0 || n_vocab <= 0) return;
+    SamplerParams p = p_in;
+    p.greedy = true;
+    p.temperature = 0.0f;
+    const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
+                               ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned)
+                               : 0;
+    sampler_greedy_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+        logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out,
+        tok, tree_parent, n_tokens, out_gaps);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "sample_tokens_greedy_gaps launch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    if (stream == nullptr) cudaDeviceSynchronize();
+}
+
 namespace {
-int coupled_blocks(int nv) { return (nv + kSplitBlockSpan - 1) / kSplitBlockSpan; }
+bool sampler_fast_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_SAMPLER_FAST"); return v != nullptr && v[0] != '\0' && v[0] != '0'; }();
+    return on;
+}
+int coupled_blocks(int nv) {
+    if (sampler_fast_env() && nv > 0 && nv <= kSplitMaxBlocks * kFastBlockSpan)
+        return (nv + kFastBlockSpan - 1) / kFastBlockSpan;
+    return (nv + kSplitBlockSpan - 1) / kSplitBlockSpan;
+}
 int coupled_kpart(int nv) { return nv < kSelMax ? nv : kSelMax; }
 void coupled_check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -1491,6 +2109,15 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
         std::fprintf(stderr, "coupled_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
         std::exit(1);
     }
+    if (sampler_fast_env() && nv <= kSplitMaxBlocks * kFastBlockSpan) {
+        coupled_fast_part_kernel<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
+            logits, nv, sub_to_id, id_to_sub, id_vocab, params, ring, cap, j, (int2*) scratch);
+        coupled_check("coupled_fast_part");
+        coupled_fast_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, kSelMax, params, step_rec,
+                                                   sub_to_id, ring, cap, j, out_id, out_prob);
+        coupled_check("coupled_fast_merge");
+        return;
+    }
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
                                                                                            id_vocab, params, ring, cap, j);
     coupled_check("coupled_penalize");
@@ -1502,6 +2129,33 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     coupled_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, kpart, params, step_rec, sub_to_id, ring,
                                           cap, j, out_id, out_prob);
     coupled_check("coupled_draft merge");
+}
+
+void coupled_draft_topk_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
+                               int id_vocab, const SamplerParams* params, const int32_t* ring, int cap,
+                               const int32_t* extra_tok, int n_extra, uint32_t extra_nodes_packed,
+                               const int32_t* step_rec, void* scratch, int B, bool force_greedy,
+                               int32_t* out_ids, int32_t* m_out_ids, float* out_probs, void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const bool fast_span = sampler_fast_env() && nv > 0 && nv <= kSplitMaxBlocks * kFastBlockSpan;
+    const int n_blocks = coupled_blocks(nv);
+    if (nv <= 0 || n_blocks > kSplitMaxBlocks || scratch == nullptr || B < 1 || B > 4) {
+        std::fprintf(stderr, "coupled_draft_topk_sample: invalid args nv=%d blocks=%d B=%d\n", nv, n_blocks, B);
+        std::exit(1);
+    }
+    if (fast_span) {
+        coupled_tree_part_kernel<true><<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
+            logits, nv, sub_to_id, id_to_sub, id_vocab, params, ring, cap, extra_tok, n_extra,
+            extra_nodes_packed, force_greedy, B, (int2*) scratch);
+    } else {
+        coupled_tree_part_kernel<false><<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
+            logits, nv, sub_to_id, id_to_sub, id_vocab, params, ring, cap, extra_tok, n_extra,
+            extra_nodes_packed, force_greedy, B, (int2*) scratch);
+    }
+    coupled_check("coupled_tree_part");
+    coupled_tree_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, kSelMax, params, step_rec,
+                                               sub_to_id, B, force_greedy, out_ids, m_out_ids, out_probs);
+    coupled_check("coupled_tree_merge");
 }
 
 

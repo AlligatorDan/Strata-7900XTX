@@ -5,6 +5,7 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -7699,8 +7700,19 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
     return gu || down;
 }
 
+static int sh9_hip_mode() {
+#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static const int m = [] { const char* v = std::getenv("STRATA_SH9_HIP"); return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0; }();
+    return m;
+#else
+    return 0;
+#endif
+}
+
 bool native_expert_sh9_enabled() {
-#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    return sh9_hip_mode() >= 1;
+#elif defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
     int dev_cc = 0;
     {
         int dev = 0, maj = 0, mnr = 0;
@@ -7735,7 +7747,10 @@ bool native_expert_sh9_enabled() {
 }
 
 bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
-#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    return n_embd == 2048 && n_ff == 512 && moe_sh9_hip_type_ok(gu_type) && moe_sh9_hip_type_ok(d_type) &&
+           !g_grouped_v1 && exp_mode() == 8 && g_exp_phase == 0;
+#elif defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
     int dev_cc = 0;
     {
         int dev = 0, maj = 0, mnr = 0;
@@ -7761,9 +7776,93 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
                                int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, float* out,
                                const void* sh_gate, const void* sh_up, const void* sh_down, void* sh_hq, float* sh_out,
                                int sh_ntok, void* stream) {
-#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const int max_sh_ntok = (sh9_hip_mode() >= 2) ? 16 : 8;
     if (!native_expert_sh9_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || L.had_block != 0 || L.tail_off != 0 ||
-        nib_layout(L) || cap_groups <= 0 || cap_entries <= 0 || sh_ntok < 1 || sh_ntok > 8 ||
+        nib_layout(L) || cap_groups <= 0 || cap_entries <= 0 || sh_ntok < 1 || sh_ntok > max_sh_ntok ||
+        !sh_gate || !sh_up || !sh_down || !sh_hq || !sh_out)
+        return false;
+    cudaStream_t s = (cudaStream_t) stream;
+    const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float);
+    const size_t fa = (f + 255) & ~(size_t) 255;
+    block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
+    const auto* X = (const block_q8_1*) x_q8_1;
+    const uint8_t* sh_g = (const uint8_t*) sh_gate;
+    const uint8_t* sh_u = (const uint8_t*) sh_up;
+    const uint8_t* sh_d = (const uint8_t*) sh_down;
+    const half* sh_g_d = nullptr;
+    const half* sh_u_d = nullptr;
+    const half* sh_d_d = nullptr;
+    {
+        const int8_t *qs_g = nullptr, *qs_u = nullptr, *qs_d = nullptr;
+        const void *dh_g = nullptr, *dh_u = nullptr, *dh_d = nullptr;
+        int ni = 0, no = 0;
+        if (native_q8_0_packed_lookup(sh_gate, &qs_g, &dh_g, &ni, &no) && ni == 2048 && no == 512 &&
+            native_q8_0_packed_lookup(sh_up, &qs_u, &dh_u, &ni, &no) && ni == 2048 && no == 512) {
+            sh_g = reinterpret_cast<const uint8_t*>(qs_g);
+            sh_u = reinterpret_cast<const uint8_t*>(qs_u);
+            sh_g_d = static_cast<const half*>(dh_g);
+            sh_u_d = static_cast<const half*>(dh_u);
+        }
+        if (native_q8_0_packed_lookup(sh_down, &qs_d, &dh_d, &ni, &no) && ni == 512 && no == 2048) {
+            sh_d = reinterpret_cast<const uint8_t*>(qs_d);
+            sh_d_d = static_cast<const half*>(dh_d);
+        }
+    }
+    block_q8_1* sh_hq_p = (block_q8_1*) sh_hq;
+
+    const bool wide_sh = (sh9_hip_mode() >= 2 && sh_ntok > 4);
+    const bool wide_routed = (sh9_hip_mode() >= 3 && sh_ntok > 4);
+    const int sh_nt_eff = wide_sh ? 8 : LDS_NT;
+    const dim3 gl_gu((unsigned) (L.n_ff / 32), (unsigned) (cap_groups + 1));
+    const size_t sh_gu = (size_t) sh_nt_eff * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+#define STRATA_SH9_HIP_GU(T) do { \
+    if (wide_routed) native_gu_fused_sh9_hip_kernel<T, 8, 8><<<gl_gu, 256, sh_gu, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_g_d, sh_u_d, sh_hq_p, sh_ntok); \
+    else if (wide_sh) native_gu_fused_sh9_hip_kernel<T, 8, 4><<<gl_gu, 256, sh_gu, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_g_d, sh_u_d, sh_hq_p, sh_ntok); \
+    else native_gu_fused_sh9_hip_kernel<T, 4, 4><<<gl_gu, 256, sh_gu, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_g_d, sh_u_d, sh_hq_p, sh_ntok); \
+} while (0)
+    switch (L.gu_type) {
+        case 8:  STRATA_SH9_HIP_GU(8); break;
+        case 12: STRATA_SH9_HIP_GU(12); break;
+        case 13: STRATA_SH9_HIP_GU(13); break;
+        case 16: STRATA_SH9_HIP_GU(16); break;
+        case 17: STRATA_SH9_HIP_GU(17); break;
+        case 18: STRATA_SH9_HIP_GU(18); break;
+        case 20: STRATA_SH9_HIP_GU(20); break;
+        case 21: STRATA_SH9_HIP_GU(21); break;
+        case 22: STRATA_SH9_HIP_GU(22); break;
+        case 23: STRATA_SH9_HIP_GU(23); break;
+        default: return false;
+    }
+#undef STRATA_SH9_HIP_GU
+    const dim3 gl_dn((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) (cap_groups + 1));
+    const size_t sh_dn = (size_t) sh_nt_eff * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+#define STRATA_SH9_HIP_DN(T) do { \
+    if (wide_routed) native_down_lds_sh9_hip_kernel<T, 8, 8><<<gl_dn, 256, sh_dn, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_d_d, sh_hq_p, sh_out, sh_ntok); \
+    else if (wide_sh) native_down_lds_sh9_hip_kernel<T, 8, 4><<<gl_dn, 256, sh_dn, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_d_d, sh_hq_p, sh_out, sh_ntok); \
+    else native_down_lds_sh9_hip_kernel<T, 4, 4><<<gl_dn, 256, sh_dn, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_d_d, sh_hq_p, sh_out, sh_ntok); \
+} while (0)
+    switch (L.d_type) {
+        case 8:  STRATA_SH9_HIP_DN(8); break;
+        case 12: STRATA_SH9_HIP_DN(12); break;
+        case 13: STRATA_SH9_HIP_DN(13); break;
+        case 16: STRATA_SH9_HIP_DN(16); break;
+        case 17: STRATA_SH9_HIP_DN(17); break;
+        case 18: STRATA_SH9_HIP_DN(18); break;
+        case 20: STRATA_SH9_HIP_DN(20); break;
+        case 21: STRATA_SH9_HIP_DN(21); break;
+        case 22: STRATA_SH9_HIP_DN(22); break;
+        case 23: STRATA_SH9_HIP_DN(23); break;
+        default: return false;
+    }
+#undef STRATA_SH9_HIP_DN
+    strata::dispatch::kernel(strata::dispatch::kExpert, 2, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+    check("native_expert_grouped_sh9 (hip)");
+    return true;
+#elif defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+    const int max_sh_ntok = (sh9_hip_mode() >= 2) ? 16 : 8;
+    if (!native_expert_sh9_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || L.had_block != 0 || L.tail_off != 0 ||
+        nib_layout(L) || cap_groups <= 0 || cap_entries <= 0 || sh_ntok < 1 || sh_ntok > max_sh_ntok ||
         !sh_gate || !sh_up || !sh_down || !sh_hq || !sh_out)
         return false;
     cudaStream_t s = (cudaStream_t) stream;

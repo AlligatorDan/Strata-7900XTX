@@ -45,9 +45,31 @@ bool strata_pf_hcdown_exact_bf16(const uint16_t* X, int64_t ldx, const uint16_t*
                                  int64_t K, void* stream = nullptr);
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+bool strata_pf_gemm_f16_ld_f16out(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, uint16_t* Y16,
+                                  int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream = nullptr);
+bool strata_pf_gemm_f16_kq(const uint16_t* X, int64_t ldx, int ggml_type, const void* W_blocks, float* Y,
+                           int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+bool strata_pf_gemm_f16_kq_f16out(const uint16_t* X, int64_t ldx, int ggml_type, const void* W_blocks, uint16_t* Y16,
+                                  int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream = nullptr);
 bool strata_pf_gemm_f16_q8p(const uint16_t* X, int64_t ldx, const int8_t* qs, const uint16_t* d_half,
                             float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                             void* stream = nullptr);
+bool strata_pf_gemm_f16_q8p_f16out(const uint16_t* X, int64_t ldx, const int8_t* qs, const uint16_t* d_half,
+                                   uint16_t* Y16, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                                   void* stream = nullptr);
+bool strata_pf_shared_gu_swiglu_q8p(const uint16_t* X, int64_t ldx,
+                                    const int8_t* qs_g, const uint16_t* dh_g,
+                                    const int8_t* qs_u, const uint16_t* dh_u,
+                                    uint16_t* out16, int64_t T, int64_t N, int64_t K,
+                                    void* stream = nullptr);
+bool strata_pf_gdn_ab_gates_bf16(const uint16_t* X, int64_t ldx,
+                                 const uint16_t* Wa, const uint16_t* Wb,
+                                 const float* dt, const float* ssm_a,
+                                 float* gate, float* beta,
+                                 int64_t T, int64_t HV, int64_t K,
+                                 void* stream = nullptr);
+bool strata_pf_sg_dot_bf16(const uint16_t* X, const uint16_t* W, float* Y,
+                           int64_t T, int64_t K, void* stream = nullptr);
 /// True when the products above can run on the current device (the gfx11 matrix cores).  Host code that pads an
 /// activation's row stride for them (STRATA_PF_PAD, prefill.cpp) must ask this first: on another card no kernel takes
 /// a padded X, and Gemm::native would have to copy the rows unpadded.

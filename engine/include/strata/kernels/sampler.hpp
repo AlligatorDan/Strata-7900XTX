@@ -27,7 +27,10 @@ struct SamplerParams {
     bool greedy = false;
     const float* logit_bias = nullptr; // optional device array [n_vocab], added BEFORE penalties/filters; -inf bans
     bool gumbel = false;         // STRATA_SPEC_GUMBEL=1: Gumbel-max pick keyed by (seed, counter, token id) - see sampler.cu
+    bool use_tree_depths = false; // STRATA_MTP_TREE=1: row t uses counter + ((tree_depths_packed >> (4*t)) & 15)
+    uint64_t tree_depths_packed = 0;
 };
+static_assert(sizeof(SamplerParams) % sizeof(int) == 0, "SamplerParams must be int-aligned for device copy");
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
 //
@@ -43,6 +46,19 @@ struct SamplerParams {
 // A verify window's rows need DIFFERENT histories: row t follows the window's drafts 1..t (`penalty_rows`).
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
+
+/// Opt-in STRATA_SPEC_SAMP_RELAX_*: sampled verification with post-filter typical/ratio-to-top1 support readout.
+/// Writes up to `kSpecRelaxMaxK` accepted post-filter token IDs per row into `relax_out` (`[n_tokens][kSpecRelaxMaxK]`,
+/// `-1` padded), sorted by descending target probability. Returns false if the fast split path cannot run.
+inline constexpr int kSpecRelaxMaxK = 8;
+bool sample_tokens_relax(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                         const SamplerParams& p, int* out, int32_t* relax_out,
+                         float relax_tau, float relax_minp, float relax_eps, float relax_delta, int relax_k,
+                         void* stream);
+/// Greedy argmax + exact post-penalty / post-bias draft logit gap (max_val - draft_val) in one pass (STRATA_SPEC_GREEDY_DELTA).
+void sample_tokens_greedy_gaps(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                               const SamplerParams& p, int* out, const int32_t* tok, const int32_t* tree_parent,
+                               float* out_gaps, void* stream);
 
 // Host descriptors, one per non-greedy row; history and logit_bias are device pointers. Keep the descriptor array
 // alive until stream completion. Returns false without launching if the split path cannot be used.
@@ -77,6 +93,16 @@ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapp
 void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                           void* scratch, int32_t* out_id, float* out_prob, void* stream);
+
+// Top-B distinct children (B in 1..4) for coupled Gumbel-Max / greedy MTP tree drafting.
+// `extra_tok` + `n_extra` + `extra_nodes_packed` (4 bits per ancestor node index, chronological) extend
+// `ring[cap-h..cap)` along the node's own root-to-parent path without copying the ring.
+// Writes B distinct token IDs to `out_ids[0..B-1]` (and optionally mapped `m_out_ids[0..B-1]`) and probabilities to `out_probs`.
+void coupled_draft_topk_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
+                               int id_vocab, const SamplerParams* params, const int32_t* ring, int cap,
+                               const int32_t* extra_tok, int n_extra, uint32_t extra_nodes_packed,
+                               const int32_t* step_rec, void* scratch, int B, bool force_greedy,
+                               int32_t* out_ids, int32_t* m_out_ids, float* out_probs, void* stream);
 
 // ---- PROBABILISTIC DRAFT ACCEPTANCE (include/strata/core/spec_prob.hpp, STRATA_SPEC_PROB=1).  Device pointers.
 // The drafter's last step in this mode: as coupled_draft_sample, but the draft is drawn from the chain's distribution
@@ -128,6 +154,25 @@ inline void penalty_rows(const int32_t* tail, int64_t n_tail, const int32_t* win
         for (int j = 0; j < take; ++j) {
             const int64_t i = avail - take + j;                     // index into (tail, window)
             row[h - take + j] = i < n_tail ? tail[i] : window[i - n_tail];
+        }
+    }
+}
+
+// Tree variant of penalty_rows: row u gets the last h tokens of `tail` followed by the chronological
+// root-to-u path tokens `tok[root], ..., tok[u]` (0-ULP identical to sequential T=1 decode).
+inline void penalty_rows_tree(const int32_t* tail, int64_t n_tail, const int32_t* tok,
+                              const int32_t* parent, int T, int h, int32_t* out) {
+    for (int u = 0; u < T; ++u) {
+        int32_t chain[16];
+        int len = 0;
+        for (int v = u; v >= 0 && len < 16; v = parent[v]) chain[len++] = tok[v];
+        int32_t* row = out + (size_t) u * (size_t) h;
+        const int64_t avail = n_tail + len;
+        const int take = (int) std::min<int64_t>(h, avail);
+        std::fill(row, row + (h - take), -1);
+        for (int j = 0; j < take; ++j) {
+            const int64_t i = avail - take + j;
+            row[h - take + j] = i < n_tail ? tail[i] : chain[len - 1 - (int) (i - n_tail)];
         }
     }
 }

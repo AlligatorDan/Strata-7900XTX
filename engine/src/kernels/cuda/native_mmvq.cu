@@ -62,6 +62,8 @@ namespace strata::kernels {
 
 bool rdna_q6k_enabled();
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
+                    const void* w2, float* y2, int n_out2);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2);
@@ -3040,6 +3042,90 @@ void q8_packed_triple_launch(const Q8Packed& w1, float* y1, const Q8Packed& w2, 
             w1.qs, w1.d, w1.n_out, y1, w2.qs, w2.d, w2.n_out, y2, w3.qs, w3.d, w3.n_out, y3, x, w1.n_in, grid);
 }
 
+template<int NCOLS, bool TS = false>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_q8_0_packed_pair_diff_kernel(const int8_t* __restrict__ qs1, const half* __restrict__ dpl1, int n_out1, float* __restrict__ y1,
+                                                    const int8_t* __restrict__ qs2, const half* __restrict__ dpl2, int n_out2, float* __restrict__ y2,
+                                                    const Q81Block* __restrict__ x, int n_in, int row_step) {
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int nb = n_in / 32;
+    const int kqs = 2 * (tid % 4);
+    const int total_rows = n_out1 + n_out2;
+    __shared__ float partial[2][WARPS - 1][NCOLS][WARP];
+    int buf = 0;
+    for (int g_row = int(blockIdx.x); g_row < total_rows; g_row += row_step, buf ^= 1) {
+        const bool second = g_row >= n_out1;
+        const int row = second ? (g_row - n_out1) : g_row;
+        const int n_out = second ? n_out2 : n_out1;
+        const int8_t* qs = second ? qs2 : qs1;
+        const half* dpl = second ? dpl2 : dpl1;
+        float* y = second ? y2 : y1;
+        float tmp[NCOLS] = {};
+        for (int kbx = tid / 4; kbx < nb; kbx += 2 * WARPS * WARP / 8) {
+            const std::size_t block = std::size_t(row) * nb + kbx;
+            const int* p = reinterpret_cast<const int*>(qs + block * 32) + kqs;
+#if defined(__HIPCC__)
+            const int2 vv = q8p_load2(p);
+            const int v0 = vv.x, v1 = vv.y;
+#else
+            const int v0 = STRATA_Q8P_LOAD(p);
+            const int v1 = STRATA_Q8P_LOAD(p + 1);
+#endif
+            const float d0 = dpl[block];
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * nb + kbx;
+                const int* u = reinterpret_cast<const int*>(xb->qs);
+                int sumi = 0;
+                sumi = STRATA_DP4A(v0, u[kqs], sumi);
+                sumi = STRATA_DP4A(v1, u[kqs + 1], sumi);
+                const float d1 = __low2float(xb->ds);
+                tmp[j] += d0 * d1 * float(sumi);
+            }
+        }
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) partial[buf][threadIdx.y - 1][j][threadIdx.x] = tmp[j];
+        }
+        __syncthreads();
+        if (TS && threadIdx.y == 0) {
+            constexpr int P = s26ts::pow2_ceil(NCOLS);
+            float v[P];
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+                for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
+                v[j] = tmp[j];
+            }
+#pragma unroll
+            for (int j = NCOLS; j < P; ++j) v[j] = 0.0f;
+            const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
+            const int j = s26ts::tsum_token<P>(int(threadIdx.x));
+            if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS) y[std::size_t(j) * n_out + row] = sum;
+        } else if (threadIdx.y == 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+                for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
+                tmp[j] = warp_sum(tmp[j]);
+                if (threadIdx.x == 0) y[std::size_t(j) * n_out + row] = tmp[j];
+            }
+        }
+    }
+}
+
+template<int NCOLS>
+void q8_packed_pair_diff_launch(const Q8Packed& w1, float* y1, const Q8Packed& w2, float* y2, const Q81Block* x, cudaStream_t s) {
+    const int total = w1.n_out + w2.n_out;
+    const int grid = (std::min)(total, q8p_persist_grid(WARPS));
+    if (s26_tsum_on())
+        native_q8_0_packed_pair_diff_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(
+            w1.qs, w1.d, w1.n_out, y1, w2.qs, w2.d, w2.n_out, y2, x, w1.n_in, grid);
+    else
+        native_q8_0_packed_pair_diff_kernel<NCOLS, false><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(
+            w1.qs, w1.d, w1.n_out, y1, w2.qs, w2.d, w2.n_out, y2, x, w1.n_in, grid);
+}
+
 template<int NCOLS>
 void q8_packed_pair_launch(const Q8Packed& w1, const Q8Packed& w2, const Q81Block* x, float* y1, float* y2, cudaStream_t s) {
     const int total = 2 * w1.n_out;
@@ -3969,7 +4055,7 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
-    if (ggml_type != 8 || !g_multi_exact || ncols < 1 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
+    if (ggml_type != 8 || !g_multi_exact || ncols < 1 || ncols > MAX_NCOLS || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
         !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
@@ -3987,12 +4073,25 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
             case 5: q8_packed_pair_launch<5>(f1->second, f2->second, x, y1, y2, s); break;
             case 6: q8_packed_pair_launch<6>(f1->second, f2->second, x, y1, y2, s); break;
             case 7: q8_packed_pair_launch<7>(f1->second, f2->second, x, y1, y2, s); break;
-            default: q8_packed_pair_launch<8>(f1->second, f2->second, x, y1, y2, s); break;
+            case 8: q8_packed_pair_launch<8>(f1->second, f2->second, x, y1, y2, s); break;
+#if STRATA_VERIFY_MAX_T > 8
+            case 9: q8_packed_pair_launch<9>(f1->second, f2->second, x, y1, y2, s); break;
+            case 10: q8_packed_pair_launch<10>(f1->second, f2->second, x, y1, y2, s); break;
+            case 11: q8_packed_pair_launch<11>(f1->second, f2->second, x, y1, y2, s); break;
+            case 12: q8_packed_pair_launch<12>(f1->second, f2->second, x, y1, y2, s); break;
+#if STRATA_VERIFY_MAX_T > 12
+            case 13: q8_packed_pair_launch<13>(f1->second, f2->second, x, y1, y2, s); break;
+            case 14: q8_packed_pair_launch<14>(f1->second, f2->second, x, y1, y2, s); break;
+            case 15: q8_packed_pair_launch<15>(f1->second, f2->second, x, y1, y2, s); break;
+            case 16: q8_packed_pair_launch<16>(f1->second, f2->second, x, y1, y2, s); break;
+#endif
+#endif
+            default: return false;
         }
         launch_check();
         return true;
     }
-    if (f1 != reg.end() || f2 != reg.end() || n_in / F::DIV < F::BPI) return false;
+    if (ncols > 8 || f1 != reg.end() || f2 != reg.end() || n_in / F::DIV < F::BPI) return false;
     const auto* a = static_cast<const Q80Block*>(w1);
     const auto* b = static_cast<const Q80Block*>(w2);
     switch (ncols) {
@@ -4043,8 +4142,49 @@ bool native_mmvq_triple(int ggml_type,
 bool native_mmvq_pair_diff(int ggml_type, const void* w1, int n_out1, const void* w2, int n_out2,
                            const void* x_q8_1, float* y1, float* y2, int n_in, int ncols, void* stream) {
     if (!w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream || n_out1 <= 0 || n_out2 <= 0) return false;
+    if (ggml_type == 8 && g_multi_exact && ncols >= 1 && ncols <= MAX_NCOLS && n_in > 0 && (n_in & 31) == 0) {
+        const auto& reg = q8_packed_registry();
+        const auto f1 = reg.find(w1), f2 = reg.find(w2);
+        if (f1 != reg.end() && f2 != reg.end() &&
+            f1->second.n_in == n_in && f1->second.n_out == n_out1 &&
+            f2->second.n_in == n_in && f2->second.n_out == n_out2) {
+            const auto* x = static_cast<const Q81Block*>(x_q8_1);
+            const auto s = static_cast<cudaStream_t>(stream);
+            switch (ncols) {
+                case 1: q8_packed_pair_diff_launch<1>(f1->second, y1, f2->second, y2, x, s); break;
+                case 2: q8_packed_pair_diff_launch<2>(f1->second, y1, f2->second, y2, x, s); break;
+                case 3: q8_packed_pair_diff_launch<3>(f1->second, y1, f2->second, y2, x, s); break;
+                case 4: q8_packed_pair_diff_launch<4>(f1->second, y1, f2->second, y2, x, s); break;
+                case 5: q8_packed_pair_diff_launch<5>(f1->second, y1, f2->second, y2, x, s); break;
+                case 6: q8_packed_pair_diff_launch<6>(f1->second, y1, f2->second, y2, x, s); break;
+                case 7: q8_packed_pair_diff_launch<7>(f1->second, y1, f2->second, y2, x, s); break;
+                case 8: q8_packed_pair_diff_launch<8>(f1->second, y1, f2->second, y2, x, s); break;
+#if STRATA_VERIFY_MAX_T > 8
+                case 9: q8_packed_pair_diff_launch<9>(f1->second, y1, f2->second, y2, x, s); break;
+                case 10: q8_packed_pair_diff_launch<10>(f1->second, y1, f2->second, y2, x, s); break;
+                case 11: q8_packed_pair_diff_launch<11>(f1->second, y1, f2->second, y2, x, s); break;
+                case 12: q8_packed_pair_diff_launch<12>(f1->second, y1, f2->second, y2, x, s); break;
+#if STRATA_VERIFY_MAX_T > 12
+                case 13: q8_packed_pair_diff_launch<13>(f1->second, y1, f2->second, y2, x, s); break;
+                case 14: q8_packed_pair_diff_launch<14>(f1->second, y1, f2->second, y2, x, s); break;
+                case 15: q8_packed_pair_diff_launch<15>(f1->second, y1, f2->second, y2, x, s); break;
+                case 16: q8_packed_pair_diff_launch<16>(f1->second, y1, f2->second, y2, x, s); break;
+#endif
+#endif
+                default: return false;
+            }
+            launch_check();
+            return true;
+        }
+    }
     if (ggml_type == 12 || ggml_type == 13 || ggml_type == 21 || ggml_type == 23) {
         if (rdna_kq_mmvq2(ggml_type, w1, x_q8_1, y1, n_in, n_out1, ncols, stream, w2, y2, n_out2)) {
+            launch_check();
+            return true;
+        }
+    }
+    if (ggml_type == 14) {
+        if (rdna_q6k_mmvq2(w1, x_q8_1, y1, n_in, n_out1, ncols, stream, w2, y2, n_out2)) {
             launch_check();
             return true;
         }

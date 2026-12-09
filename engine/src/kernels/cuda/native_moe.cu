@@ -59,11 +59,14 @@ __global__ void combine(const float* parts_, const float* weights_,
     // ZADD: a part is 0.0f + hit (the zeroed row plus moe_hit_add of the verify window), rounded as that add
     float p0 = parts[col];
     if (ZADD) p0 = 0.0f + p0;
-    float sum = p0 * weights[0];
+    const float w0 = weights[0];
+    float sum = (w0 == 0.0f) ? 0.0f : (p0 * w0);
     for (int expert = 1; expert < k; ++expert) {
+        const float w = weights[expert];
+        if (w == 0.0f) continue;
         float p = parts[int64_t(expert) * n_embd + col];
         if (ZADD) p = 0.0f + p;
-        sum += p * weights[expert];
+        sum += p * w;
     }
     if constexpr (GATED) {
         // contraction off in this block only: the product is rounded on its own (scale_rows' store), then added
@@ -101,17 +104,21 @@ __global__ void combine_k_vec4(const float4* parts4_, const float* weights_,
     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c4 >= n4) return;
     const float w0 = weights[0];
-    float4 p0 = parts4[c4];
-    if constexpr (ZADD) {
-        p0.x = 0.0f + p0.x;
-        p0.y = 0.0f + p0.y;
-        p0.z = 0.0f + p0.z;
-        p0.w = 0.0f + p0.w;
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (w0 != 0.0f) {
+        float4 p0 = parts4[c4];
+        if constexpr (ZADD) {
+            p0.x = 0.0f + p0.x;
+            p0.y = 0.0f + p0.y;
+            p0.z = 0.0f + p0.z;
+            p0.w = 0.0f + p0.w;
+        }
+        sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
     }
-    float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
 #pragma unroll
     for (int expert = 1; expert < KU; ++expert) {
         const float w = weights[expert];
+        if (w == 0.0f) continue;
         float4 p = parts4[int64_t(expert) * n4 + c4];
         if constexpr (ZADD) {
             p.x = 0.0f + p.x;

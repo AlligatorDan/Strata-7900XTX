@@ -82,4 +82,13 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,
                                             int64_t max_cells, const RopeScaling& scaling, void* stream);
 
+// 0-ULP exact QSA tree score overlay (STRATA_MTP_TREE=1 / STRATA_QSA_TREE_EXACT=1):
+// Computes exact pooled+RMSNorm+RoPE indexer keys and ReLU dot scores for any 1..2 newly completed
+// 4-cell blocks along each tree node's root-to-u ancestor path, overwriting scores[u * max_blocks + b]
+// for b in [pos0/4 .. n_bid_u - 1] so qsa_block_topk produces 0-ULP identical selections at any context length.
+void qsa_tree_score_overlay(const float* raw, const float* tail, const float* q_idx, const float* gamma,
+                            float epsilon, const int32_t* steps, const uint32_t* d_anc_mask, int T,
+                            int64_t max_blocks, const QsaShapes& shapes, const RopeScaling& scaling,
+                            float* scores, void* stream);
+
 } // namespace strata::kernels

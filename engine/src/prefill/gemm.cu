@@ -1503,6 +1503,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     static const bool pad_on = [] { const char* v = std::getenv("STRATA_PF_PAD"); return v && v[0] == '1'; }();
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
     static const bool direct_q_on = [] { const char* v = std::getenv("STRATA_PF_DIRECT_Q"); return !v || v[0] != '0'; }();
+    static const bool direct_kq_on = [] { const char* v = std::getenv("STRATA_PF_DIRECT_KQ"); return v && v[0] == '1'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
     if (pad_on && pf_on && direct_q_on && T >= pf_min_t && T >= 64 && N >= 128 && K % 64 == 0 &&
         strata_pf_padded_gemm_available()) {
@@ -1514,6 +1515,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             if (strata::kernels::native_q8_0_packed_lookup(W_blocks, &qs, &d_half, &p_in, &p_out) &&
                 p_in == K && p_out == N &&
                 strata_pf_gemm_f16_q8p(X, ldx_eff, qs, (const uint16_t*) d_half, Y, T, N, K, ldy, beta, stream_)) {
+                return;
+            }
+        } else if (direct_kq_on && N >= 1024 && (K % 256) == 0 &&
+                   (ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 23)) {
+            if (strata_pf_gemm_f16_kq(X, ldx_eff, ggml_type, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
                 return;
             }
         }
@@ -1742,6 +1748,64 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
+}
+
+bool Gemm::native_f16out(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y16, int64_t T, int64_t N,
+                         int64_t K, int64_t ldy, int64_t ldx) {
+#ifdef STRATA_USE_HIP
+    if (T >= 64 && N >= 128 && K >= 64 && (K % 64) == 0 && strata_pf_padded_gemm_available()) {
+        const int64_t ldx_eff = ldx > 0 ? ldx : K;
+        static const bool direct_kq_on = [] { const char* v = std::getenv("STRATA_PF_DIRECT_KQ"); return v && v[0] == '1'; }();
+        if (ggml_type == 8) {
+            const int8_t* qs = nullptr;
+            const void* d_half = nullptr;
+            int p_in = 0, p_out = 0;
+            if (strata::kernels::native_q8_0_packed_lookup(W_blocks, &qs, &d_half, &p_in, &p_out) &&
+                p_in == K && p_out == N) {
+                return strata_pf_gemm_f16_q8p_f16out(X, ldx_eff, qs, (const uint16_t*) d_half, Y16, T, N, K, ldy, stream_);
+            }
+        }
+        if (direct_kq_on && N >= 1024 && (K % 256) == 0 &&
+            (ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 23)) {
+            if (strata_pf_gemm_f16_kq_f16out(X, ldx_eff, ggml_type, W_blocks, Y16, T, N, K, ldy, stream_)) {
+                return true;
+            }
+        }
+        const int64_t ldw = K + 64;
+        if (N * ldw <= scratch_elems_ &&
+            strata::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, scratch_, stream_) &&
+            strata_pf_gemm_f16_ld_f16out(X, ldx_eff, scratch_, ldw, Y16, T, N, K, ldy, stream_)) {
+            return true;
+        }
+    }
+#else
+    (void) X; (void) ggml_type; (void) W_blocks; (void) Y16; (void) T; (void) N; (void) K; (void) ldy; (void) ldx;
+#endif
+    return false;
+}
+
+bool Gemm::native_shared_gu_swiglu(const uint16_t* X, int g_type, const void* Wg_blocks, int u_type,
+                                   const void* Wu_blocks, uint16_t* out16, int64_t T, int64_t N, int64_t K,
+                                   int64_t ldx) {
+#ifdef STRATA_USE_HIP
+    if (g_type == 8 && u_type == 8 && T >= 64 && N >= 64 && K >= 64 && (K % 64) == 0 &&
+        strata_pf_padded_gemm_available()) {
+        const int64_t ldx_eff = ldx > 0 ? ldx : K;
+        const int8_t *qs_g = nullptr, *qs_u = nullptr;
+        const void *dh_g = nullptr, *dh_u = nullptr;
+        int gi = 0, go = 0, ui = 0, uo = 0;
+        if (strata::kernels::native_q8_0_packed_lookup(Wg_blocks, &qs_g, &dh_g, &gi, &go) &&
+            strata::kernels::native_q8_0_packed_lookup(Wu_blocks, &qs_u, &dh_u, &ui, &uo) &&
+            gi == K && go == N && ui == K && uo == N) {
+            return strata_pf_shared_gu_swiglu_q8p(X, ldx_eff, qs_g, (const uint16_t*) dh_g,
+                                                  qs_u, (const uint16_t*) dh_u, out16, T, N, K, stream_);
+        }
+    }
+#else
+    (void) X; (void) g_type; (void) Wg_blocks; (void) u_type; (void) Wu_blocks;
+    (void) out16; (void) T; (void) N; (void) K; (void) ldx;
+#endif
+    return false;
 }
 
 }  // namespace strata::prefill

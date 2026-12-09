@@ -547,6 +547,36 @@ __global__ void __launch_bounds__(32) qsa_tree_append_ancestors_kernel(
     }
 }
 
+__global__ void __launch_bounds__(128) qsa_tree_remap_ids_kernel(
+    int32_t* __restrict__ sel, const int32_t* __restrict__ step_in, int32_t* __restrict__ step_attn,
+    const uint32_t* __restrict__ d_anc_mask, int64_t cap) {
+    __shared__ int anc[kTreeMaxT];
+    const int u = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int32_t pos0 = step_in[0 * kStepCount + kStepPos];
+    const int32_t* st_in = step_in + u * kStepCount;
+    int32_t* st_out = step_attn + u * kStepCount;
+    const int32_t width = st_in[kStepWidth];
+    if (tid == 0) {
+        const uint32_t inc = d_anc_mask[u] | (1u << u);
+        int cnt = 0;
+        for (int v = 0; v < kTreeMaxT; ++v) if ((inc >> v) & 1u) anc[cnt++] = v;
+        st_out[kStepPos] = st_in[kStepPos];
+        st_out[kStepNKv] = st_in[kStepNKv];
+        st_out[kStepNBid] = st_in[kStepNBid];
+        st_out[kStepWidth] = width;
+    }
+    __syncthreads();
+    int32_t* row = sel + (size_t) u * cap;
+    for (int i = tid; i < width; i += 128) {
+        const int32_t cell = row[i];
+        if (cell >= pos0) {
+            const int d = cell - pos0;
+            if (d < kTreeMaxT) row[i] = pos0 + anc[d];
+        }
+    }
+}
+
 // ============================================================================
 // 5. Batched GDN Tree Commit (Conv + State along arbitrary path[0..n_keep-1])
 // ============================================================================
@@ -918,6 +948,14 @@ void qsa_tree_append_ancestors(int32_t* sel, const int32_t* step_in, int32_t* st
     qsa_tree_append_ancestors_kernel<<<(unsigned) T, 32, 0, (cudaStream_t) stream>>>(
         sel, step_in, step_attn, d_anc_mask, cap);
     check("qsa_tree_append_ancestors");
+}
+
+void qsa_tree_remap_ids(int32_t* sel, const int32_t* step_in, int32_t* step_attn,
+                        const uint32_t* d_anc_mask, int T, int64_t cap, void* stream) {
+    if (T < 1 || T > kTreeMaxT) throw std::invalid_argument("qsa_tree_remap_ids: T out of range [1, 8]");
+    qsa_tree_remap_ids_kernel<<<(unsigned) T, 128, 0, (cudaStream_t) stream>>>(
+        sel, step_in, step_attn, d_anc_mask, cap);
+    check("qsa_tree_remap_ids");
 }
 
 void gdn_tree_commit_layers(float* state_base, int64_t state_layer_stride, int64_t conv_offset,

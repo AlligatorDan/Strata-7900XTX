@@ -71,7 +71,10 @@ public:
 
 private:
     std::vector<void*> weights_;
-    std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
+    std::vector<const void*> packed_keys_;      // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
+    std::vector<const void*> hc_packed_keys_;   // HC Q8_0 pointers registered with STRATA_HC_Q8_PACK=1|2
+    std::vector<const void*> iq4xs_packed_keys_;   // GGUF IQ4_XS pointers registered with STRATA_IQ4XS_PACKED
+    std::vector<const void*> hc_wmma_packed_keys_; // HC Q8_0 pointers registered with STRATA_HC_WMMA_PACK
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;

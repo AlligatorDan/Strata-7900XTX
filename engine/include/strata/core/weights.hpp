@@ -97,9 +97,14 @@ struct WeightRef {
     void* native_q8_1 = nullptr;
     int native_type = -1;
     uint64_t native_bytes = 0;   ///< the size of `native_data`'s payload (BW-5: the L2 prefetch of the next layer's weights)
+    /// Opt-in STRATA_DENSE_SHADOW_Q4: decode-only lower-bit shadow of a native projection (prefill keeps `native_data`).
+    const void* decode_data = nullptr;
+    int decode_type = -1;
     /// S23 experiment (STRATA_HC_Q8=1): a hyper-connection projection's Q8_0 bytes as the GGUF stores them, owned by
     /// NativeDense, for the verify window's read (every other path keeps the pack's BF16 `data`)
     const void* hc_q8 = nullptr;
+    /// Opt-in STRATA_HC_Q4=1|2|3: decode-only Q4_0 shadow of hc_q8 (prefill keeps hc_q8 untouched).
+    const void* hc_q4 = nullptr;
     /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;

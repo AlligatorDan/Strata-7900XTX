@@ -190,6 +190,17 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err = nullptr);
+/// Opt-in STRATA_MTP_MOE_K: top-8 router pruned to top-keep_k with renormalized weights (dropped slots get id=-1, w=0).
+void native_router_topk_logits_pruned(const float* logits, int32_t* ids, float* weights, int n_tok, int keep_k,
+                                      void* stream);
+/// Opt-in STRATA_ROUTER_FUSE_PLAN=1 (HIP Wave32): fuses router BF16 GEMV (256 rows) + shared-gate aux row +
+/// last-CTA atomic route_and_plan_256x8 (T=1..16) into a single launch (0-ULP bit-exact, eliminates 40 drains/w).
+bool router_gemv_plan_256x8_hip(const float* x, int64_t ldx, const uint16_t* w, float* logits,
+                                const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
+                                int n_in, int n_tok, int32_t* ids, float* weights,
+                                const int32_t* res_layer, const uint8_t* cache_base,
+                                const unsigned long long* slot_off, long long blob, int32_t* plan,
+                                long long capx, uint32_t* done_cnt, void* stream, uint32_t* plan_err = nullptr);
 /// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select.
 void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
                             const float* R_src, int64_t R_stride, const int32_t* row_dev,
@@ -259,6 +270,18 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs = nullptr,
                 float* out_p = nullptr);
+/// Exact Coupled MTP Tree helpers (STRATA_MTP_TREE=1):
+/// Build per-frontier-row attention cell IDs: committed window [start..base_cell] + row's own ancestor scratch cells.
+void mtp_tree_window_ids(int32_t* steps, int B, int window, int32_t* ids, int64_t ids_stride,
+                         const int32_t* base_cell_dev, uint32_t spec_masks_packed,
+                         const int32_t* floor_cell, void* stream);
+/// Gather frontier nodes' parent residuals & drafted tokens from tree scratch into Rin_dst[0..B-1], tok_dst[0..B-1].
+void mtp_tree_gather(const float* tree_R, int64_t R_stride, const int32_t* tree_tok,
+                     uint32_t nodes_packed, uint32_t parents_packed, int B,
+                     float* Rin_dst, int32_t* tok_dst, void* stream);
+/// Scatter updated frontier residuals R_src[0..B-1] into tree_R[node_r].
+void mtp_tree_scatter_R(const float* R_src, int64_t R_stride, uint32_t nodes_packed, int B,
+                        float* tree_R, void* stream);
 /// --pipeline-windows, the drafter's chain teacher forced: `*tok = force[j]` when force[j] >= 0 (`force` is mapped
 /// host memory, read when the kernel runs), else `*tok` is left as it is.
 void force_token(int32_t* tok, const int32_t* force, int j, void* stream);
@@ -281,6 +304,10 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
 /// Same reduction as argmax_rows, adding `idx_offset` to each winning index and optionally writing each row's winning logit to `out_val`.
 void argmax_rows_val_idx(const float* logits, int n_rows, int n, int idx_offset, void* scratch, float* out_val,
                          int32_t* out_idx, void* stream);
+/// Opt-in STRATA_SPEC_GREEDY_DELTA: for each drafted token in a verify window, compute
+/// `max_val[parent] - logits[parent * n_vocab + tok[child]]` (linear: out_gaps[t] for child t+1; tree: out_gaps[c] for node c>=1).
+void greedy_draft_gaps(const float* logits, int n_vocab, int T, const int32_t* tok, const int32_t* tree_parent,
+                       const float* max_val, float* out_gaps, void* stream);
 /// Merge two half-vocabulary argmax results while preserving lower-index tie breaking (`b > a`).
 void argmax_merge_halves(const float* v0, const int32_t* i0, const float* v1, const int32_t* i1, int n_rows,
                          int32_t* out, void* stream);

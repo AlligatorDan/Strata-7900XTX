@@ -59,6 +59,13 @@ public:
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+    /// Opt-in STRATA_PF_GDN_F16=1 (gfx11 Q8_0 packed): write FP16 directly to Y16 (halves GDN qkv/z DRAM traffic).
+    /// Returns false without launching if unsupported so caller can fall back to native().
+    bool native_f16out(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y16, int64_t T, int64_t N, int64_t K,
+                       int64_t ldy = 0, int64_t ldx = 0);
+    /// Opt-in STRATA_PF_SH_FUSE=1 (gfx11 Q8_0 packed): fuse shared-expert gate + up + SwiGLU -> FP16 out16 in one launch.
+    bool native_shared_gu_swiglu(const uint16_t* X, int g_type, const void* Wg_blocks, int u_type, const void* Wu_blocks,
+                                 uint16_t* out16, int64_t T, int64_t N, int64_t K, int64_t ldx = 0);
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in

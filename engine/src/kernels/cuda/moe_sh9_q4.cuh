@@ -136,11 +136,24 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
                         if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
                     }
                 };
-                switch (cn) {
-                    case 1: pass(std::integral_constant<int, 1>{}); break;
-                    case 2: pass(std::integral_constant<int, 2>{}); break;
-                    case 3: pass(std::integral_constant<int, 3>{}); break;
-                    default: pass(std::integral_constant<int, 4>{}); break;
+                if constexpr (ROUTED_NT == 8) {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        case 4: pass(std::integral_constant<int, 4>{}); break;
+                        case 5: pass(std::integral_constant<int, 5>{}); break;
+                        case 6: pass(std::integral_constant<int, 6>{}); break;
+                        case 7: pass(std::integral_constant<int, 7>{}); break;
+                        default: pass(std::integral_constant<int, 8>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        default: pass(std::integral_constant<int, 4>{}); break;
+                    }
                 }
             }
             __syncthreads();
@@ -183,8 +196,8 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
     auto wrow = [&](int i) -> const uint8_t* {
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += ROUTED_NT) {
+        const int cn = min(ROUTED_NT, e1 - c0);
         __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int* src = reinterpret_cast<const int*>(xq + (size_t) ent_tok[c0 + j] * xb);
@@ -227,11 +240,24 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
                     if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
                 }
             };
-            switch (cn) {
-                case 1: pass(std::integral_constant<int, 1>{}); break;
-                case 2: pass(std::integral_constant<int, 2>{}); break;
-                case 3: pass(std::integral_constant<int, 3>{}); break;
-                default: pass(std::integral_constant<int, 4>{}); break;
+            if constexpr (ROUTED_NT == 8) {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    case 4: pass(std::integral_constant<int, 4>{}); break;
+                    case 5: pass(std::integral_constant<int, 5>{}); break;
+                    case 6: pass(std::integral_constant<int, 6>{}); break;
+                    case 7: pass(std::integral_constant<int, 7>{}); break;
+                    default: pass(std::integral_constant<int, 8>{}); break;
+                }
+            } else {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    default: pass(std::integral_constant<int, 4>{}); break;
+                }
             }
         }
         __syncthreads();
@@ -346,11 +372,24 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass(std::integral_constant<int, 1>{}); break;
-                    case 2: pass(std::integral_constant<int, 2>{}); break;
-                    case 3: pass(std::integral_constant<int, 3>{}); break;
-                    default: pass(std::integral_constant<int, 4>{}); break;
+                if constexpr (ROUTED_NT == 8) {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        case 4: pass(std::integral_constant<int, 4>{}); break;
+                        case 5: pass(std::integral_constant<int, 5>{}); break;
+                        case 6: pass(std::integral_constant<int, 6>{}); break;
+                        case 7: pass(std::integral_constant<int, 7>{}); break;
+                        default: pass(std::integral_constant<int, 8>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        default: pass(std::integral_constant<int, 4>{}); break;
+                    }
                 }
             }
         }
@@ -366,8 +405,8 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
     const int nb = 512 / F::qk;
     const int n_items = nb * F::ipb;
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += ROUTED_NT) {
+        const int cn = min(ROUTED_NT, e1 - c0);
         __syncthreads();
         {
             const int* src = reinterpret_cast<const int*>(hq + (size_t) c0 * hb);
@@ -407,11 +446,24 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
                     }
                 }
             };
-            switch (cn) {
-                case 1: pass(std::integral_constant<int, 1>{}); break;
-                case 2: pass(std::integral_constant<int, 2>{}); break;
-                case 3: pass(std::integral_constant<int, 3>{}); break;
-                default: pass(std::integral_constant<int, 4>{}); break;
+            if constexpr (ROUTED_NT == 8) {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    case 4: pass(std::integral_constant<int, 4>{}); break;
+                    case 5: pass(std::integral_constant<int, 5>{}); break;
+                    case 6: pass(std::integral_constant<int, 6>{}); break;
+                    case 7: pass(std::integral_constant<int, 7>{}); break;
+                    default: pass(std::integral_constant<int, 8>{}); break;
+                }
+            } else {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    default: pass(std::integral_constant<int, 4>{}); break;
+                }
             }
         }
     }
@@ -424,6 +476,633 @@ inline bool moe_sh9_type_ok(int ty) {
         || ty == 14
 #endif
         || ty == 8;
+}
+
+}  // namespace
+
+#elif defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+
+namespace {
+
+inline bool moe_sh9_hip_type_ok(int ty) {
+    return ty == 8 || ty == 12 || ty == 13 || ty == 16 || ty == 17 || ty == 18 || ty == 20 || ty == 21 || ty == 22 || ty == 23;
+}
+
+// HIP opt-in STRATA_SH9_HIP=1: 9th-route Q8_0 shared expert folded into 256-thread Wave32 MoE GU+SwiGLU+Q8_1 launch.
+// blockIdx.y == 0 runs the Q8_0 shared expert over sh_ntok tokens (early return -> disjoint register lifetime);
+// blockIdx.y == 1..ng runs routed experts with exact SUB16_64/Split<TG> arithmetic.
+template<int TG, int SH_NT = 4, int ROUTED_NT = LDS_NT>
+__global__ void __launch_bounds__(256) native_gu_fused_sh9_hip_kernel(const unsigned long long* grp_ptr_,
+                                                                      const int32_t* grp_start_,
+                                                                      const int32_t* n_groups_,
+                                                                      const int32_t* ent_tok_,
+                                                                      const block_q8_1* xq_,
+                                                                      NativeExpertLayout L,
+                                                                      block_q8_1* hq_,
+                                                                      const uint8_t* sh_gate_,
+                                                                      const uint8_t* sh_up_,
+                                                                      const half* sh_gate_d_,
+                                                                      const half* sh_up_d_,
+                                                                      block_q8_1* sh_hq_,
+                                                                      int sh_ntok) {
+    constexpr int NT = 256;
+    constexpr int kWarps = 8;
+    constexpr int xb = 64;   // 2048 / 32
+    constexpr int hb = 16;   //  512 / 32
+    constexpr bool kStageSplit = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
+    constexpr int kGridN = (TG == 22) ? 2048 : (TG == 17) ? 1024 : (TG == 16 || TG == 21) ? 512 : (TG == 18) ? 256 : 1;
+    __shared__ uint32_t sgrid[kGridN];
+    __shared__ float res[(SH_NT > ROUTED_NT ? SH_NT : ROUTED_NT) > LDS_NT ? (SH_NT > ROUTED_NT ? SH_NT : ROUTED_NT) : LDS_NT][64];
+    extern __shared__ int sx_raw[];
+    const block_q8_1* sx = reinterpret_cast<const block_q8_1*>(sx_raw);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int r0 = (int) blockIdx.x * 32;
+
+    if (blockIdx.y == 0) {
+        using F8 = Fmt<8>;
+        constexpr int nb8 = 2048 / F8::qk;                       // 64
+        constexpr size_t row_bytes8 = nb8 * sizeof(block_q8_0);  // 2176 B
+        const int kbx_base = lane >> 2;
+        const int iqs = 2 * (lane & 3);
+        const bool packed = (sh_gate_d_ != nullptr && sh_up_d_ != nullptr);
+        for (int c0 = 0; c0 < sh_ntok; c0 += SH_NT) {
+            const int cn = min(SH_NT, sh_ntok - c0);
+            iq_sync_lds();
+            const int* src = reinterpret_cast<const int*>(xq_ + (size_t) c0 * xb);
+            for (int i = tid; i < cn * xb * 9; i += NT) sx_raw[i] = src[i];
+            iq_sync_lds();
+            for (int p = 0; p < 4; ++p) {
+                const int i0 = p * 16 + warp;
+                const int i1 = i0 + 8;
+                const int row0 = r0 + (i0 & 31), row1 = r0 + (i1 & 31);
+                if (packed) {
+                    const uint8_t* q0p = (i0 < 32 ? sh_gate_ : sh_up_) + (size_t) row0 * 2048;
+                    const uint8_t* q1p = (i1 < 32 ? sh_gate_ : sh_up_) + (size_t) row1 * 2048;
+                    const half* d0p = (i0 < 32 ? sh_gate_d_ : sh_up_d_) + (size_t) row0 * nb8;
+                    const half* d1p = (i1 < 32 ? sh_gate_d_ : sh_up_d_) + (size_t) row1 * nb8;
+                    auto pass_p = [&](auto ntc) {
+                        constexpr int NTC = decltype(ntc)::value;
+                        float s0[NTC], s1[NTC];
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                        for (int w = 0; w < 8; ++w) {
+                            const int kbx = 8 * w + kbx_base;
+                            const int2 wq0 = *reinterpret_cast<const int2*>(q0p + kbx * 32 + iqs * 4);
+                            const int2 wq1 = *reinterpret_cast<const int2*>(q1p + kbx * 32 + iqs * 4);
+                            const float dw0 = __half2float(d0p[kbx]);
+                            const float dw1 = __half2float(d1p[kbx]);
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                const block_q8_1* xk = sx + (size_t) j * xb + kbx;
+                                const int x0 = get_int_b4(xk->qs, iqs);
+                                const int x1 = get_int_b4(xk->qs, iqs + 1);
+                                const float d8 = __low2float(xk->ds);
+                                const int sum0 = ggml_cuda_dp4a(wq0.y, x1, ggml_cuda_dp4a(wq0.x, x0, 0));
+                                const int sum1 = ggml_cuda_dp4a(wq1.y, x1, ggml_cuda_dp4a(wq1.x, x0, 0));
+                                s0[j] += dw0 * d8 * (float) sum0;
+                                s1[j] += dw1 * d8 * (float) sum1;
+                            }
+                        }
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                            if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
+                        }
+                    };
+                    if constexpr (SH_NT == 8) {
+                        switch (cn) {
+                            case 1: pass_p(std::integral_constant<int, 1>{}); break;
+                            case 2: pass_p(std::integral_constant<int, 2>{}); break;
+                            case 3: pass_p(std::integral_constant<int, 3>{}); break;
+                            case 4: pass_p(std::integral_constant<int, 4>{}); break;
+                            case 5: pass_p(std::integral_constant<int, 5>{}); break;
+                            case 6: pass_p(std::integral_constant<int, 6>{}); break;
+                            case 7: pass_p(std::integral_constant<int, 7>{}); break;
+                            default: pass_p(std::integral_constant<int, 8>{}); break;
+                        }
+                    } else {
+                        switch (cn) {
+                            case 1: pass_p(std::integral_constant<int, 1>{}); break;
+                            case 2: pass_p(std::integral_constant<int, 2>{}); break;
+                            case 3: pass_p(std::integral_constant<int, 3>{}); break;
+                            default: pass_p(std::integral_constant<int, 4>{}); break;
+                        }
+                    }
+                } else {
+                    const uint8_t* w0 = (i0 < 32 ? sh_gate_ : sh_up_) + (size_t) row0 * row_bytes8;
+                    const uint8_t* w1 = (i1 < 32 ? sh_gate_ : sh_up_) + (size_t) row1 * row_bytes8;
+                    auto pass = [&](auto ntc) {
+                        constexpr int NTC = decltype(ntc)::value;
+                        float s0[NTC], s1[NTC];
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                        for (int w = 0; w < 8; ++w) {
+                            const int kbx = 8 * w + kbx_base;
+                            const auto rw0 = Split<8>::template load<false>(w0, kbx, iqs, nullptr);
+                            const auto rw1 = Split<8>::template load<false>(w1, kbx, iqs, nullptr);
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                const block_q8_1* xk = sx + (size_t) j * xb + kbx;
+                                s0[j] += Split<8>::apply(rw0, xk, iqs);
+                                s1[j] += Split<8>::apply(rw1, xk, iqs);
+                            }
+                        }
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                            if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
+                        }
+                    };
+                    if constexpr (SH_NT == 8) {
+                        switch (cn) {
+                            case 1: pass(std::integral_constant<int, 1>{}); break;
+                            case 2: pass(std::integral_constant<int, 2>{}); break;
+                            case 3: pass(std::integral_constant<int, 3>{}); break;
+                            case 4: pass(std::integral_constant<int, 4>{}); break;
+                            case 5: pass(std::integral_constant<int, 5>{}); break;
+                            case 6: pass(std::integral_constant<int, 6>{}); break;
+                            case 7: pass(std::integral_constant<int, 7>{}); break;
+                            default: pass(std::integral_constant<int, 8>{}); break;
+                        }
+                    } else {
+                        switch (cn) {
+                            case 1: pass(std::integral_constant<int, 1>{}); break;
+                            case 2: pass(std::integral_constant<int, 2>{}); break;
+                            case 3: pass(std::integral_constant<int, 3>{}); break;
+                            default: pass(std::integral_constant<int, 4>{}); break;
+                        }
+                    }
+                }
+            }
+            iq_sync_lds();
+            if (warp < cn) {
+                const float gg = res[warp][lane], uu = res[warp][32 + lane];
+                const float xi = (gg / (1.0f + __expf(-gg))) * uu;
+                const float amax = warp_max(fabsf(xi));
+                const float sum = warp_sum(xi);
+                const float d = q8_1_finite(amax / 127.0f);
+                const int8_t q = q8_1_quant(xi, d, amax);
+                block_q8_1* y = sh_hq_ + (size_t) (c0 + warp) * hb + blockIdx.x;
+                y->qs[lane] = q;
+                if (lane == 0) y->ds = q8_1_ds(d, sum);
+            }
+        }
+        return;
+    }
+
+    const int g = (int) blockIdx.y - 1;
+    if (g >= *n_groups_) return;
+    const int e0 = grp_start_[g], e1 = grp_start_[g + 1];
+    if (e0 >= e1) return;
+    if constexpr (TG == 16) stage_iq2_split<256>(sgrid, iq2xxs_grid, tid, 256);
+    else if constexpr (TG == 17) stage_iq2_split<512>(sgrid, iq2xs_grid, tid, 256);
+    else if constexpr (TG == 22) stage_iq2_split<1024>(sgrid, iq2s_grid, tid, 256);
+    else if constexpr (TG == 18) sgrid[tid] = iq3xxs_grid[tid];
+    else if constexpr (TG == 21) { for (int i = tid; i < 512; i += 256) sgrid[i] = iq3s_grid[i]; }
+
+    using F = Fmt<TG>;
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr_[g]);
+    const int nb = 2048 / F::qk;
+    const int kitems = nb * F::ipb;
+    auto wrow = [&](int i) -> const uint8_t* {
+        return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
+    };
+    for (int c0 = e0; c0 < e1; c0 += ROUTED_NT) {
+        const int cn = min(ROUTED_NT, e1 - c0);
+        iq_sync_lds();
+        for (int j = 0; j < cn; ++j) {
+            const int* src = reinterpret_cast<const int*>(xq_ + (size_t) ent_tok_[c0 + j] * xb);
+            for (int i = tid; i < xb * 9; i += NT) sx_raw[j * xb * 9 + i] = src[i];
+        }
+        iq_sync_lds();
+        if (kSplit<TG> && (kitems == 64 || kitems == 128)) {
+            const int sub = tid >> 4, t16 = tid & 15;
+            for (int p = 0; p < 2; ++p) {
+                const int i0 = p * 16 + sub, i1 = 32 + i0;
+                const uint8_t *w0 = wrow(i0), *w1 = wrow(i1);
+                auto pass16 = [&](auto ntc) {
+                    constexpr int NTC = decltype(ntc)::value;
+                    if constexpr (kSplit<TG>) {
+                        int off[NTC];
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) off[j] = j * xb;
+                        float s0[NTC], s1[NTC];
+                        if (kitems == 64) row_dot2_64_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1, sgrid);
+                        else row_dot2_sub16<TG, NTC, 128, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1, sgrid);
+                        if (t16 == 0) {
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) { res[j][i0] = s0[j]; res[j][i1] = s1[j]; }
+                        }
+                    }
+                };
+                if constexpr (ROUTED_NT == 8) {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        case 4: pass16(std::integral_constant<int, 4>{}); break;
+                        case 5: pass16(std::integral_constant<int, 5>{}); break;
+                        case 6: pass16(std::integral_constant<int, 6>{}); break;
+                        case 7: pass16(std::integral_constant<int, 7>{}); break;
+                        default: pass16(std::integral_constant<int, 8>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        default: pass16(std::integral_constant<int, 4>{}); break;
+                    }
+                }
+            }
+        } else {
+            for (int p = 0; p < 4; ++p) {
+                const int i0 = p * 16 + warp, i1 = i0 + 8;
+                const uint8_t *w0 = wrow(i0), *w1 = wrow(i1);
+                auto pass = [&](auto ntc) {
+                    constexpr int NTC = decltype(ntc)::value;
+                    float s0[NTC], s1[NTC];
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                    for (int k = lane; k < kitems; k += 32) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const auto rw0 = Split<TG>::template load<kStageSplit>(w0, kbx, iqs, sgrid);
+                        const auto rw1 = Split<TG>::template load<kStageSplit>(w1, kbx, iqs, sgrid);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                            s0[j] += Split<TG>::apply(rw0, xk, iqs);
+                            s1[j] += Split<TG>::apply(rw1, xk, iqs);
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                        if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
+                    }
+                };
+                if constexpr (ROUTED_NT == 8) {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        case 4: pass(std::integral_constant<int, 4>{}); break;
+                        case 5: pass(std::integral_constant<int, 5>{}); break;
+                        case 6: pass(std::integral_constant<int, 6>{}); break;
+                        case 7: pass(std::integral_constant<int, 7>{}); break;
+                        default: pass(std::integral_constant<int, 8>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        default: pass(std::integral_constant<int, 4>{}); break;
+                    }
+                }
+            }
+        }
+        iq_sync_lds();
+        if (warp < cn) {
+            const float gg = res[warp][lane], uu = res[warp][32 + lane];
+            const float xi = (gg / (1.0f + __expf(-gg))) * uu;
+            const float amax = warp_max(fabsf(xi));
+            const float sum = warp_sum(xi);
+            const float d = q8_1_finite(amax / 127.0f);
+            const int8_t q = q8_1_quant(xi, d, amax);
+            block_q8_1* y = hq_ + (size_t) (c0 + warp) * hb + blockIdx.x;
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
+        }
+    }
+}
+
+template<int TD, int SH_NT = 4, int ROUTED_NT = LDS_NT>
+__global__ void __launch_bounds__(256) native_down_lds_sh9_hip_kernel(const unsigned long long* grp_ptr_,
+                                                                      const int32_t* grp_start_,
+                                                                      const int32_t* n_groups_,
+                                                                      const int32_t* ent_dst_,
+                                                                      const block_q8_1* hq_,
+                                                                      NativeExpertLayout L,
+                                                                      float* out_,
+                                                                      const uint8_t* sh_down_,
+                                                                      const half* sh_down_d_,
+                                                                      const block_q8_1* sh_hq_,
+                                                                      float* sh_out_,
+                                                                      int sh_ntok) {
+    constexpr int NT = 256;
+    constexpr int hb = 16;   // 512 / 32
+    constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
+    constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17) ? 1024 : (TD == 16 || TD == 21) ? 512 : (TD == 18) ? 256 : 1;
+    __shared__ uint32_t sgrid[kGridN];
+    extern __shared__ int sh_raw[];
+    const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(sh_raw);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+
+    if (blockIdx.y == 0) {
+        using F8 = Fmt<8>;
+        constexpr int nb8 = 512 / F8::qk;                        // 16
+        constexpr size_t row_bytes8 = nb8 * sizeof(block_q8_0);  // 544 B
+        const int kbx0 = lane >> 2, kbx1 = kbx0 + 8;
+        const int iqs = 2 * (lane & 3);
+        const bool packed = (sh_down_d_ != nullptr);
+        for (int c0 = 0; c0 < sh_ntok; c0 += SH_NT) {
+            const int cn = min(SH_NT, sh_ntok - c0);
+            iq_sync_lds();
+            const int* src = reinterpret_cast<const int*>(sh_hq_ + (size_t) c0 * hb);
+            for (int i = tid; i < cn * hb * 9; i += NT) sh_raw[i] = src[i];
+            iq_sync_lds();
+            for (int p = 0; p < 4; ++p) {
+                const int r0 = blockIdx.x * LDS_RB + p * 16 + warp;
+                const int r1 = r0 + 8;
+                if (packed) {
+                    const uint8_t* q0p = sh_down_ + (size_t) r0 * 512;
+                    const uint8_t* q1p = sh_down_ + (size_t) r1 * 512;
+                    const half* d0p = sh_down_d_ + (size_t) r0 * nb8;
+                    const half* d1p = sh_down_d_ + (size_t) r1 * nb8;
+                    auto pass_p = [&](auto ntc) {
+                        constexpr int NTC = decltype(ntc)::value;
+                        float s0[NTC], s1[NTC];
+                        const int2 w0a = *reinterpret_cast<const int2*>(q0p + kbx0 * 32 + iqs * 4);
+                        const int2 w1a = *reinterpret_cast<const int2*>(q1p + kbx0 * 32 + iqs * 4);
+                        const float dw0a = __half2float(d0p[kbx0]);
+                        const float dw1a = __half2float(d1p[kbx0]);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const block_q8_1* xk = s_hq + (size_t) j * hb + kbx0;
+                            const int x0 = get_int_b4(xk->qs, iqs);
+                            const int x1 = get_int_b4(xk->qs, iqs + 1);
+                            const float d8 = __low2float(xk->ds);
+                            s0[j] = dw0a * d8 * (float) ggml_cuda_dp4a(w0a.y, x1, ggml_cuda_dp4a(w0a.x, x0, 0));
+                            s1[j] = dw1a * d8 * (float) ggml_cuda_dp4a(w1a.y, x1, ggml_cuda_dp4a(w1a.x, x0, 0));
+                        }
+                        const int2 w0b = *reinterpret_cast<const int2*>(q0p + kbx1 * 32 + iqs * 4);
+                        const int2 w1b = *reinterpret_cast<const int2*>(q1p + kbx1 * 32 + iqs * 4);
+                        const float dw0b = __half2float(d0p[kbx1]);
+                        const float dw1b = __half2float(d1p[kbx1]);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const block_q8_1* xk = s_hq + (size_t) j * hb + kbx1;
+                            const int x0 = get_int_b4(xk->qs, iqs);
+                            const int x1 = get_int_b4(xk->qs, iqs + 1);
+                            const float d8 = __low2float(xk->ds);
+                            s0[j] += dw0b * d8 * (float) ggml_cuda_dp4a(w0b.y, x1, ggml_cuda_dp4a(w0b.x, x0, 0));
+                            s1[j] += dw1b * d8 * (float) ggml_cuda_dp4a(w1b.y, x1, ggml_cuda_dp4a(w1b.x, x0, 0));
+                        }
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                            if (lane == 0) {
+                                sh_out_[(size_t) (c0 + j) * 2048 + r0] = a;
+                                sh_out_[(size_t) (c0 + j) * 2048 + r1] = b;
+                            }
+                        }
+                    };
+                    if constexpr (SH_NT == 8) {
+                        switch (cn) {
+                            case 1: pass_p(std::integral_constant<int, 1>{}); break;
+                            case 2: pass_p(std::integral_constant<int, 2>{}); break;
+                            case 3: pass_p(std::integral_constant<int, 3>{}); break;
+                            case 4: pass_p(std::integral_constant<int, 4>{}); break;
+                            case 5: pass_p(std::integral_constant<int, 5>{}); break;
+                            case 6: pass_p(std::integral_constant<int, 6>{}); break;
+                            case 7: pass_p(std::integral_constant<int, 7>{}); break;
+                            default: pass_p(std::integral_constant<int, 8>{}); break;
+                        }
+                    } else {
+                        switch (cn) {
+                            case 1: pass_p(std::integral_constant<int, 1>{}); break;
+                            case 2: pass_p(std::integral_constant<int, 2>{}); break;
+                            case 3: pass_p(std::integral_constant<int, 3>{}); break;
+                            default: pass_p(std::integral_constant<int, 4>{}); break;
+                        }
+                    }
+                } else {
+                    const uint8_t* w0 = sh_down_ + (size_t) r0 * row_bytes8;
+                    const uint8_t* w1 = sh_down_ + (size_t) r1 * row_bytes8;
+                    auto pass = [&](auto ntc) {
+                        constexpr int NTC = decltype(ntc)::value;
+                        float s0[NTC], s1[NTC];
+                        const auto rw0a = Split<8>::template load<false>(w0, kbx0, iqs, nullptr);
+                        const auto rw1a = Split<8>::template load<false>(w1, kbx0, iqs, nullptr);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const block_q8_1* xk = s_hq + (size_t) j * hb + kbx0;
+                            s0[j] = Split<8>::apply(rw0a, xk, iqs);
+                            s1[j] = Split<8>::apply(rw1a, xk, iqs);
+                        }
+                        const auto rw0b = Split<8>::template load<false>(w0, kbx1, iqs, nullptr);
+                        const auto rw1b = Split<8>::template load<false>(w1, kbx1, iqs, nullptr);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const block_q8_1* xk = s_hq + (size_t) j * hb + kbx1;
+                            s0[j] += Split<8>::apply(rw0b, xk, iqs);
+                            s1[j] += Split<8>::apply(rw1b, xk, iqs);
+                        }
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                            if (lane == 0) {
+                                sh_out_[(size_t) (c0 + j) * 2048 + r0] = a;
+                                sh_out_[(size_t) (c0 + j) * 2048 + r1] = b;
+                            }
+                        }
+                    };
+                    if constexpr (SH_NT == 8) {
+                        switch (cn) {
+                            case 1: pass(std::integral_constant<int, 1>{}); break;
+                            case 2: pass(std::integral_constant<int, 2>{}); break;
+                            case 3: pass(std::integral_constant<int, 3>{}); break;
+                            case 4: pass(std::integral_constant<int, 4>{}); break;
+                            case 5: pass(std::integral_constant<int, 5>{}); break;
+                            case 6: pass(std::integral_constant<int, 6>{}); break;
+                            case 7: pass(std::integral_constant<int, 7>{}); break;
+                            default: pass(std::integral_constant<int, 8>{}); break;
+                        }
+                    } else {
+                        switch (cn) {
+                            case 1: pass(std::integral_constant<int, 1>{}); break;
+                            case 2: pass(std::integral_constant<int, 2>{}); break;
+                            case 3: pass(std::integral_constant<int, 3>{}); break;
+                            default: pass(std::integral_constant<int, 4>{}); break;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const int g = (int) blockIdx.y - 1;
+    if (g >= *n_groups_) return;
+    const int e0 = grp_start_[g], e1 = grp_start_[g + 1];
+    if (e0 >= e1) return;
+    if constexpr (TD == 16) stage_iq2_split<256>(sgrid, iq2xxs_grid, tid, 256);
+    else if constexpr (TD == 17) stage_iq2_split<512>(sgrid, iq2xs_grid, tid, 256);
+    else if constexpr (TD == 22) stage_iq2_split<1024>(sgrid, iq2s_grid, tid, 256);
+    else if constexpr (TD == 18) sgrid[tid] = iq3xxs_grid[tid];
+    else if constexpr (TD == 21) { for (int i = tid; i < 512; i += 256) sgrid[i] = iq3s_grid[i]; }
+
+    using F = Fmt<TD>;
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr_[g]);
+    const int nb = 512 / F::qk;
+    const int n_items = nb * F::ipb;
+    constexpr bool kCanSub8 = kSplit<TD> && (TD != 8);
+    constexpr bool kCanSub16 = kSplit<TD> && (TD != 20);
+    const bool use_sub8 = kCanSub8 && (n_items == 20 || n_items == 24 || (TD == 21 && n_items == 16));
+    const bool use_sub16 = kCanSub16 && !use_sub8 && (n_items == 16 || n_items == 32 || n_items == 48 || n_items == 64);
+
+    for (int c0 = e0; c0 < e1; c0 += ROUTED_NT) {
+        const int cn = min(ROUTED_NT, e1 - c0);
+        iq_sync_lds();
+        const int* src = reinterpret_cast<const int*>(hq_ + (size_t) c0 * hb);
+        for (int i = tid; i < cn * hb * 9; i += NT) sh_raw[i] = src[i];
+        iq_sync_lds();
+        if constexpr (kCanSub8) if (use_sub8) {
+            const int sub_row = tid >> 3, slane = tid & 7;
+            for (int p = 0; p < 2; ++p) {
+                const int r = blockIdx.x * LDS_RB + p * 32 + sub_row;
+                const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
+                auto pass8 = [&](auto ntc) {
+                    constexpr int NTC = decltype(ntc)::value;
+                    float s[NTC];
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) s[j] = 0.0f;
+                    for (int k = slane; k < n_items; k += 8) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const auto rw = Split<TD>::template load<kStageSplit>(w, kbx, iqs, sgrid);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const block_q8_1* xk = s_hq + (size_t) j * hb + kbx * (F::qk / 32);
+                            s[j] += Split<TD>::apply(rw, xk, iqs);
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const float v = subwarp_sum<8>(s[j]);
+                        if (slane == 0) out_[(size_t) ent_dst_[c0 + j] * 2048 + r] = v;
+                    }
+                };
+                if constexpr (ROUTED_NT == 8) {
+                    switch (cn) {
+                        case 1: pass8(std::integral_constant<int, 1>{}); break;
+                        case 2: pass8(std::integral_constant<int, 2>{}); break;
+                        case 3: pass8(std::integral_constant<int, 3>{}); break;
+                        case 4: pass8(std::integral_constant<int, 4>{}); break;
+                        case 5: pass8(std::integral_constant<int, 5>{}); break;
+                        case 6: pass8(std::integral_constant<int, 6>{}); break;
+                        case 7: pass8(std::integral_constant<int, 7>{}); break;
+                        default: pass8(std::integral_constant<int, 8>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass8(std::integral_constant<int, 1>{}); break;
+                        case 2: pass8(std::integral_constant<int, 2>{}); break;
+                        case 3: pass8(std::integral_constant<int, 3>{}); break;
+                        default: pass8(std::integral_constant<int, 4>{}); break;
+                    }
+                }
+            }
+            continue;
+        }
+        if constexpr (kCanSub16) if (use_sub16) {
+            const int sub_row = tid >> 4, t16 = tid & 15;
+            for (int p = 0; p < 4; ++p) {
+                const int r = blockIdx.x * LDS_RB + p * 16 + sub_row;
+                const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
+                auto pass16 = [&](auto ntc) {
+                    constexpr int NTC = decltype(ntc)::value;
+                    float s[NTC];
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) s[j] = 0.0f;
+                    for (int k = t16; k < n_items; k += 16) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const auto rw = Split<TD>::template load<kStageSplit>(w, kbx, iqs, sgrid);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const block_q8_1* xk = s_hq + (size_t) j * hb + kbx * (F::qk / 32);
+                            s[j] += Split<TD>::apply(rw, xk, iqs);
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const float v = subwarp_sum<16>(s[j]);
+                        if (t16 == 0) out_[(size_t) ent_dst_[c0 + j] * 2048 + r] = v;
+                    }
+                };
+                if constexpr (ROUTED_NT == 8) {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        case 4: pass16(std::integral_constant<int, 4>{}); break;
+                        case 5: pass16(std::integral_constant<int, 5>{}); break;
+                        case 6: pass16(std::integral_constant<int, 6>{}); break;
+                        case 7: pass16(std::integral_constant<int, 7>{}); break;
+                        default: pass16(std::integral_constant<int, 8>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        default: pass16(std::integral_constant<int, 4>{}); break;
+                    }
+                }
+            }
+            continue;
+        }
+        for (int p = 0; p < 4; ++p) {
+            const int r0 = blockIdx.x * LDS_RB + p * 16 + warp, r1 = r0 + 8;
+            const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
+            const uint8_t* w1 = blob + L.down_off + (size_t) r1 * L.d_row;
+            auto pass = [&](auto ntc) {
+                constexpr int NTC = decltype(ntc)::value;
+                float s0[NTC], s1[NTC];
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                for (int k = lane; k < n_items; k += 32) {
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                    const auto rw0 = Split<TD>::template load<kStageSplit>(w0, kbx, iqs, sgrid);
+                    const auto rw1 = Split<TD>::template load<kStageSplit>(w1, kbx, iqs, sgrid);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = s_hq + (size_t) j * hb + kbx * (F::qk / 32);
+                        s0[j] += Split<TD>::apply(rw0, xk, iqs);
+                        s1[j] += Split<TD>::apply(rw1, xk, iqs);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) {
+                    const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                    if (lane == 0) {
+                        const size_t dst = (size_t) ent_dst_[c0 + j] * 2048;
+                        out_[dst + r0] = a;
+                        out_[dst + r1] = b;
+                    }
+                }
+            };
+            if constexpr (ROUTED_NT == 8) {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    case 4: pass(std::integral_constant<int, 4>{}); break;
+                    case 5: pass(std::integral_constant<int, 5>{}); break;
+                    case 6: pass(std::integral_constant<int, 6>{}); break;
+                    case 7: pass(std::integral_constant<int, 7>{}); break;
+                    default: pass(std::integral_constant<int, 8>{}); break;
+                }
+            } else {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    default: pass(std::integral_constant<int, 4>{}); break;
+                }
+            }
+        }
+    }
 }
 
 }  // namespace

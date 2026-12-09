@@ -43,6 +43,13 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
 void qsa_tree_append_ancestors(int32_t* sel, const int32_t* step_in, int32_t* step_attn,
                                const uint32_t* d_anc_mask, int T, int64_t cap, void* stream);
 
+/// Exact long-context QSA tree ID remap (STRATA_MTP_TREE=1 / STRATA_QSA_TREE_EXACT=1):
+/// After exact block scoring + overlay + top-k over logical sequence positions `0..pos0+depth[u]`,
+/// remaps selected logical positions `cell >= pos0` to physical KV staging cells `pos0 + anc[u][cell - pos0]`
+/// while preserving exact chronological order, and copies `step_in` -> `step_attn`.
+void qsa_tree_remap_ids(int32_t* sel, const int32_t* step_in, int32_t* step_attn,
+                        const uint32_t* d_anc_mask, int T, int64_t cap, void* stream);
+
 /// Batched GDN conv + state commit across all `n_layers` along accepted tree path in `d_tree_commit`:
 /// `d_tree_commit[0] = n_keep`, `d_tree_commit[1] = pos0`, `d_tree_commit[2..2+n_keep-1] = path[0..n_keep-1]`.
 void gdn_tree_commit_layers(float* state_base, int64_t state_layer_stride, int64_t conv_offset,

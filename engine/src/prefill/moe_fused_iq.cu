@@ -2919,7 +2919,53 @@ __host__ __device__ constexpr int nh_wpe(int t, bool gu) {
     return STRATA_NH_WPE && !gu && t == T_Q2_0 ? 6 : 1;
 }
 
-template <int WT, bool GU, bool D16 = false>
+__device__ __align__(16) uint2 g_iq2xxs_hgrid[512];   //  4 KiB expanded FP16 IQ2_XXS grid (grid_bytes=2048 -> 512 u32 -> 512 u2)
+__device__ __align__(16) uint2 g_iq2xs_hgrid[1024];   //  8 KiB expanded FP16 IQ2_XS grid  (grid_bytes=4096 -> 1024 u32 -> 1024 u2)
+__device__ __align__(16) uint2 g_iq2s_hgrid[2048];    // 16 KiB expanded FP16 IQ2_S grid   (grid_bytes=8192 -> 2048 u32 -> 2048 u2)
+__device__ __align__(16) uint2 g_iq3xxs_hgrid[256];   //  2 KiB expanded FP16 IQ3_XXS grid (grid_bytes=1024 -> 256 u32 -> 256 u2)
+__device__ __align__(16) uint2 g_iq3s_hgrid[512];     //  4 KiB expanded FP16 IQ3_S grid   (grid_bytes=2048 -> 512 u32 -> 512 u2)
+static_assert(grid_bytes(T_IQ2_XXS) / 4 <= 512 && grid_bytes(T_IQ2_XS) / 4 <= 1024 && grid_bytes(T_IQ2_S) / 4 <= 2048 &&
+              grid_bytes(T_IQ3_XXS) / 4 <= 256 && grid_bytes(T_IQ3_S) / 4 <= 512,
+              "external IQ FP16 grid table too small");
+
+template <int T>
+__device__ __forceinline__ const uint8_t* ext_iq2_hgrid_ptr() {
+    if constexpr (T == T_IQ2_XXS) return reinterpret_cast<const uint8_t*>(g_iq2xxs_hgrid);
+    else if constexpr (T == T_IQ2_XS) return reinterpret_cast<const uint8_t*>(g_iq2xs_hgrid);
+    else if constexpr (T == T_IQ3_XXS) return reinterpret_cast<const uint8_t*>(g_iq3xxs_hgrid);
+    else if constexpr (T == T_IQ3_S) return reinterpret_cast<const uint8_t*>(g_iq3s_hgrid);
+    else return reinterpret_cast<const uint8_t*>(g_iq2s_hgrid);
+}
+
+__global__ void __launch_bounds__(256) init_iq2_hgrids_kernel() {
+#if STRATA_NAT_W11
+    auto fill = [&](const uint32_t* gs, int n_words, uint2* dst) {
+        for (int i = threadIdx.x; i < n_words; i += 256) {
+            const uint32_t g = gs[i];
+            const nh_h2 lo = {(_Float16) (float) (g & 255), (_Float16) (float) ((g >> 8) & 255)};
+            const nh_h2 hi2 = {(_Float16) (float) ((g >> 16) & 255), (_Float16) (float) (g >> 24)};
+            dst[i] = make_uint2(__builtin_bit_cast(uint32_t, lo), __builtin_bit_cast(uint32_t, hi2));
+        }
+    };
+    fill((const uint32_t*) grid_src<T_IQ2_XXS>(), grid_bytes(T_IQ2_XXS) / 4, g_iq2xxs_hgrid);
+    fill((const uint32_t*) grid_src<T_IQ2_XS>(), grid_bytes(T_IQ2_XS) / 4, g_iq2xs_hgrid);
+    fill((const uint32_t*) grid_src<T_IQ2_S>(), grid_bytes(T_IQ2_S) / 4, g_iq2s_hgrid);
+    fill((const uint32_t*) grid_src<T_IQ3_XXS>(), grid_bytes(T_IQ3_XXS) / 4, g_iq3xxs_hgrid);
+    fill((const uint32_t*) grid_src<T_IQ3_S>(), grid_bytes(T_IQ3_S) / 4, g_iq3s_hgrid);
+#endif
+}
+
+inline void ensure_iq2_hgrids(cudaStream_t s) {
+    static bool done[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+    if (!done[dev]) {
+        init_iq2_hgrids_kernel<<<1, 256, 0, s>>>();
+        done[dev] = true;
+    }
+}
+
+template <int WT, bool GU, bool D16 = false, int V2 = 0>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(nh_wpe(WT, GU))))
 native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
                    const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
@@ -2936,7 +2982,9 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     _Float16(*wt)[HLD] = reinterpret_cast<_Float16(*)[HLD]>(smem);
     _Float16(*bt)[HLD] = reinterpret_cast<_Float16(*)[HLD]>(smem + NW_ROWS * HLD);
     constexpr bool HG = STRATA_NH_HGRID && grid_bytes(WT) > 0;
-    __shared__ __align__(16) uint8_t sgrid[HG ? 2 * GB : GB];
+    constexpr bool EXT_IQ2 = (V2 >= 2) && HG && (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S);
+    __shared__ __align__(16) uint8_t sgrid[EXT_IQ2 ? 16 : (HG ? 2 * GB : GB)];
+    const uint8_t* const grid_p = EXT_IQ2 ? ext_iq2_hgrid_ptr<WT>() : sgrid;
     constexpr bool SS = HG && sign_entries(WT) == 256;
     constexpr int SGN = SS ? 8 : (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S)
                             ? sign_entries(WT) : 1;
@@ -2945,7 +2993,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     __shared__ int spp[kMaxBatch + 1];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
-    if constexpr (grid_bytes(WT) > 0) {
+    if constexpr (grid_bytes(WT) > 0 && !EXT_IQ2) {
         const uint32_t* gs = (const uint32_t*) grid_src<WT>();
         if constexpr (HG) {
             for (int i = tid; i < grid_bytes(WT) / 4; i += NTH) {
@@ -3027,7 +3075,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         auto put = [&](const uint32_t (&raw)[raw_words(WT)]) {
             if constexpr (HG || (STRATA_NH_Q2FAST && WT == T_Q2_0)) {
                 uint32_t hw[16];
-                nh_put_fast<WT, SS>(raw, sgrid, ssign, hw);
+                nh_put_fast<WT, SS>(raw, grid_p, ssign, hw);
                 uint4* d = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
 #pragma unroll
                 for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
@@ -3035,7 +3083,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             }
             uint32_t q[8];
             float s0, s1;
-            convert<WT>(raw, sgrid, kv, q, s0, s1, ssign);
+            convert<WT>(raw, grid_p, kv, q, s0, s1, ssign);
             const nh_h2 sa = {(_Float16) s0, (_Float16) s0};
             const nh_h2 sb = {(_Float16) (K16 ? s1 : s0), (_Float16) (K16 ? s1 : s0)};
             const _Float16 mh = (_Float16) (has_min(WT) ? s1 : 0.0f);
@@ -3119,12 +3167,26 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #endif
             }
             if (s + 1 < NS) {
-                nw_barrier();
-                put(raw);
-                bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
-                if (s + 2 < NS) {
-                    load_unit<WT>(unit(s + 2), sub(s + 2), raw);
-                    b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
+                if constexpr (V2 >= 1 && (HG || (STRATA_NH_Q2FAST && WT == T_Q2_0))) {
+                    uint32_t hw_next[16];
+                    nh_put_fast<WT, SS>(raw, grid_p, ssign, hw_next);
+                    if (s + 2 < NS) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                    nw_barrier();
+                    uint4* d = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw_next[4 * k], hw_next[4 * k + 1], hw_next[4 * k + 2], hw_next[4 * k + 3]);
+                    bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+                    if (s + 2 < NS) {
+                        b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
+                    }
+                } else {
+                    nw_barrier();
+                    put(raw);
+                    bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+                    if (s + 2 < NS) {
+                        load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                        b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
+                    }
                 }
             }
         }
@@ -3162,9 +3224,26 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) {
                         const int r = 64 * wn + 16 * nt + l16;
-                        if (r < nrows) {
+                        const int col_off = 32 * wm + 16 * mt;
+                        if constexpr (D16 && V2 >= 1) {
+                            uint32_t hw[8];
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                float v0 = acc[mt][nt][i];
+                                float v1 = __int_as_float(__builtin_amdgcn_permlanex16(
+                                    __float_as_int(v0), __float_as_int(v0), 0x76543210u, 0xfedcba98u, false, false));
+                                if constexpr (WT == T_NVFP4) { v0 *= t_down; v1 *= t_down; }
+                                hw[i] = nh_pack(fminf(fmaxf(v0, -65504.0f), 65504.0f),
+                                                fminf(fmaxf(v1, -65504.0f), 65504.0f));
+                            }
+                            if (hi == 0 && r < nrows) {
+                                uint4* d16v = reinterpret_cast<uint4*>(reinterpret_cast<_Float16*>(dm) + (size_t) (row0 + r) * kMoeEmbd + rbase + col_off);
+                                d16v[0] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+                                d16v[1] = make_uint4(hw[4], hw[5], hw[6], hw[7]);
+                            }
+                        } else if (r < nrows) {
                             if constexpr (D16) {
-                                _Float16* d16p = reinterpret_cast<_Float16*>(dm) + (size_t) (row0 + r) * kMoeEmbd + rbase + 32 * wm + 16 * mt + hi;
+                                _Float16* d16p = reinterpret_cast<_Float16*>(dm) + (size_t) (row0 + r) * kMoeEmbd + rbase + col_off + hi;
 #pragma unroll
                                 for (int i = 0; i < 8; ++i) {
                                     float v = acc[mt][nt][i];
@@ -3172,7 +3251,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                                     d16p[2 * i] = (_Float16) fminf(fmaxf(v, -65504.0f), 65504.0f);
                                 }
                             } else {
-                                float* d = dm + (size_t) (row0 + r) * kMoeEmbd + rbase + 32 * wm + 16 * mt + hi;
+                                float* d = dm + (size_t) (row0 + r) * kMoeEmbd + rbase + col_off + hi;
 #pragma unroll
                                 for (int i = 0; i < 8; ++i) {
                                     float v = acc[mt][nt][i];
@@ -3191,17 +3270,336 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #endif
 }
 
+// Opt-in STRATA_NH_V2=3|4|5 (gfx11): 2-CTA/WGP (<= 30 KiB LDS) MoE FP16 WMMA kernel (NW_ROWS=64, TP=128, 256 threads).
+// Keeps full TP=128 token reuse (zero extra weight dequant), halves weight-row LDS + VGPRs (acc[2][2]) so 2 CTAs/WGP
+// (16 waves/WGP) run concurrently on RDNA3 64 KiB LDS, hiding barrier & IQ3_S dequant stalls behind concurrent WMMAs.
+template <int WT, bool GU, bool D16 = false>
+__global__ void __launch_bounds__(NW_THREADS)
+native_h11p_64_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
+                      const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
+#if STRATA_NAT_W11
+    constexpr int NR64 = 64;
+    constexpr int KD = GU ? GU_ROWS_K : D_ROWS_K;
+    constexpr int NS = KD / 64;
+    constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / NR64;
+    constexpr int BS = block_bytes(WT);
+    constexpr bool K16 = per16(WT);
+    constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
+    constexpr int TP = 2 * kTileRows;
+    constexpr int NTH = NW_THREADS;
+    __shared__ __align__(32) _Float16 smem[(NR64 + TP) * HLD];
+    _Float16(*wt)[HLD] = reinterpret_cast<_Float16(*)[HLD]>(smem);
+    _Float16(*bt)[HLD] = reinterpret_cast<_Float16(*)[HLD]>(smem + NR64 * HLD);
+    constexpr bool HG = STRATA_NH_HGRID && grid_bytes(WT) > 0;
+    constexpr bool EXT_IQ = HG && (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S);
+    __shared__ __align__(16) uint8_t sgrid[EXT_IQ ? 16 : (HG ? 2 * GB : GB)];
+    const uint8_t* const grid_p = EXT_IQ ? ext_iq2_hgrid_ptr<WT>() : sgrid;
+    constexpr bool SS = HG && sign_entries(WT) == 256;
+    constexpr int SGN = SS ? 8 : (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S)
+                            ? sign_entries(WT) : 1;
+    __shared__ __align__(16) uint4 ssign[SGN];
+    __shared__ int srow[TP];
+    __shared__ int spp[kMaxBatch + 1];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int wm = wave & 1, wn = wave >> 1, l16 = lane & 15, hi = lane >> 4;
+    if constexpr (grid_bytes(WT) > 0 && !EXT_IQ) {
+        const uint32_t* gs = (const uint32_t*) grid_src<WT>();
+        if constexpr (HG) {
+            for (int i = tid; i < grid_bytes(WT) / 4; i += NTH) {
+                const uint32_t g = gs[i];
+                const nh_h2 lo = {(_Float16) (float) (g & 255), (_Float16) (float) ((g >> 8) & 255)};
+                const nh_h2 hi2 = {(_Float16) (float) ((g >> 16) & 255), (_Float16) (float) (g >> 24)};
+                ((uint2*) sgrid)[i] = make_uint2(__builtin_bit_cast(uint32_t, lo), __builtin_bit_cast(uint32_t, hi2));
+            }
+        } else {
+            for (int i = tid; i < grid_bytes(WT) / 4; i += NTH) ((uint32_t*) sgrid)[i] = gs[i];
+        }
+    }
+    if constexpr (SGN > 1) {
+        if constexpr (SS) {
+            uint2* t = reinterpret_cast<uint2*>(ssign);
+            for (int i = tid; i < 16; i += NTH)
+                t[i] = make_uint2((i & 1) * 0x8000u | ((i >> 1) & 1) * 0x80000000u, ((i >> 2) & 1) * 0x8000u | ((i >> 3) & 1) * 0x80000000u);
+        } else if constexpr (HG) {
+            for (int i = tid; i < SGN; i += NTH) {
+                uint32_t bb = (uint32_t) i;
+                if (SGN == 128) bb ^= (__popc(bb) & 1) << 7;
+                uint32_t m[4];
+#pragma unroll
+                for (int p = 0; p < 4; ++p) m[p] = ((bb >> (2 * p)) & 1) * 0x8000u | ((bb >> (2 * p + 1)) & 1) * 0x80000000u;
+                ssign[i] = make_uint4(m[0], m[1], m[2], m[3]);
+            }
+        } else {
+            for (int i = tid; i < SGN; i += NTH) ssign[i] = sign_entry(i, SGN == 128);
+        }
+    }
+    const int ne = b.e1 - b.e0;
+    if (tid < ne) spp[tid + 1] = (tb.ts[b.e0 + tid + 1] - tb.ts[b.e0 + tid] + 1) >> 1;
+    nw_barrier();
+    if (tid == 0) {
+        spp[0] = 0;
+        for (int i = 1; i <= ne; ++i) spp[i] += spp[i - 1];
+    }
+    uint32_t kv[4] = {0, 0, 0, 0};
+    if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
+#pragma unroll
+        for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
+    }
+    if constexpr (WT == T_NVFP4) {
+#pragma unroll
+        for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_fp4[k] << (8 * (k & 3));
+    }
+    nw_barrier();
+    const int br = tid >> 1, bj = tid & 1;
+    const bool w_act = tid < (2 * NR64);
+    const int ur = w_act ? (tid >> 1) : 0, uj = tid & 1;
+    const int nwork = spp[ne] * NFB;
+    constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K ||
+                                    WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S ||
+                                    WT == T_IQ3_XXS || WT == T_IQ3_S || WT == T_IQ4_XS) && D_ROWS_K % 256 == 0;
+    constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4) || KQD256;
+    for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
+        const int p = w / NFB, fb = w % NFB;
+        int lo = 0, hi2 = ne - 1;
+        while (lo < hi2) {
+            const int mid = (lo + hi2 + 1) >> 1;
+            if (spp[mid] <= p) lo = mid; else hi2 = mid - 1;
+        }
+        const int t = tb.ts[b.e0 + lo] + 2 * (p - spp[lo]);
+        const int2 tl = tb.tiles[t];
+        const int e = tl.x, row0 = tl.y, nrows = min(TP, tb.off[e + 1] - row0);
+        const uint8_t* blob = b.blob[e - b.e0];
+        float t_gate = 1.0f, t_up = 1.0f, t_down = 1.0f;
+        if constexpr (WT == T_NVFP4) {
+            const uint8_t* tlp = blob + geo.down_off + geo.d_row * (size_t) D_ROWS_N;
+            if constexpr (GU) { t_gate = __uint_as_float(ld32(tlp)); t_up = __uint_as_float(ld32(tlp + 4)); }
+            else t_down = __uint_as_float(ld32(tlp + 8));
+        }
+        const int rbase = fb * NR64;
+        const uint8_t* wrow = GU ? blob + ((ur & 1) ? geo.up_off : 0) + (size_t) (fb * (NR64 / 2) + (ur >> 1)) * geo.gu_row
+                                 : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
+        auto unit = [&](int s) -> const uint8_t* {
+            if (GU256) return wrow + (s >> 2) * BS;
+            return (WT == T_IQ4_NL || WT == T_Q5_0 || WT == T_Q5_1 || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
+        };
+        auto sub = [&](int s) { return GU256 ? 2 * (s & 3) + uj : uj; };
+        auto put = [&](const uint32_t (&raw)[raw_words(WT)]) {
+            if (!w_act) return;
+            if constexpr (HG || (STRATA_NH_Q2FAST && WT == T_Q2_0)) {
+                uint32_t hw[16];
+                nh_put_fast<WT, SS>(raw, grid_p, ssign, hw);
+                uint4* d = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
+                return;
+            }
+            uint32_t q[8];
+            float s0, s1;
+            convert<WT>(raw, grid_p, kv, q, s0, s1, ssign);
+            const nh_h2 sa = {(_Float16) s0, (_Float16) s0};
+            const nh_h2 sb = {(_Float16) (K16 ? s1 : s0), (_Float16) (K16 ? s1 : s0)};
+            const _Float16 mh = (_Float16) (has_min(WT) ? s1 : 0.0f);
+            const nh_h2 mn2 = {mh, mh};
+            const nh_h2 off = {(_Float16) -1152.0f, (_Float16) -1152.0f};
+            uint32_t hw[16];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t u = q[k] ^ 0x80808080u;
+                const uint32_t lo_p = __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u);
+                const uint32_t hi_p = __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u);
+                const nh_h2 sc = (K16 && k >= 4) ? sb : sa;
+                const nh_h2 a0 = __builtin_bit_cast(nh_h2, lo_p) + off, a1 = __builtin_bit_cast(nh_h2, hi_p) + off;
+                hw[2 * k] = __builtin_bit_cast(uint32_t, a0 * sc + mn2);
+                hw[2 * k + 1] = __builtin_bit_cast(uint32_t, a1 * sc + mn2);
+            }
+            uint4* d = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
+        };
+        nw_barrier();
+        if (tid < TP) {
+            const int r = row0 + min(tid, nrows - 1);
+            srow[tid] = GU ? src[r] : r;
+        }
+        uint32_t raw[raw_words(WT)] = {};
+        if (w_act) load_unit<WT>(unit(0), sub(0), raw);
+        nw_barrier();
+        const uint4* bsrc = reinterpret_cast<const uint4*>(act + (size_t) srow[br] * KD + 32 * bj);
+        uint4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
+        uint4* bdst = reinterpret_cast<uint4*>(&bt[br][32 * bj]);
+        put(raw);
+        bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+        if (NS > 1) {
+            if (w_act) load_unit<WT>(unit(1), sub(1), raw);
+            b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11];
+        }
+        const bool on = 32 * wn < nrows;
+        nh_f8 acc[2][2];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) acc[mt][nt] = nh_f8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+        for (int s = 0; s < NS; ++s) {
+            nw_barrier();
+            if (on) {
+#if STRATA_NH_COLSKIP
+                const bool has_b1 = (32 * wn + 16) < nrows;
+                if (has_b1) {
+#endif
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const nh_h16 B0 = nh_ld(&bt[32 * wn + l16][16 * q]), B1 = nh_ld(&bt[32 * wn + 16 + l16][16 * q]);
+                    const nh_h16 A0 = nh_ld(&wt[32 * wm + l16][16 * q]), A1 = nh_ld(&wt[32 * wm + 16 + l16][16 * q]);
+                    acc[0][0] = nh_wmma(A0, B0, acc[0][0]);
+                    acc[0][1] = nh_wmma(A0, B1, acc[0][1]);
+                    acc[1][0] = nh_wmma(A1, B0, acc[1][0]);
+                    acc[1][1] = nh_wmma(A1, B1, acc[1][1]);
+                }
+#if STRATA_NH_COLSKIP
+                } else {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const nh_h16 B0 = nh_ld(&bt[32 * wn + l16][16 * q]);
+                        const nh_h16 A0 = nh_ld(&wt[32 * wm + l16][16 * q]), A1 = nh_ld(&wt[32 * wm + 16 + l16][16 * q]);
+                        acc[0][0] = nh_wmma(A0, B0, acc[0][0]);
+                        acc[1][0] = nh_wmma(A1, B0, acc[1][0]);
+                    }
+                }
+#endif
+            }
+            if (s + 1 < NS) {
+                if constexpr (HG || (STRATA_NH_Q2FAST && WT == T_Q2_0)) {
+                    uint32_t hw_next[16];
+                    if (w_act) {
+                        nh_put_fast<WT, SS>(raw, grid_p, ssign, hw_next);
+                        if (s + 2 < NS) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                    }
+                    nw_barrier();
+                    if (w_act) {
+                        uint4* d = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw_next[4 * k], hw_next[4 * k + 1], hw_next[4 * k + 2], hw_next[4 * k + 3]);
+                    }
+                    bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+                    if (s + 2 < NS) {
+                        b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
+                    }
+                } else {
+                    nw_barrier();
+                    put(raw);
+                    bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+                    if (s + 2 < NS) {
+                        if (w_act) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                        b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
+                    }
+                }
+            }
+        }
+        if constexpr (GU) {
+            if (on) {
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        float hv[8];
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            float up = __int_as_float(__builtin_amdgcn_permlanex16(
+                                __float_as_int(acc[mt][nt][i]), __float_as_int(acc[mt][nt][i]), 0x76543210u, 0xfedcba98u, false, false));
+                            float gt = acc[mt][nt][i];
+                            if constexpr (WT == T_NVFP4) { gt *= t_gate; up *= t_up; }
+                            hv[i] = gt / (1.0f + __expf(-gt)) * up;
+                        }
+                        const int r = 32 * wn + 16 * nt + l16;
+                        if (hi == 0 && r < nrows) {
+                            uint32_t hw[4];
+#pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                hw[j] = nh_pack(fminf(fmaxf(hv[2 * j], -65504.0f), 65504.0f),
+                                                fminf(fmaxf(hv[2 * j + 1], -65504.0f), 65504.0f));
+                            *reinterpret_cast<uint4*>(out + (size_t) (row0 + r) * kMoeFF + fb * 32 + 16 * wm + 8 * mt) =
+                                make_uint4(hw[0], hw[1], hw[2], hw[3]);
+                        }
+                    }
+            }
+        } else {
+            if (on) {
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        const int r = 32 * wn + 16 * nt + l16;
+                        const int col_off = 32 * wm + 16 * mt;
+                        if constexpr (D16) {
+                            uint32_t hw[8];
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                float v0 = acc[mt][nt][i];
+                                float v1 = __int_as_float(__builtin_amdgcn_permlanex16(
+                                    __float_as_int(v0), __float_as_int(v0), 0x76543210u, 0xfedcba98u, false, false));
+                                if constexpr (WT == T_NVFP4) { v0 *= t_down; v1 *= t_down; }
+                                hw[i] = nh_pack(fminf(fmaxf(v0, -65504.0f), 65504.0f),
+                                                fminf(fmaxf(v1, -65504.0f), 65504.0f));
+                            }
+                            if (hi == 0 && r < nrows) {
+                                uint4* d16v = reinterpret_cast<uint4*>(reinterpret_cast<_Float16*>(dm) + (size_t) (row0 + r) * kMoeEmbd + rbase + col_off);
+                                d16v[0] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+                                d16v[1] = make_uint4(hw[4], hw[5], hw[6], hw[7]);
+                            }
+                        } else if (r < nrows) {
+                            float* d = dm + (size_t) (row0 + r) * kMoeEmbd + rbase + col_off + hi;
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                float v = acc[mt][nt][i];
+                                if constexpr (WT == T_NVFP4) v *= t_down;
+                                d[2 * i] = v;
+                            }
+                        }
+                    }
+            }
+        }
+    }
+#else
+    (void) b; (void) geo; (void) tb; (void) act; (void) src; (void) out; (void) dm;
+    __builtin_trap();
+#endif
+}
+
 template <int T, bool GU, bool D16 = false>
-int nh_blocks_wgp() {
+int nh64_blocks_wgp() {
     static const int v = [] {
         hipFuncAttributes fa{};
-        if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16>)) != hipSuccess || fa.numRegs <= 0) {
+        if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_64_kernel<T, GU, D16>)) != hipSuccess || fa.numRegs <= 0) {
             (void) hipGetLastError();
             return 2;
         }
         const int lds = std::max<int>(1, (int) fa.sharedSizeBytes);
         const int waves = std::min(16, 1536 / ((fa.numRegs + 23) / 24 * 24));
-        return std::max(1, std::min({3, 131072 / lds, waves / 2}));
+        const int bw = std::max(1, std::min({4, 65536 / lds, waves / 2}));
+        std::fprintf(stderr, "strata nh64: T=%d GU=%d D16=%d regs=%d local=%zu lds=%d waves=%d bw=%d\n",
+                     T, (int) GU, (int) D16, fa.numRegs, (size_t) fa.localSizeBytes, lds, waves, bw);
+        return bw;
+    }();
+    return v;
+}
+
+template <int T, bool GU, bool D16 = false, int V2 = 0>
+int nh_blocks_wgp() {
+    static const int v = [] {
+        hipFuncAttributes fa{};
+        if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16, V2>)) != hipSuccess || fa.numRegs <= 0) {
+            (void) hipGetLastError();
+            return 2;
+        }
+        const int lds = std::max<int>(1, (int) fa.sharedSizeBytes);
+        const int waves = std::min(16, 1536 / ((fa.numRegs + 23) / 24 * 24));
+        const int bw = std::max(1, std::min({3, 131072 / lds, waves / 2}));
+        if constexpr (V2 >= 1) {
+            std::fprintf(stderr, "strata nh_v%d: T=%d GU=%d D16=%d regs=%d lds=%d waves=%d bw=%d\n",
+                         V2, T, (int) GU, (int) D16, fa.numRegs, lds, waves, bw);
+        }
+        return bw;
     }();
     return v;
 }
@@ -4533,11 +4931,23 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
             const int64_t gp_gu_items = (tiles / 2 + (b.e1 - b.e0)) * (GU_ROWS_N / NW_ROWS);
             const int64_t gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);
+            const int64_t gp_gu_items64 = (tiles / 2 + (b.e1 - b.e0)) * (GU_ROWS_N / 64);
+            const int64_t gp_d_items64 = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / 64);
             const _Float16* x16 = (const _Float16*) g_p1a_x16;
             _Float16* h16 = (_Float16*) ha;
             const bool d16_h = g_dm16_want;
             g_dm16_used = d16_h;
-#define STRATA_NH_GU(T) native_h11p_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr)
+            static const int nh_v2 = [] { const char* v = std::getenv("STRATA_NH_V2"); return v ? std::atoi(v) : 0; }();
+            const int eff_sms = std::max(1, d.sms);
+            if (nh_v2 >= 2) ensure_iq2_hgrids(s);
+            const bool gu_64 = (nh_v2 == 3 || nh_v2 == 4);
+            const bool d_64 = (nh_v2 == 3 || nh_v2 == 5);
+#define STRATA_NH_GU(T) do { \
+    if (gu_64) native_h11p_64_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items64, (int64_t) eff_sms * nh64_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+    else if (nh_v2 >= 2) native_h11p_kernel<T, true, false, 2><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) eff_sms * nh_blocks_wgp<T, true, false, 2>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+    else if (nh_v2 == 1) native_h11p_kernel<T, true, false, 1><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) eff_sms * nh_blocks_wgp<T, true, false, 1>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+    else native_h11p_kernel<T, true, false, 0><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) eff_sms * nh_blocks_wgp<T, true, false, 0>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+} while (0)
             switch (g.gu_type) {
                 case T_IQ2_XXS: STRATA_NH_GU(T_IQ2_XXS); break;
                 case T_IQ2_XS: STRATA_NH_GU(T_IQ2_XS); break;
@@ -4552,8 +4962,17 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             }
 #undef STRATA_NH_GU
 #define STRATA_NH_D(T) do { \
-    if (d16_h) native_h11p_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
-    else native_h11p_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    if (d16_h) { \
+        if (d_64) native_h11p_64_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items64, (int64_t) eff_sms * nh64_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        else if (nh_v2 >= 2) native_h11p_kernel<T, false, true, 2><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) eff_sms * nh_blocks_wgp<T, false, true, 2>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        else if (nh_v2 == 1) native_h11p_kernel<T, false, true, 1><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) eff_sms * nh_blocks_wgp<T, false, true, 1>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        else native_h11p_kernel<T, false, true, 0><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) eff_sms * nh_blocks_wgp<T, false, true, 0>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    } else { \
+        if (d_64) native_h11p_64_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items64, (int64_t) eff_sms * nh64_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        else if (nh_v2 >= 2) native_h11p_kernel<T, false, false, 2><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) eff_sms * nh_blocks_wgp<T, false, false, 2>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        else if (nh_v2 == 1) native_h11p_kernel<T, false, false, 1><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) eff_sms * nh_blocks_wgp<T, false, false, 1>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        else native_h11p_kernel<T, false, false, 0><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) eff_sms * nh_blocks_wgp<T, false, false, 0>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    } \
 } while (0)
             if (g.d_type == T_Q2_0) STRATA_NH_D(T_Q2_0);
             else if (g.d_type == T_Q5_0) STRATA_NH_D(T_Q5_0);

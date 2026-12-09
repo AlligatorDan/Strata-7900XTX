@@ -44,14 +44,19 @@ __device__ __forceinline__ gw_h8 gw_ld8(const _Float16* p) { return *reinterpret
 
 // The causal conv + SiLU + q/k L2 norm (gdn_conv_l2_kernel's arithmetic) with the result written as FP16: half the traffic of
 // the FP32 h in the conv and in both chunked kernels.  One block per (head of 128 channels, tile of 64 tokens).
-__global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
+template <bool QKV16 = false>
+__global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __restrict__ hist, const void* __restrict__ qkv_raw,
                                                               const float* __restrict__ w, _Float16* __restrict__ h, int64_t T,
                                                               float eps) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t t0 = (int64_t) blockIdx.y * CONV_TILE;
     if (t0 >= T) return;
     const int64_t t1 = t0 + CONV_TILE < T ? t0 + CONV_TILE : T;
-    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)]; };
+    auto rd_qkv = [&](int64_t t) -> float {
+        if constexpr (QKV16) return (float) reinterpret_cast<const _Float16*>(qkv_raw)[t * C + c];
+        else return reinterpret_cast<const float*>(qkv_raw)[t * C + c];
+    };
+    auto input = [&](int64_t t) -> float { return t >= 0 ? rd_qkv(t) : hist[c * 3 + (int) (t + 3)]; };
     float v0 = input(t0 - 3), v1 = input(t0 - 2), v2 = input(t0 - 1);
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     const bool norm = blockIdx.x < 2 * HK;   // q and k heads; v channels are not normalised
@@ -63,7 +68,7 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __res
         for (int j = 0; j < 16; ++j) {
             val[j] = 0.0f;
             if (j < n) {
-                const float x = qkv[(tb + j) * C + c];
+                const float x = rd_qkv(tb + j);
                 const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
                 val[j] = s / (1.0f + __expf(-s));
                 v0 = v1; v1 = v2; v2 = x;

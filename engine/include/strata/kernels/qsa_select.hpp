@@ -139,5 +139,8 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
                         void* scratch, void* stream);
 /// The counters (two_pass::kStatCount of them, this device), read on `stream` (synchronized); reset: zeroed after.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
+/// Opt-in STRATA_SELECT_POOL16=1 (HIP): pre-convert pooled[0, n_blocks) FP32 -> FP16 once per QSA layer so the
+/// WQT32/WQT48 FP16 WMMA scorer reads 2x fewer bytes with 0 CVT ops (0-ULP bit-identical to STRATA_SELECT_F16=4/5).
+void qsa_prepare_pooled_f16(const float* pooled, int64_t n_blocks, void* stream);
 
 }  // namespace strata::kernels

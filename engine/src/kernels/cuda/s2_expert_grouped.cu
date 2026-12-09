@@ -1209,19 +1209,19 @@ __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, in
     e_s[i] = e;
     s2_sync_lds();
     int first = i, rank = 0, size = 0;
-    if (i < n) {
+    if (i < n && e >= 0) {
         for (int j = 0; j < i; ++j)
             if (e_s[j] == e) { if (first == i) first = j; ++rank; }
         if (first == i)
             for (int j = i; j < n; ++j) size += e_s[j] == e;
     }
     first_s[i] = first;
-    size_s[i] = (i < n && first == i) ? size : 0;
+    size_s[i] = (i < n && e >= 0 && first == i) ? size : 0;
     s2_sync_lds();
     if (i == 0) {
         int gi = 0, acc = 0;
         for (int j = 0; j < n; ++j)
-            if (first_s[j] == j) {
+            if (e_s[j] >= 0 && first_s[j] == j) {
                 gidx_s[j] = gi;
                 gstart_s[gi] = acc;
                 grp_ptr[gi] = (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
@@ -1234,7 +1234,7 @@ __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, in
         counts[1] = acc;
     }
     s2_sync_lds();
-    if (i < n) {
+    if (i < n && e >= 0) {
         const int at = gstart_s[gidx_s[first]] + rank;
         ent_dst[at] = i;
         ent_tok[at] = i / k_per_tok;

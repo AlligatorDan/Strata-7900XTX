@@ -28,7 +28,8 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its
 /// epilogue - `gated` is never written.  gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream,
+              const uint16_t* xn16 = nullptr, int64_t ldx = 0, bool xf16 = false);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);
@@ -44,6 +45,11 @@ bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_
 /// CUDA (STRATA_PF_FUSE_COMBINE_WRITE): fused FP32 moe_combine + gr_write_norm_rs (eliminates bo DRAM round-trip,
 /// 100% bit-exact vs moe_combine4_kernel + gr_write_norm_rs_kernel). Returns false if alignment / backend unsupported.
 bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
+                                  const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                  float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
+                                  uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
+/// HIP/CUDA (STRATA_PF_FUSE_COMBINE_WRITE): fused FP16 Dm moe_combine16 + gr_write_norm_rs (0 bo DRAM traffic, bit-exact).
+bool gr_combine_f16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
                                   float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                                   uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
@@ -73,6 +79,22 @@ void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16
             uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
 /// R[t, c, d] += bo[t, d] * 2 sigmoid(inj[t, c] / hc)   (inj has row stride inj_ld)
 void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream);
+/// Opt-in STRATA_PF_R_BF16=1: BF16 residual stream storage (FP32 compute) to halve prefill R DRAM traffic.
+void gr_norm_rs_to_r16(const float* R, uint16_t* R16, const float* w_norm, float eps, float* rs, uint16_t* xn16,
+                       int64_t T, void* stream, int64_t ldx = 0);
+void gr_write_norm_rs_r16(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                          float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx = 0);
+bool gr_combine_f16_write_norm_rs_r16(uint16_t* R16, const uint16_t* Dm16, const int32_t* slot, const float* w,
+                                      const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                      const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
+                                      void* stream, int64_t ldx = 0);
+bool gr_combine_f32_write_norm_rs_r16(uint16_t* R16, const float* Dm, const int32_t* slot, const float* w,
+                                      const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                      const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
+                                      void* stream, int64_t ldx = 0);
+void gr_write_r16_to_f32(const uint16_t* R16, float* R_out, const float* bo, const float* inj, int64_t inj_ld,
+                         int64_t T, void* stream);
+void gr_r16_to_f32(const uint16_t* R16, float* R_out, int64_t T, void* stream);
 /// R[t, c, :] = e[t, :] for all four streams (the embedding broadcast).
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 
@@ -101,7 +123,10 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
 /// it does not apply (not gfx12, short prompt, unaligned stride, off): the caller then calls the two.
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
-                               uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0);
+                               uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0,
+                               bool qkv_f16 = false, bool z_f16 = false);
+/// True when gdn_conv_recurrence_fused will run on the gfx11 FP16-input path (used by opt-in STRATA_PF_GDN_F16=1).
+bool gdn_conv_recurrence_fused_f16_ready(int64_t T, int64_t ld16 = 0);
 /// KVA (CUDA/HIP only): the same recurrence kernels as gdn_recurrence, bit for bit, without the output
 /// normalization: state, h, gate, beta and the scratch `y` only.  The output projection and the gated residual
 /// write have no consumer when only the state advances, and their input (z, the gate projection) is not needed

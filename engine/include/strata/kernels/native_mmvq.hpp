@@ -115,6 +115,20 @@ bool native_q8_0_inplace_enabled();
 bool native_q8_0_inplace_eligible(int n_in, int n_out);
 bool native_q8_0_packed_lookup(const void* gguf_weights, const int8_t** qs, const void** d_half,
                                int* n_in, int* n_out);
+/// Opt-in STRATA_DENSE_PACKED=1..16 / STRATA_IQ4XS_PACKED=1..16 (RDNA3 HIP): 16-row-tiled load-time sidecar repack
+/// of Q4_K(12), Q5_K(13), IQ4_XS(23) dense projections (100% coalesced uint4 + exact FP32 scales, zero s_w LDS,
+/// high-occupancy NW=1/NW=2) for direct RDNA3 INT8 WMMA.
+bool rdna_dense_packed_enabled();
+bool rdna_dense_packed_supported(int ggml_type);
+std::size_t rdna_dense_packed_bytes(int ggml_type, int n_in, int n_out);
+void rdna_dense_pack_host(int ggml_type, const void* gguf_blocks, void* out, int n_in, int n_out);
+void rdna_dense_packed_register(int ggml_type, const void* gguf_weights, const void* packed, int n_in, int n_out);
+void rdna_dense_packed_unregister(const void* gguf_weights);
+bool rdna_iq4xs_packed_enabled();
+std::size_t rdna_iq4xs_packed_bytes(int n_in, int n_out);
+void rdna_iq4xs_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out);
+void rdna_iq4xs_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out);
+void rdna_iq4xs_packed_unregister(const void* gguf_weights);
 /// STRATA_Q8_SM60=1 (opt-in, Pascal GP100): every Q8_0 dense matrix is packed as above whatever its shape, and the
 /// Q8_0 decode GEMVs run a kernel written for compute capability 6.0 (q8_sm60.cuh; not bitwise the exact kernels).
 /// native_q8_0_sm60_pack packs a device matrix here (the head) and owns the copy until native_q8_0_sm60_release;

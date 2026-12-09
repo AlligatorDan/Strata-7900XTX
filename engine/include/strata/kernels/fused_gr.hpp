@@ -19,6 +19,7 @@
 
 #include "strata/kernels/window_limits.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::kernels {
@@ -40,9 +41,11 @@ struct FusedGrArgs {
     float* mixed = nullptr;            ///< n_embd
     /// S23 experiment (STRATA_HC_Q8=1): the GGUF's Q8_0 projections (null: the BF16 ones above); fused_gr_read_multi
     /// only
-    const uint8_t* q8_down = nullptr;  ///< Q8_0 [hc_lr][hc*n_embd]
-    const uint8_t* q8_up = nullptr;    ///< Q8_0 [hc*n_embd][hc_lr]
+    const uint8_t* q8_down = nullptr;  ///< Q8_0 (or Q4_0 when q4_down) [hc_lr][hc*n_embd]
+    const uint8_t* q8_up = nullptr;    ///< Q8_0 (or Q4_0 when q4_up) [hc*n_embd][hc_lr]
     const uint8_t* q8_inject = nullptr;///< Q8_0 [hc][hc*n_embd]
+    bool q4_down = false;              ///< Opt-in STRATA_HC_Q4: q8_down holds Q4_0 blocks (18 B / 32 elems)
+    bool q4_up = false;                ///< Opt-in STRATA_HC_Q4: q8_up holds Q4_0 blocks (18 B / 32 elems)
     /// S26 STRATA_QFUSE=1 (fused_gr_read_multi, the default and Q8_0 reads): also write `mixed`'s q8_1 image here (the
     /// bytes native_quantize_q8_1 would write); q8_cnt = n_embd / 32 zeroed counters owned by the caller (token 0's)
     uint8_t* q8_mixed = nullptr;
@@ -62,6 +65,18 @@ void fused_gr_read(const FusedGrArgs& a, void* stream);
 /// The inverse for a path with no Q8 kernel: bf16 (round to nearest even) of d * q for `n_blocks` Q8_0 blocks.
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream);
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream);
+/// Opt-in STRATA_HC_Q8_PACK=1|2 (HIP): in-place planar packed Q8_0 (qs[nb*32] then fp16 d[nb]) for HC down/up (+0 VRAM).
+bool fused_gr_q8_pack_enabled();
+void fused_gr_q8_pack_register(const void* ptr, int n_in, int n_out);
+void fused_gr_q8_pack_unregister(const void* ptr);
+void fused_gr_quantize_q8_0_packed(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream);
+/// Opt-in STRATA_HC_WMMA_PACK=1..16 (RDNA3 HIP): 16-row-tiled sidecar repack of Q8_0 HC down/up
+/// (100% coalesced uint4 qs_lo/qs_hi + FP32 scales, zero s_w LDS, leaves ref.hc_q8 intact for prefill).
+bool fused_gr_wmma_pack_enabled();
+std::size_t fused_gr_wmma_pack_bytes(int n_in, int n_out);
+void fused_gr_wmma_pack_host(const void* gguf_q8, void* out, int n_in, int n_out);
+void fused_gr_wmma_pack_register(const void* q8_ptr, const void* packed_ptr, int n_in, int n_out);
+void fused_gr_wmma_pack_unregister(const void* q8_ptr);
 
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four

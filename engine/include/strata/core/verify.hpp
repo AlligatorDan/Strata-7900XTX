@@ -219,6 +219,16 @@ public:
     /// Counters of the rejection path (windows judged, drafts kept / offered over its rows with a q list).
     int64_t spec_windows = 0;
 
+    /// Opt-in relaxed speculative verification readouts (valid after run() / run_tree()).
+    const float* draft_gaps() const { return next_ ? next_->draft_gaps() : h_draft_gap_; }
+    const int32_t* relax_ids(int row) const {
+        if (next_) return next_->relax_ids(row);
+        return h_relax_ ? (h_relax_ + (size_t) row * strata::kernels::kSpecRelaxMaxK) : nullptr;
+    }
+    bool relax_valid() const { return next_ ? next_->relax_valid() : relax_valid_; }
+    static float greedy_relax_delta_env();
+    static bool samp_relax_active();
+
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
@@ -293,6 +303,7 @@ public:
     bool commit(int n_keep, std::string& err);
     /// Spec S2 (STRATA_UBTREE): commit the accepted tree path `path[0..n_keep-1]` (GDN + QSA KV/indexer + taps).
     bool commit_tree(const int32_t* path, int n_keep, std::string& err);
+    void* commit_done_event() const { return commit_pending_ ? (void*) commit_done_ : nullptr; }
 
     /// Is the last window's state change still undone (only `commit` / `pl_commit_async` advances it)?  False for a one-token
     /// window that advanced the state itself (see commit), and on every stage of a chain.  serve_skip_stopped_window asks this
@@ -830,6 +841,9 @@ private:
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
+    float* h_draft_gap_ = nullptr; float* m_draft_gap_ = nullptr; // STRATA_SPEC_GREEDY_DELTA: T draft logit gaps
+    int32_t* h_relax_ = nullptr; int32_t* m_relax_ = nullptr;   // STRATA_SPEC_SAMP_RELAX_*: T * kSpecRelaxMaxK support ids
+    bool relax_valid_ = false;
     // STRATA_TAP_FILE (off by default; nothing is allocated or captured without it): the DFlash2 experiment's hook.
     // After each layer in STRATA_TAP_LAYERS (default 5,15,25,35,45) the window copies the layer's completed output
     // (the residual with its pending FFN write applied, the mean of the hc streams) per row; run() appends
@@ -940,7 +954,7 @@ private:
     const float* had_sh_ = nullptr;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
-    float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
+    float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr, *head_max_val_ = nullptr;
     uint16_t* sh_bf16_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
