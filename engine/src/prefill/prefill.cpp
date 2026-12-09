@@ -4888,7 +4888,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                               && !loop_on
 #endif
 #if defined(STRATA_HAVE_DFLASH2)
-                              && tap_rows == 0
+                              && (tap_rows == 0 || tap_block_)
 #endif
                               ;
         if (m.r_in_region && !r16_elig) {

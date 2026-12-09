@@ -5489,6 +5489,13 @@ int main(int argc, char** argv) {
     if (o.draft_cap == 0) {
         if (const char* v = std::getenv("STRATA_DRAFT_CAP"); v != nullptr && v[0] != '\0') o.draft_cap = std::atoi(v);
     }
+    if (!o.draft_conf_set) {
+        if (const char* v = std::getenv("STRATA_DRAFT_CONF"); v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const double val = std::strtod(v, &end);
+            if (end != v && std::isfinite(val)) { o.draft_conf = std::clamp(val, 0.0, 1.0); o.draft_conf_set = true; }
+        }
+    }
     // Intentional override of --spec-min-p / --spec so serve wrappers that hardcode them can still be tuned via env.
     if (const char* v = std::getenv("STRATA_SPEC_MIN_P"); v != nullptr && v[0] != '\0') {
         char* end = nullptr;
