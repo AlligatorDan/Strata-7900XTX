@@ -1,34 +1,36 @@
 # Strata-7900XTX (`q4-turbo-gfx1100`)
 
-RX 7900 XTX (`gfx1100` / RDNA3 Wave32) optimized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), focused on **Qwen4-35B-A3B (`q4_lite`)** with 256K elastic INT8 KV context, MTP (`1207`) + coupled Gumbel / DFlash-2 speculative decoding, SSD conversation streaming, and custom ROCm/HIP Wave32 kernels.
+RX 7900 XTX (`gfx1100` / RDNA3 Wave32) optimized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), focused on **100% lossless Qwen4-35B-A3B (`q4_lite`, Pure `Q6_K` Head)** with 256K elastic INT8 KV context (`10,240/10,240` experts VRAM-resident with zero evictions), MTP `1207` + coupled Gumbel / suffix-v3 speculative decoding, SSD conversation streaming, and custom ROCm/HIP Wave32 kernels.
 
 ## Branch Layout
 
-- `q4-turbo-gfx1100` *(default)* — RX 7900 XTX (`gfx1100`) kernel, serve, and SSD-swap stack (rebased on upstream `0.1.76`).
+- `q4-turbo-gfx1100` *(default)* — RX 7900 XTX (`gfx1100`) Wave 1–12 kernel stack, PR `#8894` Wave32 verify-window kernels, Tier-1 Qwen4 serve reliability fixes, and SSD-swap stack (rebased on upstream `0.1.76`).
 - `main` — Clean mirror of `upstream/main` (`Niko1221/Strata`) for rebasing and upstream syncs.
 
 ## Key Additions Over `upstream/main`
 
-All fork optimizations are strictly **opt-in via environment variables or CLI flags**; leaving them unset preserves upstream behavior.
+All fork optimizations are strictly **opt-in via environment variables or CLI flags**; leaving them unset preserves upstream behavior (verified 256/256 bit-exact on deterministic runs).
 
 ### Decode Kernels (`gfx1100` / RDNA3 Wave32)
-- **Wave32 GDN `a/b` & `BV=8` Recurrence (`STRATA_GDN_AB_HIP=1`, `STRATA_GDN_BV8=2`)** (`engine/src/kernels/cuda/verify_kernels.cu`) — 4-warp/row vectorized GDN `a/b` projection (`2.0×` faster @ `T=4`, `4.1×` @ `T=8`) plus 512-CTA single-wave `BV=8` GDN recurrence with 0 `__syncthreads()` and 128-thread output norm (`-17%` @ `T=4`, `-27%` @ `T=8`, 0-ULP bit-exact).
-- **Low-VGPR HC `Q8_0` Down & LDS-Fused `tsum<P>` HC Up (`STRATA_GR_DOWN_HIP=2`, `STRATA_GR_UP_HIP=3`)** (`engine/src/kernels/cuda/fused_gr.cu`) — Loads `w_norm` once per thread instead of `T` copies, eliminating `540 B/thread` private scratch spill in `hc_down` (`-91 µs @ T4`, `-294 µs @ T8`), paired with 512-thread LDS-fused `hc_up` auto-selected for `T<=2 || T>=5` (`128/128` bit-exact).
-- **Vectorized 4-Wave Router (`STRATA_ROUTER_HIP=1`)** (`engine/src/kernels/cuda/native_bf16.cu`) — `uint4` BF16 weight + `float4` FP32 activation GEMV for the MoE router + shared gate (`-77 µs @ T4`, `-108 µs @ T8`).
-- **8-Lane Sub-Warp `IQ3_S` Expert Down (`STRATA_EXPERT_GFX11=3`)** (`engine/src/kernels/cuda/iq_kernels.cu`) — Unlocks 8-lane sub-warp `IQ3_S` down projection in `native_down_lds_kernel` (`-93 µs @ T4`, `-255 µs @ T8`).
-- **Opt-In `Q4_0` LM Head + Zero-LDS Wave32 DPP `Q4_0` GEMV (`STRATA_HEAD_Q4=1`)** (`engine/src/core/native_head.cpp`, `engine/src/kernels/cuda/rdna_mmvq.cu`, `engine/src/kernels/cuda/native_mmvq.cu`) — Multithreaded load-time `Q6_K → Q4_0` LM head quantization (`397.9 → 272.8 MiB`, `+125 MiB` VRAM saved; draft head `64.9 → 44.5 MiB`) served by a 1-Wave32/row zero-LDS DPP kernel (`head -164 µs @ T4`, `-124 µs @ T8`; passes full `7/7` quality gate). Set `STRATA_HEAD_Q4=0` for the lossless `Q6_K` head.
-- **Fused MTP Greedy Pick & Async Verify Sampling (`STRATA_MTP_FUSE_PICK_HIP=1`, `STRATA_MULTI_BLOCK_ARGMAX=1`, `STRATA_VERIFY_ASYNC_SAMPLE=1`)** (`engine/src/core/mtp.cpp`, `engine/src/core/verify.cpp`, `engine/src/kernels/cuda/verify_kernels.cu`) — Cuts MTP overhead (`2.664 → 2.516 ms/round`) and enqueues `sample_tokens` before stream sync on sampled verify windows.
-- **Wave32 Attention, Top-K & DFlash-2 Support** — Unlocks `STRATA_ATTN_V3=1`, `STRATA_QSA_SPLIT_ATTN=1`, `STRATA_SELECT_LONG=1`, coupled DFlash-2 (`STRATA_DF2_COUPLED=1`, `STRATA_DF2_COUPLED_MIN_P=0.30`, `STRATA_DF2_GEMM_WMMA=1`, `STRATA_DF2_KV_F16=1`), and `STRATA_SERVE_OWN_BUFFERS=1`.
+- **Wide Wave32 MMVQ & PLE Fused Postops (`STRATA_RDNA_MMVQ_WIDE=3`, `STRATA_RDNA_IQ4XS_V2=2`, `STRATA_DF_PLE=1`, `STRATA_PLE_FUSE4=1`)** (`engine/src/kernels/cuda/rdna_mmvq.cu`, `engine/src/kernels/cuda/native_ple_postops.cu`) — Wide RDNA3 Wave32 GEMV (`-0.25 ms/w @ T=4`), fused decode PLE (`-0.25 ms/w hc0`), and PR `#8894` 4-row fused PLE postops (`128/128` bit-exact).
+- **Wave32 GDN `a/b`, `BV=8` Recurrence & Fused QKV+Z (`STRATA_GDN_AB_HIP=1`, `STRATA_GDN_BV8=2`, `STRATA_FUSE_CONVAB=1`, `STRATA_GDN_PAIR_QKVZ=1`, `STRATA_GDN_OUT_NORM_128=1`)** (`engine/src/kernels/cuda/verify_kernels.cu`, `engine/src/kernels/cuda/native_mmvq.cu`, `engine/src/core/verify.cpp`) — 4-warp/row vectorized GDN `a/b` (`2.0×` @ `T=4`, `4.1×` @ `T=8`), 512-CTA single-wave `BV=8` recurrence with 0 `__syncthreads()` (`-17%` @ `T=4`, `-27%` @ `T=8`), plus PR `#8894` fused QKV+Z MMVQ and Wave32 DPP 128-thread output norm (`256/256` bit-exact).
+- **Low-VGPR HC `Q8_0` Down & LDS-Fused HC Up (`STRATA_HC_Q8=1`, `STRATA_GR_DOWN_HIP=2`, `STRATA_GR_UP_HIP=5`)** (`engine/src/kernels/cuda/fused_gr.cu`) — Eliminates `540 B/thread` private scratch spill in `hc_down` (`-91 µs @ T4`, `-294 µs @ T8`), paired with Wave32 LDS-fused `hc_up` (`128/128` bit-exact).
+- **Vectorized 4-Wave Router, Wave32 DPP Top-K & 8-Lane `IQ3_S` Experts (`STRATA_ROUTER_HIP=1`, `STRATA_ROUTER_TOPK_FAST=1`, `STRATA_VK_DPP=1`, `STRATA_EXPERT_GFX11=3`, `STRATA_SH9_HIP=2`)** (`engine/src/kernels/cuda/native_bf16.cu`, `engine/src/kernels/cuda/verify_kernels.cu`, `engine/src/kernels/cuda/iq_kernels.cu`, `engine/src/kernels/cuda/moe_sh9_q4.cuh`) — `uint4` BF16 router GEMV, RDNA3 DPP (`permlanex16`/`update_dpp`) router top-k/plan/argmax, 8-lane sub-warp `IQ3_S` expert down (`-93 µs @ T4`, `-255 µs @ T8`), and Wave32 shared expert kernels.
+- **Pure `Q6_K` LM Head Default (`STRATA_HEAD_Q4=0`, recommended) + Opt-In `Q4_0` LM Head (`STRATA_HEAD_Q4=1`)** (`engine/src/core/native_head.cpp`, `engine/src/kernels/cuda/rdna_mmvq.cu`) — Pure `Q6_K` avoids requantization and lifts 386-item accuracy by `+1.04 pp` (`93.26%` vs `92.23%`) with zero reasoning loops; `STRATA_HEAD_Q4=1` remains opt-in for `+125 MiB` VRAM headroom.
+- **Fused MTP `1207` Pipeline & Fast Sampler (`STRATA_MTP_FUSE_PICK_HIP=1`, `STRATA_MTP_SH9=1`, `STRATA_MTP_Q8_PACK=1`, `STRATA_MTP_GREEDY_BURST=1`, `STRATA_MULTI_BLOCK_ARGMAX=1`, `STRATA_VERIFY_ASYNC_SAMPLE=1`, `STRATA_SAMPLER_FAST=1`, `STRATA_TOPK_WIDE_V2=2048`, `STRATA_TOPK_WIDE_V2_DEC=1`)** (`engine/src/core/mtp.cpp`, `engine/src/core/verify.cpp`, `engine/src/kernels/cuda/sampler.cu`).
+- **PR `#8894` Wave32 Verify-Window Suite (`439bfb2cd`)** — Full opt-in port (`GDN_PAIR_QKVZ`, `ROUTER_TOPK_FAST`, `GDN_OUT_NORM_128`, `VK_DPP`, `GR_EXACT_V2`, `QSA_ATTN_V3`, `ROUTER_FUSED_PLAN`). Head-to-head fixed-`T=4` ablation proved our Waves 8–12 kernels already beat `GR_EXACT_V2`, `MMVF_WAVE`, `QSA_ATTN_V3`, `GDN_STEP_V3_W32`, and `ROUTER_FUSED_V3/V4`; only the 4 strictly 0-ULP additive winners (`GDN_PAIR_QKVZ`, `ROUTER_TOPK_FAST`, `GDN_OUT_NORM_128`, `VK_DPP`) are enabled in the recommended config (`-0.02 to -0.07 ms/window`, `256/256` bit-exact).
 
-### Prefill & VRAM (`gfx1100`)
-- **Fused Prefill GDN Kernel (`STRATA_GDN_FUSE=1`, `STRATA_GDN_CHUNKED=2`)** (`engine/src/prefill/kernels.cu`) — Fuses prefill GDN chunk ops alongside RDNA3 WMMA prefill (`STRATA_HIP_WMMA=1`, `STRATA_PA_FAST=1`, `STRATA_SELECT_WMMA=1`, `STRATA_SELECT_F16=1`, `STRATA_PF_F16=2`, `STRATA_PF_DM16=1`, `STRATA_PF_HCDOWN=1`, `STRATA_PF_FUSED=1`).
-- **26-Shape `q4_lite` hipBLASLt Tuning Table** ([terminal/tools/hip/gfx1100-q4lite-hipblaslt-100500.txt](terminal/tools/hip/gfx1100-q4lite-hipblaslt-100500.txt)) — Custom `gfx1100` ROCm `100500` tuning table covering all `q4_lite` GEMM shapes (`N=2048`, `FF=512`, `C=8192`).
-- **Elastic KV With Full Expert Residency (`--kv-grow`, `STRATA_KV_GROW_FLOOR=10240`)** — Starts at `16K` KV cells (`0.21 GiB`) and grows smoothly to `256K` (`2.84 GiB`) with `0` expert evictions (`10,240/10,240` experts remain 100% VRAM-resident even past `221K` context).
+### Prefill, Memory Compaction & DFlash-2 Fixes (`gfx1100`)
+- **Compacted 16K Prefill Workspace (`--prefill 16384`, `STRATA_PF_COMPACT=1`, `STRATA_PF_R_BF16=1`, `STRATA_PF_HC_REGION=1`, `STRATA_PF_GDN_F16=1`, `STRATA_PF_FUSE_COMBINE_WRITE=1`, `STRATA_HC_UPMIX_XN=1`, `STRATA_PA_PAIR=1`, `STRATA_PF_WDDM_YIELD=20`)** (`engine/src/prefill/prefill.cpp`, `engine/src/prefill/kernels.cu`, `engine/src/prefill/wmma_gemm.cu`) — Shrinks `pf=16384` workspace from `4.46 GiB → 2.09 GiB` (`-2.37 GiB`, `32/32` bit-exact), delivers **8,625 tok/s** at 16K and **7,838 tok/s** at 250K (stock 360W PPT), and yields cleanly on Windows to prevent 2s WDDM TDR timeouts with 0% overhead.
+- **Pool-16 QSA Select & WMMA Indexer (`STRATA_SELECT_POOL16=1`, `STRATA_SCORES_WMMA=2`, `STRATA_SELECT_F16=4`, `STRATA_GDN_CHUNKED=3`, `STRATA_PF_HCDOWN=2`, `STRATA_PREFILL_WARM_Q4=1`, `STRATA_PREFILL_RING=16`)** (`engine/src/kernels/cuda/qsa_select.cu`, `engine/src/kernels/cuda/qsa_prompt_attn.cu`, `engine/src/kernels/cuda/native_qsa_indexer.cu`) — Cuts 181K QSA selection by `-289 ms` (`1.40 GB` exact parity).
+- **Zero-Eviction 256K Elastic INT8 KV (`--kv int8 --kv-grow`, `STRATA_KV_GROW_FLOOR=10240`)** — Starts at `16K` KV cells (`0.21 GiB`) and grows through `254K+` (`2.75 GiB`) with **0 expert evictions** (`10,240/10,240` GPU-resident, `+1.9 GiB` VRAM headroom), preserving the zero-doorbell HIP graph through 250K context (`+47%` to `+58%` decode at 181K).
+- **Custom `q4_lite` hipBLASLt Tuning Table** ([terminal/tools/hip/gfx1100-q4lite-hipblaslt-100500.txt](terminal/tools/hip/gfx1100-q4lite-hipblaslt-100500.txt)) — `gfx1100` ROCm `100500` tuning table covering all `q4_lite` GEMM shapes (`N=2048`, `FF=512`, `C=8192`).
+- **DFlash-2 Reliability Fixes (`97559a22b`, `187b4be46`)** — Fixed `STRATA_PF_COMPACT` BF16 residual aliasing with `--draft-tap block-input`, added `STRATA_DRAFT_CONF` env fallback, and fixed an OOB FP32 write into the FP16 KV ring in `Dflash2Drafter::rebuild_ring()` (`STRATA_DF2_KV_F16=1`) that caused post-restore collapse.
 
-### Serve & Context Management
-- **SSD Conversation Tier Streaming (`STRATA_SPILL_STREAM=1`)** — Streams conversations that do not fit the RAM cache directly to the SSD tier without a host copy and reloads cleanly when RAM headroom is made.
-- **Wide Prompt Lookup & Suffix Indexing (`--lookup-max-t 16 --lookup-sizes 10,12,16`, `STRATA_SUFFIX_V2=1`, `STRATA_SUFFIX_SHADOW=1`)** — Unlocks `10/12/16`-token zero-draft-cost verify windows and BPE-boundary shadow matching for agentic code edits and tool-call JSON.
-- **Upstream PR Integrations** — Includes `#8562`, `#8563`, `#8469`, `#8603`, `#8480`, `#8570`, `#8683`, `#8610`, `#8628`, `#7858`, `#8604`, plus RDNA3/HIP PRs `#7353`, `#7842`, `#7896`, `#8346`, `#8430`, `#8432`, `#8433`, `#8528`.
+### Serve Reliability, Suffix V3 & Upstream PRs
+- **Tier-1 Qwen4 Serve Reliability Fixes (`bdf4d2be1`)** — Integrates `a16119dac`, `#8073`, `#8249` + `@Keoian`, `#8268`, `#8679`, `#8215` (tool-call envelope handling, `</think>` quote parsing, bare reasoning call extraction, tool markup retry, and reasoning loop recovery/rescue; `105/105` serve tests passing).
+- **Lossless Engine PR Integrations (`3164e1e29` + prior)** — Includes `#8979` (sparse `SuffixDrafter::reset()`), `#8725` (`STRATA_SUFFIX_V3=1`), `#8570`, `#8873`, `#8976`, `#8212`, `#8399`, `#7936` (opt-in `STRATA_MTP_DROP_TAIL`), `#8894` (`STRATA_PLE_FUSE4=1` + Wave32 verify kernels), plus earlier `#8562`, `#8563`, `#8469`, `#8603`, `#8480`, `#8683`, `#8610`, `#8628`, `#7858`, `#8604`, `#7353`, `#7842`, `#7896`, `#8346`, `#8430`, `#8432`, `#8433`, `#8528`.
+- **SSD Conversation Tier Streaming (`STRATA_SPILL_STREAM=1`)** — Streams parked conversations directly to SSD without a host copy and restores cleanly under RAM pressure.
 
 ## Building on Windows (ROCm / HIP `gfx1100`)
 
@@ -42,9 +44,15 @@ cmake -S engine -B build-q4lite-gfx1100 -G Ninja `
 cmake --build build-q4lite-gfx1100 --target strata
 ```
 
-## Recommended RX 7900 XTX Configuration (`Qwen4-35B-A3B` IQ3_S + MTP `1207`)
+Unit tests:
+```powershell
+.\build-q4lite-gfx1100\kv_grow_rules_test.exe
+.\build-q4lite-gfx1100\suffix_drafter_test.exe
+```
 
-**Key CLI args:** `--kv int8 --kv-grow --max-context 262144 --prefill 4096 --spec 8 --lookup-max-t 16 --lookup-sizes 10,12,16` (with `"qwen4_mtp": "<path/to/mtp-rt-1207>"`).
+## Recommended RX 7900 XTX Lossless Configuration (`Qwen4-35B-A3B` IQ3_S + MTP `1207`)
+
+**Key CLI args:** `--kv int8 --kv-grow --max-context 262144 --prefill 16384 --vram-reserve-mib 1024 --spec 8 --spec-min-p 0.5 --lookup-max-t 16 --lookup-sizes 10,12,16 --conversation-cache-mib 16384 --conversation-cache-min-free-mib 6144` (with `"qwen4_mtp": "<path/to/mtp-rt-1207>"` and elastic CPU vision).
 
 ```json
 {
@@ -60,27 +68,28 @@ cmake --build build-q4lite-gfx1100 --target strata
   "STRATA_FUSE_DENSE_MMVQ": "1",
   "STRATA_PF_F16": "2",
   "STRATA_PF_DM16": "1",
-  "STRATA_PF_HCDOWN": "1",
+  "STRATA_PF_HCDOWN": "2",
   "STRATA_PF_FUSED": "1",
   "STRATA_MTP_DRAFT_VOCAB": "<path/to/draft_vocab_en.bin>",
   "STRATA_ATTN_V3": "1",
-  "STRATA_QSA_SPLIT_ATTN": "1",
   "STRATA_SELECT_LONG": "1",
   "STRATA_SELECT_LONG_AT": "16384",
-  "STRATA_FUSE_CONVAB": "0",
+  "STRATA_FUSE_CONVAB": "1",
   "STRATA_SPEC_COST": "1",
   "STRATA_SPEC_MIN_P": "0.0",
+  "STRATA_SPEC_PROB": "0",
+  "STRATA_SPEC_MAX": "8",
   "STRATA_SPEC_COUPLED": "1",
   "STRATA_SPEC_GUMBEL": "1",
   "STRATA_MTP_HIP_PRIO": "1",
   "STRATA_KV_GROW_FLOOR": "10240",
   "STRATA_HIPBLASLT_TUNING": "<path/to/terminal/tools/hip/gfx1100-q4lite-hipblaslt-100500.txt>",
-  "STRATA_GDN_CHUNKED": "2",
+  "STRATA_GDN_CHUNKED": "3",
   "STRATA_GDN_FUSE": "1",
   "STRATA_HIP_WMMA": "1",
   "STRATA_PA_FAST": "1",
   "STRATA_SELECT_WMMA": "1",
-  "STRATA_SELECT_F16": "1",
+  "STRATA_SELECT_F16": "4",
   "STRATA_MMVF_ROWS": "0",
   "STRATA_GDN_AB_HIP": "1",
   "STRATA_GDN_BV8": "2",
@@ -90,70 +99,128 @@ cmake --build build-q4lite-gfx1100 --target strata
   "STRATA_GR_DOWN_RPW": "1",
   "STRATA_GR_Q32_G": "1",
   "STRATA_GR_DOWN_HIP": "2",
-  "STRATA_GR_UP_HIP": "3",
-  "STRATA_EXPERT_GFX11": "3",
+  "STRATA_GR_UP_HIP": "5",
   "STRATA_ROUTER_HIP": "1",
+  "STRATA_ROUTER_FUSE_PLAN": "0",
+  "STRATA_EXPERT_GFX11": "3",
+  "STRATA_SH9_HIP": "2",
+  "STRATA_RDNA_MMVQ_WIDE": "3",
+  "STRATA_RDNA_IQ4XS_V2": "2",
   "STRATA_MTP_FUSE_PICK_HIP": "1",
+  "STRATA_MTP_SH9": "1",
+  "STRATA_MTP_HC_Q8": "0",
+  "STRATA_MTP_Q8_PACK": "1",
+  "STRATA_MTP_GREEDY_BURST": "1",
+  "STRATA_MTP_WINDOW": "2048",
+  "STRATA_MTP_PIPE_MINP": "0",
   "STRATA_MULTI_BLOCK_ARGMAX": "1",
   "STRATA_VERIFY_ASYNC_SAMPLE": "1",
+  "STRATA_SAMPLER_FAST": "1",
+  "STRATA_HEAD_Q4": "0",
   "STRATA_SUFFIX_V2": "1",
+  "STRATA_SUFFIX_V3": "1",
   "STRATA_SUFFIX_SHADOW": "1",
-  "STRATA_HEAD_Q4": "1"
+  "STRATA_TOPK_WIDE_V2": "2048",
+  "STRATA_TOPK_WIDE_V2_DEC": "1",
+  "STRATA_TOPK_MULTI": "0",
+  "STRATA_NH_V2": "2",
+  "STRATA_SCORES_WMMA": "2",
+  "STRATA_PF_FUSE_COMBINE_WRITE": "1",
+  "STRATA_HC_UPMIX_XN": "1",
+  "STRATA_PA_PAIR": "1",
+  "STRATA_PF_R_BF16": "1",
+  "STRATA_PF_HC_REGION": "1",
+  "STRATA_PF_GDN_F16": "1",
+  "STRATA_PREFILL_WARM_Q4": "1",
+  "STRATA_PF_COMPACT": "1",
+  "STRATA_PF_WDDM_YIELD": "20",
+  "STRATA_PREFILL_RING": "16",
+  "STRATA_SELECT_POOL16": "1",
+  "STRATA_DF_PLE": "1",
+  "STRATA_PLE_FUSE4": "1",
+  "STRATA_EMB_REUSE_ACCOUNT": "1",
+  "STRATA_GDN_PAIR_QKVZ": "1",
+  "STRATA_ROUTER_TOPK_FAST": "1",
+  "STRATA_GDN_OUT_NORM_128": "1",
+  "STRATA_VK_DPP": "1"
 }
 ```
 
-> Set `"STRATA_HEAD_Q4": "0"` to keep the lossless `Q6_K` LM head (uses `+125 MiB` more VRAM; both `Q6_K` and `Q4_0` pass the `7/7` quality gate).
+> Uses **Pure `Q6_K` LM Head (`STRATA_HEAD_Q4=0`)** for 100% lossless output (`~3,505 MiB` free VRAM with all `10,240/10,240` experts loaded and all 11 verify graphs captured in `285 ms`). Set `"STRATA_HEAD_Q4": "1"` only if you need an extra `+125 MiB` VRAM.
 
 ## Benchmarks (RX 7900 XTX · Qwen4-35B-A3B IQ3_S · 256K INT8 KV)
 
-Measured on an **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB VRAM, Windows / TheRock ROCm 10.2 / Clang 24)** running `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` (`10,240/10,240` experts VRAM-resident) with the `1207` MTP drafter. Sampled `<think>` reasoning is reported separately from greedy (`temp=0`) and verbatim file-rewrite benchmarks.
+Measured on an **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB VRAM, stock 360W PPT, Windows / TheRock ROCm 10.2 / Clang 24)** running `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` (`10,240/10,240` experts VRAM-resident) with MTP `1207`.
 
-### 1. Same-Hardware Progression (`0.1.76` Baseline → Wave 1–7 + Tier 1)
+### 1. Lossless Long-Context Scaling (`16K → 250K`, Pure `Q6_K` Head, `PF_COMPACT=1`, 0 Evictions)
 
-| Metric | `0.1.76` Baseline (MTP `1207`) | Wave 7 (`Q6_K` Head) | Wave 7 + Tier 1 (`Q4_0` Head) | Gain vs Baseline |
+| Context | Prior Evicting (`1,476` evicted) | Pure `Q6_K` Head (`HEAD_Q4=0`) | Opt-In `Q4_0` Head (`HEAD_Q4=1`) | Prefill (`Q6_K`, stock 360W) | Residency / Notes |
+|---|---:|---:|---:|---:|---|
+| **16K** | — | **250.4 tok/s** | 244.8 tok/s | **8,625 tok/s** | `10,240/10,240` resident |
+| **64K** | — | **259.7 tok/s** | 273.5 tok/s | **8,306 tok/s** | `10,240/10,240` resident |
+| **181K** | 145.0 tok/s *(7,830 pp)* | **212.7–228.7 tok/s** *(+47% to +58%)* | 219.5 tok/s | **8,097 tok/s** | Zero-doorbell graph restored |
+| **250K** | OOM / evicts | **274.3 tok/s** | 288.5 tok/s | **7,838 tok/s** | `0` evictions · 250K needle PASS |
+
+### 2. 160K Live Coding-Agent Session (`T=1.0, top_p=0.95, top_k=20, presence_penalty=1.5`) & PR `#8894` 0-ULP Verification
+
+3-turn 160K OpenCode conversation with mid-session park/restore (`2,048` generated tokens across 160K turns):
+
+| Drafter / Configuration | 160K 3-Turn Weighted Mean | T1 (160K fresh) | T3 (160K restore) | T4 (161K, 1024 tok) | Verdict |
+|---|---:|---:|---:|---:|---|
+| **MTP `1207` + `SUFFIX_V3` + `PLE_FUSE4` (deployed)** | **239.3 tok/s** | 234.8 tok/s | **256.1 tok/s** | 233.9 tok/s (`10.55 ms/r`) | **Winner** |
+| DFlash-2 `q8body-selbf16` (`spec=8`, `conf=0.35`, fixed ring) | 225.7 tok/s | 205.5 tok/s | 211.9 tok/s | 245.9 tok/s (`10.65 ms/r`) | Slower on `T=1.0, pen=1.5` |
+| MTP `1207` + `STRATA_MTP_DROP_TAIL=1` | 225.3 tok/s | 234.4 tok/s | 221.5 tok/s | 222.9 tok/s (`10.18 ms/r`) | Drops `tok/r` (`2.47 → 2.27`) |
+| DFlash-2 `q8body-selbf16` (`conf=0.10 / 0.0`) | 208.4 / 174.7 tok/s | 206.1 / 180.9 | 216.4 / 175.1 | 205.7 / 171.5 | Over-offers at `T=1.0` |
+
+Paired PR `#8894` 0-ULP kernel verification (`STRATA_GDN_PAIR_QKVZ=1`, `STRATA_ROUTER_TOPK_FAST=1`, `STRATA_GDN_OUT_NORM_128=1`, `STRATA_VK_DPP=1` vs `187b4be46` baseline):
+
+| Workload | Baseline `verify_ms` | PR `#8894` 0-ULP `verify_ms` | Delta | Decode `tok/s` | Deterministic Parity |
+|---|---:|---:|---:|---:|:---:|
+| **Short Fixed `T=4`** *(2× interleaved)* | 7.730 ms | **7.710 ms** | **-0.020 ms** | 295.2 → **295.8** | **256/256 EXACT** |
+| **64K Fixed `T=4`** *(2× interleaved)* | 8.395 ms | **8.365 ms** | **-0.030 ms** | 255.1 → **255.9** | **256/256 EXACT** |
+| **160K OpenCode `T1`** *(`T=1.0, pen=1.5`)* | 8.85 ms *(avg T 3.68)* | **8.78 ms** *(avg T 3.77)* | **-0.070 ms** | 230.4 → **241.6** | `T=1.0` sampled |
+| **160K Prefill** *(160,322 tok)* | 18.72 s | **18.71 s** | -0.01 s | 8,562 → **8,571 pp** | 0 regression |
+
+### 3. KV Cache Quantization Sweep (`pf=16384`, `PF_COMPACT=1`)
+
+Only `int8` activates RDNA3 WMMA fused-gated prefill attention on `gfx1100`:
+
+| KV Format | 181K Prefill | All-5 Weighted Decode | 256K KV Footprint | Verdict |
+|---|---:|---:|---:|---|
+| **`int8` (deployed)** | **8,458 tok/s** | **277.4 tok/s** | `2.84 GiB` | **Best speed + lossless fit** |
+| `q4_0` | 5,740 tok/s *(-32%)* | 253.9 tok/s | `~1.6 GiB` | Loses WMMA prefill path |
+| `k8v4` | 2,251 tok/s *(-73%)* | 230.3 tok/s | `~2.2 GiB` | Scalar fallback |
+| `fp16` | OOM | N/A | `~5.6 GiB` | Exceeds 24 GiB VRAM |
+
+### 4. Rigorous Quality Scorecard (Pure `Q6_K` Head vs Prior `Q4_0` Head Baseline)
+
+| Evaluation Suite | Prior Baseline (`Q4_0` Head) | Lossless Pure `Q6_K` Head | Delta / Notes |
+|---|---:|---:|---|
+| **OpenAI HumanEval** *(164 items, deterministic)* | 146 / 164 (89.0%) | **151 / 164 (92.1%)** | **+3.05 pp** *(+5 / -0)* |
+| **OpenAI GSM8K** *(100 items, deterministic)* | 98 / 100 (98.0%) | **96 / 100 (96.0%)** | -2.00 pp |
+| **AllenAI ARC-Challenge** *(100 items)* | 92 / 100 (92.0%) | **93 / 100 (93.0%)** | **+1.00 pp** |
+| **GSM8K-Think (20) + Long Needles (2)** | 20 / 22 | **20 / 22** | 0.00 pp |
+| **386-Item Overall** | 356 / 386 (92.23%) | **360 / 386 (93.26%)** | **+1.04 pp** *(231.0s vs 237.7s)* |
+| **210-Trial `T=0.7` (3 seeds)** | 193 / 210 (91.90%) | **195 / 210 (92.86%)** | **262.8 tok/s · 0/60 loops** |
+| **Vision OCR + Strict JSON + 250K Needle** | 7 / 7 | **7 / 7 + 250K Needle** | **PASS** |
+| **Tier-1 Qwen4 Serve Reliability Suite** | — | **105 / 105** | 0 failures (tool/think/rescue) |
+
+### 5. Historical Wave 1–7 Progression & Cross-Engine Reference
+
+| Metric (`0.1.76` Baseline → Wave 7) | `0.1.76` Baseline | Wave 7 (`Q6_K`) | Wave 7 (`Q4_0`) | Gain |
 |---|---:|---:|---:|---:|
-| **Prefill 16K** | 5,555 tok/s | 7,078 tok/s | **7,275 tok/s** *(peak 7,320)* | **+31.0%** *(+31.8%)* |
-| **Prefill 62K** | 5,342 tok/s | 6,736 tok/s | **6,988 tok/s** | **+30.8%** |
-| **Code Greedy (`temp=0`, 400 tok)** | 266.9 tok/s | 312.4 tok/s | **335.1 tok/s** *(10.66 ms/w)* | **+25.6%** |
-| **Think4 Suite (`temp=0.6–0.7`, 4 prompts)** | 212.0 tok/s | 219.7 tok/s | **222.0 tok/s** *(10.72 ms/w)* | **+4.7%** |
-| **All 5 Prompts Weighted** | 216.4 tok/s | 226.4 tok/s | **229.8 tok/s** | **+6.2%** |
-| **44K Agent File Rewrite (`temp=0`, 600 tok)** | — | 421.1 tok/s | **472.2 tok/s** *(99.0% sfx acc)* | **+12.1% vs W7** |
-| **Profiled Verify GPU (`T=1 / T=4 / T=8`)** | 8.99 / 9.77 / 13.44 ms | 6.85 / 8.68 / 11.09 ms | **6.62 / 8.45 / 10.86 ms** | **-26% / -14% / -19%** |
-| **7-Check Quality Gate** | 7/7 | **7/7** | **7/7** | Pass |
+| **Prefill 16K / 62K** | 5,555 / 5,342 tok/s | 7,078 / 6,736 tok/s | 7,275 / 6,988 tok/s | **+31%** *(now 8,625 / 8,306 in Waves 8–12)* |
+| **Code Greedy (`temp=0`, 400 tok)** | 266.9 tok/s | 312.4 tok/s | 335.1 tok/s | **+25.6%** |
+| **44K Agent File Rewrite (`temp=0`)** | — | 421.1 tok/s | 472.2 tok/s | `99.0%` suffix acc |
+| **Profiled Verify GPU (`T=1 / T=4 / T=8`)** | 8.99 / 9.77 / 13.44 ms | 6.85 / 8.68 / 11.09 ms | 6.62 / 8.45 / 10.86 ms | **-26% / -14% / -19%** |
 
-*Quality gate checks: `math_yield`, `math_mod`, `code_intervals`, `code_rpn`, `strict_json`, `needle_16k`, `vision_ocr`.*
-
-### 2. Real-World Long-Context Agent Sessions (`96K → 215K` Live Workload)
-
-Head-to-head comparison of two same-day real coding-agent sessions from `qwen4-iq3s-256k-ssdswap.engine.log`:
-
-| Context Bucket / Metric | Previous Engine + DFlash-2 (1,023 reqs) | New Wave 7 + MTP `1207` (52 reqs) | Delta |
-|---|---:|---:|---:|
-| **Decode `96K–160K`** (weighted / median) | 206.7 / 201.8 tok/s *(12.72 ms/w)* | **225.4 / 231.6 tok/s** *(11.98 ms/w)* | **+9.0% / +14.8%** |
-| **Decode `160K–256K`** (weighted / median / p90) | 196.3 / 192.6 / 235.7 tok/s *(2.55 t/w)* | **240.2 / 269.8 / 345.5 tok/s** *(3.21 t/w)* | **+22.4% / +40.1% / +46.6%** |
-| **Overall Weighted / Median Decode** | 207.0 / 198.9 tok/s *(84K avg ctx)* | **233.6 / 251.1 tok/s** *(170K avg ctx)* | **+12.8% / +26.2%** |
-| **Overall Prefill (`>1K` / `64K+`)** | 4,400 *(5,351 / 5,709)* tok/s | **5,796 *(6,363 / 6,559)* tok/s** | **+31.7% *(+18.9% / +14.9%)*** |
-| **Peak Turn / Long-Turn Decode** | — | **414.0 tok/s** @ 183K · **316.8 tok/s** @ 211K (1.7K gen) | 0 evictions @ 221K KV |
-
-### 3. Apples-to-Apples Engine Comparison (Prior `0.1.75.2` + DFlash-2 Suite, Greedy `temp=0`, 400 tok)
-
-| Engine | Prose | Code | Arith (greedy)* | Mean Decode | Cold Prefill (~3–4K) | Cold Prefill (~12–13K) |
-|---|---:|---:|---:|---:|---:|---:|
-| `llama.cpp` ROCm (no spec) | 95.8 | 96.5 | — | 96.2 t/s | — | — |
-| `llama.cpp` ROCm (`DFlash-2 n=3`) | 96.2 | 135.1 | 185.4 | 138.9 t/s | 2,742 t/s | 3,028 t/s |
-| `llama.cpp` Vulkan (`DFlash-2 n=3`, Q8 256K) | 106.8 | 146.5 | 201.6 | 151.6 t/s | 2,488 t/s | 2,603 t/s |
-| Stock Strata (`0.1.75.2` IQ3_S baseline) | 159.3 | 186.5 | 191.7 | 179.2 t/s | 2,262 t/s | 2,560 t/s |
-| **Strata-7900XTX (`0.1.75.2` DFlash-2)** | **171.4** | **246.9** | **369.1** | **262.4 t/s** | **5,751 t/s** | **6,109 t/s** |
-
-### 4. Third-Party Evaluation Scorecard (Prior `0.1.75.2` DFlash-2 Run)
-
-| Benchmark | Split / Setup | Score | Mean Decode | Notes |
-|---|---|---:|---:|---|
-| **OpenAI HumanEval** | 20 stratified (`0..152`), `low` (`budget=768`, `temp=0.2`) | **20/20 (100.0%)** | 397.0 t/s* | Suffix-match drafting on prompt docstrings |
-| **OpenAI GSM8K** | First 25 test problems, `low` (`budget=1024`, `temp=0.6`) | **24/25 (96.0%)** | 332.8 t/s* | Short structured math (`avg 46` think tok) |
-| **AllenAI ARC-Challenge** | First 30 test problems, `off` (direct 1-letter MCQ) | **29/30 (96.7%)** | 127.1 t/s | 1–2 token replies |
-| **NIAH (1.4K–170K)** | 7 depths, exact archival code recall | **7/7 (100.0%)** | 209.1 t/s | Zero retrieval drops out to 170K tokens |
-| **OpenAI Tool Calling** | 5 multi-tool schema/argument checks (`off`, `temp=0.0`) | **5/5 (100.0%)** | 176.5 t/s | Exact function name & typed JSON arguments |
+| Engine (Prior `0.1.75.2` Apples-to-Apples Greedy Suite, 400 tok) | Prose | Code | Arith | Mean Decode | Cold Prefill (~12–13K) |
+|---|---:|---:|---:|---:|---:|
+| `llama.cpp` ROCm (no spec) | 95.8 | 96.5 | — | 96.2 t/s | — |
+| `llama.cpp` ROCm (`DFlash-2 n=3`) | 96.2 | 135.1 | 185.4 | 138.9 t/s | 3,028 t/s |
+| `llama.cpp` Vulkan (`DFlash-2 n=3`, Q8 256K) | 106.8 | 146.5 | 201.6 | 151.6 t/s | 2,603 t/s |
+| Stock Strata (`0.1.75.2` IQ3_S baseline) | 159.3 | 186.5 | 191.7 | 179.2 t/s | 2,560 t/s |
+| **Strata-7900XTX (`0.1.75.2` DFlash-2)** | **171.4** | **246.9** | **369.1** | **262.4 t/s** | **6,109 t/s** |
 
 ## Syncing With Upstream
 
