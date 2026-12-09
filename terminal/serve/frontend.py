@@ -1961,9 +1961,15 @@ class OutputParser:
         self.recover = recover
         self.bare = False            # the call being read opened with <function= alone (no <tool_call> around it)
         self.rbare = False           # #5804: the call held in the reasoning ("rcall") opened with <function= alone
+        self._rtail = ""             # #8057: the last 64 characters of reasoning text that went out
+        self.rwrapped = False        # ... the bare call in the reasoning came right after a real `<tool_call>` opener
+        self.closer_due = False      # ... so the `</tool_call>` left after it is its closer, not quoted text
+        self.saw_written_end = False # #8057: the model wrote the end-of-thinking marker as reasoning text (the 6 prose shapes)
+        self.after_closer = False    # #8057: the last skipped `</tool_call>` was followed directly by another call (a chain)
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
+        self._call_open = CALL_START # the opener text consumed when entering call/json/invoke (restored if cut off or invalid)
         self._reset_scan()
 
     @property
@@ -2129,6 +2135,8 @@ class OutputParser:
     def _track(self, text: str) -> str:
         """Follow the reasoning text that has gone out: the open code fence, the current line and the inline-code
         parity of the paragraph.  Returns the text."""
+        if text:
+            self._rtail = (self._rtail + text)[-64:]      # #8057: what the bare-call recovery just followed
         # Most token fragments stay on the current line. Fence and line
         # bookkeeping happens only when a newline completes that line.
         if "\n" not in text:
@@ -2190,8 +2198,11 @@ class OutputParser:
 
     def _opener_ok(self) -> bool:
         """The reasoning text so far puts a `<tool_call>` at the start of a line, outside a code fence and outside
-        inline code (`_in_code`)."""
-        return not self.fence and not self.line.strip() and self.ticks % 2 == 0 and not self._in_indented_block()
+        inline code (`_in_code`) - or right after the end-of-thinking marker the model wrote as text (`response`),
+        which Qwen4 does before a call it means to run."""
+        tail = self.line.rstrip()
+        return (not self.fence and self.ticks % 2 == 0 and not self._in_indented_block()
+                and (not self.line.strip() or tail.endswith(THINK_END.strip()) or tail.endswith(CALL_END)))
 
     def _in_indented_block(self) -> bool:
         """#4703: the current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
@@ -2221,10 +2232,22 @@ class OutputParser:
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
+            # EMPTY-0229: three backticks or more right before the tag are a code fence the model closed (a draft block in the thinking, then
+            # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
+            # an inline quote of the tag.  Quoting the tag in inline code is one backtick; the old pair rule made the answer reasoning and the reply empty.
+            return False
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
-            if (head.rstrip().endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
+            # EMPTY-0229: the parity is taken from the tracked state, as `_in_code` does, not from the backticks of `head`: a delta that holds a closing
+            # fence, the tag on the next line and the answer (several tokens at once, MTP drafts) counted that fence's three backticks as an open span
+            # when the fence's own opener had gone out in an earlier delta, and the thinking never ended (the same text in one piece, or token by token, ended it).
+            snap = self._snap()
+            self._track(self.buf[:i])
+            line_now, ticks_now = self.line, self.ticks
+            self._restore(snap)
+            if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
                 if not after.strip():
                     return None
                 return after.lstrip().startswith("`")
@@ -2232,15 +2255,38 @@ class OutputParser:
         # #5605: a quote that CLOSES a sentence ("... said "Reply with the number only."" + tag + answer) is not the opening of a quotation the tag
         # is in: a quote right after a non-space character (a full stop, a letter) closes one.  A quote after a space, a bracket, an `=` or at the
         # start of a line opens one, as in `returns "</think>`.
-        # (Two lanes fixed #5605; the merge keeps both rules: the pair rule of the app lane, then the closing-quote rule of FIX-ENG.)
+        # The closing-quote rule comes first: a reasoning that ends on a quoted value while the answer opens with the same quote
+        # (`KEY = "x"` + tag + `"x"`; a ``` line that closes the open fence, then a new fence) is a real end, not the tag in a pair
+        # of quotes.  A run of quotes or backticks is judged by the character before the run; a double quote that is the line's
+        # second (fourth...) closes whatever comes before it, as in `PARAM_START = "<parameter="` and `"header:"`.  #8084: so does a
+        # backtick right after text that closes the line's inline code, as in `` `this.sound.tearOff();` ``.
         if not after:
             return None
-        if after[0] == before:                       # "</think>" / `</think>`: the tag inside a pair of quotes
-            return True
-        prev = head[-2:-1]
-        if prev and not prev.isspace() and prev not in "([{<=:,;":
+        run = len(head) - len(head.rstrip(before))
+        prev = head[-run - 1:-run] if len(head) > run else ""
+        *done, last = head.split("\n")
+        fence, ticks = self.fence, self.ticks
+        for line in done:                            # lines not yet tracked: the fence and the open span as _track will find them
+            s = line.lstrip()
+            if fence:
+                fence = "" if len(s) - len(s.lstrip(fence[0])) >= len(fence) else fence
+            elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[3:]:
+                fence = s[0] * (len(s) - len(s.lstrip(s[0])))
+            elif not s:
+                ticks = 0
+            elif ticks % 2:
+                ticks = (ticks + line.count("`")) % 2
+            else:
+                ticks = 1 if line.count("`") % 2 and line[line.rfind("`") + 1:].strip()[:1] in ("", "<") else 0
+        fence_close = before == "`" and run >= 3 and not last[:-run].strip() and fence[:1] == "`" and run >= len(fence)
+        pair_closed = before == '"' and last.count('"') % 2 == 0
+        # a span that ends in a space (`` `x = 1 ` ``) closes too, unless the tag is followed by the same backtick: then the
+        # backtick before it opens a quotation of the tag (`use `` + tag + `` here`, `then ` + tag + `` ` ``)
+        code_closed = (before == "`" and run < 3 and not fence and (ticks + last.count("`")) % 2 == 0 and prev
+                       and (not prev.isspace() or after[:1] != before))
+        if fence_close or pair_closed or code_closed or (prev and not prev.isspace() and prev not in "([{<=:,;"):
             return False
-        return after[0] not in "\r\n"
+        return after[0] not in "\r\n"                # an opening quote: "</think>" / `</think>` and the like are quotes
 
     def _stray_think_at(self) -> int:
         """#4077: where self.buf has a `</think>` at the start of a line, in the answer of a turn whose reasoning
@@ -2674,6 +2720,8 @@ class OutputParser:
                     except ValueError:
                         pass
                     raw = self.buf[:lead + end + drop]
+                    self.closer_due = self.rbare and self.rwrapped and drop == 0 and call is not None
+                    self.rwrapped = False
                     if call is not None or self.pending:
                         self.pending.append([raw, call])    # settled by what follows it (see __init__)
                     else:
@@ -2702,6 +2750,43 @@ class OutputParser:
                         self.buf = stripped
                     if not self.buf:
                         return out
+                    if self.closer_due:                    # #8057: the closer of a bare call after a real opener
+                        if self.buf.startswith(CALL_END):
+                            after = self.buf[len(CALL_END):]
+                            if self.saw_written_end:     # #8057: the marker the model wrote makes the held call an act
+                                self.buf = after
+                                self.closer_due = False
+                                out += self._release(True)
+                                self.after_closer = False
+                                continue
+                            nxt = after.lstrip()
+                            if nxt.startswith(CALL_START):       # the next call follows this closer: a chain of acts
+                                self.buf = after
+                                self.closer_due = False
+                                out += self._release(True)
+                                self.after_closer = True
+                                continue
+                            if nxt.startswith(THINK_END):       # the written end marker follows: the held call is an act
+                                self.buf = after
+                                self.closer_due = False
+                                out += self._release(True)
+                                self.after_closer = False
+                                continue
+                            if not nxt or CALL_START.startswith(nxt) or THINK_END.startswith(nxt):
+                                if self._final and self.after_closer:   # the chain's last call, and the turn has ended
+                                    self.buf = after
+                                    self.closer_due = False
+                                    out += self._release(True)
+                                    self.after_closer = False
+                                    continue
+                                return out                  # a split next call / end marker: wait (the closer stays)
+                            self.closer_due = False
+                            self.after_closer = False
+                        elif CALL_END.startswith(self.buf):
+                            return out                      # a split closer: wait
+                        else:
+                            self.closer_due = False
+                            self.after_closer = False
                     bare = self._bare_in_reasoning() if self.recover and self.schemas else None
                     if self.buf.startswith(CALL_START):
                         self.state = "rcall"
@@ -2728,6 +2813,7 @@ class OutputParser:
                     if not bare[1]:                  # the name has not arrived: held
                         return out
                     self.state, self.rbare = "rcall", True
+                    self.rwrapped = self._rtail.rstrip().endswith(CALL_START)
                     continue
                 if tool >= 0 and (i < 0 or tool < i):
                     if tool:
@@ -2753,6 +2839,7 @@ class OutputParser:
                         self.buf = self.buf[i:]
                     return out
                 if quoted:                           # #537: a quoted `</think>` is reasoning text
+                    self.saw_written_end = True      # #8057: the model wrote the marker; the calls around it are acts
                     out.append(Event("reasoning", self._track(self.buf[:i + len(THINK_END)])))
                     self.buf = self.buf[i + len(THINK_END):]
                     continue
@@ -2850,7 +2937,22 @@ class OutputParser:
                 # A call is `<tool_call>` and then (after whitespace) `<function=`; the tag with anything else after
                 # it is prose that names the format ("I'll use a <tool_call> block") - content, not a malformed call
                 # that ends the request.  Until its follower has arrived it is held, like a partial tag.
-                after = self.buf[i + len(CALL_START):].lstrip()
+                body_start = i + len(CALL_START)
+                after = self.buf[body_start:].lstrip()
+                if self.recover:
+                    # recover: repeated `<tool_call>` openers (e.g. `<tool_call><tool_call>\n<function=...>`) are skipped
+                    # only if a valid call follows; non-call prose or cut-off output keeps every tag verbatim.
+                    while after.startswith(CALL_START):
+                        body_start = len(self.buf) - len(after) + len(CALL_START)
+                        after = self.buf[body_start:].lstrip()
+                    if after and CALL_START.startswith(after):
+                        j = i
+                        while j > 0 and self.buf[j - 1] == "\n":
+                            j -= 1
+                        if j > 0:
+                            out.append(Event("content", self._track(self.buf[:j])))
+                            self.buf = self.buf[j:]
+                        return out
                 if self.recover and self.schemas and after.startswith("<i"):
                     # #5969 (recover): Claude's `<invoke name="NAME">` dialect for a declared tool, its opener ending its
                     # line: held whole as the "invoke" state reads it (a cut one, an undeclared name, or prose that only
@@ -2862,7 +2964,8 @@ class OutputParser:
                     if m and line_end == "\n" and self._callable(m.group(1)):
                         if i and self.buf[:i].strip():
                             out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
-                        self.buf = self.buf[i + len(CALL_START):]
+                        self._call_open = self.buf[i:body_start]
+                        self.buf = self.buf[body_start:]
                         self.state = "invoke"
                         continue
                     if not m and _INVOKE_PART.match(after) and "\n" not in after:
@@ -2899,7 +3002,8 @@ class OutputParser:
                         out.append(Event("content", self._track(stripped)))
                     else:
                         self._json_lead = raw_lead if kind == "json" else ""
-                    rest = self.buf[i + len(CALL_START):]
+                    self._call_open = self.buf[i:body_start]
+                    rest = self.buf[body_start:]
                     if kind == "param":                  # <parameter=NAME> as the opener: the call's <function=NAME>
                         at = len(rest) - len(after)
                         rest = rest[:at] + FUNC_START + after[len(PARAM_START):]
@@ -2927,8 +3031,8 @@ class OutputParser:
                         is_call = None     # only declared names gain whitespace normalization
                 is_partial = FUNC_START.startswith(after) or re.fullmatch(r"<function=\s*[^<>\s]*\s*", after)
                 if not is_call and not is_partial:
-                    out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
-                    self.buf = self.buf[i + len(CALL_START):]
+                    out.append(Event("content", self._track(self.buf[:body_start])))
+                    self.buf = self.buf[body_start:]
                     continue
                 if not is_call:
                     j = i
@@ -2954,12 +3058,13 @@ class OutputParser:
                         self.unread += 1                 # logged by the server: otherwise "the model ignored my tool" is the only clue
                         if len(self.unread_names) < 5:
                             self.unread_names.append(after[len(FUNC_START):gt].strip()[:80])
-                        out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
-                        self.buf = self.buf[i + len(CALL_START):]
+                        out.append(Event("content", self._track(self.buf[:body_start])))
+                        self.buf = self.buf[body_start:]
                         continue
                 if i and self.buf[:i].strip():
                     out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
-                self.buf = self.buf[i + len(CALL_START):]
+                self._call_open = self.buf[i:body_start]
+                self.buf = self.buf[body_start:]
                 self.state = "call"
             elif self.state == "json":
                 # recover: `{"name": ..., "arguments": {...}}` inside the wrapper is the call once its </tool_call> has
@@ -2969,9 +3074,10 @@ class OutputParser:
                     return out
                 call = json_tool_call(self.buf[:i].strip(), self.schemas)
                 lead_nl, self._json_lead = getattr(self, "_json_lead", ""), ""
+                opener, self._call_open = self._call_open, CALL_START
                 if call is None:
                     self.unread += 1
-                    out.append(Event("content", self._track(lead_nl + CALL_START + self.buf[:i + len(CALL_END)])))
+                    out.append(Event("content", self._track(lead_nl + opener + self.buf[:i + len(CALL_END)])))
                 else:
                     out.append(Event("tool_call", call=call))
                 self.buf = self.buf[i + len(CALL_END):]
@@ -3000,8 +3106,9 @@ class OutputParser:
                     call.name = name
                 except (ValueError, AttributeError):
                     call = None
+                opener, self._call_open = self._call_open, CALL_START
                 if call is None:
-                    out.append(Event("content", self._track(CALL_START + raw + (CALL_END if drop else ""))))
+                    out.append(Event("content", self._track(opener + raw + (CALL_END if drop else ""))))
                 else:
                     out.append(Event("tool_call", call=call))
                 self.buf = self.buf[m.end() + drop:]
@@ -3106,7 +3213,8 @@ class OutputParser:
                 if call is not None:
                     out.append(Event("tool_call", call=call))
             elif self.ss == "function_done":
-                out.append(Event("content", self._track(CALL_START + self.buf)))
+                out.append(Event("content", self._track(self._call_open + self.buf)))
+            self._call_open = CALL_START
             self.buf = ""
             self._reset_scan()
             return out
@@ -3115,7 +3223,8 @@ class OutputParser:
         if self.buf:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")
-            text = CALL_START + self.buf if self.state in ("call", "json", "invoke") and not self.bare else self.buf
+            text = self._call_open + self.buf if self.state in ("call", "json", "invoke") and not self.bare else self.buf
+            self._call_open = CALL_START
             out.append(Event(kind, text))
             self.buf = ""
         return out
@@ -3127,6 +3236,7 @@ class OutputParser:
         name = raw_name.strip()
         name = self.aliases.get(name, name)
         bare, self.bare = self.bare, False
+        opener, self._call_open = self._call_open, CALL_START
         try:
             if raw_name != raw_name.strip() and name not in self.schemas:
                 raise ValueError("whitespace tool name is not declared")
@@ -3137,7 +3247,7 @@ class OutputParser:
                 raise
             self._reset_scan()
             self.state = "content"
-            return [Event("content", self._track(body if bare else CALL_START + body + CALL_END))]
+            return [Event("content", self._track(body if bare else opener + body + CALL_END))]
         if self.scall is not None:
             call.id = self.scall.id
         self._reset_scan()
