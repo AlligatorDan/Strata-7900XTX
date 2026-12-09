@@ -1740,7 +1740,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (!lane_cell && qsa_v3_wave32_active()) {
+    if ((!lane_cell || attn_v3_env() == 1) && qsa_v3_wave32_active()) {
 #define STRATA_ATTN_SLOTS_V3(M) do { if (use64) attn_chunk_slots64_v3_gfx1030_kernel<M><<<grid, THREADS, 0, st>>>(q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else attn_chunk_slots_v3_gfx1030_kernel<M><<<grid, THREADS, 0, st>>>(q, legacy, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
         if (kv_mode == 3) STRATA_ATTN_SLOTS_V3(3);
         else if (kv_mode == 2) STRATA_ATTN_SLOTS_V3(2);
@@ -1817,7 +1817,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     // The plain kernel is what qsa_decode_attn_batch runs unless one of its variants is on (lane-cell scoring, the
     // pre-sm_75 / gfx103x kernel, the gfx906 swizzle): there each row goes through that call, one launch per row.
     static const bool lane_cell_rows = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
-    bool per_row = lane_cell_rows;
+    bool per_row = lane_cell_rows && attn_v3_env() != 1;
     for (int64_t r = 0; !per_row && r < n_q; ++r) {
         if (!rows.p[r].page_table || attn_kv_mode(rows.p[r]) != kv_mode) per_row = true;
     }

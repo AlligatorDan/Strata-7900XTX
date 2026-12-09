@@ -31,7 +31,7 @@ void validate(const QsaShapes& s, const char* what) {
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
 // kcur / vcur + j * cur_stride - every token's code is the single launch's
 #if defined(__HIPCC__)
-// Keep the existing HIP kernel unchanged (including STRATA_KV_FP8); grouped appends are CUDA-only.
+// Keep the existing HIP solo/multi kernel unchanged (including STRATA_KV_FP8); add grouped append for opt-in STRATA_BATCH_HIP_GROUPS.
 template <bool MULTI = false>
 __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
                                     uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
@@ -75,6 +75,50 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+    }
+}
+
+__global__ void kv_append_q8_group_kernel(KvAppendQ8Groups groups_in, const int32_t* step, int step_stride,
+                                          const float* kcur, const float* vcur, int cur_stride,
+                                          int kv_heads, int head_dim, int page_size STRATA_KVF8_PARAM(fp8)) {
+    const int row_idx = (int) blockIdx.z >> 1;
+    int gi = 0;
+    while (gi < groups_in.ng && row_idx >= groups_in.group[gi].first + groups_in.group[gi].ntok) ++gi;
+    if (gi == groups_in.ng || row_idx < groups_in.group[gi].first) return;
+    const auto& grp = groups_in.group[gi];
+    step += (size_t) row_idx * step_stride;
+    kcur += (size_t) row_idx * cur_stride;
+    vcur += (size_t) row_idx * cur_stride;
+    const long long pos = (long long) __ldg(step + kStepPos);
+    const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
+    const bool is_v = (blockIdx.z & 1) == 1;
+    const int groups = head_dim / KV_Q8_GROUP;
+    const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
+    float a = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    __shared__ float warp_max[2];
+    if ((t & 31) == 0) warp_max[t >> 5] = a;
+    __syncthreads();
+    const float amax = fmaxf(warp_max[0], warp_max[1]);
+    const uint16_t sbits = f16_from_f32(amax / (STRATA_KVF8_IS(fp8) ? kKvFp8Max : 127.0f));
+    const float sf = f32_from_f16(sbits);
+    int q = 0;
+    if (STRATA_KVF8_IS(fp8)) {
+        if (sf > 0.0f) q = (int) (int8_t) kv_fp8_from_f32(x / sf);
+    } else if (sf > 0.0f) {
+        q = __float2int_rn(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    const long long page = (long long) grp.page_table[pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        (is_v ? grp.v_q : grp.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) (is_v ? grp.v_scale : grp.k_scale)[row * groups + g] = sbits;
+    }
+    if (grp.host.k_q != nullptr) {
+        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        (is_v ? grp.host.v_q : grp.host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) (is_v ? grp.host.v_scale : grp.host.k_scale)[row * groups + g] = sbits;
     }
 }
 #else
@@ -276,7 +320,6 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
     check("kv_append_q8 launch");
 }
 
-#if !defined(__HIPCC__)
 void kv_append_q8_groups(const KvAppendQ8Groups& groups, const int32_t* step, int step_stride,
                          const float* kcur, const float* vcur, int cur_stride, int n_tok,
                          const QsaShapes& s, void* stream) {
@@ -288,7 +331,6 @@ void kv_append_q8_groups(const KvAppendQ8Groups& groups, const int32_t* step, in
         (int) s.page_size STRATA_KVF8_ARG);
     check("kv_append_q8 (groups) launch");
 }
-#endif  // !__HIPCC__
 
 void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                         const int32_t* step, int step_stride, const float* kcur, const float* vcur, int cur_stride,

@@ -1398,16 +1398,6 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
             }
         }
     }
-    static const int iq4xs_v2_mode = [] {
-        const char* v = std::getenv("STRATA_RDNA_IQ4XS_V2");
-        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
-    }();
-    if (iq4xs_v2_mode > 0 && type == 23 && ((n_in / QK) & 1) == 0 && ncols >= 1 && ncols <= 16) {
-        const int rpw = (iq4xs_v2_mode >= 2 && (w2 == nullptr || (n_out % 16) == 0)) ? 2 : 1;
-        if (rpw == 2) iq4xs_v2_launch<2>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2);
-        else iq4xs_v2_launch<1>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2);
-        return true;
-    }
     static const int iq4xs_wmma_min = [] {
         const char* v = std::getenv("STRATA_RDNA_IQ4XS_WMMA");
         return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
@@ -1416,6 +1406,16 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
         (w2 == nullptr || (n_out % 64) == 0)) {
         const unsigned blocks = (unsigned) ((n_out + 63) / 64 + (w2 ? (n_out2 + 63) / 64 : 0));
         rdna_iq4xs_wmma_kernel<<<blocks, 128, 0, s>>>(wb, x, y, n_in, n_out, ncols, w2, y2, n_out2);
+        return true;
+    }
+    static const int iq4xs_v2_mode = [] {
+        const char* v = std::getenv("STRATA_RDNA_IQ4XS_V2");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+    }();
+    if (iq4xs_v2_mode > 0 && type == 23 && ((n_in / QK) & 1) == 0 && ncols >= 1 && ncols <= 16) {
+        const int rpw = (iq4xs_v2_mode >= 2 && (w2 == nullptr || (n_out % 16) == 0)) ? 2 : 1;
+        if (rpw == 2) iq4xs_v2_launch<2>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2);
+        else iq4xs_v2_launch<1>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2);
         return true;
     }
     static const int wide_mode = [] {

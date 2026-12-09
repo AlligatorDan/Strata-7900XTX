@@ -2107,12 +2107,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const char* e = std::getenv("STRATA_DF_PLE");
                 return e != nullptr && std::atoi(e) != 0;
             }();
+            static const bool batch_hip_groups = [] {
+                const char* e = std::getenv("STRATA_BATCH_HIP_GROUPS");
+                return e != nullptr && e[0] != '\0' && e[0] != '0';
+            }();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
                                   (ple_post_env || tree_rec_);
 #else
             const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
-                                  (ple_post_env || tree_rec_) && (!batch_rec_ || (slot_runs && !keep_rows));
+                                  (ple_post_env || tree_rec_) &&
+                                  (!batch_rec_ || batch_hip_groups || (slot_runs && !keep_rows));
 #endif
             if (tree_rec_ && !ple_post) {
                 err = "verify: tree PLE requires BF16 or native key and BF16 value projections";
@@ -2143,13 +2148,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else
 #endif
                     if (batch_rec_) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP)
+                        if (batch_hip_groups) {
+#endif
                         float* histories[kVerifyMaxT];
                         for (int t = tb; t < te; ++t) histories[t - tb] = slot_ss(t).ple_hist;
                         native_ple_postops_slot_batch(pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N,
                                                       histories, ss.ple.w, qn, gated, pgate, n,
                                                       keep_rows ? nullptr : hist_snap_ + (size_t) tb * HS, cs);
-#else
+#if defined(STRATA_USE_HIP)
+                        } else
+#endif
+#endif
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
                         for (int t = tb; t < te;) {
                             const int first = t;
                             t = run_end(first, te, true);
@@ -2416,8 +2428,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!side_proj && !gdn_z_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
 #endif
                 stamp(l, 2, grp);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-                if (batch_rec_ && g_batch_gdn_groups && te - tb <= (nv8211_batch_wide() ? (int) strata::kernels::kVerifyMaxT : 8)) {
+#if !defined(STRATA_GPU_METAL)
+                static const bool gdn_conv_hip_groups = [] {
+                    const char* e = std::getenv("STRATA_BATCH_HIP_GROUPS");
+                    return e != nullptr && e[0] != '\0' && e[0] != '0';
+                }();
+#if defined(STRATA_USE_HIP)
+                const bool gdn_conv_grp_ok = gdn_conv_hip_groups;
+#else
+                constexpr bool gdn_conv_grp_ok = true;
+#endif
+                if (gdn_conv_grp_ok && batch_rec_ && g_batch_gdn_groups &&
+                    te - tb <= ((nv8211_batch_wide() || gdn_conv_hip_groups) ? (int) strata::kernels::kVerifyMaxT : 8)) {
                     strata::kernels::GdnConvGroups cg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -2720,8 +2742,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 auto idx_append = [&](cudaStream_t ns) {
                     if (tree_rec_) return;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-                    if (batch_rec_ && !g_no_batch_kv && te - tb <= QsaIndexerAppendGroups::kMax) {
+#if !defined(STRATA_GPU_METAL)
+                    static const bool idx_hip_groups = [] {
+                        const char* e = std::getenv("STRATA_BATCH_HIP_GROUPS");
+                        return e != nullptr && e[0] != '\0' && e[0] != '0';
+                    }();
+#if defined(STRATA_USE_HIP)
+                    const bool idx_grp_ok = idx_hip_groups;
+#else
+                    constexpr bool idx_grp_ok = true;
+#endif
+                    if (idx_grp_ok && batch_rec_ && !g_no_batch_kv && te - tb <= QsaIndexerAppendGroups::kMax) {
                         QsaIndexerAppendGroups groups{};
                         bool ok = true;
                         for (int t = tb; t < te && ok;) {
@@ -3055,8 +3086,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sidem) idx_snap(cs);
                 // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
                 bool appended_q8_groups = false;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-                if (batch_rec_ && !g_no_batch_kv && te - tb <= kKvAppendMaxGroups) {
+#if !defined(STRATA_GPU_METAL)
+                static const bool kv_hip_groups = [] {
+                    const char* e = std::getenv("STRATA_BATCH_HIP_GROUPS");
+                    return e != nullptr && e[0] != '\0' && e[0] != '0';
+                }();
+#if defined(STRATA_USE_HIP)
+                const bool kv_grp_ok = kv_hip_groups;
+#else
+                constexpr bool kv_grp_ok = true;
+#endif
+                if (kv_grp_ok && batch_rec_ && !g_no_batch_kv && te - tb <= kKvAppendMaxGroups) {
                     KvAppendQ8Groups groups{};
                     bool ok = true;
                     for (int t = tb; t < te && ok;) {

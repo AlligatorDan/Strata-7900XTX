@@ -817,7 +817,15 @@ static void launch_router_hip_aux(const float* x, int64_t ldx, const uint16_t* w
         case 5: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 5><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
         case 6: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 6><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
         case 7: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 7><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
-        default: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 8><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 8: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 8><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 9: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 9><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 10: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 10><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 11: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 11><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 12: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 12><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 13: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 13><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 14: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 14><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 15: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 15><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        default: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 16><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
     }
 }
 
@@ -832,7 +840,12 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         const char* v = std::getenv("STRATA_ROUTER_HIP");
         return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
     }();
-    if (router_hip >= 1 && router_hip <= 3 && n_tok >= 1 && n_tok <= 8 && n_out >= 64 && n_in > 0 &&
+    static const bool router_hip_wide = [] {
+        const char* v = std::getenv("STRATA_ROUTER_HIP_WIDE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const int router_hip_max_t = router_hip_wide ? 16 : 8;
+    if (router_hip >= 1 && router_hip <= 3 && n_tok >= 1 && n_tok <= router_hip_max_t && n_out >= 64 && n_in > 0 &&
         (n_in & 7) == 0 && (ldx & 3) == 0 && x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr &&
         y_aux != nullptr && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
         (reinterpret_cast<uintptr_t>(w) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w_aux) & 15u) == 0) {
