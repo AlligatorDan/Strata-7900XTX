@@ -828,7 +828,7 @@ struct Options {
     double rope_scale = 0;              ///< --rope-scale F: the extension factor; 0 = the flag is absent (the model file's, else 1 = off)
     double rope_freq_base = 0;          ///< --rope-freq-base N: 0 = the model's (1e7)
     double rope_freq_scale = 0;         ///< --rope-freq-scale F: the raw ggml knob; 0 = 1/--rope-scale
-    double yarn_orig_ctx = 0;           ///< --yarn-orig-ctx N: 0 = the model's, else 262144
+    double yarn_orig_ctx = 0;           ///< --yarn-orig-ctx N: 0 = the model file's original_context_length, else its context_length, else 262144
     double yarn_ext_factor = -1.0;      ///< --yarn-ext-factor F: <0 = auto (1 for yarn, 0 otherwise)
     double yarn_attn_factor = 1.0;      ///< --yarn-attn-factor F
     double yarn_beta_fast = 32.0;       ///< --yarn-beta-fast F
@@ -1333,7 +1333,8 @@ void usage() {
                  "                       factor, else 1 = off)\n"
                  "  --rope-freq-base N   the raw ggml knobs: the frequency base (0 = the model's 1e7) and\n"
                  "  --rope-freq-scale F  the angle shrink (0 = 1/--rope-scale)\n"
-                 "  --yarn-orig-ctx N    the trained context the correction targets (0 = 262144)\n"
+                 "  --yarn-orig-ctx N    the trained context the correction targets (0 = the model file's\n"
+                 "                       original_context_length, else its context_length, else 262144)\n"
                  "  --yarn-ext-factor F --yarn-attn-factor F --yarn-beta-fast F --yarn-beta-slow F\n"
                  "                       YaRN's knobs; defaults: -1 (auto: 1 for yarn), 1, 32, 1\n"
                  "  --greedy             argmax (the default)\n"
@@ -6162,7 +6163,7 @@ int main(int argc, char** argv) {
         // The model file's rope keys (llama.cpp's names under the arch prefix), when it carries any - the
         // artifact today ships none, so this is a no-op defaults channel for future fine-tunes.
         std::string gguf_rope_type;
-        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
+        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0, gguf_ctx_train = 0;
         if (!o.native_preset.empty()) {
             // The geometry is the model file's (core::geometry_from_gguf: every "<arch>.*" shape key), checked
             // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
@@ -6185,6 +6186,9 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                // the file's own trained context (llama.cpp's n_ctx_train, and its n_ctx_orig_yarn when the file names
+                // no original_context_length): Qwen4 ships 1048576 here, so the compiled 262144 must not stand in for it
+                if (const strata::MetaValue* v = model_gguf.get(p + "context_length")) gguf_ctx_train = v->num();
                 // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
                 // own values stay the default for a file that does not.
                 {
@@ -6232,6 +6236,7 @@ int main(int argc, char** argv) {
         else if (gguf_rope_base > 1.0) rope_cfg.freq_base = gguf_rope_base;
         if (o.yarn_orig_ctx > 0) rope_cfg.orig_ctx = o.yarn_orig_ctx;
         else if (gguf_rope_orig_ctx >= 1) rope_cfg.orig_ctx = gguf_rope_orig_ctx;
+        else if (gguf_ctx_train >= 1) rope_cfg.orig_ctx = gguf_ctx_train;
         rope_cfg.freq_scale_in = o.rope_freq_scale;
         rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor
                                                      : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
@@ -12417,7 +12422,9 @@ int main(int argc, char** argv) {
         int64_t floor = 128;              // the cache keeps at least these slots
         int64_t step = 8192;              // the K/V grows in whole steps of cells
         int64_t cells = 0;                // what every K/V pool holds now
+        struct KvMove { int32_t oi; int32_t src; int32_t dst; };
         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
+        std::vector<KvMove> moves;                   // experts moved out of [lo, top) into tail slots >= top during kvg_ensure
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
     } kvg;
     // Pools made elastic at session init map only their first cells, so they grow whenever the session is elastic: a
@@ -12464,7 +12471,7 @@ int main(int argc, char** argv) {
             // moves into that one's slot (a device copy), and the coldest is given up instead - the cache then holds what
             // a smaller cache would.  Heat: the adaptive tier's routing counts, then the profile's rank.
             std::vector<int32_t> rank;
-            std::vector<std::pair<float, int32_t>> cold;   // the loan region's residents, hottest first
+            std::vector<strata::core::KvColdCandidate> cold;   // the loan region's residents, hottest first
             auto heat = [&](int32_t i) -> float {
                 const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i];
                 return u * 1048576.0f - (float) rank[(size_t) i];
@@ -12485,27 +12492,38 @@ int main(int argc, char** argv) {
                     rank.assign(host_res.size(), (int32_t) profile.size());
                     for (size_t r = 0; r < profile.size(); ++r)
                         rank[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second] = (int32_t) r;
-                    for (size_t i = 0; i < host_res.size(); ++i)
-                        if (host_res[i] >= kvg.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
-                    std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                    for (size_t i = 0; i < host_res.size(); ++i) {
+                        const int32_t s = host_res[i];
+                        if (s >= kvg.top && s < xcache.slots()) {
+                            const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
+                            cold.push_back({heat((int32_t) i), (int32_t) i, s, room});
+                        }
+                    }
+                    std::sort(cold.begin(), cold.end(),
+                              [](const strata::core::KvColdCandidate& a, const strata::core::KvColdCandidate& b) {
+                                  return a.heat > b.heat;
+                              });
                 }
                 --kvg.lo;
                 ++gave;
                 if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
                     const int64_t layer = oi / g.n_expert;
+                    const uint64_t need_bytes = lay.blob_bytes(layer);
                     int32_t vi = -1;
-                    if (!cold.empty() && cold.back().first < heat(oi)) {
-                        vi = cold.back().second;
-                        const int32_t vs = host_res[(size_t) vi];
+                    const int64_t pick =
+                        strata::core::kv_ensure_pick_cold_victim(cold.data(), cold.size(), heat(oi), need_bytes);
+                    if (pick >= 0) {
+                        vi = cold[(size_t) pick].expert;
+                        const int32_t vs = cold[(size_t) pick].slot;
                         nib::guard_raw(layer, "the elastic K/V's slot move (kvg_ensure)");
-                        if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer) ||
-                            cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
-                                       (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
+                        if (cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
+                                       (size_t) need_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess)
                             vi = -1;
                         else {
-                            cold.pop_back();
+                            cold.erase(cold.begin() + static_cast<std::ptrdiff_t>(pick));
                             host_res[(size_t) oi] = vs;
                             host_res[(size_t) vi] = strata::core::kNotResident;
+                            kvg.moves.push_back({oi, (int32_t) kvg.lo, vs});
                             ++moved;
                         }
                     }
@@ -12595,23 +12613,86 @@ int main(int argc, char** argv) {
             if (!all) break;
             ++kvg.lo;
         }
-        // the refills on one stream and one sync (a blocking copy each was a driver round trip per expert)
+        // Undo recorded kvg_ensure moves whose original slots just remapped in [lo0, kvg.lo), returning the current
+        // occupant of a strictly larger tail slot (>= kvg.top) back into the reclaimed front slot so heterogeneous
+        // large tail slots reopen even if the adaptive tier swapped a different same-layer expert into m.dst.
         const auto& lay = strata::kernels::cpu::expert_layout();
+        std::vector<int32_t> slot_owner((size_t) xcache.slots(), -1);
+        for (size_t i = 0; i < host_res.size(); ++i)
+            if (host_res[i] >= 0 && (size_t) host_res[i] < slot_owner.size()) slot_owner[(size_t) host_res[i]] = (int32_t) i;
+        std::vector<uint8_t> src_taken((size_t) (kvg.lo - lo0), 0);
+        std::vector<uint8_t> dst_freed((size_t) xcache.slots(), 0);
+        std::vector<KvGrow::KvMove> undone;
+        std::vector<KvGrow::KvMove> kept_moves;
+        kept_moves.reserve(kvg.moves.size());
+        for (size_t k = kvg.moves.size(); k-- > 0;) {
+            const KvGrow::KvMove& m = kvg.moves[k];
+            if (m.src >= lo0 && m.src < kvg.lo) {
+                if (!src_taken[(size_t) (m.src - lo0)] && m.dst >= kvg.top && m.dst < xcache.slots() &&
+                    !dst_freed[(size_t) m.dst]) {
+                    const int32_t cur = slot_owner[(size_t) m.dst];
+                    const uint64_t src_room = xcache.slot_offset(m.src + 1) - xcache.slot_offset(m.src);
+                    const uint64_t dst_room = xcache.slot_offset(m.dst + 1) - xcache.slot_offset(m.dst);
+                    if (cur >= 0) {
+                        const int64_t cur_layer = (int64_t) cur / g.n_expert;
+                        const uint64_t cur_bytes = lay.blob_bytes(cur_layer);
+                        if (strata::core::kv_trim_should_undo_move(src_room, dst_room, cur_bytes)) {
+                            nib::guard_raw(cur_layer, "the elastic K/V's move undo (kvg_trim)");
+                            const cudaError_t cerr = cudaMemcpyAsync(xcache.device_slot(m.src), xcache.device_slot(m.dst),
+                                                                     (size_t) cur_bytes, cudaMemcpyDeviceToDevice, nullptr);
+                            if (cerr != cudaSuccess) {
+                                std::fprintf(stderr, "strata: restoring moved experts failed: %s\n", cudaGetErrorString(cerr));
+                                return false;
+                            }
+                            src_taken[(size_t) (m.src - lo0)] = 1;
+                            dst_freed[(size_t) m.dst] = 1;
+                            undone.push_back({cur, m.src, m.dst});
+                        }
+                    }
+                }
+            } else {
+                kept_moves.push_back(m);
+            }
+        }
+        std::reverse(kept_moves.begin(), kept_moves.end());
+        kvg.moves = std::move(kept_moves);
+        if (!undone.empty()) {
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                std::fprintf(stderr, "strata: restoring moved experts failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                return false;
+            }
+            for (const KvGrow::KvMove& m : undone) host_res[(size_t) m.oi] = m.src;
+        }
+        std::vector<int32_t> refill_slots;
+        refill_slots.reserve((size_t) (kvg.lo - lo0) + undone.size());
+        for (int64_t s = lo0; s < kvg.lo; ++s)
+            if (!src_taken[(size_t) (s - lo0)]) refill_slots.push_back((int32_t) s);
+        for (const KvGrow::KvMove& m : undone) refill_slots.push_back(m.dst);
+        // Match smaller reclaimed slots first so larger heterogeneous tail slots stay open for larger evicted experts.
+        std::stable_sort(refill_slots.begin(), refill_slots.end(), [&](int32_t a, int32_t b) {
+            return (xcache.slot_offset(a + 1) - xcache.slot_offset(a)) <
+                   (xcache.slot_offset(b + 1) - xcache.slot_offset(b));
+        });
+        // the refills on one stream and one sync (a blocking copy each was a driver round trip per expert)
         std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
-        size_t pi = 0;
-        for (int64_t s = lo0; s < kvg.lo; ++s) {
+        std::vector<uint8_t> queued(host_res.size(), 0);
+        for (const int32_t s : refill_slots) {
             const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
-            for (; pi < profile.size(); ++pi) {
+            for (size_t pi = 0; pi < profile.size(); ++pi) {
                 const int32_t l = profile[pi].first, e = profile[pi].second;
                 const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-                if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
+                if (host_res[i] >= 0 || queued[i] || lay.blob_bytes(l) > room) continue;
                 const uint8_t* b = srcp->blob_stable(l, e);
                 if (b == nullptr) continue;
                 nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
-                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
-                                nullptr);
-                filled.emplace_back(i, (int32_t) s);
-                ++pi;
+                const cudaError_t cerr = cudaMemcpyAsync(xcache.device_slot(s), b, (size_t) lay.blob_bytes(l),
+                                                         cudaMemcpyHostToDevice, nullptr);
+                if (cerr != cudaSuccess) {
+                    std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cerr));
+                    return false;
+                }
+                queued[i] = 1;
+                filled.emplace_back(i, s);
                 break;
             }
         }
@@ -12626,8 +12707,10 @@ int main(int argc, char** argv) {
         for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
         kvg.spare.clear();
         ++kvg.trims;
-        std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
-                             "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
+        std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache (%lld moves undone, "
+                             "%lld experts refilled from the profile)\n",
+                     (long long) kvg.cells, (long long) (kvg.lo - lo0), (long long) undone.size(),
+                     (long long) filled.size());
         return true;
     };
     // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
@@ -16091,6 +16174,10 @@ int main(int argc, char** argv) {
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         const bool all_experts_resident = !host_res.empty() &&
             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+        // Elastic K/V (--kv-grow) or elastic VRAM (--vram-elastic) may evict experts after a 100%-resident start:
+        // arm usage tracking, STRATA_ADAPT_FETCH, and --expert-profile-save so adaptation activates automatically
+        // if experts spill to RAM while staying zero-overhead during 100%-resident zero-doorbell decode.
+        const bool may_evict_experts = !all_experts_resident || (kvg.on && kvg.from_cache) || xcache.segmented();
         // STRATA_ROUTE_TAIL_SKIP: OFF BY DEFAULT on every backend (owner decision 2026-11-19, engine 0.1.63; 0.1.42 to 0.1.62 set rank 7 here on CUDA and on
         // HIP gfx1200/gfx1201 where it applied, and users reported lower quality).  A missed expert that every token of a verify window routes at the rank or
         // lower is neither copied nor computed; STRATA_ROUTE_TAIL_SKIP=7 turns it on (KL 0.0126 against exact routing, decode x1.24 to x1.29 on UD-Q4_K_XL, RTX
@@ -16158,10 +16245,18 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident && live_gpu_slots > 0)
+        if (o.adapt_every > 0 && o.adapt_swaps > 0 && may_evict_experts && live_gpu_slots > 0) {
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+            if (all_experts_resident)
+                std::fprintf(stderr, "strata serve: elastic expert eviction armed (kv_grow/vram_elastic): adaptive tier "
+                                     "and STRATA_ADAPT_FETCH will engage automatically if experts spill to RAM\n");
+        }
+        // Cheap check for 100% live residency so elastic K/V / VRAM keeps 0% adaptive/PcieAuto overhead at short context.
+        auto all_resident_now = [&]() -> bool {
+            return host_res.empty() || std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+        };
         PcieAuto pcie_auto;
-        if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
+        if (o.pcie_frac_auto && may_evict_experts && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
             double sum = 0.0;
             for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) pl.blob_bytes(l);
@@ -16172,8 +16267,12 @@ int main(int argc, char** argv) {
         // PcieAuto after a decode window (the serial loop, and 0.1.44 the pipelined one at every verdict): the share, refined from
         // the CPU pool's speed.  A layer split: every later stage takes the share its own probed link gives against the same pool
         // rate, on both parities' routing (the pipelined loop's second verifier).
-        auto pcie_auto_step = [&](double& req_pcie_frac) {
+        auto pcie_auto_step = [&](double& req_pcie_frac, bool adapt_inflight = false) {
             if (!pcie_auto.on) return;
+            if (all_experts_resident && !adapt_inflight && all_resident_now()) {
+                pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);
+                return;
+            }
             double tc_us = 0.0, rate = 0.0;
             const double nf = req_pcie_frac == o.pcie_frac
                                   ? pcie_auto.window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate)
@@ -16258,7 +16357,7 @@ int main(int argc, char** argv) {
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
         std::vector<double> heat;
-        if (!o.expert_profile_save.empty() && !all_experts_resident) {
+        if (!o.expert_profile_save.empty() && may_evict_experts) {
             if (drive.d.usage.empty() || host_res.empty())
                 std::fprintf(stderr, "strata serve: --expert-profile-save needs the adaptive tier (--adapt-every and "
                                      "--adapt-swaps above 0) and --expert-profile: nothing will be saved\n");
@@ -16514,7 +16613,7 @@ int main(int argc, char** argv) {
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
-            if (!pending.empty()) return true;   // the previous swaps are still in flight
+            if (!pending.empty() || all_resident_now()) return true;   // in-flight swaps or 100% resident
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
@@ -16964,7 +17063,7 @@ int main(int argc, char** argv) {
                 if (a_err.load()) return false;
                 switch (astate) {
                 case AState::Idle:
-                    if (drain || a_win - a_last < (int64_t) o.adapt_every) return true;
+                    if (drain || a_win - a_last < (int64_t) o.adapt_every || all_resident_now()) return true;
                     a_last = a_win;
                     ++a_rounds;
                     a_t0 = Clock::now();
@@ -17123,6 +17222,9 @@ int main(int argc, char** argv) {
         // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
         auto save_profile = [&](const char* why) {
             if (heat.empty()) return;
+            const bool any_heat = std::any_of(heat.begin(), heat.end(), [](double h) { return h > 0.0; }) ||
+                                  std::any_of(drive.d.usage.begin(), drive.d.usage.end(), [](float u) { return u > 0.0f; });
+            if (all_resident_now() && !any_heat) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
             for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
             for (const auto& p : pending) resident[(size_t) p.first] = 1;
@@ -18671,7 +18773,7 @@ int main(int argc, char** argv) {
                 bool ok = true;
                 ~AdaptRun() { if (th.joinable()) th.join(); }   // an error return below still joins it
             } adapt_run;
-            if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty()) {
+            if (!drive.d.usage.empty() && !ajob && !in_prompt_read && !all_resident_now() && (++ba_window % o.adapt_every) == 0 && pending.empty()) {
                 auto usnap = snapshot_usage();
                 adapt_run.th = std::thread([&, u = std::move(usnap)] { adapt_run.ok = adapt(u); });
             }
@@ -19883,7 +19985,7 @@ int main(int argc, char** argv) {
                 }
                 rd_ck_pending = 0;
             }
-            if (pa_due() && !pipe_inflight()) {   // STRATA_PIPE_ADAPT_EVERY: the pipeline is empty - one round, as batch_step
+            if (pa_due() && !pipe_inflight() && !all_resident_now()) {   // STRATA_PIPE_ADAPT_EVERY: the pipeline is empty - one round, as batch_step
                 if (pmtp && !pmtp_settle()) return false;   // STRATA_PIPED_MTP: the queued commits and draft chains are done first
                 const Clock::time_point ta = Clock::now();
                 pa_last = pa_windows;
@@ -22447,6 +22549,9 @@ int main(int argc, char** argv) {
                     // (STRATA_MTP_ROOM_MIN's room is not one: its slots are the drafter's own bytes, so a roomed
                     // request lends and is laid out exactly as any other - a relayout re-carves the room with it.)
                     if (!o.prefill_head_alias) {
+                        // While elastic K/V has unmapped VMM chunks in [kvg.lo, kvg.top), keep prompt loans at or above kvg.top.
+                        const int64_t min_first = strata::core::kv_lend_min_first(
+                            g_lend_keep, kvg.on && kvg.from_cache && p.cache == &xcache, kvg.lo, kvg.top);
                         // #2090: the loan a chunk needs is NOT monotonic in the chunk: a chunk above the scan's small_max
                         // lays out the byte-budget ring (199 slots at 5120), one at or below it 0.1.39's (384 at 4096), so
                         // a request's smaller chunk can need MORE slots than the auto chunk's region (p.first) holds.  The
@@ -22466,7 +22571,7 @@ int main(int argc, char** argv) {
                             const int64_t eq_w = loan_chunk(tokens, pf_declined_eq);
                             const int64_t eq_tail = tail_for(eq_w);
                             const int64_t eq_need = part_slots(p, eq_w, eq_tail);
-                            if (strata::prefill::equal_cut::keep_equal(need_p, eq_need, (int64_t) p.cache->slots() - (int64_t) g_lend_keep)) {
+                            if (strata::prefill::equal_cut::keep_equal(need_p, eq_need, (int64_t) p.cache->slots() - min_first)) {
                                 std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: the old cut's "
                                              "buffers do not fit the slots that can be lent, the equal cut's do\n",
                                              (long long) want_p, (long long) eq_w);
@@ -22477,12 +22582,12 @@ int main(int argc, char** argv) {
                             }
                         }
 #endif
-                        while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) && want_p > 256) {
+                        while ((need_p <= 0 || need_p + min_first > p.cache->slots()) && want_p > 256) {
                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
                             tail_p = tail_for(want_p);
                             need_p = part_slots(p, want_p, tail_p);
                         }
-                        if (need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) {
+                        if (need_p <= 0 || need_p + min_first > p.cache->slots()) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
                             return false;
                         }
@@ -23903,7 +24008,7 @@ int main(int argc, char** argv) {
                     }
                     if (pl_adapt_thr.joinable()) return true;   // still adapting
                     pl_apply();
-                    if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_iv(rounds)) == 0 && pending.empty() &&
+                    if (!drive.d.usage.empty() && o.adapt_every > 0 && !all_resident_now() && (rounds % o.adapt_iv(rounds)) == 0 && pending.empty() &&
                         !exch_wait) {
                         auto usnap = snapshot_usage();
                         pl_adapt_done = false;
@@ -24313,7 +24418,7 @@ int main(int argc, char** argv) {
                     }
                     x = outp[(size_t) a];
                     p = A.p + a + 1;
-                    pcie_auto_step(req_pcie_frac);   // 0.1.44: the measured share in the pipelined loop too (STRATA_PCIE_AUTO_SPLIT=1 on a split)
+                    pcie_auto_step(req_pcie_frac, pl_adapt_thr.joinable());   // 0.1.44: the measured share in the pipelined loop too (STRATA_PCIE_AUTO_SPLIT=1 on a split)
                     if (!last && !ajob && !pl_adapt()) return die("an adaptive refill failed");
                     if (on && !last) {
                         ++pl_on;
@@ -25090,7 +25195,7 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                if (!drive.d.usage.empty() && !ajob && pending.empty() && !all_resident_now() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
@@ -25196,7 +25301,7 @@ int main(int argc, char** argv) {
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
-                pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
+                pcie_auto_step(req_pcie_frac, adapt_thr.joinable());   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
                     const Clock::time_point taj0 = Clock::now();
                     adapt_thr.join();
@@ -25210,7 +25315,7 @@ int main(int argc, char** argv) {
                 }
                 // the session's choice of the adaptive tier (adapt_async_default.hpp): ~64 windows on the blocking tier, then
                 // ~64 on the asynchronous one if the swaps held the windows up, kept only if the decode got faster
-                if (!asw_skip && (asw.phase() == strata::core::AdaptAsyncSelf::Phase::Measure || asw.trialing())) {
+                if (!asw_skip && !all_resident_now() && (asw.phase() == strata::core::AdaptAsyncSelf::Phase::Measure || asw.trialing())) {
                     const bool was_trial = asw.trialing();
                     const double asw_ms = std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
                     const auto act = asw.window(asw_ms, asw_wait_ms, a + 1);
