@@ -2709,15 +2709,21 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
     if (items == nullptr || n_items < 2 || g_ == nullptr || head_ == nullptr || wt_ == nullptr) return false;
     if (experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
     if (rr_res_ != nullptr) return false;
+    constexpr int kBmMaxDrafts = 3;
+    const int cap_m = std::min(std::min(max_t_, strata::kernels::kFusedGrMaxT),
+                               std::min(strata::kernels::kQsaAttnMaxSlots, 8));
+    if (cap_m < 2) return false;
+    int sum_cu = 0;
     for (int i = 0; i < n_items; ++i) {
         const BatchSlotDraft& it = items[i];
         const MtpDrafter* sl = it.slot;
         if (sl == nullptr || it.R_rows == nullptr || it.tokens == nullptr || it.out_drafts == nullptr) return false;
-        if (it.keep < 1 || it.keep > 2 || it.pos0 < 0) return false;
+        if (it.keep < 1 || it.keep > 4 || it.n_drafts < 1 || it.n_drafts > kBmMaxDrafts || it.pos0 < 0) return false;
+        sum_cu += it.keep - 1;
         for (int j = 0; j < i; ++j)
             if (items[j].slot == sl) return false;
         if (sl->device_ != device_ || sl->window_ != window_ || sl->cap_ != cap_ || sl->g_ != g_) return false;
-        if (sl->max_t_ < 2 || std::min(sl->max_t_ - 1, sl->max_drafts_) != 1) return false;
+        if (sl->max_t_ < 2 || std::min(sl->max_t_ - 1, sl->max_drafts_) < it.n_drafts) return false;
         if (sl->coupled_active_ || sl->cell_floor_enabled() || sl->chain_live_ || sl->experts_lent_) return false;
         if (sl->rr_res_ != nullptr) return false;
         if (sl->hnorm_stream_ != hnorm_stream_ || sl->q4_ != q4_ || sl->q4_head_ != q4_head_ ||
@@ -2727,8 +2733,9 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
         if (sl->st_.kv_hybrid || st_.kv_hybrid) return false;
         if (sl->st_.kv_rot != st_.kv_rot || sl->st_.kv_q4 != st_.kv_q4 || sl->st_.kv_int8 != st_.kv_int8) return false;
         const int a = it.keep - 1;
-        if (sl->st_.max_cells - (it.pos0 + a) < 1) return false;
+        if (sl->st_.max_cells - (it.pos0 + a + it.n_drafts - 1) < 1) return false;
     }
+    if (sum_cu > cap_m) return false;
     return true;
 #endif
 }
@@ -2765,10 +2772,11 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
         bm_attn_scratch_ = nullptr;
     };
 
+    constexpr uint64_t kBmMaxDrafts = 3;
     const bool ok_map = mapped((size_t) (2 * M * 4 + 64), (void**) &h_bm_tok_, (void**) &m_bm_tok_) &&
-                        mapped((size_t) (2 * M * 4 * 4 + 64), (void**) &h_bm_step_, (void**) &m_bm_step_) &&
-                        mapped((size_t) (2 * M * NH * 4 + 64), (void**) &h_bm_pos_, (void**) &m_bm_pos_) &&
-                        mapped((size_t) (M * 4 + 64), (void**) &h_bm_out_, (void**) &m_bm_out_) &&
+                        mapped((size_t) ((1 + kBmMaxDrafts) * M * 4 * 4 + 64), (void**) &h_bm_step_, (void**) &m_bm_step_) &&
+                        mapped((size_t) ((1 + kBmMaxDrafts) * M * NH * 4 + 64), (void**) &h_bm_pos_, (void**) &m_bm_pos_) &&
+                        mapped((size_t) (kBmMaxDrafts * M * 4 + 64), (void**) &h_bm_out_, (void**) &m_bm_out_) &&
                         mapped((size_t) (M * 4 + 64), (void**) &h_bm_prob_, (void**) &m_bm_prob_);
     if (!ok_map) {
         cleanup();
@@ -2778,8 +2786,8 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
 
     auto carve = [&](Bump& b) {
         bm_tok_ = b.take<int32_t>(2 * M);
-        bm_step_ = b.take<int32_t>(2 * M * 4);
-        bm_pos_ = b.take<int32_t>(2 * M * NH);
+        bm_step_ = b.take<int32_t>((1 + kBmMaxDrafts) * M * 4);
+        bm_pos_ = b.take<int32_t>((1 + kBmMaxDrafts) * M * NH);
         bm_Rin_cu_ = b.take<float>(M * HC * N);
         bm_Rin_acc_ = b.take<float>(M * HC * N);
         bm_sh_gate_ = b.take<float>(M * FF);
@@ -2885,18 +2893,33 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
-        // Each row appends into its own slot's QsaState
-        for (int t = 0; t < T; ++t) {
-            QsaState& st = *states[t];
-            if (st.kv_q4)
-                kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
-                                  vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
-            else if (st.kv_int8)
-                kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_d + t * 4,
-                                  kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
-            else
-                kv_append_step(st.k_pool, st.v_pool, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
-                               vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
+        // Each row appends into its own slot's QsaState (grouped into 1 launch when STRATA_BATCH_HIP_GROUPS=1 and all INT8)
+        static const bool mtp_kv_groups = [] {
+            const char* e = std::getenv("STRATA_BATCH_HIP_GROUPS");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        bool all_q8 = mtp_kv_groups && T >= 2 && T <= kKvAppendMaxGroups;
+        for (int t = 0; all_q8 && t < T; ++t) all_q8 = states[t]->kv_int8 && !states[t]->kv_q4;
+        if (all_q8) {
+            KvAppendQ8Groups kg;
+            for (int t = 0; t < T; ++t) {
+                QsaState& st = *states[t];
+                kg.group[kg.ng++] = {st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.host, t, 1};
+            }
+            kv_append_q8_groups(kg, step_d, 4, kcur_, vcur_, (int) (NKV * HD), T, s, cs);
+        } else {
+            for (int t = 0; t < T; ++t) {
+                QsaState& st = *states[t];
+                if (st.kv_q4)
+                    kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
+                                      vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
+                else if (st.kv_int8)
+                    kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_d + t * 4,
+                                      kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
+                else
+                    kv_append_step(st.k_pool, st.v_pool, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
+                                   vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
+            }
         }
     } catch (const std::exception& e) {
         err = std::string("mtp batch front: ") + e.what();
@@ -2906,7 +2929,7 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
 }
 
 bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states,
-                                   cudaStream_t cs, std::string& err) {
+                                   cudaStream_t cs, std::string& err, int draft_j, bool need_prob) {
     using namespace strata::kernels;
     if (!decode_ready(err)) return false;
     const ModelGeometry& g = *g_;
@@ -3140,11 +3163,19 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             sp_g.temperature = 0.0f;
             sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp_g, out_ids_, cs);
         }
-        if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
-        else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
+        const bool want_prob = need_prob && draft_j == 0;
+        if (want_prob) {
+            if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
+            else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
+        }
         if (sub) map_ids(out_ids_, dvocab_, T, cs);
-        const MappedCopy out_c[2] = {{m_bm_out_, out_ids_, T}, {m_bm_prob_, probs_, T}};
-        copy_from_mapped_multi(out_c, 2, cs);
+        int32_t* dst_out = m_bm_out_ + (size_t) draft_j * bm_max_t_;
+        if (want_prob) {
+            const MappedCopy out_c[2] = {{dst_out, out_ids_, T}, {m_bm_prob_, probs_, T}};
+            copy_from_mapped_multi(out_c, 2, cs);
+        } else {
+            copy_i32_from_mapped(dst_out, out_ids_, T, cs);
+        }
     } catch (const std::exception& e) {
         err = std::string("mtp batch rest: ") + e.what();
         return false;
@@ -3153,7 +3184,8 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
 }
 
 bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
-                                     QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err) {
+                                     QsaState* const* states_acc, int n_drafts, bool need_prob, cudaGraphExec_t& out_exec,
+                                     std::string& err) {
     auto it = bm_graphs_.find(key);
     if (it != bm_graphs_.end()) {
         bm_used_[key] = ++bm_tick_;
@@ -3175,36 +3207,49 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
     }
     using namespace strata::kernels;
     const int64_t NH = g_->n_head;
+    const int64_t HCN = g_->hc * g_->n_embd;
     const int M = bm_max_t_;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "mtp batch: begin capture";
         return false;
     }
+    const int64_t step_words = n_drafts > 1 ? (int64_t) n_drafts * M * 4 : (int64_t) n_acc * 4;
+    const int64_t pos_words = n_drafts > 1 ? (int64_t) n_drafts * M * NH : (int64_t) n_acc * NH;
     if (n_cu > 0) {
         const MappedCopy in[6] = {
             {bm_tok_, m_bm_tok_, n_cu},
             {bm_step_, m_bm_step_, (int64_t) n_cu * 4},
             {bm_pos_, m_bm_pos_, (int64_t) n_cu * NH},
             {bm_tok_ + M, m_bm_tok_ + M, n_acc},
-            {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) n_acc * 4},
-            {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) n_acc * NH},
+            {bm_step_ + M * 4, m_bm_step_ + M * 4, step_words},
+            {bm_pos_ + M * NH, m_bm_pos_ + M * NH, pos_words},
         };
         copy_from_mapped_multi(in, 6, cs_);
     } else {
         const MappedCopy in[3] = {
             {bm_tok_ + M, m_bm_tok_ + M, n_acc},
-            {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) n_acc * 4},
-            {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) n_acc * NH},
+            {bm_step_ + M * 4, m_bm_step_ + M * 4, step_words},
+            {bm_pos_ + M * NH, m_bm_pos_ + M * NH, pos_words},
         };
         copy_from_mapped_multi(in, 3, cs_);
     }
     bool ok = true;
     if (n_cu > 0)
         ok = record_front_slots(n_cu, bm_tok_, bm_step_, bm_pos_, bm_Rin_cu_, states_cu, cs_, err);
-    if (ok)
-        ok = record_front_slots(n_acc, bm_tok_ + M, bm_step_ + M * 4, bm_pos_ + M * NH, bm_Rin_acc_, states_acc, cs_, err);
-    if (ok)
-        ok = record_rest_slots(n_acc, bm_step_ + M * 4, bm_pos_ + M * NH, states_acc, cs_, err);
+    for (int j = 0; ok && j < n_drafts; ++j) {
+        const int row_off = (1 + j) * M;
+        if (j > 0) {
+            if (cudaMemcpyAsync(bm_Rin_acc_, R_, (size_t) n_acc * HCN * sizeof(float), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "mtp batch: chain residual copy failed";
+                ok = false;
+                break;
+            }
+        }
+        const int32_t* tok_j = j == 0 ? (bm_tok_ + M) : out_ids_;
+        ok = record_front_slots(n_acc, tok_j, bm_step_ + row_off * 4, bm_pos_ + row_off * NH, bm_Rin_acc_, states_acc, cs_, err);
+        if (ok)
+            ok = record_rest_slots(n_acc, bm_step_ + row_off * 4, bm_pos_ + row_off * NH, states_acc, cs_, err, j, need_prob);
+    }
     cudaGraphExec_t exec = nullptr;
     if (!finish_capture(cs_, ok, exec, "batch slots", err)) return false;
     bm_graphs_[key] = exec;
@@ -3243,49 +3288,64 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         for (int64_t h = 0; h < NH; ++h) h_bm_pos_[row * NH + h] = (int32_t) cell;
     };
 
+    static const bool skip_unused_prob = [] {
+        const char* f = std::getenv("STRATA_MTP_FUSE_PICK_HIP");
+        const char* g = std::getenv("STRATA_BATCH_HIP_GROUPS");
+        return (f != nullptr && f[0] != '\0' && f[0] != '0') || (g != nullptr && g[0] != '\0' && g[0] != '0');
+    }();
+
     for (int base = 0; base < n_items; base += M) {
         const int chunk = std::min(M, n_items - base);
         QsaState* states_cu[8] = {};
         QsaState* states_acc[8] = {};
         int cu_items[8] = {};
+        int cu_row_off[8] = {};
         int n_cu = 0;
+        int n_drafts = 1;
+        bool need_prob = !skip_unused_prob;
         for (int i = 0; i < chunk; ++i) {
             const int idx = order[(size_t) (base + i)];
             const BatchSlotDraft& it = items[idx];
             states_acc[i] = &it.slot->kv_state_rw();
-            if (it.keep == 2) {
+            if (it.n_drafts > n_drafts) n_drafts = it.n_drafts;
+            if (it.out_prob != nullptr) need_prob = true;
+            for (int r = 0; r < it.keep - 1; ++r) {
                 cu_items[n_cu] = idx;
+                cu_row_off[n_cu] = r;
                 states_cu[n_cu] = states_acc[i];
                 ++n_cu;
             }
         }
         std::vector<uintptr_t> key;
-        key.reserve((size_t) (2 + n_cu + chunk));
-        key.push_back((uintptr_t) n_cu);
-        key.push_back((uintptr_t) chunk);
+        key.reserve((size_t) (3 + n_cu + chunk));
+        key.push_back((uintptr_t) n_cu | ((uintptr_t) (need_prob ? 1 : 0) << 28));
+        key.push_back((uintptr_t) chunk | ((uintptr_t) n_drafts << 16));
         for (int c = 0; c < n_cu; ++c) key.push_back((uintptr_t) states_cu[c]);
         for (int i = 0; i < chunk; ++i) key.push_back((uintptr_t) states_acc[i]);
 
         cudaGraphExec_t exec = nullptr;
-        if (!capture_batch_slots(key, n_cu, states_cu, chunk, states_acc, exec, err)) return false;
+        if (!capture_batch_slots(key, n_cu, states_cu, chunk, states_acc, n_drafts, need_prob, exec, err)) return false;
 
         const Clock::time_point t0 = Clock::now();
         for (int c = 0; c < n_cu; ++c) {
             const BatchSlotDraft& it = items[cu_items[c]];
-            h_bm_tok_[c] = it.tokens[0];
-            put_step(c, it.pos0);
+            const int r = cu_row_off[c];
+            h_bm_tok_[c] = it.tokens[r];
+            put_step(c, it.pos0 + r);
         }
         for (int i = 0; i < chunk; ++i) {
             const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
             const int a = it.keep - 1;
             h_bm_tok_[M + i] = it.tokens[a];
-            put_step(M + i, it.pos0 + a);
+            for (int j = 0; j < n_drafts; ++j)
+                put_step((1 + j) * M + i, it.pos0 + a + j);
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
         for (int c = 0; c < n_cu; ++c) {
             const BatchSlotDraft& it = items[cu_items[c]];
-            if (cudaMemcpyAsync(bm_Rin_cu_ + (size_t) c * HCN, it.R_rows, (size_t) HCN * sizeof(float),
+            const int r = cu_row_off[c];
+            if (cudaMemcpyAsync(bm_Rin_cu_ + (size_t) c * HCN, it.R_rows + (size_t) r * HCN, (size_t) HCN * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
                 err = std::string("mtp batch: staging catch-up R failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -3338,12 +3398,13 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         const double chunk_ms = ms_since(t0);
         for (int i = 0; i < chunk; ++i) {
             const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
-            const int32_t d0 = ((volatile int32_t*) h_bm_out_)[i];
-            const float p0 = ((volatile float*) h_bm_prob_)[i];
-            it.out_drafts[0] = d0;
-            for (int j = 1; j < it.slot->max_t_ - 1; ++j) it.out_drafts[j] = 0;
-            if (it.out_prob != nullptr) *it.out_prob = p0;
-            prefetch_slot_ple(i, d0);
+            for (int j = 0; j < n_drafts; ++j) {
+                const int32_t dj = ((volatile int32_t*) h_bm_out_)[j * M + i];
+                it.out_drafts[j] = dj;
+                prefetch_slot_ple(i, dj);
+            }
+            for (int j = n_drafts; j < it.slot->max_t_ - 1; ++j) it.out_drafts[j] = 0;
+            if (it.out_prob != nullptr) *it.out_prob = ((volatile float*) h_bm_prob_)[i];
             it.slot->ms_draft += chunk_ms / (double) chunk;
             ++it.slot->rounds;
         }

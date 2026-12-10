@@ -177,9 +177,10 @@ public:
         const float* R_rows = nullptr;    ///< device: slot's verified final residual rows [2, hc * n_embd]
         const int32_t* tokens = nullptr;  ///< host: slot's verified output tokens [keep]
         int64_t pos0 = 0;                 ///< cell index of row 0
-        int keep = 1;                     ///< accepted rows in this verify window (1 or 2)
+        int keep = 1;                     ///< accepted rows in this verify window (1..4)
         int32_t* out_drafts = nullptr;    ///< host output buffer (at least slot->max_t() - 1 entries)
         float* out_prob = nullptr;        ///< optional host output for draft 0's probability
+        int n_drafts = 1;                 ///< drafts to chain per slot in this round (1..3)
     };
     /// True when every item meets the preconditions for batched multi-slot drafting; false falls back cleanly to per-slot draft().
     bool can_draft_slots(const BatchSlotDraft* items, int n_items) const;
@@ -291,9 +292,10 @@ private:
     bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
                             const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err);
     bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, cudaStream_t cs,
-                           std::string& err);
+                           std::string& err, int draft_j = 0, bool need_prob = true);
     bool capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
-                             QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err);
+                             QsaState* const* states_acc, int n_drafts, bool need_prob, cudaGraphExec_t& out_exec,
+                             std::string& err);
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)

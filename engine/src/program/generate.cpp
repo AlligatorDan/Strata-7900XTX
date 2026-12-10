@@ -9141,7 +9141,13 @@ int main(int argc, char** argv) {
                                  vram_free_note().c_str());
                     return 1;
                 }
-                d->set_max_drafts(piped_mtp ? pm_drafts : 1);   // the serial windows verify one proposal per slot
+                static const int batch_mtp_dyn_max = [] {
+                    const char* e = std::getenv("STRATA_BATCH_MTP_DYNAMIC");
+                    if (e == nullptr || e[0] == '\0' || e[0] == '0') return 0;
+                    const int v = std::atoi(e);
+                    return std::clamp(v <= 1 ? 3 : v, 1, 3);
+                }();
+                d->set_max_drafts(piped_mtp ? pm_drafts : (batch_mtp_dyn_max > 1 ? batch_mtp_dyn_max : 1));   // opt-in STRATA_BATCH_MTP_DYNAMIC=2|3 chains drafts when spare rows exist in T<=8
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
                 slot_mtp.push_back(std::move(d));
             }
@@ -18155,8 +18161,15 @@ int main(int argc, char** argv) {
         const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
         const bool batch_wide_df2 = batch_df2 && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                                     ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
-        const bool batch_sfx_on = batch_df2 && o.suffix_draft > 0 &&
-                                  ([] { const char* e = std::getenv("STRATA_BATCH_SUFFIX"); return !(e != nullptr && e[0] == '0'); }());
+        const int batch_mtp_dyn_cap = (batch_mtp && !batch_df2 && !piped_mtp && stages.empty())
+                                          ? ([] { const char* e = std::getenv("STRATA_BATCH_MTP_DYNAMIC"); if (e == nullptr || e[0] == '\0' || e[0] == '0') return 0; const int v = std::atoi(e); return std::clamp(v <= 1 ? 3 : v, 1, 3); }())
+                                          : 0;
+        const bool batch_mtp_dyn = batch_mtp_dyn_cap > 1;
+        const bool batch_mtp_sfx = batch_mtp && !batch_df2 && !piped_mtp && o.suffix_draft > 0 &&
+                                   ([] { const char* e = std::getenv("STRATA_BATCH_MTP_SFX"); return e != nullptr && e[0] != '\0' && e[0] != '0'; }());
+        const bool batch_sfx_on = (batch_df2 && o.suffix_draft > 0 &&
+                                   ([] { const char* e = std::getenv("STRATA_BATCH_SUFFIX"); return !(e != nullptr && e[0] == '0'); }())) ||
+                                  batch_mtp_sfx;
         const int batch_df2_skip_min = [] {
             const char* e = std::getenv("STRATA_DF2_LOOKUP_SKIP");
             return (e != nullptr && e[0] != '\0') ? std::max(0, std::atoi(e)) : 6;
@@ -18668,12 +18681,46 @@ int main(int argc, char** argv) {
                 }
 #endif
             }
-            // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!
-            const size_t start_slot = (batch_df2 && batch_wide_df2 && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
+            if (batch_mtp && !batch_df2 && (batch_mtp_dyn || batch_mtp_sfx)) {
+                int act_ids[64] = {}, nact = 0;
+                for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
+                    if (bs[b].active) act_ids[nact++] = (int) b;
+                nact_all = nact;
+                const int cap_eff = std::min(win_cap, 8);
+                const int spare = std::max(0, cap_eff - nact);
+                for (int k = 0; k < nact && nact > 0; ++k) {
+                    const int b = act_ids[k];
+                    BSlot& q = bs[(size_t) b];
+                    const int share = std::min(batch_mtp_dyn ? batch_mtp_dyn_cap : 3, spare / nact + (k < spare % nact ? 1 : 0));
+                    int want = batch_mtp_dyn ? std::min(share, std::max(1, std::min(batch_mtp_dyn_cap, q.n_drafts))) : 1;
+                    if (batch_mtp_sfx && share >= 1) {
+                        auto& sx = sync_batch_sfx(b);
+                        int32_t sfx_tok[strata::kernels::kVerifyMaxT] = {};
+                        const int sfx_cap = batch_mtp_dyn ? share : std::min(share, 3);
+                        const int sfx_n = sx.propose(sfx_cap, sfx_tok);
+                        const int sfx_m = sx.last_match();
+                        // High-confidence verbatim/code match (>=5 token match): avoids prose false positives and graph thrash
+                        if (sfx_m >= 5 && sfx_n >= want) {
+                            // Snap to fixed shape: either exact `want` (zero new graphs!) or full `sfx_cap` (1 canonical burst graph)
+                            const int take = (sfx_n >= sfx_cap) ? sfx_cap : want;
+                            for (int j = 0; j < take; ++j) q.draft[(size_t) j] = sfx_tok[j];
+                            want = take;
+                            if (b < 64) used_sfx[b] = true;
+                        }
+                    }
+                    if (b < 64) df2_extra[b] = std::max(1, want);
+                }
+            }
+            // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA/HIP graphs are reused 100%!
+            const bool canon_order = ((batch_df2 && batch_wide_df2) || (batch_mtp && !batch_df2 && (batch_mtp_dyn || batch_mtp_sfx))) &&
+                                     nact_all > 0 && nact_all <= win_cap;
+            const size_t start_slot = canon_order ? 0 : next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((start_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
-                const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
+                const int extra = (batch_df2 || (batch_mtp && (batch_mtp_dyn || batch_mtp_sfx)))
+                                      ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 1)
+                                      : (batch_mtp ? 1 : 0);
                 if (S + 1 + extra > win_cap) break;
                 BSlot& q = bs[(size_t) b];
                 if (batch_mtp && !q.draft_ready && !batch_df2) {
@@ -18969,13 +19016,14 @@ int main(int argc, char** argv) {
                         const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                         if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
                                             ver.final_R_all() + (size_t) first[t] * stride,
-                                            2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                            (size_t) keep[b] * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                             slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                            !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
+                            !slot_mtp[(size_t) b]->draft(keep[b], outb + first[t], pos[first[t]], keep[b] - 1,
                                                         sl.draft.data(), err)) {
                             std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                             return false;
                         }
+                        sl.n_drafts = batch_mtp_dyn ? batch_mtp_dyn_cap : 1;
                         sl.draft_ready = true;
                     }
                 }
@@ -18998,6 +19046,12 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 if (!pending_mtp.empty()) {
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                    const int still_active = (int) pending_mtp.size();
+                    const int cap_eff = std::min(win_cap, 8);
+                    const int next_spare = std::max(0, cap_eff - still_active);
+                    const int next_drafts = (batch_mtp_dyn && still_active > 0)
+                                                ? std::clamp((next_spare + still_active - 1) / still_active, 1, batch_mtp_dyn_cap)
+                                                : 1;
                     std::vector<strata::core::MtpDrafter::BatchSlotDraft> items(pending_mtp.size());
                     for (size_t i = 0; i < pending_mtp.size(); ++i) {
                         const PendingSlotMtp& pm = pending_mtp[i];
@@ -19009,27 +19063,31 @@ int main(int argc, char** argv) {
                         items[i].keep = pm.keep;
                         items[i].out_drafts = sl.draft.data();
                         items[i].out_prob = nullptr;
+                        items[i].n_drafts = next_drafts;
                     }
                     if (items.size() >= 2 && mtp.can_draft_slots(items.data(), (int) items.size())) {
                         if (!mtp.draft_slots(items.data(), (int) items.size(), err)) {
                             std::printf("ERR batch MTP fused: %s\n", err.c_str());
                             return false;
                         }
-                        for (const PendingSlotMtp& pm : pending_mtp)
+                        for (const PendingSlotMtp& pm : pending_mtp) {
+                            bs[(size_t) pm.b].n_drafts = next_drafts;
                             bs[(size_t) pm.b].draft_ready = true;
+                        }
                     } else {
                         for (const PendingSlotMtp& pm : pending_mtp) {
                             BSlot& sl = bs[(size_t) pm.b];
                             const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) pm.b]->device());
                             if (cudaMemcpyAsync(slot_mtp_rows[(size_t) pm.b].get(),
                                                 ver.final_R_all() + (size_t) pm.first * stride,
-                                                2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                                (size_t) pm.keep * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                                 slot_mtp[(size_t) pm.b]->stream()) != cudaSuccess ||
-                                !slot_mtp[(size_t) pm.b]->draft(2, outb + pm.first, pos[pm.first], pm.keep - 1,
+                                !slot_mtp[(size_t) pm.b]->draft(pm.keep, outb + pm.first, pos[pm.first], pm.keep - 1,
                                                                 sl.draft.data(), err)) {
                                 std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.c_str());
                                 return false;
                             }
+                            sl.n_drafts = batch_mtp_dyn ? batch_mtp_dyn_cap : 1;
                             sl.draft_ready = true;
                         }
                     }
