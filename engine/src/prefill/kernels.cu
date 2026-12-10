@@ -3912,6 +3912,29 @@ __global__ void moe_scatter_add_kernel(const float* __restrict__ Dm, const int32
     for (int32_t j = u_off[u]; j < u_off[u + 1]; ++j) s = fmaf(u_w[j], Dm[(int64_t) u_rows[j] * N + d], s);
     acc[(int64_t) u_tok[u] * N + d] += s;
 }
+// FP16 Dm variant of moe_scatter_add_kernel (vectorized 4 elements per thread: uint2 load -> float4 RMW on acc).
+__global__ void moe_scatter_add16_kernel(const uint16_t* __restrict__ Dm16, const int32_t* __restrict__ u_tok,
+                                         const int32_t* __restrict__ u_off, const int32_t* __restrict__ u_rows,
+                                         const float* __restrict__ u_w, float4* __restrict__ acc4) {
+    const int64_t u = blockIdx.x;
+    const int64_t d4 = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    if (d4 >= N / 4) return;
+    const int64_t d = d4 * 4;
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const int32_t j0 = u_off[u], j1 = u_off[u + 1];
+    for (int32_t j = j0; j < j1; ++j) {
+        const float w = u_w[j];
+        const uint2 raw = *reinterpret_cast<const uint2*>(Dm16 + (int64_t) u_rows[j] * N + d);
+        s.x = fmaf(w, __half2float(__ushort_as_half((unsigned short) (raw.x & 0xffffu))), s.x);
+        s.y = fmaf(w, __half2float(__ushort_as_half((unsigned short) (raw.x >> 16))), s.y);
+        s.z = fmaf(w, __half2float(__ushort_as_half((unsigned short) (raw.y & 0xffffu))), s.z);
+        s.w = fmaf(w, __half2float(__ushort_as_half((unsigned short) (raw.y >> 16))), s.w);
+    }
+    const int64_t idx = (int64_t) u_tok[u] * (N / 4) + d4;
+    float4 a = acc4[idx];
+    a.x += s.x; a.y += s.y; a.z += s.z; a.w += s.w;
+    acc4[idx] = a;
+}
 
 // ---------------------------------------------------------------- QSA helpers
 __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t cols, int64_t ld, float eps) {
@@ -5596,6 +5619,14 @@ void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off
     const dim3 grid((unsigned) n_u, (unsigned) ((N + 255) / 256));
     moe_scatter_add_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
     check("moe_scatter_add");
+}
+void moe_scatter_add16(const uint16_t* Dm16, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
+                       const float* u_w, int64_t n_u, float* acc, void* stream) {
+    if (n_u <= 0) return;
+    const dim3 grid((unsigned) n_u, (unsigned) ((N / 4 + 255) / 256));
+    moe_scatter_add16_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        Dm16, u_tok, u_off, u_rows, u_w, reinterpret_cast<float4*>(acc));
+    check("moe_scatter_add16");
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
     if (rows <= 0) return;

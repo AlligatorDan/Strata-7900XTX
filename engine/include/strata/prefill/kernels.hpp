@@ -173,6 +173,9 @@ void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T
 /// Dm[u_rows[j], :].  The sum runs in the group's row order, not moe_combine's k order (FP32 rounding only).
 void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
                      const float* u_w, int64_t n_u, float* acc, void* stream);
+/// moe_scatter_add with the expert down rows as FP16 (fused::dm_f16_used() or compact_bufs FP16 fallback).
+void moe_scatter_add16(const uint16_t* Dm16, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
+                       const float* u_w, int64_t n_u, float* acc, void* stream);
 /// --peer-device's prompt share as sums: bo[t, :] = (sum over the k with slot[t, k] < rows_local of w[t, k] *
 /// D[slot[t, k], :], in k order) + peer[t, :] + shared[t, :] * sigmoid(sg[t]).  `peer` (the peer's per-token sums)
 /// may be mapped host memory.
