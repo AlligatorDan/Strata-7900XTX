@@ -325,6 +325,12 @@ COALESCE_MIN_REQS = max(2, int(os.environ.get("STRATA_COALESCE_MIN_REQS") or 3))
 COALESCE_BURST_MS = max(10, int(os.environ.get("STRATA_COALESCE_BURST_MS") or 250))
 
 
+# Opt-in (default 0 = off): when the engine is idle and STRATA_COALESCE_PREFILL > 1, wait up to this many ms
+# (waking immediately on the next request's arrival) before sending a long prompt down the solo GEN path.
+# Avoids reading a burst's shared prefix twice (once in solo GEN and once in promoted followers' BCO).
+COALESCE_SOLO_WAIT_MS = max(0, int(os.environ.get("STRATA_COALESCE_SOLO_WAIT_MS") or 0))
+
+
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen
 
 

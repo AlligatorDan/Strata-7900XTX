@@ -80,6 +80,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     COALESCE_BURST_MS,
     COALESCE_MIN_REQS,
     COALESCE_PREFILL,
+    COALESCE_SOLO_WAIT_MS,
     COALESCE_TOKENS,
     COALESCE_WAIT_MS,
     CTX_SLACK,
@@ -2067,6 +2068,7 @@ class StrataEngine:
             self.waiting += 1
             self.wait_lens.append(entry)
             self.arrivals.append(entry[1])
+            self.slot_cv.notify_all()
         beat = time.monotonic()
         try:
             while True:
@@ -2343,8 +2345,12 @@ class StrataEngine:
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
-        ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+        try:
+            ok = yield from self._take_control(cancel, len(prompt), new=True,
+                                               prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+        except BaseException:
+            self._release_preslot(cancel)
+            raise
         if not ok:
             self._release_preslot(cancel)
             return
@@ -2377,6 +2383,19 @@ class StrataEngine:
                 else:
                     pic_solo = getattr(self, "q4s", False) and bool((sampling or {}).get("strata_hy4_images"))   # Qwen4 pictures (strata-q4-lite): the engine reads them as the single request (GEN, image= keys) while nothing else runs
                     solo = alone and (left > 1 or pic_solo) and (pic_solo or not (not embeddings and self._turn_in_slot(prompt)))
+                    if (solo and COALESCE_PREFILL > 1 and COALESCE_SOLO_WAIT_MS > 0 and not embeddings and not pic_solo
+                            and len(prompt) >= 512 and not out):
+                        probe_end = time.monotonic() + COALESCE_SOLO_WAIT_MS / 1000.0
+                        with self.slot_cv:
+                            while not any(self.slot_busy) and self.waiting == 0 and not cancel.is_set():
+                                rem = probe_end - time.monotonic()
+                                if rem <= 0:
+                                    break
+                                self.slot_cv.wait(timeout=rem)
+                            if any(self.slot_busy) or self.waiting > 0:
+                                solo = False
+                        if cancel.is_set():
+                            return
                 if solo:
                     if getattr(self, "inkling_engine", False) and self.batch:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
