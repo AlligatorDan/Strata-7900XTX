@@ -445,12 +445,11 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* q
 // RTX 2080 Ti, 2051 selected cells: 1 / 2 / 3 / 4 queries 51.6 / 78.5 / 110 / 146 -> 34.5 / 41.0 / 73.0 / 84.9 us
 // (with the merge); 600 cells 45.9 / 74.6 / 105 / 137 -> 28.6 / 32.8 / 33.5 / 33.3 us.  STRATA_ATTN_V3=0 keeps the
 // default kernel; =1 takes this one on any CUDA card.
-__global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* q_, QsaAttnPools p,
-                                                                   const int32_t* ids_,
-                                                                   const int32_t* step_, int n_kv_heads,
-                                                                   int page_size, float scale, float* part_acc_,
-                                                                   float* part_m_, float* part_l_,
-                                                                   int n_chunks, int cap = 0, long long scratch_stride = 0) {
+__device__ __forceinline__ void attn_chunk_q8_v3_body(const float* q_, QsaAttnPools p,
+                                                      const int32_t* ids_, const int32_t* step_, int n_kv_heads,
+                                                      int page_size, float scale, float* part_acc_,
+                                                      float* part_m_, float* part_l_,
+                                                      int n_chunks, int cap, long long scratch_stride) {
     pdl_trigger();
     pdl_wait();
     const float* STRATA_PDL_RESTRICT_SM90 q = q_;
@@ -543,6 +542,39 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
     }
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
+}
+
+__global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* q_, QsaAttnPools p,
+                                                                   const int32_t* ids_,
+                                                                   const int32_t* step_, int n_kv_heads,
+                                                                   int page_size, float scale, float* part_acc_,
+                                                                   float* part_m_, float* part_l_,
+                                                                   int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    attn_chunk_q8_v3_body(q_, p, ids_, step_, n_kv_heads, page_size, scale, part_acc_, part_m_, part_l_,
+                          n_chunks, cap, scratch_stride);
+}
+
+__global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_slots_kernel(const float* q_, QsaAttnLegacySlots ps,
+                                                                         const int32_t* ids_, const int32_t* step_,
+                                                                         int n_kv_heads, int page_size, float scale,
+                                                                         float* part_acc_, float* part_m_, float* part_l_,
+                                                                         int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_q8_v3_body(q_, ps.p[blockIdx.z], ids_, step_, n_kv_heads, page_size, scale, part_acc_, part_m_, part_l_,
+                          n_chunks, cap, scratch_stride);
+}
+
+__global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_slots64_kernel(const float* __restrict__ q_,
+                                                                           STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps,
+                                                                           const int32_t* __restrict__ ids_,
+                                                                           const int32_t* __restrict__ step_,
+                                                                           int n_kv_heads, int page_size, float scale,
+                                                                           float* __restrict__ part_acc_,
+                                                                           float* __restrict__ part_m_,
+                                                                           float* __restrict__ part_l_,
+                                                                           int n_chunks, int cap, long long scratch_stride) {
+    const QsaAttnPools p = unpack_attn_slot<1>(ps.p[blockIdx.z]);
+    attn_chunk_q8_v3_body(q_, p, ids_, step_, n_kv_heads, page_size, scale, part_acc_, part_m_, part_l_,
+                          n_chunks, cap, scratch_stride);
 }
 int attn_v3_env() {
     static const int env = [] { const char* v = std::getenv("STRATA_ATTN_V3"); return v && *v ? (v[0] == '0' ? 0 : 1) : -1; }();
@@ -1752,6 +1784,28 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
             std::fprintf(stderr, "qsa_decode_attn_slots: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return true;
+    }
+#endif
+#if !defined(STRATA_HIP_GFX906)
+    static const bool attn_v3_slots = [] {
+        const char* v = std::getenv("STRATA_ATTN_V3_SLOTS");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (attn_v3_slots && kv_mode == 1 && !fp8 && (attn_v3_env() == 1 || (!lane_cell && attn_v3_on()))) {
+        if (use64)
+            launch_pdl(attn_chunk_q8_v3_slots64_kernel, grid, dim3(THREADS), 0, st, q, compact, ids, steps,
+                       (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else
+            launch_pdl(attn_chunk_q8_v3_slots_kernel, grid, dim3(THREADS), 0, st, q, legacy, ids, steps,
+                       (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head,
+                     (unsigned) n_q, st);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "qsa_decode_attn_slots v3: %s\n", cudaGetErrorString(e));
             std::exit(1);
         }
         return true;

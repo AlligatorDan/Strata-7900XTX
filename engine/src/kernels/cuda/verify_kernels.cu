@@ -2624,19 +2624,34 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         std::fprintf(stderr, "gdn_ab_multi: invalid arguments\n");
         std::exit(1);
     }
+    static const int ab_hip_w4 = [] {
+        const char* v = std::getenv("STRATA_GDN_AB_HIP");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+    }();
+    cudaStream_t st = (cudaStream_t) stream;
+    if (ab_hip_w4 >= 2 && n_tok >= 9 && n_tok <= 16) {
+        const unsigned rblocks = (unsigned) (2 * h_v);
+        switch (n_tok) {
+            case 9:  gdn_ab_hip_w4_kernel<9> <<<rblocks, 128, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v); break;
+            case 10: gdn_ab_hip_w4_kernel<10><<<rblocks, 128, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v); break;
+            case 11: gdn_ab_hip_w4_kernel<11><<<rblocks, 128, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v); break;
+            case 12: gdn_ab_hip_w4_kernel<12><<<rblocks, 128, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v); break;
+            case 13: gdn_ab_hip_w4_kernel<13><<<rblocks, 128, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v); break;
+            case 14: gdn_ab_hip_w4_kernel<14><<<rblocks, 128, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v); break;
+            case 15: gdn_ab_hip_w4_kernel<15><<<rblocks, 128, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v); break;
+            default: gdn_ab_hip_w4_kernel<16><<<rblocks, 128, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v); break;
+        }
+        check("gdn_ab_hip_w4_wide");
+        return;
+    }
     if (n_tok > 8) {
         const dim3 grid((unsigned) ((2 * h_v + 1) / 2), (unsigned) ((n_tok + 7) / 8));
-        gdn_ab_tiled8_kernel<<<grid, 64, 0, (cudaStream_t) stream>>>(
+        gdn_ab_tiled8_kernel<<<grid, 64, 0, st>>>(
             x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast());
         check("gdn_ab_tiled8");
         return;
     }
-    static const bool ab_hip_w4 = [] {
-        const char* v = std::getenv("STRATA_GDN_AB_HIP");
-        return v != nullptr && v[0] == '1';
-    }();
-    cudaStream_t st = (cudaStream_t) stream;
-    if (ab_hip_w4 && n_tok >= 1 && n_tok <= 8) {
+    if (ab_hip_w4 >= 1 && n_tok >= 1 && n_tok <= 8) {
         const unsigned rblocks = (unsigned) (2 * h_v);
         switch (n_tok) {
             case 1: gdn_ab_hip_w4_kernel<1><<<rblocks, 128, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v); break;

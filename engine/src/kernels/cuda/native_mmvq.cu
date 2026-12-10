@@ -68,6 +68,8 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q80_dpp_pair_mmvq(const void* w1, const void* w2, const void* xq, float* y1, float* y2,
+                            int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q40_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 
@@ -4099,6 +4101,13 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         launch_check();
         return true;
     }
+#if defined(__HIPCC__)
+    if (f1 == reg.end() && f2 == reg.end() &&
+        rdna_q80_dpp_pair_mmvq(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream)) {
+        launch_check();
+        return true;
+    }
+#endif
     if (ncols > 8 || f1 != reg.end() || f2 != reg.end() || n_in / F::DIV < F::BPI) return false;
     const auto* a = static_cast<const Q80Block*>(w1);
     const auto* b = static_cast<const Q80Block*>(w2);
@@ -4412,7 +4421,16 @@ bool launch_pair2(const void* w1, const void* w2, const void* x_q8_1, float* y1,
 
 bool native_mmvq_pair2(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
                        float* y1, float* y2, int n_in, int n_out1, int n_out2, int ncols, void* stream) {
-    if (ncols < 1 || ncols > 8 || n_in <= 0 || n_out1 <= 0 || n_out2 <= 0 ||
+#if defined(__HIPCC__)
+    static const bool pair2_wide_hip = [] {
+        const char* v = std::getenv("STRATA_PAIR2_WIDE_HIP");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const int max_nc = pair2_wide_hip ? 16 : 8;
+#else
+    constexpr int max_nc = 8;
+#endif
+    if (ncols < 1 || ncols > max_nc || n_in <= 0 || n_out1 <= 0 || n_out2 <= 0 ||
         !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
     const int align = (ggml_type == 2 || ggml_type == 6 || ggml_type == 8 || ggml_type == 20 || ggml_type == 42) ? Q8K : QK;
@@ -4442,7 +4460,7 @@ bool native_mmvq_pair2(int ggml_type, const void* w1, const void* w2, const void
         launch_check();
         return true;
     }
-    if (ggml_type == 21) return false;
+    if (ggml_type == 21 || ncols > 8) return false;
     if (ggml_type == 8 && ((ncols >= 8 && rdna_q6k_enabled()) || strata::core::halo_q4_fast())) {
         return false;
     }

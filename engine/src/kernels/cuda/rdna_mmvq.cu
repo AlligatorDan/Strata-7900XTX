@@ -37,6 +37,8 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2, float* y2, int n_out2);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q80_dpp_pair_mmvq(const void* w1, const void* w2, const void* xq, float* y1, float* y2,
+                            int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q40_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 
@@ -807,6 +809,53 @@ __global__ void __launch_bounds__(256) rdna_q80_dpp_kernel(const Q80* __restrict
     }
 }
 
+// Opt-in STRATA_RDNA_Q80_PAIR_WIDE=1 (gfx11, T=9..16): Zero-LDS fused Q8_0 pair GEMV (8 rows/CTA = 128 CTAs for
+// QSA K+V 512+512 -> 100% 96-CU saturation vs two 8-CTA WMMA launches).
+template <int NC>
+__global__ void __launch_bounds__(256) rdna_q80_dpp_pair_kernel(const Q80* __restrict__ w1, const Q80* __restrict__ w2,
+                                                                const Q81* __restrict__ x, float* __restrict__ y1,
+                                                                float* __restrict__ y2, int n_in, int n_out) {
+    const int lane = threadIdx.x & 31;
+    int row = (int) blockIdx.x * 8 + (threadIdx.x >> 5);
+    const Q80* w = w1;
+    float* y = y1;
+    if (row >= n_out) {
+        row -= n_out;
+        w = w2;
+        y = y2;
+    }
+    if (row >= n_out) return;
+    const int nb = n_in / 32;
+    const int b_lane = lane >> 2;
+    const int q_off = (lane & 3) * 8;
+    const Q80* wr = w + (size_t) row * nb;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 8) {
+        const int blk = b0 + b_lane;
+        if (blk < nb) {
+            const Q80* wb = wr + blk;
+            const float wd = __half2float(wb->d);
+            const int w0 = (int) ld32_a2(wb->qs + q_off);
+            const int w1i = (int) ld32_a2(wb->qs + q_off + 4);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const Q81* xb = x + (size_t) c * nb + blk;
+                const int* qp = reinterpret_cast<const int*>(xb->qs + q_off);
+                int s = dot4_s8(w0, qp[0], 0);
+                s = dot4_s8(w1i, qp[1], s);
+                acc[c] = fmaf(wd * __low2float(xb->ds), (float) s, acc[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = wsum32(acc[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
+}
+
 // Wave32 DPP Q4_0 x Q8_1 decode GEMV (8 rows/CTA, 0 LDS, 16 blocks/step, 2 lanes/block).
 template <int NC>
 __global__ void __launch_bounds__(256) rdna_q40_dpp_kernel(const Q40* __restrict__ w, const Q81* __restrict__ x,
@@ -1560,6 +1609,32 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
     return true;
 }
 
+bool rdna_q80_dpp_pair_mmvq(const void* w1, const void* w2, const void* xq, float* y1, float* y2,
+                            int n_in, int n_out, int ncols, void* stream) {
+    if (!rdna_q6k_enabled()) return false;
+    static const bool pair_wide = [] {
+        const char* v = std::getenv("STRATA_RDNA_Q80_PAIR_WIDE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (!pair_wide || ncols < 9 || ncols > 16 || (n_in % 32) != 0 || n_out <= 0 || (n_out % 8) != 0) return false;
+    const auto* a = static_cast<const Q80*>(w1);
+    const auto* b = static_cast<const Q80*>(w2);
+    const auto* x = static_cast<const Q81*>(xq);
+    const unsigned blocks = (unsigned) ((2 * n_out + 7) / 8);
+    cudaStream_t s = (cudaStream_t) stream;
+    switch (ncols) {
+        case 9:  rdna_q80_dpp_pair_kernel<9> <<<blocks, 256, 0, s>>>(a, b, x, y1, y2, n_in, n_out); break;
+        case 10: rdna_q80_dpp_pair_kernel<10><<<blocks, 256, 0, s>>>(a, b, x, y1, y2, n_in, n_out); break;
+        case 11: rdna_q80_dpp_pair_kernel<11><<<blocks, 256, 0, s>>>(a, b, x, y1, y2, n_in, n_out); break;
+        case 12: rdna_q80_dpp_pair_kernel<12><<<blocks, 256, 0, s>>>(a, b, x, y1, y2, n_in, n_out); break;
+        case 13: rdna_q80_dpp_pair_kernel<13><<<blocks, 256, 0, s>>>(a, b, x, y1, y2, n_in, n_out); break;
+        case 14: rdna_q80_dpp_pair_kernel<14><<<blocks, 256, 0, s>>>(a, b, x, y1, y2, n_in, n_out); break;
+        case 15: rdna_q80_dpp_pair_kernel<15><<<blocks, 256, 0, s>>>(a, b, x, y1, y2, n_in, n_out); break;
+        default: rdna_q80_dpp_pair_kernel<16><<<blocks, 256, 0, s>>>(a, b, x, y1, y2, n_in, n_out); break;
+    }
+    return true;
+}
+
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (!rdna_q6k_enabled() || ncols < 1 || ncols > 7 || (n_in % 32) != 0 || n_out <= 0) return false;
     const auto* wb = static_cast<const Q80*>(w);
@@ -1766,6 +1841,7 @@ bool rdna_q6k_mmvq2(const void*, const void*, float*, int, int, int, void*, cons
 bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_q80_dpp_pair_mmvq(const void*, const void*, const void*, float*, float*, int, int, int, void*) { return false; }
 bool rdna_q80_dpp_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q40_dpp_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_dense_packed_enabled() { return false; }
