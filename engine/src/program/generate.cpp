@@ -22807,7 +22807,9 @@ int main(int argc, char** argv) {
                     lead.pos0 = q;
                     segs.push_back(lead);
                     std::vector<const CoReq*> used;
-                    std::vector<bool> used_shared;
+                    std::vector<int64_t> used_f0;
+                    std::vector<uint8_t> used_mode;   // 0=zero, 1=share_q from main_ss, 2=keep warm slot
+                    int64_t n_shared = 0, n_warm = 0, warm_toks = 0;
                     for (const CoReq& c : co_set) {
                         if (c.slot < 0 || c.slot >= (int) bs.size() || c.slot == admit_slot || bs[(size_t) c.slot].active ||
                             bs[(size_t) c.slot].partial)
@@ -22816,11 +22818,29 @@ int main(int argc, char** argv) {
                         for (const CoReq* u : used) dup = dup || u->slot == c.slot;
                         if (dup) continue;
                         const int64_t cn = (int64_t) c.ids.size() - 1;
+                        const BSlot& sl_old = bs[(size_t) c.slot];
+                        const int64_t slot_pref =
+                            (co_lcp_on && !sl_old.active && !sl_old.partial && sl_old.cached && sl_old.cvec == want_cvec &&
+                             !sl_old.ids.empty() && (int64_t) sl_old.ids.size() <= cn &&
+                             std::equal(sl_old.ids.begin(), sl_old.ids.end(), c.ids.begin()))
+                                ? (int64_t) sl_old.ids.size()
+                                : 0;
                         const bool share_q = co_lcp_on && q > 0 && cn >= q &&
                                              std::equal(ids.begin(), ids.begin() + q, c.ids.begin());
+                        uint8_t mode = 0;
+                        int64_t f0 = 0;
+                        if (slot_pref > 0 && slot_pref >= (share_q ? q : 0)) {
+                            mode = 2;
+                            f0 = slot_pref;
+                            ++n_warm;
+                            warm_toks += slot_pref;
+                        } else if (share_q) {
+                            mode = 1;
+                            f0 = q;
+                        }
                         used.push_back(&c);
-                        used_shared.push_back(share_q);
-                        const int64_t f0 = share_q ? q : 0;
+                        used_f0.push_back(f0);
+                        used_mode.push_back(mode);
                         if (cn > f0) {
                             PSeg sg;
                             sg.tokens = c.ids.data() + f0;
@@ -22840,12 +22860,12 @@ int main(int argc, char** argv) {
                     }
                     std::vector<int32_t> pre_q;
                     if (q > 0 && co_lcp_on) pre_q.assign(ids.begin(), ids.begin() + q);
-                    int64_t n_shared = 0;
                     for (size_t ui = 0; ui < used.size(); ++ui) {
                         const CoReq* c = used[ui];
+                        if (used_mode[ui] == 2) continue;   // warm slot already holds ids[0..f0) intact
                         park_slot(c->slot);   // the conversation the slot holds, before this read overwrites it
                         bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
-                        if (used_shared[ui]) {
+                        if (used_mode[ui] == 1) {
                             if (!direct_slot_copy(true, c->slot, pre_q, ce)) return false;
                             ++n_shared;
                         } else {
@@ -22857,9 +22877,9 @@ int main(int argc, char** argv) {
                         }
                     }
                     const auto tco = Clock::now();
-                    if (n_shared > 0)
-                        std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) (%lld shared %lld prefix tokens) with this request's %lld tokens\n",
-                                     used.size(), (long long) n_shared, (long long) q, (long long) lead.n);
+                    if (n_shared > 0 || n_warm > 0)
+                        std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) (%lld shared %lld prefix, %lld warm-slot %lld reused) with this request's %lld tokens\n",
+                                     used.size(), (long long) n_shared, (long long) q, (long long) n_warm, (long long) warm_toks, (long long) lead.n);
                     else
                         std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
                                      used.size(), (long long) lead.n);
@@ -22882,11 +22902,15 @@ int main(int argc, char** argv) {
 #endif
                             return sp.run(lead.tokens, lead.n, lead.pos0, ce);
                         }
+                        for (size_t ui = 0; ui < used.size(); ++ui)
+                            if (used_mode[ui] == 2 && (int64_t) used[ui]->ids.size() - 1 > used_f0[ui])
+                                bs[(size_t) used[ui]->slot].cached = false;
                         return false;
                     }
-                    for (const CoReq* c : used) {
+                    for (size_t ui = 0; ui < used.size(); ++ui) {
+                        const CoReq* c = used[ui];
                         BSlot& sl = bs[(size_t) c->slot];
-                        sl = BSlot{};
+                        if (used_mode[ui] != 2) sl = BSlot{};
                         sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
                         sl.cached = true;
                         sl.co_pending = true;
@@ -23742,18 +23766,43 @@ int main(int argc, char** argv) {
                     } restore_cb{sp, stages, multi_gpu, saved_on_chunk, saved_last_chunk, saved_stage_cb};
 
                     using PSeg = strata::prefill::Prefill::Seg;
+                    std::vector<int64_t> f0(used.size(), 0);
+                    std::vector<uint8_t> is_warm(used.size(), 0);
+                    std::vector<size_t> cold_idx;
+                    int64_t n_warm = 0, warm_toks = 0;
+                    for (size_t ui = 0; ui < used.size(); ++ui) {
+                        const CoReq* c = used[ui];
+                        const int64_t cn = (int64_t) c->ids.size() - 1;
+                        const BSlot& sl_old = bs[(size_t) c->slot];
+                        const int64_t slot_pref =
+                            (co_lcp_on && !sl_old.active && !sl_old.partial && sl_old.cached && sl_old.cvec == want_cvec &&
+                             !sl_old.ids.empty() && (int64_t) sl_old.ids.size() <= cn &&
+                             std::equal(sl_old.ids.begin(), sl_old.ids.end(), c->ids.begin()))
+                                ? (int64_t) sl_old.ids.size()
+                                : 0;
+                        if (slot_pref > 0) {
+                            f0[ui] = slot_pref;
+                            is_warm[ui] = 1;
+                            ++n_warm;
+                            warm_toks += slot_pref;
+                        } else {
+                            cold_idx.push_back(ui);
+                        }
+                    }
                     int64_t flcp = 0;
-                    if (co_lcp_on) {
-                        int64_t lcp = (int64_t) used[0]->ids.size() - 1;
-                        for (size_t ui = 1; ui < used.size(); ++ui) {
-                            const int64_t lim = std::min<int64_t>(lcp, (int64_t) used[ui]->ids.size() - 1);
+                    if (co_lcp_on && cold_idx.size() >= 2) {
+                        int64_t lcp = (int64_t) used[cold_idx[0]]->ids.size() - 1;
+                        for (size_t ci = 1; ci < cold_idx.size(); ++ci) {
+                            const CoReq* cu = used[cold_idx[ci]];
+                            const int64_t lim = std::min<int64_t>(lcp, (int64_t) cu->ids.size() - 1);
                             int64_t k = 0;
-                            while (k < lim && used[0]->ids[(size_t) k] == used[ui]->ids[(size_t) k]) ++k;
+                            while (k < lim && used[cold_idx[0]]->ids[(size_t) k] == cu->ids[(size_t) k]) ++k;
                             lcp = k;
                         }
                         if (lcp >= 256) flcp = lcp;
                     }
-                    for (const CoReq* c : used) {
+                    for (size_t ui : cold_idx) {
+                        const CoReq* c = used[ui];
                         park_slot(c->slot);
                         bs[(size_t) c->slot] = BSlot{};
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -23767,30 +23816,32 @@ int main(int argc, char** argv) {
                     std::string ce;
                     bool ok = true;
                     if (flcp >= 256) {
-                        std::fprintf(stderr, "strata batch: co-read (followers) starting: %zu prompt(s) (%lld shared prefix tokens)\n",
-                                     used.size(), (long long) flcp);
+                        std::fprintf(stderr, "strata batch: co-read (followers) starting: %zu prompt(s) (%zu cold sharing %lld prefix, %lld warm-slot %lld reused)\n",
+                                     used.size(), cold_idx.size(), (long long) flcp, (long long) n_warm, (long long) warm_toks);
                         std::fflush(stderr);
+                        const int src_slot = used[cold_idx[0]]->slot;
                         if (!lend(flcp, ce, 0)) {
                             ok = false;
                         } else {
                             PSeg pre_seg;
-                            pre_seg.tokens = used[0]->ids.data();
+                            pre_seg.tokens = used[cold_idx[0]]->ids.data();
                             pre_seg.n = flcp;
                             pre_seg.pos0 = 0;
                             for (size_t k = 0; k < bslot_ss.size(); ++k)
-                                pre_seg.stage_ss.push_back(bslot_ss[k][(size_t) used[0]->slot].get());
+                                pre_seg.stage_ss.push_back(bslot_ss[k][(size_t) src_slot].get());
                             ok = sp.run_multi({pre_seg}, ce);
                         }
                         if (ok) {
                             std::vector<int32_t> pre_ids((size_t) flcp);
-                            for (int64_t t = 0; t < flcp; ++t) pre_ids[(size_t) t] = (int32_t) used[0]->ids[(size_t) t];
+                            for (int64_t t = 0; t < flcp; ++t) pre_ids[(size_t) t] = (int32_t) used[cold_idx[0]]->ids[(size_t) t];
                             const bool queued = slot_copy_batchsync_env();
-                            for (size_t ui = 1; ok && ui < used.size(); ++ui) {
+                            for (size_t ci = 1; ok && ci < cold_idx.size(); ++ci) {
+                                const int dst_slot = used[cold_idx[ci]]->slot;
                                 for (size_t k = 0; ok && k < bslot_ss.size(); ++k) {
                                     const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                                     if (cudaDeviceSynchronize() != cudaSuccess) { ce = "co-read slot sync failed"; ok = false; break; }
-                                    strata::core::SessionState& from = *bslot_ss[k][(size_t) used[0]->slot];
-                                    strata::core::SessionState& to = *bslot_ss[k][(size_t) used[ui]->slot];
+                                    strata::core::SessionState& from = *bslot_ss[k][(size_t) src_slot];
+                                    strata::core::SessionState& to = *bslot_ss[k][(size_t) dst_slot];
                                     if (!strata::core::conversation_checkpoint_copy(from, to, pre_ids, g, ce, queued)) { ok = false; break; }
                                     for (int64_t j = 0; j < from.qsa_alloc; ++j)
                                         if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
@@ -23801,51 +23852,42 @@ int main(int argc, char** argv) {
                                     if (cudaDeviceSynchronize() != cudaSuccess) { ce = "co-read slot copy sync failed"; ok = false; break; }
                                 }
                             }
+                            if (ok)
+                                for (size_t ui : cold_idx) f0[ui] = flcp;
                         }
-                        if (ok) {
-                            std::vector<PSeg> segs;
-                            int64_t suf_tot = 0;
-                            for (const CoReq* c : used) {
-                                const int64_t cn = (int64_t) c->ids.size() - 1;
-                                if (cn > flcp) {
-                                    PSeg sg;
-                                    sg.tokens = c->ids.data() + flcp;
-                                    sg.n = cn - flcp;
-                                    sg.pos0 = flcp;
-                                    for (size_t k = 0; k < bslot_ss.size(); ++k)
-                                        sg.stage_ss.push_back(bslot_ss[k][(size_t) c->slot].get());
-                                    suf_tot += sg.n;
-                                    segs.push_back(sg);
-                                }
-                            }
-                            if (!segs.empty()) {
-                                if (!lend(suf_tot, ce, 0)) ok = false;
-                                else ok = sp.run_multi(segs, ce);
-                            }
-                        }
-                    } else {
-                        std::vector<PSeg> segs;
-                        int64_t tot = 0;
-                        for (const CoReq* c : used) {
-                            PSeg sg;
-                            sg.tokens = c->ids.data();
-                            sg.n = (int64_t) c->ids.size() - 1;
-                            sg.pos0 = 0;
-                            for (size_t k = 0; k < bslot_ss.size(); ++k)
-                                sg.stage_ss.push_back(bslot_ss[k][(size_t) c->slot].get());
-                            tot += sg.n;
-                            segs.push_back(sg);
-                        }
-                        std::fprintf(stderr, "strata batch: co-read (followers) starting: %zu prompt(s) (%lld tokens)\n",
-                                     used.size(), (long long) tot);
-                        std::fflush(stderr);
-                        if (!lend(tot, ce, 0)) ok = false;
-                        else ok = sp.run_multi(segs, ce);
                     }
                     if (ok) {
-                        for (const CoReq* c : used) {
+                        std::vector<PSeg> segs;
+                        int64_t tot = 0;
+                        for (size_t ui = 0; ui < used.size(); ++ui) {
+                            const CoReq* c = used[ui];
+                            const int64_t cn = (int64_t) c->ids.size() - 1;
+                            if (cn > f0[ui]) {
+                                PSeg sg;
+                                sg.tokens = c->ids.data() + f0[ui];
+                                sg.n = cn - f0[ui];
+                                sg.pos0 = f0[ui];
+                                for (size_t k = 0; k < bslot_ss.size(); ++k)
+                                    sg.stage_ss.push_back(bslot_ss[k][(size_t) c->slot].get());
+                                tot += sg.n;
+                                segs.push_back(sg);
+                            }
+                        }
+                        if (flcp < 256) {
+                            std::fprintf(stderr, "strata batch: co-read (followers) starting: %zu prompt(s) (%lld unread tokens, %lld warm-slot %lld reused)\n",
+                                         used.size(), (long long) tot, (long long) n_warm, (long long) warm_toks);
+                            std::fflush(stderr);
+                        }
+                        if (!segs.empty()) {
+                            if (!lend(tot, ce, 0)) ok = false;
+                            else ok = sp.run_multi(segs, ce);
+                        }
+                    }
+                    if (ok) {
+                        for (size_t ui = 0; ui < used.size(); ++ui) {
+                            const CoReq* c = used[ui];
                             BSlot& sl = bs[(size_t) c->slot];
-                            sl = BSlot{};
+                            if (!is_warm[ui]) sl = BSlot{};
                             sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
                             sl.cached = true;
                             sl.co_pending = true;
@@ -23858,6 +23900,12 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata batch: co-read (followers): %zu prompt(s) read in %.0f ms\n",
                                      used.size(), std::chrono::duration<double, std::milli>(Clock::now() - tco).count());
                     } else {
+                        const bool declined = ce.rfind("prefill: multi-prompt read declined", 0) == 0;
+                        if (!declined) {
+                            for (size_t ui = 0; ui < used.size(); ++ui)
+                                if (is_warm[ui] && (int64_t) used[ui]->ids.size() - 1 > f0[ui])
+                                    bs[(size_t) used[ui]->slot].cached = false;
+                        }
                         std::fprintf(stderr, "strata batch: co-read (followers) of %zu prompt(s) declined (%s)\n",
                                      used.size(), ce.c_str());
                     }
