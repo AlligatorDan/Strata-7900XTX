@@ -9355,8 +9355,8 @@ int64_t lm_margin_bytes(bool by_default) {
         return e ? (int64_t) std::atoll(e) << 20 : (int64_t) -1;
     }();
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-    // Windows WDDM reserves ~500 MiB of reported free VRAM for DWM/compositor; dipping below it triggers PCIe paging
-    return explicit_v >= 0 ? explicit_v : (int64_t) 512 << 20;
+    // Windows WDDM + desktop compositor (DWM/Electron) reserves ~700 MiB of reported free VRAM; dipping below it triggers PCIe paging
+    return explicit_v >= 0 ? explicit_v : (int64_t) 768 << 20;
 #else
     return explicit_v >= 0 ? explicit_v : (int64_t) (by_default ? 512 : 96) << 20;
 #endif
