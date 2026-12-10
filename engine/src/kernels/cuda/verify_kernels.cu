@@ -5134,7 +5134,12 @@ __device__ __forceinline__ void route_and_plan_256x8_epilogue(
             return;
         }
         int32_t f = -1, rank_in_grp = 0;
-        if (t < n) { f = s_first[eid]; rank_in_grp = atomicAdd(&s_cnt[f], 1); }
+        if (t < n) {
+            f = s_first[eid];
+            atomicAdd(&s_cnt[f], 1);
+            // PR #9187: deterministic routing-order rank inside each expert group instead of atomicAdd arrival order
+            for (int j = 0; j < t; ++j) rank_in_grp += (s_ids[j] == eid);
+        }
         __syncthreads();
         int my_pack = 0, pref = 0;
         if (t < 64) {
@@ -5193,7 +5198,11 @@ __device__ __forceinline__ void route_and_plan_256x8_epilogue(
             eid = s_ids[t];
             const int32_t slot = (eid >= 0 && eid < 256) ? res[eid] : -1;
             if (slot < 0) s_err = 1;
-            else rank_in_grp = atomicAdd(&s_cnt[eid], 1);
+            else {
+                atomicAdd(&s_cnt[eid], 1);
+                // PR #9187: deterministic routing-order rank inside each expert group instead of atomicAdd arrival order
+                for (int j = 0; j < t; ++j) rank_in_grp += (s_ids[j] == eid);
+            }
         }
         __syncthreads();
         if (s_err != 0) {

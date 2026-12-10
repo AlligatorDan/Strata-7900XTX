@@ -28,6 +28,13 @@
 #if defined(__linux__)
 #include <cerrno>
 #include <sys/mman.h>
+#elif defined(_WIN32)
+#if !defined(_WINDOWS_) && !defined(_MEMORYAPI_H_)
+extern "C" {
+__declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, unsigned long, unsigned long);
+__declspec(dllimport) int __stdcall VirtualFree(void*, size_t, unsigned long);
+}
+#endif
 #endif
 
 namespace strata::core {
@@ -80,6 +87,37 @@ public:
     void release(void* p, size_t n) override { ::madvise(p, n, MADV_DONTNEED); }
 };
 inline SegmentPoolOs& segment_pool_os() { static LinuxSegmentPoolOs os; return os; }
+#elif defined(_WIN32)
+class WindowsSegmentPoolOs final : public SegmentPoolOs {
+public:
+    static constexpr unsigned long kMemCommit = 0x00001000ul;
+    static constexpr unsigned long kMemReserve = 0x00002000ul;
+    static constexpr unsigned long kMemDecommit = 0x00004000ul;
+    static constexpr unsigned long kMemRelease = 0x00008000ul;
+    static constexpr unsigned long kPageReadWrite = 0x04ul;
+    void* reserve(size_t bytes) override {
+        constexpr size_t huge = size_t(2) << 20;
+        if (bytes == 0 || bytes % huge != 0) return nullptr;
+        return ::VirtualAlloc(nullptr, bytes, kMemReserve, kPageReadWrite);
+    }
+    void unreserve(void* base, size_t) override {
+        if (base != nullptr) ::VirtualFree(base, 0, kMemRelease);
+    }
+    bool commit(void* p, size_t n) override {
+        return ::VirtualAlloc(p, n, kMemCommit, kPageReadWrite) != nullptr;
+    }
+    bool populate(void* p, size_t n) override {
+        if (::VirtualAlloc(p, n, kMemCommit, kPageReadWrite) == nullptr) return false;
+        // kFilling granules are exclusive to populate_step: touching each 4 KiB page faults it into physical RAM once.
+        volatile uint8_t* b = static_cast<volatile uint8_t*>(p);
+        for (size_t o = 0; o < n; o += 4096) b[o] = 0;
+        return true;
+    }
+    void release(void* p, size_t n) override {
+        if (p != nullptr && n > 0) ::VirtualFree(p, n, kMemDecommit);
+    }
+};
+inline SegmentPoolOs& segment_pool_os() { static WindowsSegmentPoolOs os; return os; }
 #else
 class NoSegmentPoolOs final : public SegmentPoolOs {
 public:

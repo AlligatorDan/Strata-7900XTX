@@ -15010,7 +15010,12 @@ int main(int argc, char** argv) {
         };
         {
             const long long env_mib = park_segpool_env_mib();   // -1 unset
+#if defined(_WIN32)
+            // Opt-in on Windows (STRATA_PARK_SEGPOOL_MIB=N): default stays 0 (byte-identical to release).
+            const size_t want_mib = env_mib >= 0 ? (size_t) env_mib : (size_t) 0;
+#else
             const size_t want_mib = env_mib >= 0 ? (size_t) env_mib : park_plan.segpool_mib;
+#endif
             if (want_mib > 0 && conversations.enabled()) {
                 const size_t budget = (size_t) o.conversation_cache_mib * 1024 * 1024;
                 const size_t bytes = std::min(want_mib * 1024 * 1024, budget / 4);   // never more than a quarter of the cache
@@ -23575,8 +23580,8 @@ int main(int argc, char** argv) {
             int64_t root_at = -1;
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
                 for (int64_t i = 1; i < last_turn; ++i)
-                    if (ids[(size_t) i] == o.turn_token) {
-                        if (i >= o.prompt_cache_root) root_at = i;
+                    if (ids[(size_t) i] == o.turn_token && i >= o.prompt_cache_root) {
+                        root_at = i;
                         break;
                     }
             static const bool message_checkpoint = [] {

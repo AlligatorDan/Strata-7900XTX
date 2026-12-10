@@ -289,6 +289,27 @@ int main() {
         segment_pool_uninstall_for_test();
         check(segment_pool() == nullptr, "uninstalled by the test");
     }
+#if defined(_WIN32)
+    // real Windows OS backend: reserve, populate, allocate/write/read, deallocate, shrink (decommit), re-allocate
+    {
+        SegmentPool pool(segment_pool_os(), 8 * MiB);
+        check(pool.active() && pool.capacity() == 8 * MiB, "WindowsSegmentPoolOs reserves 8 MiB");
+        const size_t pop = pool.populate_step(4 * MiB);
+        check(pop == 4 * MiB && pool.resident_bytes() == 4 * MiB, "WindowsSegmentPoolOs populates 4 MiB");
+        uint8_t* p = static_cast<uint8_t*>(pool.allocate(2 * MiB));
+        check(p != nullptr, "WindowsSegmentPoolOs allocates from warm granules");
+        p[0] = 0x5A; p[2 * MiB - 1] = 0xA5;
+        check(p[0] == 0x5A && p[2 * MiB - 1] == 0xA5, "WindowsSegmentPoolOs warm memory readable/writable");
+        check(pool.deallocate(p, 2 * MiB), "WindowsSegmentPoolOs deallocates back to warm");
+        const size_t shrunk = pool.shrink(8 * MiB);
+        check(shrunk == 4 * MiB && pool.resident_bytes() == 0, "WindowsSegmentPoolOs shrink decommits warm granules");
+        uint8_t* p2 = static_cast<uint8_t*>(pool.allocate(2 * MiB));
+        check(p2 != nullptr, "WindowsSegmentPoolOs re-commits cold granules after shrink");
+        p2[0] = 0x3C; p2[2 * MiB - 1] = 0xC3;
+        check(p2[0] == 0x3C && p2[2 * MiB - 1] == 0xC3, "WindowsSegmentPoolOs re-committed memory readable/writable");
+        check(pool.deallocate(p2, 2 * MiB), "WindowsSegmentPoolOs final deallocate");
+    }
+#endif
     std::printf("conversation_segment_pool_test: %d checks passed\n", checks);
     return 0;
 }
