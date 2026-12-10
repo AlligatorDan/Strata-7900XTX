@@ -4414,7 +4414,8 @@ bool launch_pair2(const void* w1, const void* w2, const void* x_q8_1, float* y1,
         case 5: return launch_pair2_n<F, 5>(w1, w2, x_q8_1, y1, y2, n_in, n_out1, n_out2, s);
         case 6: return launch_pair2_n<F, 6>(w1, w2, x_q8_1, y1, y2, n_in, n_out1, n_out2, s);
         case 7: return launch_pair2_n<F, 7>(w1, w2, x_q8_1, y1, y2, n_in, n_out1, n_out2, s);
-        default: return launch_pair2_n<F, 8>(w1, w2, x_q8_1, y1, y2, n_in, n_out1, n_out2, s);
+        case 8: return launch_pair2_n<F, 8>(w1, w2, x_q8_1, y1, y2, n_in, n_out1, n_out2, s);
+        default: return false;
     }
 }
 }  // namespace

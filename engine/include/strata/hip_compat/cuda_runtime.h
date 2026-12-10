@@ -94,6 +94,7 @@
 // (src/core/device.cu; STRATA_WDDM_BUDGET=0: hipMemGetInfo as it is).
 namespace strata::hip_compat {
 hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
+bool wddm_local_info(int device, uint64_t* budget_bytes, uint64_t* usage_bytes);
 }
 #define cudaMemGetInfo ::strata::hip_compat::mem_get_info
 #else

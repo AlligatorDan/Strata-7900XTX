@@ -6252,6 +6252,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
 #endif
                     }
+#if defined(STRATA_USE_HIP)
+                    strata::kernels::qsa_prepare_pooled_f16(st.idx_pooled, 0, m.cs);
+#endif
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
                     // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
                     if (static const bool ovl = std::getenv("STRATA_SEL_OVERLAP") != nullptr; ovl && qsa_index == 0) {
@@ -9355,8 +9358,8 @@ int64_t lm_margin_bytes(bool by_default) {
         return e ? (int64_t) std::atoll(e) << 20 : (int64_t) -1;
     }();
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-    // Windows WDDM + desktop compositor (DWM/Electron) reserves ~700 MiB of reported free VRAM; dipping below it triggers PCIe paging
-    return explicit_v >= 0 ? explicit_v : (int64_t) 768 << 20;
+    // Windows WDDM + desktop compositor + ROCm runtime overhead (~730 MiB gap between hipMemGetInfo and DXGI local usage)
+    return explicit_v >= 0 ? explicit_v : (int64_t) 960 << 20;
 #else
     return explicit_v >= 0 ? explicit_v : (int64_t) (by_default ? 512 : 96) << 20;
 #endif
@@ -9396,13 +9399,32 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
 }
 }  // namespace
 
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+static uint64_t g_lm_wddm_before[64] = {};
+static uint64_t g_lm_wddm_alloc[64] = {};
+static uint64_t g_lm_wddm_retained[64] = {};
+#endif
+
 void Prefill::lm_release() {
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
+    const bool had_dev = m.lm.dev != nullptr;
     if (m.lm.dev) {
         cudaStreamSynchronize(m.cs);
         cudaFree(m.lm.dev);
     }
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    if (had_dev && m.device >= 0 && m.device < 64 && g_lm_wddm_alloc[m.device] > 0) {
+        uint64_t bud = 0, use = 0;
+        if (strata::hip_compat::wddm_local_info(m.device, &bud, &use)) {
+            const uint64_t delta = use > g_lm_wddm_before[m.device] ? (use - g_lm_wddm_before[m.device]) : uint64_t{0};
+            g_lm_wddm_retained[m.device] = std::min(g_lm_wddm_alloc[m.device], delta);
+        }
+        g_lm_wddm_alloc[m.device] = 0;
+    }
+#else
+    (void) had_dev;
+#endif
     m.lm.dev = nullptr;
     m.lm.mixed = m.lm.acc = m.lm.inj = m.lm.R = m.lm.w = m.lm.R1 = m.lm.R2 = nullptr;
     m.lm.R16 = m.lm.R1_16 = m.lm.R2_16 = nullptr;
@@ -9562,8 +9584,33 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     };
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    const int64_t room = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
-    m.lm.free_mib = (int64_t) (free_b >> 20);
+    int64_t room = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
+    uint64_t eff_free_b = free_b;
+    int64_t eff_margin = lm_margin_bytes(lm_by_default_);
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    uint64_t wddm_usage_now = 0;
+    bool have_wddm = false;
+    if (lm_hip_on) {
+        uint64_t wddm_budget = 0;
+        if (strata::hip_compat::wddm_local_info(m.device, &wddm_budget, &wddm_usage_now)) {
+            have_wddm = true;
+            const uint64_t retained = (m.device >= 0 && m.device < 64) ? g_lm_wddm_retained[m.device] : uint64_t{0};
+            const uint64_t net_usage = wddm_usage_now > retained ? (wddm_usage_now - retained) : uint64_t{0};
+            const uint64_t dxgi_headroom = wddm_budget > net_usage ? (wddm_budget - net_usage) : uint64_t{0};
+            static const int64_t dxgi_margin = [] {
+                const char* e = std::getenv("STRATA_PREFILL_LM_MARGIN_MIB");
+                return e ? (int64_t) std::atoll(e) << 20 : (int64_t) 192 << 20;
+            }();
+            const int64_t room_dxgi = (int64_t) dxgi_headroom - dxgi_margin;
+            if (room_dxgi < room) {
+                room = room_dxgi;
+                eff_free_b = dxgi_headroom;
+                eff_margin = dxgi_margin;
+            }
+        }
+    }
+#endif
+    m.lm.free_mib = (int64_t) (eff_free_b >> 20);
     const int64_t fit_step = (lm_hip_on && (lm_force_ || lm_force_env())) ? std::min<int64_t>(m.T, 2048) : m.T;
     auto fit = [&](bool r_dev) {   // the largest super-chunk that fits `room`
         int64_t s = S;
@@ -9583,7 +9630,16 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         // on HIP prefer VRAM-resident R whenever a meaningful super-chunk fits (PCIe D2H+H2D of R costs ~20+ GB/layer)
         const int64_t sv = fit(true);
         const int64_t vram_min = std::min<int64_t>(S, 4096);
-        if (sv >= vram_min) { s_use = sv; r_dev = true; } else s_use = fit(false);
+        bool all_resident = (m.src == nullptr);
+        if (!all_resident && m.cache && m.host_res) {
+            const int32_t ner = strata::prefill::lm_expert_count(g.n_expert, NE);
+            all_resident = true;
+            for (int64_t ll = stage_lb_; ll < stage_le_ && all_resident; ++ll)
+                for (int32_t ee = 0; ee < ner; ++ee)
+                    if (m.host_res[(size_t) ll * ner + ee] < 0) { all_resident = false; break; }
+        }
+        if (sv >= vram_min) { s_use = sv; r_dev = true; }
+        else if (!all_resident) s_use = fit(false);
     } else {   // auto: VRAM when the whole target fits there, else pinned host (the bigger super-chunk wins)
         const int64_t sv = fit(true);
         if (sv == S) { s_use = sv; r_dev = true; } else s_use = fit(false);
@@ -9593,14 +9649,20 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         // --vram-reserve-later-mib, a smaller --max-context): the smallest super-chunk fit() tried, in the cheaper of
         // the row placements this mode allows, plus the margin kept free
         const int64_t s_min = S - (S - min_s) / fit_step * fit_step;
-        const int64_t margin = lm_margin_bytes(lm_by_default_);
-        const int64_t need_mib = ((int64_t) dev_bytes(s_min, mode == 1) + margin + (1 << 20) - 1) >> 20;
+        const int64_t need_mib = ((int64_t) dev_bytes(s_min, mode == 1 || (lm_hip_on && mode == 0)) + eff_margin + (1 << 20) - 1) >> 20;
         int dev = -1;
         if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = -1; }
-        why = "no VRAM for a super-chunk on CUDA" + std::to_string(dev) + " (" + std::to_string(free_b >> 20) +
+        why = "no VRAM for a super-chunk on CUDA" + std::to_string(dev) + " (" + std::to_string(eff_free_b >> 20) +
               " MiB free; the smallest, " + std::to_string(s_min) + " tokens, needs " + std::to_string(need_mib) +
-              " MiB with the " + std::to_string(margin >> 20) + " MiB margin)";
+              " MiB with the " + std::to_string(eff_margin >> 20) + " MiB margin)";
         return 0;
+    }
+    // Single-stage even super-chunk sizing before cudaMalloc: avoids allocating cap then immediately freeing and re-allocating even.
+    if (next_ == nullptr && stage_lb_ == 0 && cap == 0 && lm_even_env()) {
+        const int64_t k = (n + s_use - 1) / s_use;
+        const int64_t round_q = (lm_force_ && no_mixed) ? 256 : m.T;
+        const int64_t even = ((n + k - 1) / k + round_q - 1) / round_q * round_q;
+        if (k >= 2 && even < s_use) s_use = even;
     }
     Impl::LmBufs& lb = m.lm;
     // pinned host: the routing's copy, the tables, and (host mode) the residual rows
@@ -9636,6 +9698,13 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         why = "the super-chunk's buffers (" + std::to_string(bytes >> 20) + " MiB) do not fit";
         return 0;
     }
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    if (have_wddm && m.device >= 0 && m.device < 64) {
+        const uint64_t ret = g_lm_wddm_retained[m.device];
+        g_lm_wddm_before[m.device] = wddm_usage_now > ret ? (wddm_usage_now - ret) : uint64_t{0};
+        g_lm_wddm_alloc[m.device] = bytes;
+    }
+#endif
     lb.dev = d;
     uint8_t* q = (uint8_t*) d;
     auto carve_b = [&](size_t b) { uint8_t* p = q; q += (b + 255) & ~(size_t) 255; return p; };
@@ -9805,6 +9874,24 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     std::vector<std::array<int32_t, 2>> prevs(segs.size());
     for (size_t i = 0; i < segs.size(); ++i) prevs[i] = {ss_of(i)->ple_prev[0], ss_of(i)->ple_prev[1]};
     PfTimer pt;
+    // Opt-in STRATA_KV_PREFETCH=1: overlap host->VRAM KV staging onto m.kv_copy behind GDN/MoE/output layers (matching run_impl)
+    static const bool kv_prefetch_on = [] {
+        const char* e = std::getenv("STRATA_KV_PREFETCH");
+        return e ? std::atoi(e) != 0 : false;
+    }();
+    const bool kv_prefetch = kv_prefetch_on && m.stage.present();
+    if (kv_prefetch) {
+        if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
+            (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
+            (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess)) {
+            err = "prefill (layer-major): KV prefetch stream/events";
+            return false;
+        }
+    }
+    struct KvDrainLm {
+        cudaStream_t stream;
+        ~KvDrainLm() { if (stream) cudaStreamSynchronize(stream); }
+    } kv_drain{kv_prefetch ? m.kv_copy : nullptr};
     // the MMQ row table lives in the borrowed cache slots when the prompt path borrows: written for every prompt
     // (none without an MMQ layer: the FP16 path has no such table)
     if (m.ids_identity) mmq::iota(m.ids_identity, (int64_t) mmq_ids_rows((size_t) m.T), m.cs);
@@ -10499,6 +10586,53 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (tap_on && tap_super_rows > tap_cap_) { err = "prefill: the DFlash2 tap staging is smaller than the super-chunk's tapped rows"; return false; }
 #endif
         const int64_t nc = (int64_t) subs.size();
+        int64_t kv_pend_l = -1, kv_pend_c = -1;
+        auto lm_kv_prefetch_after = [&](int64_t cur_l, int64_t cur_qsa, int64_t cur_c) -> bool {
+            if (!kv_prefetch || kv_pend_l >= 0) return true;
+            auto issue_for = [&](int64_t nl, int64_t nqsa, int64_t nc_idx) -> bool {
+                const LmSub& nsub = subs[(size_t) nc_idx];
+                const int64_t np0 = segs[(size_t) nsub.seg].pos0 + nsub.c0;
+                if (np0 <= 0) return false;
+                const core::QsaState& nst = ss_of((size_t) nsub.seg)->qsa_states[nqsa];
+                if (nst.kv_mode != 1) return false;
+                if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
+                    cudaStreamWaitEvent(m.kv_copy, m.kv_released, 0) != cudaSuccess) {
+                    err = "prefill (layer-major): releasing KV staging pool";
+                    return false;
+                }
+                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), nst.host,
+                                                    core::qsa_kv_format(nst), (np0 + s.page_size - 1) / s.page_size, s, m.kv_copy);
+                if (cudaPeekAtLastError() != cudaSuccess ||
+                    cudaEventRecord(m.kv_ready, m.kv_copy) != cudaSuccess) {
+                    err = "prefill (layer-major): enqueueing KV prefetch";
+                    return false;
+                }
+                kv_pend_l = nl;
+                kv_pend_c = nc_idx;
+                return true;
+            };
+            if (cur_l >= LB && cur_l < LE && core::is_qsa_layer(g, cur_l)) {
+                for (int64_t j = cur_c + 1; j < nc; ++j) {
+                    if (issue_for(cur_l, cur_qsa, j)) return true;
+                    if (!err.empty()) return false;
+                }
+            }
+            int64_t nqsa = cur_qsa + ((cur_l >= LB && cur_l < LE && core::is_qsa_layer(g, cur_l)) ? 1 : 0);
+            for (int64_t nl = std::max(LB, cur_l + 1); nl < LE; ++nl) {
+                if (!core::is_qsa_layer(g, nl)) continue;
+                for (int64_t j = 0; j < nc; ++j) {
+                    if (issue_for(nl, nqsa, j)) return true;
+                    if (!err.empty()) return false;
+                }
+                ++nqsa;
+            }
+            return true;
+        };
+        {
+            int64_t qsa_lb = 0;
+            for (int64_t i = 0; i < std::min(LB, L); ++i) if (core::is_qsa_layer(g, i)) ++qsa_lb;
+            if (!lm_kv_prefetch_after(LB - 1, qsa_lb, nc)) return false;
+        }
         int64_t last_seg0 = -1;
         for (int64_t c = 0; c < nc; ++c) if (subs[(size_t) c].seg == 0) last_seg0 = c;
         ++lm_supers;
@@ -10949,9 +11083,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const bool staged = st.kv_mode == 1;
                         if (staged) {
                             pt.mark(kPfKvStage, cs);
-                            strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                                                core::qsa_kv_format(st),
-                                                                (p0 + s.page_size - 1) / s.page_size, s, cs);
+                            if (kv_pend_l == l && kv_pend_c == c) {
+                                if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
+                                    err = "prefill (layer-major): waiting for KV prefetch";
+                                    return false;
+                                }
+                                kv_pend_l = -1;
+                                kv_pend_c = -1;
+                            } else {
+                                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                    core::qsa_kv_format(st),
+                                                                    (p0 + s.page_size - 1) / s.page_size, s, cs);
+                            }
                             pt.mark(kPfQsa, cs);
                         }
 #if defined(STRATA_USE_HIP)
@@ -11043,6 +11186,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             m.sel_ids + q0 * m.cap, cs, active);
                         }
+#if defined(STRATA_USE_HIP)
+                        if (lm_hip_run && T > 0) strata::kernels::qsa_prepare_pooled_f16(st.idx_pooled, 0, cs);
+#endif
                         const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                            : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
@@ -11066,6 +11212,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                        if (staged && !lm_kv_prefetch_after(l, qsa_index, c)) return false;
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, gated ? ld_a : 0)) return false;
                         ++qsa_index;
                     } else {

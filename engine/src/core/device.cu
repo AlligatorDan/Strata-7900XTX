@@ -216,6 +216,23 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     *free_bytes = *free_bytes > withheld ? *free_bytes - withheld : 0;
     return e;
 }
+
+bool wddm_local_info(int device, uint64_t* budget_bytes, uint64_t* usage_bytes) {
+    if (budget_bytes == nullptr || usage_bytes == nullptr) return false;
+    static const bool off = [] {
+        const char* v = std::getenv("STRATA_WDDM_BUDGET");
+        return v != nullptr && std::atoi(v) == 0;
+    }();
+    if (off) return false;
+    IDXGIAdapter3* adapter = budget_adapter(device);
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    if (adapter == nullptr || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
+        local.Budget == 0)
+        return false;
+    *budget_bytes = local.Budget;
+    *usage_bytes = local.CurrentUsage;
+    return true;
+}
 }  // namespace strata::hip_compat
 #endif
 

@@ -1027,6 +1027,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+#if defined(STRATA_USE_HIP)
+    strata::kernels::qsa_prepare_pooled_f16(st.idx_pooled, 0, cs);
+#endif
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

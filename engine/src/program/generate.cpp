@@ -18691,8 +18691,11 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const int b = act_ids[k];
                     BSlot& q = bs[(size_t) b];
-                    const int share = std::min(batch_mtp_dyn ? batch_mtp_dyn_cap : 3, spare / nact + (k < spare % nact ? 1 : 0));
-                    int want = batch_mtp_dyn ? std::min(share, std::max(1, std::min(batch_mtp_dyn_cap, q.n_drafts))) : 1;
+                    const int room_cap = (int) std::min<int64_t>(
+                        std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1),
+                        std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
+                    const int share = std::min({batch_mtp_dyn ? batch_mtp_dyn_cap : 3, room_cap, spare / nact + (k < spare % nact ? 1 : 0)});
+                    int want = batch_mtp_dyn ? std::min(share, std::max(1, std::min(batch_mtp_dyn_cap, q.n_drafts))) : std::min(1, share);
                     if (batch_mtp_sfx && share >= 1) {
                         auto& sx = sync_batch_sfx(b);
                         int32_t sfx_tok[strata::kernels::kVerifyMaxT] = {};
@@ -18708,7 +18711,7 @@ int main(int argc, char** argv) {
                             if (b < 64) used_sfx[b] = true;
                         }
                     }
-                    if (b < 64) df2_extra[b] = std::max(1, want);
+                    if (b < 64) df2_extra[b] = room_cap > 0 ? std::max(1, want) : 0;
                 }
             }
             // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA/HIP graphs are reused 100%!
@@ -18718,11 +18721,12 @@ int main(int argc, char** argv) {
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((start_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
-                const int extra = (batch_df2 || (batch_mtp && (batch_mtp_dyn || batch_mtp_sfx)))
-                                      ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 1)
-                                      : (batch_mtp ? 1 : 0);
-                if (S + 1 + extra > win_cap) break;
                 BSlot& q = bs[(size_t) b];
+                const int mtp_plain_extra = (q.p + 2 <= o.max_context && strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1 > 0) ? 1 : 0;
+                const int extra = (batch_df2 || (batch_mtp && (batch_mtp_dyn || batch_mtp_sfx)))
+                                      ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : mtp_plain_extra)
+                                      : (batch_mtp ? mtp_plain_extra : 0);
+                if (S + 1 + extra > win_cap) break;
                 if (batch_mtp && !q.draft_ready && !batch_df2) {
                     err = "batch MTP: a live slot has no draft";
                     return false;
@@ -19087,7 +19091,7 @@ int main(int argc, char** argv) {
                                 std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.c_str());
                                 return false;
                             }
-                            sl.n_drafts = batch_mtp_dyn ? batch_mtp_dyn_cap : 1;
+                            sl.n_drafts = next_drafts;
                             sl.draft_ready = true;
                         }
                     }
@@ -22903,8 +22907,10 @@ int main(int argc, char** argv) {
                             return sp.run(lead.tokens, lead.n, lead.pos0, ce);
                         }
                         for (size_t ui = 0; ui < used.size(); ++ui)
-                            if (used_mode[ui] == 2 && (int64_t) used[ui]->ids.size() - 1 > used_f0[ui])
+                            if (used_mode[ui] == 2 && (int64_t) used[ui]->ids.size() - 1 > used_f0[ui]) {
                                 bs[(size_t) used[ui]->slot].cached = false;
+                                bs[(size_t) used[ui]->slot].ids.clear();
+                            }
                         return false;
                     }
                     for (size_t ui = 0; ui < used.size(); ++ui) {
@@ -22959,7 +22965,7 @@ int main(int argc, char** argv) {
                 }();
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
                     if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
-                        !req_imgs.empty() || kvg.on || (!co_set.empty() && !co_tried && admit_slot >= 0))
+                        !req_imgs.empty() || kvg.on || (!co_set.empty() && !co_tried && admit_slot >= 0 && (!co_lcp_on || q >= co_lcp)))
                         // co_run mutates follower slot sessions and may synchronize the device; do it before
                         // starting a reader alongside batch windows (which may also pad those idle slots).
                         return run(q, r);
@@ -23903,15 +23909,17 @@ int main(int argc, char** argv) {
                         const bool declined = ce.rfind("prefill: multi-prompt read declined", 0) == 0;
                         if (!declined) {
                             for (size_t ui = 0; ui < used.size(); ++ui)
-                                if (is_warm[ui] && (int64_t) used[ui]->ids.size() - 1 > f0[ui])
+                                if (is_warm[ui] && (int64_t) used[ui]->ids.size() - 1 > f0[ui]) {
                                     bs[(size_t) used[ui]->slot].cached = false;
+                                    bs[(size_t) used[ui]->slot].ids.clear();
+                                }
                         }
                         std::fprintf(stderr, "strata batch: co-read (followers) of %zu prompt(s) declined (%s)\n",
                                      used.size(), ce.c_str());
                     }
                 }
-                co_set.clear();
             }
+            if (!co_set.empty()) co_set.clear();
             if (!refill(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;

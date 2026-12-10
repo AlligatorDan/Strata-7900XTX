@@ -5603,6 +5603,7 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
 }
 void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
                    void* stream) {
+    static_assert(N % 4 == 0, "moe_combine16 requires N % 4 == 0");
     if (T <= 0) return;
     moe_combine16_kernel<<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
         Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
@@ -5622,6 +5623,7 @@ void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off
 }
 void moe_scatter_add16(const uint16_t* Dm16, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
                        const float* u_w, int64_t n_u, float* acc, void* stream) {
+    static_assert(N % 4 == 0, "moe_scatter_add16 requires N % 4 == 0");
     if (n_u <= 0) return;
     const dim3 grid((unsigned) n_u, (unsigned) ((N / 4 + 255) / 256));
     moe_scatter_add16_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
