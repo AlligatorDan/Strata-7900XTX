@@ -2,6 +2,9 @@
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
+#if defined(STRATA_USE_HIP)
+#include "strata/kernels/qsa_select.hpp"
+#endif
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -479,6 +482,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+#if defined(STRATA_USE_HIP)
+            strata::kernels::qsa_prepare_pooled_f16(st.idx_pooled, 0, nullptr);
+#endif
         }
     }
     const size_t tokens = c.ids.size();
@@ -511,6 +517,9 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+#if defined(STRATA_USE_HIP)
+            strata::kernels::qsa_prepare_pooled_f16(b.idx_pooled, 0, nullptr);
+#endif
         }
     }
     const size_t tokens = ids.size();

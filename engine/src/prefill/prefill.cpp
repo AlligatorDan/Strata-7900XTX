@@ -9419,6 +9419,8 @@ void Prefill::lm_release() {
         if (strata::hip_compat::wddm_local_info(m.device, &bud, &use)) {
             const uint64_t delta = use > g_lm_wddm_before[m.device] ? (use - g_lm_wddm_before[m.device]) : uint64_t{0};
             g_lm_wddm_retained[m.device] = std::min(g_lm_wddm_alloc[m.device], delta);
+        } else {
+            g_lm_wddm_retained[m.device] = 0;
         }
         g_lm_wddm_alloc[m.device] = 0;
     }
@@ -9636,7 +9638,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             all_resident = true;
             for (int64_t ll = stage_lb_; ll < stage_le_ && all_resident; ++ll)
                 for (int32_t ee = 0; ee < ner; ++ee)
-                    if (m.host_res[(size_t) ll * ner + ee] < 0) { all_resident = false; break; }
+                    if (m.host_res[(size_t) ll * (size_t) g.n_expert + (size_t) ee] < 0) { all_resident = false; break; }
         }
         if (sv >= vram_min) { s_use = sv; r_dev = true; }
         else if (!all_resident) s_use = fit(false);
@@ -10591,10 +10593,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (!kv_prefetch || kv_pend_l >= 0) return true;
             auto issue_for = [&](int64_t nl, int64_t nqsa, int64_t nc_idx) -> bool {
                 const LmSub& nsub = subs[(size_t) nc_idx];
-                const int64_t np0 = segs[(size_t) nsub.seg].pos0 + nsub.c0;
-                if (np0 <= 0) return false;
                 const core::QsaState& nst = ss_of((size_t) nsub.seg)->qsa_states[nqsa];
                 if (nst.kv_mode != 1) return false;
+                const int64_t np0 = segs[(size_t) nsub.seg].pos0 + nsub.c0;
+                // Stop at the first staged sub-chunk even when np0 == 0 (zero prior pages to stage):
+                // it will still write/read m.stage on cs, so prefetching a later sub-chunk/layer here would race it.
+                if (np0 <= 0) return true;
                 if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
                     cudaStreamWaitEvent(m.kv_copy, m.kv_released, 0) != cudaSuccess) {
                     err = "prefill (layer-major): releasing KV staging pool";
