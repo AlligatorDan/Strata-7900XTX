@@ -140,7 +140,23 @@ KEEP_CKPT_KEY = "_strata_keep_ckpt"     # Inkling: a later pass of one request -
 
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
+# low-effort instruction in place of the xhigh one; "wrap" closes the thinking with REASONING_WRAP_UP and lets the
+# model answer from the live KV prefix with its original sampling.  All off by default.
+REASONING_LOOP_RECOVERY_MODES = ("stop", "recover", "wrap")
+
+
+def parse_reasoning_loop_recovery(value):
+    """Validate config "reasoning_loop_recovery": false (default), "stop", "recover" (or true), or "wrap"."""
+    if value is True:
+        return "recover"
+    if value is False:
+        return False
+    if value in REASONING_LOOP_RECOVERY_MODES:
+        return value
+    raise ValueError('config "reasoning_loop_recovery" must be false, "stop", "recover" or "wrap", '
+                     f"not {value!r}")
+
+
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 
 
@@ -329,6 +345,12 @@ COALESCE_BURST_MS = max(10, int(os.environ.get("STRATA_COALESCE_BURST_MS") or 25
 # (waking immediately on the next request's arrival) before sending a long prompt down the solo GEN path.
 # Avoids reading a burst's shared prefix twice (once in solo GEN and once in promoted followers' BCO).
 COALESCE_SOLO_WAIT_MS = max(0, int(os.environ.get("STRATA_COALESCE_SOLO_WAIT_MS") or 0))
+
+
+# Opt-in (default 0 = off): budget COALESCE_TOKENS against each prompt's estimated unread delta
+# (len(prompt) - held slot prefix) rather than full prompt length, so long warm multi-turn sessions
+# (64K-215K context with small unread deltas) still coalesce into a single layer-major prefill pass.
+COALESCE_DELTA_BUDGET = os.environ.get("STRATA_COALESCE_DELTA_BUDGET") == "1"
 
 
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen

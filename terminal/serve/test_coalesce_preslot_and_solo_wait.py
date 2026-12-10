@@ -18,6 +18,7 @@ def _make_stub_engine(batch=4):
     eng.wait_lens = []
     eng.arrivals = []
     eng.slot_busy = [False] * batch
+    eng.slot_order = list(range(batch))
     eng.slot_claims = set()
     eng.slot_releasing = set()
     eng.slot_held = [[] for _ in range(batch)]
@@ -92,7 +93,7 @@ class CoalesceSoloWaitTest(unittest.TestCase):
         eng = _make_stub_engine(batch=4)
         sent = []
         eng._send = lambda line: sent.append(line)
-        eng._coalesce = lambda c, p: sent.append("COALESCE_CALLED")
+        eng._coalesce = lambda c, p, lead_slot=None: sent.append("COALESCE_CALLED")
         eng.pick_slot = lambda p, patience_until=None: 0
 
         # Minimal queue stubs for BGEN path
@@ -150,6 +151,46 @@ class CoalesceSoloWaitTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "STOP_TEST_AFTER_SEND"):
                 next(gen)
         self.assertTrue(any(s.startswith("GEN ") for s in sent), sent)
+
+
+class CoalesceDeltaBudgetTest(unittest.TestCase):
+    def test_delta_budget_allows_long_warm_prompts_with_small_unread_delta(self):
+        eng = _make_stub_engine(batch=4)
+        sent = []
+        eng._send = lambda line: sent.append(line)
+        eng.slot_busy = [True, False, False, False]
+        # Lead in slot 0 has 70000 held tokens + 1000 unread; follower wants slot 1 with 70000 held + 1000 unread.
+        lead_prefix = list(range(1, 70001))
+        foll_prefix = list(range(100001, 170001))
+        eng.slot_held[0] = lead_prefix
+        eng.slot_held[1] = foll_prefix
+        lead_prompt = lead_prefix + list(range(500001, 501001))
+        foll_prompt = foll_prefix + list(range(600001, 601001))
+
+        lead_cancel = threading.Event()
+        foll_cancel = threading.Event()
+        eng.wait_lens = [[len(foll_prompt), time.monotonic(), True, foll_prompt, foll_cancel]]
+
+        # With default full-prompt budgeting (COALESCE_TOKENS=96000), 71K + 71K = 142K > 96K -> rejected
+        with mock.patch.object(server, "COALESCE_PREFILL", 4), \
+                mock.patch.object(server, "COALESCE_TOKENS", 96000), \
+                mock.patch.object(server, "COALESCE_MIN_REQS", 2), \
+                mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                mock.patch.object(server, "COALESCE_DELTA_BUDGET", False):
+            eng._coalesce(lead_cancel, lead_prompt, lead_slot=0)
+        self.assertEqual(sent, [])
+        self.assertIsNone(getattr(foll_cancel, "_strata_preslot", None))
+
+        # With COALESCE_DELTA_BUDGET=True, unread 1000 + 1000 = 2000 <= 96000 -> coalesced into slot 1!
+        with mock.patch.object(server, "COALESCE_PREFILL", 4), \
+                mock.patch.object(server, "COALESCE_TOKENS", 96000), \
+                mock.patch.object(server, "COALESCE_MIN_REQS", 2), \
+                mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                mock.patch.object(server, "COALESCE_DELTA_BUDGET", True):
+            eng._coalesce(lead_cancel, lead_prompt, lead_slot=0)
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith("BCO 1 "), sent[0][:40])
+        self.assertEqual(getattr(foll_cancel, "_strata_preslot", None), 1)
 
 
 if __name__ == "__main__":
