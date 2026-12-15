@@ -1,10 +1,10 @@
 # Strata-7900XTX (`q4-turbo-gfx1100`)
 
-RX 7900 XTX (`gfx1100` / RDNA3 Wave32) optimized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), focused on **100% lossless Qwen4-35B-A3B (`q4_lite`, Pure `Q6_K` Head)** with 256K elastic INT8 KV context (`10,240/10,240` experts VRAM-resident with zero evictions), MTP `1207` + coupled Gumbel / suffix-v3 speculative decoding, SSD conversation streaming, and custom ROCm/HIP Wave32 kernels.
+RX 7900 XTX (`gfx1100` / RDNA3 Wave32) optimized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), focused on **100% lossless 4-slot Qwen4-35B-A3B (`q4_lite`, Pure `Q6_K` Head)** with 256K elastic INT8 KV context (`16,384` GPU-resident KV tokens, `10,240/10,240` experts VRAM-resident with zero evictions), layer-major coalesced multi-slot prefill (`STRATA_LM_HIP`, `STRATA_COALESCE_PREFILL`), MTP `1207` + coupled Gumbel / suffix-v3 speculative decoding, SSD conversation streaming with `WindowsSegmentPoolOs`, opt-in agent loop guards, and custom ROCm/HIP Wave32 kernels.
 
 ## Branch Layout
 
-- `q4-turbo-gfx1100` *(default)* — RX 7900 XTX (`gfx1100`) Wave 1–12 kernel stack, PR `#8894` Wave32 verify-window kernels, Tier-1 Qwen4 serve reliability fixes, and SSD-swap stack (rebased on upstream `0.1.76`).
+- `q4-turbo-gfx1100` *(default)* — RX 7900 XTX (`gfx1100`) Wave 1–12 kernel stack, 4-slot HIP batching + layer-major coalesced prefill, PR `#8894` Wave32 verify-window kernels, upstream serve reliability fixes, opt-in shell/OpenCode loop guards, and SSD-swap stack (rebased on upstream `0.1.76`).
 - `main` — Clean mirror of `upstream/main` (`Niko1221/Strata`) for rebasing and upstream syncs.
 
 ## Key Additions Over `upstream/main`
@@ -13,7 +13,7 @@ All fork optimizations are strictly **opt-in via environment variables or CLI fl
 
 ### Decode Kernels (`gfx1100` / RDNA3 Wave32)
 - **Wide Wave32 MMVQ & PLE Fused Postops (`STRATA_RDNA_MMVQ_WIDE=3`, `STRATA_RDNA_IQ4XS_V2=2`, `STRATA_DF_PLE=1`, `STRATA_PLE_FUSE4=1`)** (`engine/src/kernels/cuda/rdna_mmvq.cu`, `engine/src/kernels/cuda/native_ple_postops.cu`) — Wide RDNA3 Wave32 GEMV (`-0.25 ms/w @ T=4`), fused decode PLE (`-0.25 ms/w hc0`), and PR `#8894` 4-row fused PLE postops (`128/128` bit-exact).
-- **Wave32 GDN `a/b`, `BV=8` Recurrence & Fused QKV+Z (`STRATA_GDN_AB_HIP=1`, `STRATA_GDN_BV8=2`, `STRATA_FUSE_CONVAB=1`, `STRATA_GDN_PAIR_QKVZ=1`, `STRATA_GDN_OUT_NORM_128=1`)** (`engine/src/kernels/cuda/verify_kernels.cu`, `engine/src/kernels/cuda/native_mmvq.cu`, `engine/src/core/verify.cpp`) — 4-warp/row vectorized GDN `a/b` (`2.0×` @ `T=4`, `4.1×` @ `T=8`), 512-CTA single-wave `BV=8` recurrence with 0 `__syncthreads()` (`-17%` @ `T=4`, `-27%` @ `T=8`), plus PR `#8894` fused QKV+Z MMVQ and Wave32 DPP 128-thread output norm (`256/256` bit-exact).
+- **Wave32 GDN `a/b`, `BV=8` Recurrence & Fused QKV+Z (`STRATA_GDN_AB_HIP=2`, `STRATA_GDN_BV8=2`, `STRATA_FUSE_CONVAB=1`, `STRATA_GDN_PAIR_QKVZ=1`, `STRATA_GDN_OUT_NORM_128=1`)** (`engine/src/kernels/cuda/verify_kernels.cu`, `engine/src/kernels/cuda/native_mmvq.cu`, `engine/src/core/verify.cpp`) — 4-warp/row vectorized GDN `a/b` (`2.0×` @ `T=4`, `4.1×` @ `T=8`), 512-CTA single-wave `BV=8` recurrence with 0 `__syncthreads()` (`-17%` @ `T=4`, `-27%` @ `T=8`), plus PR `#8894` fused QKV+Z MMVQ and Wave32 DPP 128-thread output norm (`256/256` bit-exact).
 - **Low-VGPR HC `Q8_0` Down & LDS-Fused HC Up (`STRATA_HC_Q8=1`, `STRATA_GR_DOWN_HIP=2`, `STRATA_GR_UP_HIP=5`)** (`engine/src/kernels/cuda/fused_gr.cu`) — Eliminates `540 B/thread` private scratch spill in `hc_down` (`-91 µs @ T4`, `-294 µs @ T8`), paired with Wave32 LDS-fused `hc_up` (`128/128` bit-exact).
 - **Vectorized 4-Wave Router, Wave32 DPP Top-K & 8-Lane `IQ3_S` Experts (`STRATA_ROUTER_HIP=1`, `STRATA_ROUTER_TOPK_FAST=1`, `STRATA_VK_DPP=1`, `STRATA_EXPERT_GFX11=3`, `STRATA_SH9_HIP=2`)** (`engine/src/kernels/cuda/native_bf16.cu`, `engine/src/kernels/cuda/verify_kernels.cu`, `engine/src/kernels/cuda/iq_kernels.cu`, `engine/src/kernels/cuda/moe_sh9_q4.cuh`) — `uint4` BF16 router GEMV, RDNA3 DPP (`permlanex16`/`update_dpp`) router top-k/plan/argmax, 8-lane sub-warp `IQ3_S` expert down (`-93 µs @ T4`, `-255 µs @ T8`), and Wave32 shared expert kernels.
 - **Pure `Q6_K` LM Head Default (`STRATA_HEAD_Q4=0`, recommended) + Opt-In `Q4_0` LM Head (`STRATA_HEAD_Q4=1`)** (`engine/src/core/native_head.cpp`, `engine/src/kernels/cuda/rdna_mmvq.cu`) — Pure `Q6_K` avoids requantization and lifts 386-item accuracy by `+1.04 pp` (`93.26%` vs `92.23%`) with zero reasoning loops; `STRATA_HEAD_Q4=1` remains opt-in for `+125 MiB` VRAM headroom.
@@ -27,9 +27,15 @@ All fork optimizations are strictly **opt-in via environment variables or CLI fl
 - **Custom `q4_lite` hipBLASLt Tuning Table** ([terminal/tools/hip/gfx1100-q4lite-hipblaslt-100500.txt](terminal/tools/hip/gfx1100-q4lite-hipblaslt-100500.txt)) — `gfx1100` ROCm `100500` tuning table covering all `q4_lite` GEMM shapes (`N=2048`, `FF=512`, `C=8192`).
 - **DFlash-2 Reliability Fixes (`97559a22b`, `187b4be46`)** — Fixed `STRATA_PF_COMPACT` BF16 residual aliasing with `--draft-tap block-input`, added `STRATA_DRAFT_CONF` env fallback, and fixed an OOB FP32 write into the FP16 KV ring in `Dflash2Drafter::rebuild_ring()` (`STRATA_DF2_KV_F16=1`) that caused post-restore collapse.
 
-### Serve Reliability, Suffix V3 & Upstream PRs
-- **Tier-1 Qwen4 Serve Reliability Fixes (`bdf4d2be1`)** — Integrates `a16119dac`, `#8073`, `#8249` + `@Keoian`, `#8268`, `#8679`, `#8215` (tool-call envelope handling, `</think>` quote parsing, bare reasoning call extraction, tool markup retry, and reasoning loop recovery/rescue; `105/105` serve tests passing).
-- **Lossless Engine PR Integrations (`3164e1e29` + prior)** — Includes `#8979` (sparse `SuffixDrafter::reset()`), `#8725` (`STRATA_SUFFIX_V3=1`), `#8570`, `#8873`, `#8976`, `#8212`, `#8399`, `#7936` (opt-in `STRATA_MTP_DROP_TAIL`), `#8894` (`STRATA_PLE_FUSE4=1` + Wave32 verify kernels), plus earlier `#8562`, `#8563`, `#8469`, `#8603`, `#8480`, `#8683`, `#8610`, `#8628`, `#7858`, `#8604`, `#7353`, `#7842`, `#7896`, `#8346`, `#8430`, `#8432`, `#8433`, `#8528`.
+### Multi-Slot Batching, Layer-Major Coalesced Prefill & Windows SSD-Swap (`gfx1100`)
+- **4-Slot HIP Batched Decode & Wide T=9..16 Kernels (`STRATA_BATCH_QSA_STREAM_OPT=1`, `STRATA_BATCH_HIP_GROUPS=1`, `STRATA_BATCH_SHARE_ROPE=1`, `STRATA_BATCH_MTP=1`, `STRATA_BATCH_MTP_FUSED=1`, `STRATA_BATCH_ASYNC_COMMIT=1`, `STRATA_BATCH_MTP_DYNAMIC=2`, `STRATA_BATCH_MTP_SFX=1`, `STRATA_ROUTER_HIP_WIDE=1`, `STRATA_QSA_ATTN_BATCH64=1`, `STRATA_ATTN_MERGE_V2=1`, `STRATA_ATTN_V3_SLOTS=1`, `STRATA_PAIR2_WIDE_HIP=1`, `STRATA_RDNA_Q80_PAIR_WIDE=1`, `STRATA_GR_WIDE_HIP=2`)** — Eliminates RDNA3 `T=9..16` batched decode cliffs with opt-in wide HIP kernels, batch layer-commit, MTP pick skip, dynamic multi-draft, and batch suffix.
+- **Layer-Major Coalesced Prefill & LCP Prefix Sharing (`STRATA_LM_HIP=1`, `STRATA_COALESCE_LCP=1`, `STRATA_PREFILL_LM_TOKENS=80000`, `STRATA_COALESCE_PREFILL=4`, `STRATA_COALESCE_TOKENS=524288`, `STRATA_COALESCE_DELTA_BUDGET=1`, `STRATA_COALESCE_MIN_REQS=2`, `STRATA_COALESCE_BURST_MS=500`, `STRATA_COALESCE_WAIT_MS=150`, `STRATA_COALESCE_SOLO_WAIT_MS=100`)** — Ports `Prefill::run_multi` to HIP with Windows WDDM headroom, KV prefetch, warm follower-slot LCP preservation, and delta-budget coalescing.
+- **Windows Segment Pool & Direct KV DMA (`STRATA_PARK_SEGPOOL_MIB=2048`, `STRATA_PARK_ASYNC=0`, `STRATA_KV_HOST_DMA=1`, `STRATA_PLE_COMPACT=1`, `STRATA_PLE_COPY_STREAM=1`, `STRATA_ARENA_PIN_GIB=none`)** — `WindowsSegmentPoolOs` backing for parked conversation segments plus host-DMA KV transfers and compacted PLE copies.
+
+### Serve Reliability, Loop Guards, Suffix V3 & Upstream PRs
+- **Serve Reliability Fixes (`bdf4d2be1`, `0eea10dfe`)** — Integrates `a16119dac`, `#8073`, `#8249` + `@Keoian`, `#8268`, `#8679`, `#8215`, `#9089`, `#9051`, `#9052`, `#6315`, `#9103`, `#9105` (tool-call envelope handling, `tool_name_case: "fold"`, `</think>` quote parsing, bare reasoning call extraction, tool markup retry, SSE nodelay burst, and `reasoning_loop_recovery: "wrap"`).
+- **Opt-In Agent Loop & OpenCode Idle Guards (`terminal/serve/tool_loop_guards.py`)** — Off by default (byte-identical default path). Enable via `"shell_loop_feedback": true` (`STRATA_SHELL_LOOP_FEEDBACK=1`) to warn on 3 consecutive copies of a shell command or sequence (period 1–16, normalizing `/tmp/` numbering with backoff), and `"opencode_idle_guard": true` (`STRATA_OPENCODE_IDLE_GUARD=1`) to catch repeated OpenCode `execute` literal-string return loops (warning at 3 calls, one-turn tool cutoff at 4+ calls for both pending background jobs and repeated completion markers).
+- **Lossless Engine PR Integrations (`b9369a908`, `3164e1e29` + prior)** — Includes `#9012+V3`, `#9072`, `#6813`, `#9216`, `#9088`, `5173db096`, `#9187` (deterministic epilogue), `#8979` (sparse `SuffixDrafter::reset()`), `#8725` (`STRATA_SUFFIX_V3=1`), `#8570`, `#8873`, `#8976`, `#8212`, `#8399`, `#7936` (opt-in `STRATA_MTP_DROP_TAIL`), `#8894` (`STRATA_PLE_FUSE4=1` + Wave32 verify kernels), plus earlier `#8562`, `#8563`, `#8469`, `#8603`, `#8480`, `#8683`, `#8610`, `#8628`, `#7858`, `#8604`, `#7353`, `#7842`, `#7896`, `#8346`, `#8430`, `#8432`, `#8433`, `#8528`.
 - **SSD Conversation Tier Streaming (`STRATA_SPILL_STREAM=1`)** — Streams parked conversations directly to SSD without a host copy and restores cleanly under RAM pressure.
 
 ## Building on Windows (ROCm / HIP `gfx1100`)
@@ -50,9 +56,40 @@ Unit tests:
 .\build-q4lite-gfx1100\suffix_drafter_test.exe
 ```
 
-## Recommended RX 7900 XTX Lossless Configuration (`Qwen4-35B-A3B` IQ3_S + MTP `1207`)
+## Recommended RX 7900 XTX Production Configuration (`Qwen4-35B-A3B` IQ3_S, 4-Slot 256K + MTP `1207`)
 
-**Key CLI args:** `--kv int8 --kv-grow --max-context 262144 --prefill 16384 --vram-reserve-mib 1024 --spec 8 --spec-min-p 0.5 --lookup-max-t 16 --lookup-sizes 10,12,16 --conversation-cache-mib 16384 --conversation-cache-min-free-mib 6144` (with `"qwen4_mtp": "<path/to/mtp-rt-1207>"` and elastic CPU vision).
+**Key CLI args:**
+`--kv int8 --kv-resident 16384 --max-context 262144 --prefill 16384 --vram-reserve-mib 1024 --spec 8 --spec-min-p 0.5 --lookup-max-t 16 --lookup-sizes 10,12,16 --conversation-cache-mib 16384 --conversation-cache-min-free-mib 4096 --vision`
+(using the original `Qwen4-35B-A3B` `IQ3_S` weights with shared `IQ4_NL` PLE table, `"qwen4_mtp": "<path/to/mtp-rt-1207>"`, `"qwen4_mtp_mode": "auto"`, `"qwen4_mtp_spec": 8`, and elastic CPU vision).
+
+**Server & sampling settings:**
+
+```json
+{
+  "parallel": 4,
+  "effort": "high",
+  "thinking": "on",
+  "sampling": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "repetition_penalty": 1.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0
+  },
+  "tool_name_case": "fold",
+  "reasoning_loop_recovery": "wrap",
+  "shell_loop_feedback": true,
+  "opencode_idle_guard": true
+}
+```
+
+**Recommended client reasoning presets (e.g. OpenCode):**
+- **Default (`high`):** `8,192` reasoning tokens (`32,768` max output tokens)
+- **`low`:** `2,048` reasoning tokens · **`xhigh`:** `16,384` reasoning tokens · **`off`:** reasoning disabled
+
+**Environment variables (`env`):**
 
 ```json
 {
@@ -79,6 +116,7 @@ Unit tests:
   "STRATA_SPEC_MIN_P": "0.0",
   "STRATA_SPEC_PROB": "0",
   "STRATA_SPEC_MAX": "8",
+  "STRATA_SPEC_GREEDY_DELTA": "0.0",
   "STRATA_SPEC_COUPLED": "1",
   "STRATA_SPEC_GUMBEL": "1",
   "STRATA_MTP_HIP_PRIO": "1",
@@ -91,7 +129,7 @@ Unit tests:
   "STRATA_SELECT_WMMA": "1",
   "STRATA_SELECT_F16": "4",
   "STRATA_MMVF_ROWS": "0",
-  "STRATA_GDN_AB_HIP": "1",
+  "STRATA_GDN_AB_HIP": "2",
   "STRATA_GDN_BV8": "2",
   "STRATA_GDN_SPLIT": "8",
   "STRATA_Q6_PACKED": "0",
@@ -142,11 +180,43 @@ Unit tests:
   "STRATA_GDN_PAIR_QKVZ": "1",
   "STRATA_ROUTER_TOPK_FAST": "1",
   "STRATA_GDN_OUT_NORM_128": "1",
-  "STRATA_VK_DPP": "1"
+  "STRATA_VK_DPP": "1",
+  "STRATA_PLE_COMPACT": "1",
+  "STRATA_PLE_COPY_STREAM": "1",
+  "STRATA_BATCH_QSA_STREAM_OPT": "1",
+  "STRATA_BATCH_HIP_GROUPS": "1",
+  "STRATA_BATCH_SHARE_ROPE": "1",
+  "STRATA_BATCH_MTP": "1",
+  "STRATA_BATCH_MTP_FUSED": "1",
+  "STRATA_BATCH_ASYNC_COMMIT": "1",
+  "STRATA_BATCH_MTP_DYNAMIC": "2",
+  "STRATA_BATCH_MTP_SFX": "1",
+  "STRATA_ROUTER_HIP_WIDE": "1",
+  "STRATA_QSA_ATTN_BATCH64": "1",
+  "STRATA_ATTN_MERGE_V2": "1",
+  "STRATA_ATTN_V3_SLOTS": "1",
+  "STRATA_PAIR2_WIDE_HIP": "1",
+  "STRATA_RDNA_Q80_PAIR_WIDE": "1",
+  "STRATA_GR_WIDE_HIP": "2",
+  "STRATA_ARENA_PIN_GIB": "none",
+  "STRATA_LM_HIP": "1",
+  "STRATA_COALESCE_LCP": "1",
+  "STRATA_PREFILL_LM_TOKENS": "80000",
+  "STRATA_COALESCE_PREFILL": "4",
+  "STRATA_COALESCE_TOKENS": "524288",
+  "STRATA_COALESCE_DELTA_BUDGET": "1",
+  "STRATA_COALESCE_MIN_REQS": "2",
+  "STRATA_COALESCE_BURST_MS": "500",
+  "STRATA_COALESCE_WAIT_MS": "150",
+  "STRATA_COALESCE_SOLO_WAIT_MS": "100",
+  "STRATA_PARALLEL_STICKY_S": "120",
+  "STRATA_PARK_SEGPOOL_MIB": "2048",
+  "STRATA_PARK_ASYNC": "0",
+  "STRATA_KV_HOST_DMA": "1"
 }
 ```
 
-> Uses **Pure `Q6_K` LM Head (`STRATA_HEAD_Q4=0`)** for 100% lossless output (`~3,505 MiB` free VRAM with all `10,240/10,240` experts loaded and all 11 verify graphs captured in `285 ms`). Set `"STRATA_HEAD_Q4": "1"` only if you need an extra `+125 MiB` VRAM.
+> Uses **Pure `Q6_K` LM Head (`STRATA_HEAD_Q4=0`)** for 100% lossless output (`~3,505 MiB` free VRAM with all `10,240/10,240` experts loaded and all 11 verify graphs captured in `285 ms`). Set `"STRATA_HEAD_Q4": "1"` only if you need an extra `+125 MiB` VRAM. Experimental mechanisms (progress detection, adaptive temperature, short/handoff review, and budget reminders) are intentionally left disabled in production.
 
 ## Benchmarks (RX 7900 XTX · Qwen4-35B-A3B IQ3_S · 256K INT8 KV)
 
