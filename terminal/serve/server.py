@@ -353,6 +353,12 @@ from serve import inkling_dialect  # noqa: E402
 from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
+from serve.tool_loop_guards import (  # noqa: E402
+    guard_opencode_chat,
+    opencode_idle_guard_setting,
+    shell_loop_feedback_setting,
+    with_shell_loop_feedback,
+)
 from serve import qwen4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
@@ -4764,6 +4770,8 @@ class Service:
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.tool_name_case = "exact"                     # config "tool_name_case": "fold" takes `Bash` for a declared `bash` (opt-in)
+        self.shell_loop_feedback = False                  # opt-in: config "shell_loop_feedback": true or STRATA_SHELL_LOOP_FEEDBACK=1
+        self.opencode_idle_guard = False                  # opt-in: config "opencode_idle_guard": true or STRATA_OPENCODE_IDLE_GUARD=1
         self.undeclared_tool_calls = "text"               # #4622: config "undeclared_tool_calls": "call" hands a call of an undeclared name to the client
         self.tool_call_recovery = True                    # default on (0.2.8): tool calls in forms next to the template's; config "tool_call_recovery": false turns it off
         # (a): a reply to a request with tools that ends in tool-call markup that is no call is written again once (default
@@ -6039,6 +6047,14 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        if self.shell_loop_feedback:
+            messages, loop_event = with_shell_loop_feedback(messages)
+            if loop_event is not None and store:
+                print(
+                    f"[strata] shell_loop_feedback period={loop_event.period} "
+                    f"copies={loop_event.copies} level={loop_event.level}",
+                    flush=True,
+                )
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
@@ -8978,6 +8994,10 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
+            if svc.opencode_idle_guard:
+                messages, tools, kw = guard_opencode_chat(
+                    req, (messages, tools, kw), tool_choice_of(req.get("tool_choice"))[0]
+                )
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
@@ -10532,6 +10552,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.tool_call_recovery = tool_call_recovery_setting(cfg)
     svc.undeclared_tool_calls = undeclared_tool_calls_setting(cfg)
     svc.tool_name_case = tool_name_case_setting(cfg)
+    svc.shell_loop_feedback = shell_loop_feedback_setting(cfg)
+    svc.opencode_idle_guard = opencode_idle_guard_setting(cfg)
+    if svc.shell_loop_feedback or svc.opencode_idle_guard:
+        guards = [name for name, on in (
+            ("shell_loop_feedback", svc.shell_loop_feedback),
+            ("opencode_idle_guard", svc.opencode_idle_guard),
+        ) if on]
+        print(f"[strata] opt-in agent loop guards enabled: {', '.join(guards)}", flush=True)
     retry = cfg.get("tool_markup_retry", True)         # (a): false (or STRATA_TOOL_MARKUP_RETRY=0) sends the markup as text
     if not isinstance(retry, bool):
         raise SystemExit(f"[strata] config \"tool_markup_retry\" must be true or false, not {retry!r}")
