@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <random>
 #include <string>
 
 using namespace strata::core;
@@ -410,6 +412,64 @@ int main() {
         }   // the destructor: 7 finishes, 9 is not written (queued at the end)
         check(written == std::vector<int>({7}) || written == std::vector<int>({7, 9}),
               "the destructor finishes the write in flight and does not hang");
+        {   // #9664: wait_done returns once one image is written, not when the writer is idle
+            Gate g3, g4;
+            BackgroundWriter<int> w([&](const int& v) -> uint64_t { (v == 1 ? g3 : g4).enter(); return 1; });
+            check(!w.wait_done(), "wait_done on an idle writer with nothing written: false at once");
+            w.push(1);
+            g3.wait_entered(1);
+            w.push(2);
+            std::atomic<bool> got{false};
+            std::thread t([&] { got = w.wait_done(); });
+            std::this_thread::sleep_for(100ms);
+            check(!got.load(), "wait_done waits while the first is being written");
+            g3.release();
+            g4.wait_entered(1);   // the first is done, the second is in flight
+            t.join();
+            check(got.load() && !w.idle() && w.take_done().size() == 1, "wait_done returns with the first written, the second in flight");
+            g4.release();
+            check(w.wait_done() && w.take_done().size() == 1, "and again for the second");
+            check(!w.wait_done(), "then nothing is left to wait for");
+        }
+        {   // #6726: resuming the first image does not wait for the next write
+            Gate first, second;
+            BackgroundWriter<int> w([&](const int& item) -> uint64_t {
+                (item == 1 ? first : second).enter();
+                return (uint64_t) item * 10;
+            });
+            w.push(1);
+            first.wait_entered(1);
+            w.push(2);
+            auto restored = std::async(std::launch::async, [&] {
+                return w.take_best(0, [](int item) { return item == 1 ? 1 : 0; });
+            });
+            first.release();
+            second.wait_entered(1);
+            check(restored.wait_for(2s) == std::future_status::ready, "the first match returns during the next write");
+            second.release();
+            const auto back = restored.get();
+            w.wait_idle();
+            const auto done = w.take_done();
+            check(back && back->item == 1 && back->serial == 10, "the first match keeps its written serial");
+            check(done.size() == 1 && done[0].item == 2 && done[0].serial == 20, "the other image finishes normally");
+        }
+        {   // a queued match can be taken from RAM before the write even starts
+            Gate first;
+            BackgroundWriter<int> w([&](const int& item) -> uint64_t { first.enter(); return (uint64_t) item * 10; });
+            w.push(1);
+            first.wait_entered(1);
+            w.push(2);
+            auto restored = std::async(std::launch::async, [&] {
+                return w.take_best(0, [](int item) { return item == 2 ? 1 : 0; });
+            });
+            check(restored.wait_for(2s) == std::future_status::ready, "the queued match returns during the first write");
+            first.release();
+            const auto back = restored.get();
+            w.wait_idle();
+            const auto done = w.take_done();
+            check(back && back->item == 2 && back->serial == 0, "the queued match is unwritten");
+            check(done.size() == 1 && done[0].item == 1 && done[0].serial == 10, "only the other image is written");
+        }
         // a SavedConversation through the real SSD tier, while the serve thread matches and takes by serial
         auto img = [](std::vector<int32_t> ids, uint8_t fill) {
             SavedConversation s;
@@ -588,6 +648,36 @@ int main() {
         check(one.put(image(50), id, err, &g2) && !one.find(g1) && one.find(g2), "guard: cleared, the put evicts it");
         one.close();
         fs::remove_all(groot, ec);
+    }
+    {   // #6658: a memory refusal keeps a persistent entry for the retry; a failure that is not memory still removes it
+        const fs::path rroot = fs::temp_directory_path() / ("strata-spill-refusal-" + std::to_string(std::random_device{}()));
+        fs::remove_all(rroot, ec);
+        const SessionFileIdentity A{0xc1, 5};
+        std::string e;
+        size_t cleaned = 0, adopted = 99;
+        ConversationSpill sp;
+        check(sp.open(rroot, uint64_t(5) << 20, e, &cleaned, &A, &adopted) && sp.persistent(), "refusal: a persistent store opens");
+        SavedConversation img;
+        img.live.ids = {5, 6, 7};
+        img.live.gdn.assign(1 << 18, 3);
+        img.cvec = true;
+        check(sp.put(img, A, e) && sp.size() == 1, "refusal: the entry is written");
+        const auto m = sp.best(std::vector<int32_t>{5, 6, 7, 8}, {}, true);
+        check(m.tokens == 3, "refusal: found by its prefix");
+        SessionReadLimits refusing;
+        refusing.admit = [](uint64_t, std::string& why) { why = "not enough RAM to read it (test)"; return false; };
+        SavedConversation back;
+        check(!sp.take_serial(m.serial, A, refusing, back, e), "refusal: the read fails");
+        check(e.find("not enough RAM") != std::string::npos, "refusal: the error says why");
+        check(sp.size() == 1 && sp.find(m.serial), "refusal: a memory refusal keeps the entry listed");
+        check(sp.take_serial(m.serial, A, {}, back, e) && back.live.ids == std::vector<int32_t>({5, 6, 7}) &&
+              back.live.gdn == std::vector<uint8_t>(1 << 18, 3), "refusal: the retry reads it back byte for byte");
+        check(sp.size() == 1 && sp.find(m.serial), "refusal: the read leaves the entry in place (persistent)");
+        const SessionFileIdentity B{0xc2, 5};
+        check(!sp.take_serial(m.serial, B, {}, back, e) && !sp.find(m.serial) && sp.size() == 0,
+              "refusal: a failure that is not memory still removes the entry");
+        sp.close();
+        fs::remove_all(rroot, ec);
     }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);

@@ -1941,6 +1941,7 @@ void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
 bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+    last_rec_bitplane_ = -1;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const WeightTable& wt = *wt_;
@@ -2534,7 +2535,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
 #endif
                                     tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
-                                    wout->native_type == 8;
+                                    wout->native_type == 8 &&
+                                    // the megakernel reads the GGUF blocks: none left in a STRATA_Q8_INPLACE=1 matrix
+                                    !strata::kernels::native_q8_0_is_inplace(wqkv->native_data) &&
+                                    !strata::kernels::native_q8_0_is_inplace(wg->native_data) &&
+                                    !strata::kernels::native_q8_0_is_inplace(wout->native_data);
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
@@ -3121,15 +3126,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             return;
                         }
                         if (rows_ok) {
-                            strata::kernels::QsaScoreRows sr;
-                            sr.n = n_rows;
-                            for (int t = tb; t < te; ++t) {
-                                const QsaState& sx = slot_ss(t).qsa_states[qi];
-                                sr.pooled[t - tb] = sx.idx_pooled;
-                                sr.dead[t - tb] = sx.idx_dead;
+                            // QsaScoreRows holds at most 8 rows per launch (qsa_select.hpp), whereas rows_ok
+                            // allows up to kAttnRowsMax (16) for qsa_decode_attn_batch_rows; chunk scores by 8.
+                            for (int t0 = tb; t0 < te; t0 += 8) {
+                                const int m = std::min(te - t0, 8);
+                                strata::kernels::QsaScoreRows sr;
+                                sr.n = m;
+                                for (int i = 0; i < m; ++i) {
+                                    const QsaState& sx = slot_ss(t0 + i).qsa_states[qi];
+                                    sr.pooled[i] = sx.idx_pooled;
+                                    sr.dead[i] = sx.idx_dead;
+                                }
+                                qsa_block_scores_rows(sr, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m,
+                                                      max_blocks_, s, scores_ + (size_t) t0 * max_blocks_, ns);
                             }
-                            qsa_block_scores_rows(sr, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows,
-                                                  max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns);
                             qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
                                            max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns);
                             return;
@@ -4430,7 +4440,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // kFusedGrMaxT columns a launch: a longer window (--lookup-max-t) runs them in chunks of that many columns (one
     // chunk - the same launches as before - for every window up to kFusedGrMaxT tokens)
     stamp(g.n_layers, 0, 0);
-    head_bitplane_used_ = false;
+    bool rec_bitplane = false;
     {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
@@ -4536,7 +4546,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         head_->run_cpu_split(xq_, hl, HT, cs);
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
-                        head_bitplane_used_ = true;
+                        rec_bitplane = true;
                     } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
@@ -4558,7 +4568,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     head_->run_cpu_split(xq_, head_logits_, T, cs);
                 } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
-                    head_bitplane_used_ = true;
+                    rec_bitplane = true;
                 } else {
                     native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
                 }
@@ -4570,7 +4580,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        if (!head_bitplane_used_ && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
+        if (!rec_bitplane && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
             if (greedy_relax_delta_env() > 0.0f && head_max_val_ != nullptr && m_draft_gap_ != nullptr) {
                 argmax_rows_val_idx(head_logits_, T, (int) n_vocab_, 0, arg_scratch_, head_max_val_, m_out_, cs);
                 greedy_draft_gaps(head_logits_, (int) n_vocab_, T, tok_, tree_rec_ ? d_tree_parent_ : nullptr,
@@ -4586,6 +4596,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
             if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
         }
+        last_rec_bitplane_ = rec_bitplane ? 1 : 0;
     }
     stamp(g.n_layers, 1, 0);
     if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_) copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
@@ -4861,6 +4872,7 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    if (last_rec_bitplane_ >= 0 && T >= 1 && T <= strata::kernels::kVerifyLongT) head_bitplane_used_[T] = (last_rec_bitplane_ != 0);
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,
@@ -5423,6 +5435,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const OnDevice on_device(device_);
     last_batch_ = false;
     split_logits_materialized_ = false;
+    bitplane_logits_materialized_ = false;
 #ifdef STRATA_WITH_LOOP
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = (cyclic() && !bypass_loaded_) ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
@@ -5861,7 +5874,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cvis == nullptr &&
 #endif
         le_ == g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr) &&
-        !(sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1) && !head_bitplane_used_ && head_logits_ != nullptr) {
+        !(sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1) &&
+        !(T >= 1 && T <= strata::kernels::kVerifyLongT && head_bitplane_used_[T]) && head_logits_ != nullptr) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         if (active_tree_ != nullptr) {
@@ -5927,7 +5941,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     if (!pre_sampled && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);
-        ensure_head_logits(T);
+        ensure_head_logits(T, false);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         if (active_tree_ != nullptr) {
@@ -6005,6 +6019,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         static int32_t lrec = 0;
         if (lf != nullptr) {
             ensure_full_logits(T, true);
+            ensure_head_logits(T, true);
             std::vector<float> h((size_t) T * (size_t) n_vocab_);
             const cudaError_t le = cudaMemcpy(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost);
             if (le == cudaSuccess) {
@@ -6028,6 +6043,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         static bool reported = false;
         if (!reported) {
             ensure_full_logits(T, true);
+            ensure_head_logits(T, true);
             std::vector<float> h((size_t) T * (size_t) n_vocab_);
             cudaMemcpy(h.data(), head_logits_, h.size() * 4, cudaMemcpyDeviceToHost);
             for (int t = 0; t < T && !reported; ++t) {
@@ -6199,8 +6215,8 @@ void Verifier::publish_plan(void* ctx) {
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
 }
 
-void Verifier::ensure_head_logits(int T) {
-    if (!head_bitplane_used_ || head_ == nullptr || !head_->loaded() || head_mixed_ == nullptr || head_logits_ == nullptr)
+void Verifier::ensure_head_logits(int T, bool sync) const {
+    if (bitplane_logits_materialized_ || T < 1 || T > strata::kernels::kVerifyLongT || !head_bitplane_used_[T] || head_ == nullptr || !head_->loaded() || head_mixed_ == nullptr || head_logits_ == nullptr)
         return;
     const int64_t N = g_->n_embd;
     if (head_->cpu_split_active()) {
@@ -6210,7 +6226,8 @@ void Verifier::ensure_head_logits(int T) {
             strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
             head_->run_cpu_split(xq_, head_logits_ + (size_t) h0 * (size_t) n_vocab_, HT, cs_);
         }
-        head_bitplane_used_ = false;
+        if (sync) (void) cudaStreamSynchronize(cs_);
+        bitplane_logits_materialized_ = true;
         return;
     }
     for (int h0 = 0; h0 < T; h0 += strata::kernels::kFusedGrMaxT) {
@@ -6220,7 +6237,8 @@ void Verifier::ensure_head_logits(int T) {
                                      head_logits_ + (size_t) h0 * (size_t) n_vocab_,
                                      (int) N, (int) n_vocab_, HT, cs_);
     }
-    head_bitplane_used_ = false;
+    if (sync) (void) cudaStreamSynchronize(cs_);
+    bitplane_logits_materialized_ = true;
 }
 
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
@@ -6244,11 +6262,8 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
         err = "window_logprobs: no head logits for this window";
         return false;
     }
-    if (head_bitplane_used_) {
-        ensure_head_logits(T);
-        (void) cudaStreamSynchronize(cs_);
-    }
     ensure_full_logits(T, true);
+    ensure_head_logits(T, true);
     // run() synchronized cs_ before returning, so the head of this window is complete
     std::vector<float> h((size_t) T * (size_t) n_vocab_);
     if (cudaMemcpy(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
@@ -6711,6 +6726,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     const bool made = instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    if (last_rec_bitplane_ >= 0 && S >= 1 && S <= strata::kernels::kVerifyLongT) head_bitplane_used_[S] = (last_rec_bitplane_ != 0);
     if (cudaGraphUpload(ex, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
         (void) cudaGetLastError();   // only a warm-up: the first launch uploads it (see capture)
     std::string list;
@@ -7112,6 +7128,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
 bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                                  std::string& err) {
     const OnDevice on_device(device_);
+    split_logits_materialized_ = false;
+    bitplane_logits_materialized_ = false;
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
     if (S < 1 || hbase < 0 || hbase + S > dc_rows_) { err = "verify: a pipelined window outside the saved rows"; return false; }
@@ -7563,6 +7581,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
+    bitplane_logits_materialized_ = false;
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err, true)) return false;
@@ -7880,6 +7899,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         }
     }
     ensure_full_logits(S, false);
+    ensure_head_logits(S, false);
     std::vector<SamplerSlotRow> sampled;
     sampled.reserve(draws.size());
     for (const auto& row : draws) {
@@ -7907,6 +7927,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         if (r < 0) return false;
         if (r == 0) continue;
         ensure_full_logits(S, false);
+        ensure_head_logits(S, false);
         strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
         any = true;
     }
@@ -7918,6 +7939,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
+    bitplane_logits_materialized_ = false;
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
@@ -8139,6 +8161,7 @@ bool Verifier::copy_logits(int t, float* host) const {
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
     ensure_full_logits(last_t_, true);
+    ensure_head_logits(last_t_, true);
     return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }
@@ -8248,6 +8271,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const Clock::time_point t0 = Clock::now();
     last_batch_ = false;
     split_logits_materialized_ = false;
+    bitplane_logits_materialized_ = false;
     bool staged = pl_prestaged_ && last_t_ == T && last_pos0_ == pos0;
     for (int t = 0; staged && t < T; ++t) staged = last_tokens_[t] == tokens[t];
     if (staged && ss.ple.ready() && ple_stage())
@@ -8440,6 +8464,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
+        ensure_head_logits(T, false);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;
         sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);

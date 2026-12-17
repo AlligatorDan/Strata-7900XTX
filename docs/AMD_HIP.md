@@ -212,6 +212,11 @@ the card's name, its architecture and the build's list.
 
 - If CMake cannot find the HIP compiler, add `-DCMAKE_HIP_COMPILER=/path/to/rocm/llvm/bin/clang++`. Use the compiler and
   libraries from the same ROCm installation.
+- Large kernel files take minutes each because the per-architecture fatbinary of one file is linked on one core.
+  `-DSTRATA_HIP_LTO_PARTITIONS=auto` (or a number, e.g. `8`; Clang itself accepts no `auto` here) splits that LTO
+  codegen over that many `ld.lld` partitions. It is off by default, Clang-only, and adds `-flto -fuse-ld=lld` to the
+  HIP flags. Measured on an RX 9060 XT at `gfx1200` only: `native_mmvq.cu` 7.2 -> 4.1 minutes, `iq_kernels.cu`
+  5.4 -> 3.2 minutes (#9971). Runtime performance with it is not measured yet.
 - Do not enable both GPU backends in one build.
 - Linux engine packages: `VARIANT=rx6000 tools/packaging/build_hip_linux.sh`.
 - **A hand-built engine has no tuning table.** The packaged engines carry `tuning/<arch>-hipblaslt-<version>.txt` beside the binary
@@ -330,6 +335,18 @@ them in the server config's `env`, or in the shell.
 | `STRATA_HIP_QUEUE_PRIME=0` | gfx1200, gfx1201, Linux | On | Turn off the ordered opening of two GPU queues at start (it avoids slow starts) |
 | `STRATA_PLE_AUTO_RAM=0` | all | On where the RAM fits | Keep the n-gram table in RAM when `--ple-io` was not given (RDNA4: 8K prompt +22.5%, see [RDNA4](#rdna4-gfx1201)); `=0` keeps the direct reads |
 | `STRATA_TOPK_OLD=1`, `STRATA_TOPK_STREAM=0` | HIP | Off | Run the original top-k kernel, or the register kernel in the 90K-135K band |
+
+### Opt-in in-place Q8_0 packing (`STRATA_Q8_INPLACE=1`)
+
+On gfx11 the default `STRATA_Q8_PACKED=1` keeps a second, packed copy of the dense Q8_0 matrices for decode. On Qwen4-35B-A3B
+that copy is 110 matrices and 1,275 MiB of VRAM. When the experts do not all fit on the card, that memory is worth more as expert
+slots. `STRATA_Q8_INPLACE=1` packs the same matrices in place instead: the same decode kernel reads them, so the answers are the
+same bits as with `STRATA_Q8_PACKED=1`, and the start log says `+0.0 MiB VRAM`.
+
+One RX 7900 XTX under Windows 11, engine 0.1.78, nokeepai Qwen4-35B-A3B Q6_K (29.6 GiB of experts), `--kv int8`, MTP `--spec 3`,
+warm server, median of 9 answers of 128 tokens: 5,433 -> 5,923 expert slots, decode 121.2 -> 128.3 tok/s with MTP and
+93.7 -> 97.2 tok/s without, 8K prompt 2,851 -> 3,083 tok/s. A pack with few Q8_0 dense matrices has little to win back (ISTA-DASLab
+IQ3_S: 6 matrices, 51 MiB). It stays opt-in; it was measured on this one card only.
 
 ### Opt-in chunked prompt GDN on gfx11
 
@@ -730,7 +747,7 @@ Tables in `terminal/tools/hip`:
 | --- | --- | --- |
 | `gfx1100-hipblaslt-100100.txt`, `-100200.txt`, `-100202.txt` | RX 7900 XTX | 100202 is for system ROCm 7.2.4 |
 | `gfx1100-hipblaslt-100401.txt` | RX 7900 XTX, ROCm 10.0.0 | 43 rows; setup uses it only with hipBLASLt 1.4.1 |
-| `gfx1100-hipblaslt-100500.txt` | RX 7900 XTX, ROCm 10.2.0a20261003 nightly | 32 rows |
+| `gfx1100-hipblaslt-100500.txt` | RX 7900 XTX, ROCm 10.2.0a20261003 nightly | 94 rows: the 32 original rows plus the Qwen4-35B-A3B shapes (32 measured on an RX 7900 XT, 30 from #9769) |
 | `gfx1201-hipblaslt-100202.txt` | R9700, for hipBLASLt 1.2.2 | 24 of the gfx1100 table's 26 shapes |
 | `gfx1201-hipblaslt-100500.txt` | R9700, ROCm 10.2.0a20260914 (`gfx120X-all` nightly) | 32 rows. The engine can check only the version number, so recalibrate for a different 1.5.0 build. |
 | `gfx1200-hipblaslt-100202.txt` | RX 9060 XT | See [Community-validated cards](#community-validated-cards) |

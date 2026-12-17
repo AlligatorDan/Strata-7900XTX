@@ -517,8 +517,8 @@ public:
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        } else if (!ok) {
-            drop_serial(serial);   // (a file that does not read back is not tried again)
+        } else if (!ok && st.error != SessionError::memory) {
+            drop_serial(serial);   // (a file that does not read back is not tried again; a memory refusal keeps it; #6658)
         }
         if (ok) out = std::move(image);
         return ok;
@@ -848,7 +848,77 @@ public:
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [&] { return (queue_.empty() && !busy_) || stop_; });
     }
+    /// Recover the best held image above `floor`; ties keep the oldest write. Only wait if it is in flight.
+    /// A queued match goes back unwritten (serial 0). The score reads the same immutable parts as for_each_held.
+    template<class Score>
+    std::optional<Done> take_best(int64_t floor, Score score) {
+        std::unique_lock<std::mutex> lock(mu_);
+        for (;;) {
+            if (stop_) {
+                return std::nullopt;
+            }
+
+            enum class Pick { none, done, inflight, queue };
+            Pick pick = Pick::none;
+            int64_t best_score = floor;
+            auto best_done = done_.end();
+            auto best_queue = queue_.end();
+
+            auto better = [&](const Item& item) {
+                const int64_t s = score(item);
+                if (s > best_score) {
+                    best_score = s;
+                    return true;
+                }
+                return false;
+            };
+
+            for (auto it = done_.begin(); it != done_.end(); ++it) {
+                if (better(it->item)) {
+                    pick = Pick::done;
+                    best_done = it;
+                }
+            }
+
+            if (inflight_ && better(*inflight_)) {
+                pick = Pick::inflight;
+            }
+
+            for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+                if (better(*it)) {
+                    pick = Pick::queue;
+                    best_queue = it;
+                }
+            }
+
+            switch (pick) {
+            case Pick::none:
+                return std::nullopt;
+            case Pick::done: {
+                std::optional<Done> out = std::move(*best_done);
+                done_.erase(best_done);
+                return out;
+            }
+            case Pick::inflight:
+                cv_.wait(lock);
+                break;
+            case Pick::queue: {
+                std::optional<Done> out = Done{std::move(*best_queue), 0};
+                queue_.erase(best_queue);
+                cv_.notify_all();
+                return out;
+            }
+            }
+        }
+    }
     bool idle() const { std::lock_guard<std::mutex> lk(mu_); return queue_.empty() && !busy_; }
+    /// #9664: until a written image is ready to hand back (take_done) or nothing is left to write.  True: one is ready (already
+    /// done ones count, so it returns at once); false: the writer is idle (or stopping) with none - waiting gives nothing back.
+    bool wait_done() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return !done_.empty() || (queue_.empty() && !busy_) || stop_; });
+        return !done_.empty();
+    }
     /// the written ones, to free or reuse on this thread
     std::vector<Done> take_done() {
         std::lock_guard<std::mutex> lk(mu_);

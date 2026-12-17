@@ -251,7 +251,7 @@ New fields may be added to an event; a reader should ignore fields it does not k
 | `--kv q4_0` | Half the KV memory with a Hadamard rotation before 4-bit rounding. About 4% faster at 128K, measurably less precise on long documents (perplexity +8-12%; needle tests still pass). Setup asks above 8K context. |
 | `--kv k8v4` | Keys at 8 bits, values as rotated 4-bit: 23% less KV memory than 8-bit, so more experts fit in VRAM. More precise than `q4_0` on long documents. Prompts are 2-5% slower. |
 | `--kv-streaming on\|off\|auto` | Keeps the context's KV cache in RAM and only the part attention reads in VRAM (`--kv-resident 32768`), so more experts fit on the GPU. Costs about 13.7 KB of RAM per context token (1.7 GB at 128K). Setup turns it on from 64K when the RAM has room; `on` overrides the RAM test with a note. Never under WSL. |
-| `--kv-grow` (or `STRATA_KV_GROW=1`; `--no-kv-grow` turns it off) | The KV takes VRAM only for the cells the requests reach; the expert cache holds the rest and gives slots back as the context grows. Needs one GPU, an expert profile, the whole KV in VRAM and every expert in RAM. Otherwise the engine says so and stays off. On HIP it uses virtual memory management (`STRATA_HIP_VMM=0` turns that off). It pays on cards of about 24 GB or less with contexts of 128K and more. |
+| `--kv-grow` (or `STRATA_KV_GROW=1`; `--no-kv-grow` turns it off) | The KV takes VRAM only for the cells the requests reach; the expert cache holds the rest and gives slots back as the context grows. With `STRATA_KV_GROW_VRAM_FIRST=1` the KV takes free VRAM above `--vram-reserve-mib` first and the expert cache gives slots only for the rest, which keeps every expert on the card while that VRAM lasts (the default: the cache gives first). Needs one GPU, an expert profile, the whole KV in VRAM and every expert in RAM. Otherwise the engine says so and stays off. On HIP it uses virtual memory management (`STRATA_HIP_VMM=0` turns that off). It pays on cards of about 24 GB or less with contexts of 128K and more. |
 
 `STRATA_KV_HOST_REGISTER=1` forces the KV host copy to be pinned with `cudaHostRegister` (the order WSL2 uses
 automatically); `0` forces `cudaHostAlloc` first.
@@ -866,8 +866,12 @@ A request that continues a chat reads only the part after what the engine alread
 checkpoints in RAM (up to 6, about 118 MB each, taken at the start of each new assistant turn and every 16K prompt tokens). A
 checkpoint is used only when the prompt starts with exactly its tokens and pictures. The oldest checkpoint, in practice
 the end of the system prompt that every chat of a client shares, is kept for good, so a new chat that shares the prefix
-starts after it. A prompt of 2,048 tokens or more is also checkpointed at the end of its system prompt. Claude Code stamps its
-system prompt with a billing header that changes on every request; the server pins both stamps so the prompt stays the same.
+starts after it. A system prompt of 2,048 tokens or more (`--prompt-cache-root`) is also checkpointed at its end. Where the
+template writes its own header as the first system turn (Qwen4), that end is after the system turns that follow the header,
+and the header turn (it holds the tools) is checkpointed as well when it is that long. There the threshold counts from the
+start of the prompt for the header's checkpoint, and from the header's checkpoint for the system prompt's: a system prompt
+shorter than the threshold after the tools adds no checkpoint, and a new chat reads it again. Claude Code stamps its system prompt
+with a billing header that changes on every request; the server pins both stamps so the prompt stays the same.
 
 | Option | Effect |
 | --- | --- |

@@ -689,11 +689,16 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
     }
     // what the chunks held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is - also the
     // ones a failed map left mapped, which a later grow no longer counts as new
-    for (const int64_t c : fresh)
-        if (p.range.mapped(c) && cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
+    for (size_t k = 0; k < fresh.size(); ++k) {
+        if (!p.range.mapped(fresh[k])) continue;
+        if (cudaMemset(p.range.base() + (uint64_t) fresh[k] * G, 0, (size_t) G) != cudaSuccess) {
             std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n", cudaGetErrorString(cudaGetLastError()));
+            // a chunk not cleared is not K/V: unmapped, so a retry maps and clears it again
+            for (size_t j = k; j < fresh.size(); ++j)
+                if (const strata::core::VmmChunk h = p.range.unmap(fresh[j])) strata::core::vmm_chunk_free(h);
             return false;
         }
+    }
     return mapped_all;
 #else
     for (size_t a = 0; a < p.off.size(); ++a) {
@@ -702,18 +707,25 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
         for (int64_t c = c0; c < c1; ++c)
             if (!p.range.mapped(c)) fresh.push_back(c);
         if (fresh.empty()) continue;
-        if (!p.range.map_range(c0, c1, take)) {
+        const bool all = p.range.map_range(c0, c1, take);
+        // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is.  Also
+        // the chunks mapped before a failure: they stay mapped, and a retry of the grow counts them as K/V already
+        for (size_t k = 0; k < fresh.size(); ++k) {
+            if (!p.range.mapped(fresh[k])) continue;
+            if (cudaMemset(p.range.base() + (uint64_t) fresh[k] * G, 0, (size_t) G) != cudaSuccess) {
+                std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
+                             cudaGetErrorString(cudaGetLastError()));
+                // a chunk not cleared is not K/V: unmapped, so a retry maps and clears it again
+                for (size_t j = k; j < fresh.size(); ++j)
+                    if (const strata::core::VmmChunk h = p.range.unmap(fresh[j])) strata::core::vmm_chunk_free(h);
+                return false;
+            }
+        }
+        if (!all) {
             std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
                          fresh.size());
             return false;
         }
-        // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is
-        for (const int64_t c : fresh)
-            if (cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
-                std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
-                             cudaGetErrorString(cudaGetLastError()));
-                return false;
-            }
     }
     return true;
 #endif
@@ -778,11 +790,11 @@ struct KvPlan {
     int mode = 0;
     int64_t pages = 0, slots = 0, pooled_rows = 0;
 };
-KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
+KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells, bool with_indexer = true) {
     KvPlan p;
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
-    p.pooled_rows = max_cells / s.idx_block + 2;
+    p.pooled_rows = with_indexer ? (max_cells / s.idx_block + 2) : 2;
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
@@ -828,9 +840,9 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool with_indexer) {
     const QsaShapes s = qsa_shapes(g);
-    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells, with_indexer);
     uint64_t n = 0;
     if (!(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
@@ -848,9 +860,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+                        const QsaState* share_rope, int64_t ring_cells, bool with_indexer) {
     const QsaShapes s = qsa_shapes(g);
-    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells, with_indexer);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
     st.kv_int8 = g_kv_int8 && !g_kv_q4;

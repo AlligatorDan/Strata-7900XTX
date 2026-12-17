@@ -282,6 +282,8 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             else if (key == "rank") rank_ = std::atoi(c);
             else if (key == "mask_token") mask_token_ = std::atoi(c);
             else if (key == "vocab") vocab_ = std::atoll(c);
+            else if (key == "tap") pack_tap_ = c;
+            else if (key == "source") pack_source_ = c;
             else if (key == "taps") {
                 taps_.clear();
                 for (const char* q = c; *q;) { taps_.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q == ',') ++q; }
@@ -1146,7 +1148,18 @@ void Dflash2Drafter::reset() {
     invalidate_ring();
 }
 
+void Dflash2Drafter::discard_live() {
+    clear_deferred();
+    have_ctx_ = 0;
+    stash_push(std::move(cur_));
+    cur_ = Lineage{};
+    invalidate_ring();
+}
+
 void Dflash2Drafter::copy_log_state_from(const Dflash2Drafter& src) {
+    if (this != &src && log_on_ && !cur_.chunks.empty()) {
+        stash_push(std::move(cur_));
+    }
     cur_.hist = src.cur_.hist;
     cur_.chunks = src.cur_.chunks;
     std::memcpy(slot_pos_, src.slot_pos_, sizeof(slot_pos_));
