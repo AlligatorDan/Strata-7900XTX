@@ -5220,7 +5220,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             for (int64_t l = layer; l < LE; ++l) {
                 if (!core::is_qsa_layer(g, l)) continue;
                 const core::QsaState& state = ss.qsa_states[ordinal];
-                if (state.kv_mode != 1) { ++ordinal; continue; }
+                if (state.kv_mode != 1 || core::qsa_kv_short_keep(state, p0 + T)) { ++ordinal; continue; }   // (not staged)
                 // Reuse one KV pool only after its last attention reader completes. The next layer's
                 // [0, p0) host prefix is immutable throughout this chunk; its new rows are appended later.
                 if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
@@ -6148,8 +6148,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), m.cs);
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
-                    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-                    const bool staged = st.kv_mode == 1;
+                    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks.
+                    // Identity-resident (STRATA_KV_SHORT_FAST) up to p0 + T: no staging - the chunk goes to the host
+                    // copy and its slots, and the attention reads the decode pool, which holds every cell it can name
+                    const bool staged = st.kv_mode == 1 && !core::qsa_kv_short_keep(st, p0 + T);
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {
@@ -10805,8 +10807,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             auto issue_for = [&](int64_t nl, int64_t nqsa, int64_t nc_idx) -> bool {
                 const LmSub& nsub = subs[(size_t) nc_idx];
                 const core::QsaState& nst = ss_of((size_t) nsub.seg)->qsa_states[nqsa];
-                if (nst.kv_mode != 1) return false;
                 const int64_t np0 = segs[(size_t) nsub.seg].pos0 + nsub.c0;
+                if (nst.kv_mode != 1 || (nst.kv_short && np0 + nsub.T <= nst.kv_short_cells)) return false;
                 // Stop at the first staged sub-chunk even when np0 == 0 (zero prior pages to stage):
                 // it will still write/read m.stage on cs, so prefetching a later sub-chunk/layer here would race it.
                 if (np0 <= 0) return true;
@@ -11295,7 +11297,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rms_rows(m.Kc, (const float*) wkn->data, T * kNKv, kHeadDim, kHeadDim, EPS, cs);
                             rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), cs);
                         }
-                        const bool staged = st.kv_mode == 1;
+                        const bool staged = st.kv_mode == 1 && !core::qsa_kv_short_keep(st, p0 + T);   // (run_impl's)
                         if (staged) {
                             pt.mark(kPfKvStage, cs);
                             if (kv_pend_l == l && kv_pend_c == c) {

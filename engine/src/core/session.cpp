@@ -53,7 +53,7 @@ static uint64_t ple_hist_bytes() {
 }
 
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
-                       bool own_rope) {
+                       bool own_rope, bool omit_scratch) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
@@ -69,20 +69,23 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
 #endif
     uint64_t n = 0;
-    n += gdn_buffers_bytes(g);
+    if (!omit_scratch) n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
+    // Slim batch slots borrow the stage's main session RoPE table and omit single-token scratch.
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, own_rope) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
-    n += qsa_buffers_bytes(g, max_cells);
-    n += moe_buffers_bytes(g, k);
-    n += block_buffers_bytes(g);
+    if (!omit_scratch) {
+        n += qsa_buffers_bytes(g, max_cells);
+        n += moe_buffers_bytes(g, k);
+        n += block_buffers_bytes(g);
+    }
     n += ple_hist_bytes();                       // the PLE's NG_HIST normalized history rows
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi, const QsaState* borrow_rope) {
+                      int64_t layer_lo, int64_t layer_hi, const QsaState* borrow_rope, bool omit_scratch) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -116,7 +119,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
 #endif
 
-    gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
+    s.borrowed_scratch = omit_scratch;
+    if (omit_scratch) {
+        s.gdn = GdnBuffers{};
+    } else {
+        gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
+    }
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
@@ -132,7 +140,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 #else
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
 #endif
-    s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
+    s.qsa_buf_arena = omit_scratch ? nullptr : take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
@@ -141,16 +149,24 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
                            s.qsa_states[s.qsa_ord0 + j], j == 0 ? borrow_rope : &s.qsa_states[s.qsa_ord0]) == 0)
             return 0;
-    qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
-
-    s.moe_arena = take(moe_buffers_bytes(g, k));
-    moe_buffers_init(g, k, s.moe_arena, s.moe);
-    s.block_arena = take(block_buffers_bytes(g));
-    block_buffers_init(g, s.block_arena, s.block);
+    if (omit_scratch) {
+        s.qsa_bufs = QsaBuffers{};
+        s.moe_arena = nullptr;
+        s.moe = MoEBuffers{};
+        s.block_arena = nullptr;
+        s.block = BlockBuffers{};
+        s.R = nullptr;
+    } else {
+        qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
+        s.moe_arena = take(moe_buffers_bytes(g, k));
+        moe_buffers_init(g, k, s.moe_arena, s.moe);
+        s.block_arena = take(block_buffers_bytes(g));
+        block_buffers_init(g, s.block_arena, s.block);
+        s.R = s.block.R;
+    }
     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
-    s.R = s.block.R;
     return used;
 }
 
@@ -234,9 +250,9 @@ void session_release(SessionState& s) {
     s.gdn_defer_layers = 0;
     s.gdn_defer_state_stride = 0;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
+        if (s.qsa_states[s.qsa_ord0 + j].owns_rope) {
+            strata::kernels::rope_table_release(s.qsa_states[s.qsa_ord0 + j].cos_tab);
+            s.qsa_states[s.qsa_ord0 + j].owns_rope = false;
         }
 }
 
@@ -261,12 +277,14 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     cudaStream_t cs = (cudaStream_t) stream;
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
     // embedding broadcast to every stream, which is the reference's own initial condition.
-    if (R_init != nullptr) {
-        for (int64_t c = 0; c < g.hc; ++c)
-            cudaMemcpyAsync(s.block.R + (size_t) c * g.n_embd, R_init, (size_t) g.n_embd * 4,
-                            cudaMemcpyDeviceToDevice, cs);
-    } else {
-        cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
+    if (!s.borrowed_scratch && s.block.R != nullptr) {
+        if (R_init != nullptr) {
+            for (int64_t c = 0; c < g.hc; ++c)
+                cudaMemcpyAsync(s.block.R + (size_t) c * g.n_embd, R_init, (size_t) g.n_embd * 4,
+                                cudaMemcpyDeviceToDevice, cs);
+        } else {
+            cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
+        }
     }
     // every owned GDN layer's recurrence and conv history
     cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
@@ -302,6 +320,7 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
         QsaState& q = s.qsa_states[s.qsa_ord0 + j];
         qsa_step_fill(q.host_step, pos, sh);
         for (int64_t h = 0; h < g.n_head; ++h) q.host_pos[h] = (int32_t) (pos_base + pos);
+        (void) qsa_kv_short_keep(q, pos + 1);   // the replayed layer's resolve may then evict (STRATA_KV_SHORT_FAST)
     }
 }
 

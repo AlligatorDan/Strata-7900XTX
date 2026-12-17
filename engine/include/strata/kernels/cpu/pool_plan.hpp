@@ -348,4 +348,27 @@ inline std::vector<size_t> interleave_packages(const std::vector<int>& package) 
     return order;
 }
 
+/// One L3 cache domain (a CCD on AMD Ryzen): its size in bytes and the logical processors that share it.
+struct L3Domain {
+    unsigned long long bytes = 0;
+    std::vector<int> lps;
+};
+
+/// The logical processors an opt-in one-L3 expert pool (STRATA_POOL_ONE_L3=1) keeps to on an X3D part: the one L3
+/// domain that is strictly larger than every other (the 3D V-Cache die).  Empty otherwise - one L3, or several of
+/// equal size (a 7950X / 9950X) - so those CPUs keep the plan as it was.
+inline std::vector<int> pick_pool_l3_domain(const std::vector<L3Domain>& doms) {
+    const L3Domain* big = nullptr;
+    bool unique = false;
+    int usable = 0;
+    for (const L3Domain& d : doms) {
+        if (d.lps.empty()) continue;
+        ++usable;
+        if (big == nullptr || d.bytes > big->bytes) { big = &d; unique = true; }
+        else if (d.bytes == big->bytes) unique = false;
+    }
+    if (usable < 2 || !unique) return {};
+    return big->lps;
+}
+
 }  // namespace strata::kernels::cpu
