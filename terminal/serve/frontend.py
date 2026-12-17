@@ -71,9 +71,11 @@ class ChatTemplate:
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
+        self.writes_strings_as_is = self._probe_strings_as_is()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
+        messages = self._as_written(messages)
         # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
         # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
         messages = [m for i, m in enumerate(messages)
@@ -92,6 +94,53 @@ class ChatTemplate:
             kwargs = ling32_dialect.template_kwargs(kwargs)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
+
+    _PROBE = "\u0001strata-probe\u0001"
+
+    def _probe_strings_as_is(self) -> bool:
+        """Does this template write a string argument exactly as it is, inside `<parameter=K>\\n...\\n</parameter>`?
+        Only then can a call's written text (WrittenCalls) be given to it as a string.  JSON-form templates quote it."""
+        call = {"function": {"name": "strata_probe", "arguments": {"a": self._PROBE}}}
+        tool = {"name": "strata_probe", "description": "", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}
+        try:
+            out = self.template.render(messages=[{"role": "user", "content": "x"},
+                                                 {"role": "assistant", "content": "", "tool_calls": [call]},
+                                                 {"role": "tool", "content": "y"}, {"role": "user", "content": "z"}],
+                                       tools=[tool], add_generation_prompt=True)
+        except Exception:                       # noqa: BLE001 - a probe: a template that refuses it is "no"
+            return False
+        return f"<parameter=a>\n{self._PROBE}\n</parameter>" in out
+
+    def _as_written(self, messages):
+        """Messages with each history call's `_written` text in place of its parsed values (WrittenCalls), or without
+        the field when the template cannot take it.  The input is not changed."""
+        if not any(isinstance(m, dict) and any(isinstance(c, dict) and "_written" in c for c in m.get("tool_calls") or [])
+                   for m in messages or []):
+            return messages
+        out = []
+        for m in messages:
+            if not (isinstance(m, dict) and m.get("tool_calls")):
+                out.append(m)
+                continue
+            calls = []
+            for c in m["tool_calls"]:
+                if not (isinstance(c, dict) and "_written" in c):
+                    calls.append(c)
+                    continue
+                c = {k: v for k, v in c.items() if k not in ("_written", "_order")}
+                fn = c.get("function")
+                written = m["tool_calls"][len(calls)]["_written"]
+                order = m["tool_calls"][len(calls)].get("_order") or []
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), dict):
+                    args = fn["arguments"]
+                    # the order the model wrote them in (a streamed call reaches the client with its strings first)
+                    keys = [k for k in order if k in args] + [k for k in args if k not in order]
+                    if not self.writes_strings_as_is:
+                        written = {}
+                    c["function"] = {**fn, "arguments": {k: written.get(k, args[k]) for k in keys}}
+                calls.append(c)
+            out.append({**m, "tool_calls": calls})
+        return out
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -773,7 +822,12 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
     for message in messages:
         message.pop("_call_id", None)
         for call in message.get("tool_calls") or []:
-            generated_order(call, call.pop("_call_id", None))     # #8394: while the ids are still here
+            cid = call.pop("_call_id", None)
+            generated_order(call, cid)     # #8394: while the ids are still here
+            fn = call.get("function") or {}
+            got = WRITTEN_CALLS.lookup_call(cid, fn.get("name"), fn.get("arguments"))
+            if got:
+                call["_written"], call["_order"] = got   # ChatTemplate.render uses them (the values: an XML-form template only)
 
 
 def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
@@ -1049,6 +1103,76 @@ class ToolCall:
     name: str
     arguments: dict
     id: str = field(default_factory=lambda: "call_" + uuid.uuid4().hex[:24])
+    # A parameter whose value the model spelled otherwise than the template writes it back (`True` for true, `1.50`,
+    # `{"a":1}`, ...): its text as written.  See WrittenCalls.
+    written: dict = field(default_factory=dict, repr=False, compare=False)
+
+
+class WrittenCalls:
+    """The text a model wrote for its tool calls' non-string values, kept by call id, so a call that comes back in the
+    history is rendered as the model wrote it.
+
+    The parser reads `<parameter=pin>\\nTrue\\n</parameter>` as the boolean true (#5979) and the client sends back
+    `"pin": true`; the template renders `arg_value | tojson`, which is `true`.  The prompt then differs from what the
+    slot holds at that token, and a hybrid model (Qwen4: its linear-attention state cannot be rolled back to a
+    position) reads the whole conversation again.  The same happens to every non-string value json.dumps spells
+    otherwise (`1.50`, `+4`, `{"a":1}`, a pretty-printed object, `None`, ...).  A client cannot help: the response
+    carries only the parsed value.  So the server keeps the written text of such values, keyed by the id it gave the
+    call, and when a call comes back with that id, the same name and the same arguments, the template gets the written
+    text (a string, which an XML-form template writes as it is).  Anything else - another id, changed arguments, a
+    client that already sends strings - renders as before.  Bounded (oldest dropped); STRATA_TOOL_ARGS_AS_WRITTEN=0
+    turns it off."""
+
+    MAX = 4096
+
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled
+        self._calls: OrderedDict = OrderedDict()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(name, arguments) -> str | None:
+        try:
+            return json.dumps([name, arguments], sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return None
+
+    def remember(self, call: "ToolCall") -> None:
+        # kept when a value is spelled otherwise, or when there are two arguments or more: their written order
+        # (the stream sends a call's strings first, so the client's JSON can have another order than the model's)
+        if not self.enabled or not call.id or not (call.written or len(call.arguments or {}) > 1):
+            return
+        key = self._key(call.name, call.arguments)
+        if key is None:
+            return
+        with self._lock:
+            self._calls[call.id] = (key, dict(call.written), list(call.arguments))
+            self._calls.move_to_end(call.id)
+            while len(self._calls) > self.MAX:
+                self._calls.popitem(last=False)
+
+    def lookup(self, call_id, name, arguments) -> dict | None:
+        """The written text of a history call's values, or None when this server did not write that exact call."""
+        if not self.enabled or not isinstance(call_id, str) or not isinstance(arguments, dict):
+            return None
+        with self._lock:
+            got = self._calls.get(call_id)
+        if got is None or got[0] != self._key(name, arguments):
+            return None
+        return got[1] or None
+
+    def lookup_call(self, call_id, name, arguments) -> tuple | None:
+        """(written values, written order) of a history call, or None when this server did not write that exact call."""
+        if not self.enabled or not isinstance(call_id, str) or not isinstance(arguments, dict):
+            return None
+        with self._lock:
+            got = self._calls.get(call_id)
+        if got is None or got[0] != self._key(name, arguments):
+            return None
+        return dict(got[1]), list(got[2])
+
+
+WRITTEN_CALLS = WrittenCalls(os.environ.get("STRATA_TOOL_ARGS_AS_WRITTEN", "1") != "0")
 
 
 @dataclass
@@ -1958,6 +2082,7 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
     rest = body[body.index(">") + 1:]
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}
     args = {}
+    written = {}
     if recover and rest.lstrip().startswith(ARGS_START):     # #6032 R3: the arguments as one JSON object
         got = json_args(rest.lstrip(), props, notes)
         if got is None:
@@ -2008,13 +2133,29 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
         v = coerce_value(value, declared, notes) if pname else _SKIP
         if v is not _SKIP:
             args[pname] = v
+            # the template writes a string as it is and anything else as json.dumps: keep the model's own text when
+            # that differs (WrittenCalls); a value written again later replaces it, as in args
+            if inline is None and not isinstance(v, str) and value != _template_json(v):
+                written[pname] = value
+            else:
+                written.pop(pname, None)
     if recover and openers and dropped == openers and not args:
         # #6032 R5: every parameter the model began was unreadable (an opener cut before its `>`, a stub): the call is
         # not run with no arguments at all - it goes back as the text it is
         raise ValueError("malformed tool call: no readable parameter: " + body[:80])
     if recover and unwrap_arguments(args, props):
-        args = args["arguments"]
-    return ToolCall(name=name, arguments=repair_arguments(args, schema, notes))
+        args, written = args["arguments"], {}
+    repaired = repair_arguments(args, schema, notes)
+    kept_written = {k: t for k, t in written.items() if k in repaired and repaired[k] == args.get(k)}
+    return ToolCall(name=name, arguments=repaired, written=kept_written)
+
+
+def _template_json(value) -> str | None:
+    """How the chat templates write a non-string argument: transformers' tojson (ChatTemplate's own filter)."""
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
 
 
 def unwrap_arguments(args: dict, props: dict) -> bool:
@@ -2066,8 +2207,13 @@ class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:       # the special tokens that open a call in this parser's dialect
+        return (CALL_START,)                             # (tool_choice "none" bans them, see Service.tool_call_ban_ids)
+
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 parse_tools: bool = True):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
@@ -2125,6 +2271,9 @@ class OutputParser:
                     aliases.setdefault("mcp__" + rest.rsplit("__", 1)[1], set()).add(name)
             elif "__" not in name:
                 aliases.setdefault("mcp__" + name, set()).add(name)
+        # Qwen sometimes shortens Codex's declared shell tool to `exec`.
+        if "exec_command" in self.schemas:
+            aliases.setdefault("exec", {"exec_command"})
         self.aliases = {alias: next(iter(names)) for alias, names in aliases.items()
                         if len(names) == 1 and alias not in self.schemas}
         self.unread = 0              # #3441: `<tool_call>` blocks that opened like a call and were returned as text
@@ -2158,8 +2307,17 @@ class OutputParser:
         self.after_closer = False    # #8057: the last skipped `</tool_call>` was followed directly by another call (a chain)
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
+        self._force_think_end = False   # server-injected </think> (reasoning_close_retry / wrap-up): never a quoted tag
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
         self._call_open = CALL_START # the opener text consumed when entering call/json/invoke (restored if cut off or invalid)
+        # tool_choice "none" (#4839): the request's tools stay in the prompt (the conversation's cached prefix), but no
+        # call is read: an opener that arrives is the answer's text, and nothing counts as declared (the aliases and
+        # the drifted openers a recovery reads need the call forms, which are off here).
+        self.parse_tools = parse_tools
+        if not parse_tools:
+            self.schemas, self.aliases = {}, {}
+            self.deferred = self.recover = False
+            self.declared_only = True
         self._reset_scan()
 
     @property
@@ -3038,7 +3196,7 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
-                quoted = self._quoted_think_end(i)
+                quoted = False if self._force_think_end else self._quoted_think_end(i)
                 if quoted is None:                   # held like a partial tag until the character after it is here
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))
@@ -3061,7 +3219,7 @@ class OutputParser:
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
-                i = self.buf.find(CALL_START)
+                i = self.buf.find(CALL_START) if self.parse_tools else -1
                 stray = self._stray_think_at() if self.after_think else -1
                 if stray >= 0 and (i < 0 or stray < i):
                     # #4077: the reasoning ended at a `</think>` the model wrote while thinking (quoting the format on a
@@ -3114,12 +3272,15 @@ class OutputParser:
                 if i < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    tags = (CALL_START, THINK_END) if self.after_think else (CALL_START,)
-                    if self.recover and self.schemas:
-                        tags += (FUNCTION_CALLS_START, "<invoke ")
-                    # the start of a closing tag waits for the next characters too, so a reply that ends on one ("\n</"
-                    # after its calls) can drop it at finish() instead of having already sent it
-                    tags += _CLOSING_HOLD
+                    if self.parse_tools:
+                        tags = (CALL_START, THINK_END) if self.after_think else (CALL_START,)
+                        if self.recover and self.schemas:
+                            tags += (FUNCTION_CALLS_START, "<invoke ")
+                        # the start of a closing tag waits for the next characters too, so a reply that ends on one ("\n</"
+                        # after its calls) can drop it at finish() instead of having already sent it
+                        tags += _CLOSING_HOLD
+                    else:                                        # tool_choice "none": no call can open here, only a stray `</think>` can
+                        tags = (THINK_END,) if self.after_think else ()
                     j = len(self.buf) - self._hold(self.buf, tags)
                     if self.recover and self.schemas:            # a line that may be becoming a bare <function=
                         k = self.buf.rfind("\n") + 1
@@ -3127,7 +3288,7 @@ class OutputParser:
                         opener = tail.lstrip(" \t")         # indented like _opener_ok allows: whole parsing takes it
                         if tail and FUNC_START.startswith(opener) and self._ok_at(k + len(tail) - len(opener)):
                             j = min(j, k)
-                    while j > 0 and self.buf[j - 1] == "\n":
+                    while tags and j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:
                         out.append(Event("content", self._track(self.buf[:j])))
@@ -3476,9 +3637,9 @@ class JsonOutputParser(OutputParser):
     not the server's tool_call_recovery is on.  Everything else (reasoning, code fences, declared-tool rules) is OutputParser's."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False, parse_tools: bool = True):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
 
 
 class Hy4OutputParser(OutputParser):
@@ -3487,11 +3648,16 @@ class Hy4OutputParser(OutputParser):
     OutputParser's.  A call is in the declared-tool form once translated, so the recovery that reads a drifted opener is on, as for the JSON form."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False, parse_tools: bool = True):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
         from serve import hy4_dialect
         self._dialect = hy4_dialect.Hy4Dialect()
+
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:               # the dialect's own openers (the base's translated form never arrives)
+        from serve import hy4_dialect                            # (imported here, as in __init__: no eager cycle)
+        return (hy4_dialect.CALLS, hy4_dialect.CALL)
 
     def feed(self, delta: str) -> list[Event]:
         return super().feed(self._dialect.feed(delta))
@@ -3508,11 +3674,16 @@ class Ling32OutputParser(OutputParser):
     rules, recovery) is OutputParser's.  Thinking ON ends the prompt with `<think>`, so the reply starts in the reasoning state (`thinking=True`); OFF starts in the answer."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False, parse_tools: bool = True):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
         from serve import ling32_dialect
         self._dialect = ling32_dialect.Ling32Dialect()
+
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:               # the dialect's own opener
+        from serve import ling32_dialect                         # (imported here, as in __init__: no eager cycle)
+        return (ling32_dialect.CALL,)
 
     def feed(self, delta: str) -> list[Event]:
         return super().feed(self._dialect.feed(delta))
@@ -3530,13 +3701,18 @@ class InklingOutputParser(JsonOutputParser):
     so `reasoning_effort=none`, interleaved thinking, and direct tool calls all parse cleanly."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False, parse_tools: bool = True):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
         from serve import inkling_dialect
         self._dialect = inkling_dialect.InklingDialect()
         self.wrap_up = inkling_dialect.REASONING_WRAP_UP       # what closes the thinking when its budget is spent (#6734)
         self.wrap_up_short = inkling_dialect.END_MSG          # ... and when the room left to answer is short: just the block's end
+
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:               # the channel tags that carry a call (the base's CALL_START never arrives)
+        from serve import inkling_dialect                        # (imported here, as in __init__: no eager cycle)
+        return (inkling_dialect.CONTENT_TOOL_JSON, inkling_dialect.CONTENT_TOOL_TEXT)
 
     @property
     def reasoning_now(self) -> bool:
