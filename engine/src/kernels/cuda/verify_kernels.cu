@@ -2462,6 +2462,64 @@ __global__ void mtp_tree_scatter_R_kernel(const float* __restrict__ R_src, int64
          i += (int64_t) gridDim.x * blockDim.x)
         dst[i] = src[i];
 }
+
+__global__ void __launch_bounds__(256) mtp_qsa_sparse_ids_kernel(
+    int32_t* __restrict__ steps, const int32_t* __restrict__ qsa_sel_row, int sel_cap,
+    int max_sparse, int local_win, int32_t* __restrict__ ids, long long ids_stride,
+    const volatile int32_t* floor_cell) {
+    __shared__ int32_t cand[2064];
+    __shared__ int s_n_sp;
+    const int q = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    int32_t* st = steps + q * 4;
+    const int n_kv = st[1];
+    int fl = (floor_cell != nullptr) ? (int) (*floor_cell) : 0;
+    if (fl < 0) fl = 0;
+    if (fl > n_kv) fl = n_kv;
+    const int avail = n_kv - fl;
+    int32_t* out = ids + (size_t) q * (size_t) ids_stride;
+    if (avail <= local_win + max_sparse || qsa_sel_row == nullptr || sel_cap <= 0 || max_sparse <= 0) {
+        for (int j = tid; j < avail; j += 256) out[j] = fl + j;
+        __syncthreads();
+        if (tid == 0) st[3] = avail;
+        return;
+    }
+    const int local_lo = n_kv - local_win;
+    const int cap_c = (sel_cap > 2064) ? 2064 : sel_cap;
+    for (int i = tid; i < cap_c; i += 256) cand[i] = qsa_sel_row[i];
+    __syncthreads();
+    if (tid == 0) {
+        int cnt = 0;
+        const int sink_end = (fl + 32 < local_lo) ? (fl + 32) : local_lo;
+        for (int p = fl; p < sink_end && cnt < max_sparse; ++p) out[cnt++] = p;
+        int n_u = 0;
+        int32_t prev = sink_end - 1;
+        for (int i = 0; i < cap_c; ++i) {
+            const int32_t p = cand[i];
+            if (p < sink_end || p >= local_lo) continue;
+            if (p != prev) { cand[n_u++] = p; prev = p; }
+        }
+        const int rem = max_sparse - cnt;
+        if (n_u <= rem) {
+            for (int k = 0; k < n_u; ++k) out[cnt++] = cand[k];
+        } else if (rem > 0) {
+            const int n_tail = rem / 2;
+            const int n_head = rem - n_tail;
+            const int head_avail = n_u - n_tail;
+            for (int k = 0; k < n_head; ++k) {
+                const int idx = (int) (((int64_t) k * head_avail) / n_head);
+                out[cnt++] = cand[idx];
+            }
+            for (int k = head_avail; k < n_u && cnt < max_sparse; ++k) out[cnt++] = cand[k];
+        }
+        s_n_sp = cnt;
+    }
+    __syncthreads();
+    const int n_sp = s_n_sp;
+    for (int j = tid; j < local_win; j += 256) out[n_sp + j] = local_lo + j;
+    __syncthreads();
+    if (tid == 0) st[3] = n_sp + local_win;
+}
 }  // namespace
 
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
@@ -2469,6 +2527,14 @@ void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t i
     window_ids_floor_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride,
                                                                                     floor_cell);
     check("window_ids_floor");
+}
+
+void mtp_qsa_sparse_ids(int32_t* steps, int n, const int32_t* qsa_sel_row, int sel_cap,
+                        int max_sparse, int local_win, int32_t* ids, int64_t ids_stride,
+                        const int32_t* floor_cell, void* stream) {
+    mtp_qsa_sparse_ids_kernel<<<dim3(1u, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(
+        steps, qsa_sel_row, sel_cap, max_sparse, local_win, ids, (long long) ids_stride, floor_cell);
+    check("mtp_qsa_sparse_ids");
 }
 
 void mtp_tree_window_ids(int32_t* steps, int B, int window, int32_t* ids, int64_t ids_stride,
@@ -7097,6 +7163,481 @@ bool verify_kernels_selftest(bool quiet) {
         std::fprintf(stderr, "verify_kernels_selftest PASS (%s, 0-ULP bit-exact)\n", w64 ? "wave64" : "wave32");
     }
     return true;
+}
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+namespace {
+
+struct GdnCoopScratchHip {
+    float*    sq_half = nullptr;   // 32 * 32 * 4 floats = 16 KB
+    uint32_t* bar     = nullptr;   // 64 uint32s (4 cache lines)
+    int       mp_cnt  = 0;
+    int       res_ctas[8]{};       // [mode2*4 + mtile2*2 + q] -> mp_cnt * max_active_blocks_per_mp
+    bool      attempted = false;
+};
+GdnCoopScratchHip g_gdn_coop_scr[64]{};
+
+int gdn_coop_hip_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_GDN_COOP_HIP");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+    }();
+    return m;
+}
+
+__device__ __forceinline__ float gdn_conv4_exact(float v0, float cw0, float v1, float cw1,
+                                                 float v2, float cw2, float x, float cw3) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    float s = v1 * cw1;
+    s = fmaf(v0, cw0, s);
+    s = fmaf(v2, cw2, s);
+    return fmaf(x, cw3, s);
+}
+
+// 64-CTA Persistent Cooperative GDN Mixer Mega-Kernel (Wave32 HIP, >= 64 CUs, zero WMMA):
+// Fuses gdn_conv_l2_multi + gdn_ab_multi + zero-barrier 64-CU split-8 GDN recurrence + gdn_out_norm (+ optional Q8_1)
+// into 1 launch (90 -> 30 nodes across 30 GDN layers).
+// EXACT=true (mode 1): 256 threads (8 waves), RPG=32, 0-ULP bit-exact to separate exact kernels.
+// EXACT=false (mode 2): 512 threads (16 waves), RPG=16 zero-barrier fast recurrence + exact pure-FP32 a/b.
+template <int MTILE, bool Q, bool EXACT = true>
+__global__ void __launch_bounds__(EXACT ? 256 : 512, 1) gdn_mixer_coop_hip_kernel(
+    const float* __restrict__ state, const float* __restrict__ conv_hist, const float* __restrict__ qkv,
+    const float* __restrict__ conv_w, float* __restrict__ h_out, const float* __restrict__ xm,
+    const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+    const float* __restrict__ dt, const float* __restrict__ ssm_a,
+    float* __restrict__ gate_out, float* __restrict__ beta_out,
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps,
+    float* __restrict__ y_out, GdnQ81* __restrict__ xq,
+    float* __restrict__ sq_half, uint32_t* __restrict__ bar,
+    int n_tok) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr int NT    = EXACT ? 256 : 512;
+    constexpr int NW    = NT >> 5;
+    constexpr int kRows = MTILE * 16;
+    constexpr int C_DIM = 8192;
+    constexpr int HK = 16;
+    constexpr int HV = 32;
+    constexpr int QK_DIM = S * HK;     // 2048
+    constexpr int VAL_DIM = S * HV;    // 4096
+
+    __shared__ uint32_t s_gen;
+    __shared__ union {
+        float conv_part[4];
+        struct {
+            __align__(16) float sk[kRows][S];   //  8 KB / 16 KB
+            __align__(16) float sq[kRows][S];   //  8 KB / 16 KB
+            __align__(16) float sv[kRows][64];  //  4 KB /  8 KB
+            float s_sq[kRows][64];              //  4 KB /  8 KB
+            float s_gate[32];
+            float s_beta[32];
+        } rec;
+    } u;
+
+    const int cid  = (int) blockIdx.x;   // 0..63
+    const int tid  = (int) threadIdx.x;  // 0..NT-1
+    const int wave = tid >> 5;           // 0..NW-1
+    const int lane = tid & 31;           // 0..31
+
+    if (tid == 0) s_gen = __hip_atomic_load(bar + 48, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    const uint32_t gen = s_gen;
+    const uint32_t target = (gen + 1u) * 64u;
+
+    auto coop_bar = [&](int slot) {
+        __syncthreads();
+        if (tid == 0) {
+            __hip_atomic_fetch_add(bar + slot * 16, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            while ((int32_t)(__hip_atomic_load(bar + slot * 16, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - target) < 0) {
+                __builtin_amdgcn_s_sleep(0);
+            }
+        }
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    };
+
+    // ==================== PHASE 0a: Conv + SiLU + L2 Norm (64 CTAs = 64 channel groups) ====================
+    {
+        const bool need_l2 = (cid < 2 * HK);
+        float v0 = 0.f, v1 = 0.f, v2 = 0.f;
+        float cw0 = 0.f, cw1 = 0.f, cw2 = 0.f, cw3 = 0.f;
+        const int ch = cid * S + tid;
+        if (tid < S) {
+            v0 = conv_hist[ch * 3 + 0];
+            v1 = conv_hist[ch * 3 + 1];
+            v2 = conv_hist[ch * 3 + 2];
+            cw0 = conv_w[ch * 4 + 0];
+            cw1 = conv_w[ch * 4 + 1];
+            cw2 = conv_w[ch * 4 + 2];
+            cw3 = conv_w[ch * 4 + 3];
+        }
+#pragma unroll 1
+        for (int t = 0; t < n_tok; ++t) {
+            float y = 0.f;
+            if (tid < S) {
+                const float x = qkv[(size_t) t * C_DIM + ch];
+                const float sum = EXACT
+                    ? gdn_conv4_exact(v0, cw0, v1, cw1, v2, cw2, x, cw3)
+                    : (v0 * cw0 + v1 * cw1 + v2 * cw2 + x * cw3);
+                y = sum / (1.0f + __expf(-sum));
+                v0 = v1; v1 = v2; v2 = x;
+                if (need_l2) {
+                    float sq = y * y;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+                    if (lane == 0) u.conv_part[wave] = sq;
+                }
+            }
+            if (need_l2) {
+                __syncthreads();
+                if (tid < S) {
+                    const float ss = EXACT
+                        ? (((u.conv_part[0] + u.conv_part[1]) + u.conv_part[2]) + u.conv_part[3])
+                        : ((u.conv_part[0] + u.conv_part[1]) + (u.conv_part[2] + u.conv_part[3]));
+                    y *= rsqrtf(ss + eps);
+                }
+                __syncthreads();
+            }
+            if (tid < S) h_out[(size_t) t * C_DIM + ch] = y;
+        }
+    }
+
+    // ==================== PHASE 0b: GDN Alpha/Beta (pure FP32, 1 CTA/row, exact gdn_ab_body) ====================
+    if (wave < 8) {
+        const bool is_beta = (cid >= 32);
+        const int r = cid & 31;
+        const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * 2048u);
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int jj = 0; jj < 8; ++jj) {
+            const int j = lane + 32 * jj;
+            const uint4 wv = __ldg(w4 + j);
+            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int tk = wave + p * 8;
+                if (tk >= n_tok) break;
+                const float* xt = xm + (size_t) tk * 2048u;
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
+                float a = acc[p];
+                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                acc[p] = a;
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int tk = wave + p * 8;
+            if (tk >= n_tok) break;
+            float a = acc[p];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if (lane == 0) {
+                if (is_beta) {
+                    beta_out[(size_t) tk * HV + r] = 1.0f / (1.0f + __expf(-a));
+                } else {
+                    const float vv = a + dt[r];
+                    const float sp = vv > 20.0f ? vv : log1pf(__expf(vv));
+                    gate_out[(size_t) tk * HV + r] = sp * ssm_a[r];
+                }
+            }
+        }
+    }
+
+    coop_bar(0);
+
+    // ==================== PHASE 1: Zero-Barrier 64-CU GDN Recurrence ====================
+    const int head = cid >> 1;    // 0..31
+    const int half = cid & 1;     // 0..1 -> cols [half*64 .. half*64+63]
+    const int qh = STRATA_GDN_QH(head, HK, HV);
+    {
+        if (tid < n_tok) {
+            u.rec.s_gate[tid] = __expf(gate_out[(size_t) tid * HV + head]);
+            u.rec.s_beta[tid] = beta_out[(size_t) tid * HV + head];
+        }
+        for (int idx = tid; idx < n_tok * 32; idx += NT) {
+            const int tk = idx >> 5;
+            const int j4 = idx & 31;
+            const float* ht = h_out + (size_t) tk * C_DIM;
+            *reinterpret_cast<float4*>(&u.rec.sk[tk][j4 * 4]) = *reinterpret_cast<const float4*>(ht + QK_DIM + qh * S + j4 * 4);
+            *reinterpret_cast<float4*>(&u.rec.sq[tk][j4 * 4]) = *reinterpret_cast<const float4*>(ht + qh * S + j4 * 4);
+        }
+        for (int idx = tid; idx < n_tok * 16; idx += NT) {
+            const int tk = idx >> 4;
+            const int j4 = idx & 15;
+            const float* ht = h_out + (size_t) tk * C_DIM;
+            *reinterpret_cast<float4*>(&u.rec.sv[tk][j4 * 4]) = *reinterpret_cast<const float4*>(ht + 2 * QK_DIM + head * S + half * 64 + j4 * 4);
+        }
+        __syncthreads();
+
+        const float inv_sqrt_s = rsqrtf((float) S);
+        const size_t row_stride = (size_t) HV * S;
+
+        if constexpr (EXACT) {
+            const int lc = lane & 7;
+            const int rg = lane >> 3;        // 0..3
+            const int col64 = wave * 8 + lc;
+            const int col = half * 64 + col64;
+            const float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
+
+            float s[RPG];
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+
+#pragma unroll 1
+            for (int t = 0; t < n_tok; ++t) {
+                const float gv = u.rec.s_gate[t];
+                const float bv = u.rec.s_beta[t];
+                const float* sk_t = &u.rec.sk[t][rg * RPG];
+                const float* sq_t = &u.rec.sq[t][rg * RPG];
+                float kv = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk_t[r], kv);
+                const float k0 = __shfl_sync(0xffffffffu, kv, lc + 0);
+                const float k1 = __shfl_sync(0xffffffffu, kv, lc + 8);
+                const float k2 = __shfl_sync(0xffffffffu, kv, lc + 16);
+                const float k3 = __shfl_sync(0xffffffffu, kv, lc + 24);
+                const float kv_col = k0 + k1 + k2 + k3;
+
+                const float delta = (u.rec.sv[t][col64] - gv * kv_col) * bv;
+                float o = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) {
+                    s[r] = fmaf(gv, s[r], sk_t[r] * delta);
+                    o = fmaf(s[r], sq_t[r], o);
+                }
+                const float o0 = __shfl_sync(0xffffffffu, o, lc + 0);
+                const float o1 = __shfl_sync(0xffffffffu, o, lc + 8);
+                const float o2 = __shfl_sync(0xffffffffu, o, lc + 16);
+                const float o3 = __shfl_sync(0xffffffffu, o, lc + 24);
+                if (rg == 0) {
+                    const float oc = (o0 + o1 + o2 + o3) * inv_sqrt_s;
+                    y_out[(size_t) t * VAL_DIM + head * S + col] = oc;
+                    u.rec.s_sq[t][col64] = oc * oc;
+                }
+            }
+            __syncthreads();
+            for (int widx = wave; widx < n_tok * 2; widx += 8) {
+                const int tk = widx >> 1;
+                const int h32 = widx & 1;
+                float p = u.rec.s_sq[tk][h32 * 32 + lane];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) p += __shfl_xor_sync(0xffffffffu, p, off);
+                if (lane == 0) sq_half[((size_t) tk * HV + head) * 4u + half * 2 + h32] = p;
+            }
+        } else {
+            constexpr int RPG16 = S / 8;     // 16
+            const int lc = lane & 3;         // 0..3
+            const int rg = lane >> 2;        // 0..7
+            const int col64 = wave * 4 + lc; // 0..63
+            const int col = half * 64 + col64;
+            const float* base = state + ((size_t) (rg * RPG16) * HV + head) * S + col;
+
+            float s[RPG16];
+#pragma unroll
+            for (int r = 0; r < RPG16; ++r) s[r] = base[r * row_stride];
+
+#pragma unroll 1
+            for (int t = 0; t < n_tok; ++t) {
+                const float gv = u.rec.s_gate[t];
+                const float bv = u.rec.s_beta[t];
+                const float* sk_t = &u.rec.sk[t][rg * RPG16];
+                const float* sq_t = &u.rec.sq[t][rg * RPG16];
+                float kv = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPG16; ++r) kv = fmaf(s[r], sk_t[r], kv);
+                kv += __shfl_xor_sync(0xffffffffu, kv, 4);
+                kv += __shfl_xor_sync(0xffffffffu, kv, 8);
+                kv += __shfl_xor_sync(0xffffffffu, kv, 16);
+
+                const float delta = (u.rec.sv[t][col64] - gv * kv) * bv;
+                float o = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPG16; ++r) {
+                    s[r] = fmaf(gv, s[r], sk_t[r] * delta);
+                    o = fmaf(s[r], sq_t[r], o);
+                }
+                o += __shfl_xor_sync(0xffffffffu, o, 4);
+                o += __shfl_xor_sync(0xffffffffu, o, 8);
+                o += __shfl_xor_sync(0xffffffffu, o, 16);
+                if (rg == 0) {
+                    const float oc = o * inv_sqrt_s;
+                    y_out[(size_t) t * VAL_DIM + head * S + col] = oc;
+                    u.rec.s_sq[t][col64] = oc * oc;
+                }
+            }
+            __syncthreads();
+            for (int tk = wave; tk < n_tok; tk += 16) {
+                float p = u.rec.s_sq[tk][lane] + u.rec.s_sq[tk][lane + 32];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) p += __shfl_xor_sync(0xffffffffu, p, off);
+                if (lane == 0) sq_half[((size_t) tk * HV + head) * 2u + half] = p;
+            }
+        }
+    }
+
+    coop_bar(1);
+    if (cid == 0 && tid == 0) {
+        __hip_atomic_store(bar + 48, gen + 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+
+    // ==================== PHASE 2: RMSNorm + Gamma * Sigmoid(Z) + Optional Q8_1 Quantize ====================
+    for (int widx = wave; widx < n_tok * 2; widx += NW) {
+        const int tk = widx >> 1;
+        const int blk2 = widx & 1;
+        const int col = half * 64 + blk2 * 32 + lane;
+        const float ss = EXACT
+            ? (((sq_half[((size_t) tk * HV + head) * 4u + 0] + sq_half[((size_t) tk * HV + head) * 4u + 1]) +
+                 sq_half[((size_t) tk * HV + head) * 4u + 2]) + sq_half[((size_t) tk * HV + head) * 4u + 3])
+            : (sq_half[((size_t) tk * HV + head) * 2u + 0] + sq_half[((size_t) tk * HV + head) * 2u + 1]);
+        const float scale = rsqrtf(ss / (float) S + eps);
+        const float oc = y_out[(size_t) tk * VAL_DIM + head * S + col];
+        const float zz = z[(size_t) tk * VAL_DIM + head * S + col];
+        const float yv = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+        y_out[(size_t) tk * VAL_DIM + head * S + col] = yv;
+        if constexpr (Q) {
+            gdn_q8_1_store(xq, (size_t) tk * VAL_DIM + head * S + col, yv);
+        }
+    }
+#else
+    (void) state; (void) conv_hist; (void) qkv; (void) conv_w; (void) h_out; (void) xm;
+    (void) wa; (void) wb; (void) dt; (void) ssm_a; (void) gate_out; (void) beta_out;
+    (void) z; (void) gamma; (void) eps; (void) y_out; (void) xq;
+    (void) sq_half; (void) bar; (void) n_tok;
+#endif
+}
+
+void gdn_coop_ensure_scratch(int dev) {
+    if (dev < 0 || dev >= 64) return;
+    auto& s = g_gdn_coop_scr[dev];
+    if (s.attempted) return;
+    s.attempted = true;
+    int mp = 0;
+    if (cudaDeviceGetAttribute(&mp, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || mp <= 0) {
+        (void) cudaGetLastError();
+        return;
+    }
+    s.mp_cnt = mp;
+    auto occ = [&](auto fn, int threads) -> int {
+        int b = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, fn, threads, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        return b * mp;
+    };
+    s.res_ctas[0] = occ(gdn_mixer_coop_hip_kernel<1, false, true>,  256);
+    s.res_ctas[1] = occ(gdn_mixer_coop_hip_kernel<1, true,  true>,  256);
+    s.res_ctas[2] = occ(gdn_mixer_coop_hip_kernel<2, false, true>,  256);
+    s.res_ctas[3] = occ(gdn_mixer_coop_hip_kernel<2, true,  true>,  256);
+    s.res_ctas[4] = occ(gdn_mixer_coop_hip_kernel<1, false, false>, 512);
+    s.res_ctas[5] = occ(gdn_mixer_coop_hip_kernel<1, true,  false>, 512);
+    s.res_ctas[6] = occ(gdn_mixer_coop_hip_kernel<2, false, false>, 512);
+    s.res_ctas[7] = occ(gdn_mixer_coop_hip_kernel<2, true,  false>, 512);
+    int best_ctas = 0;
+    for (int v : s.res_ctas) if (v > best_ctas) best_ctas = v;
+    if (best_ctas < 64) {
+        std::fprintf(stderr, "strata gdn: STRATA_GDN_COOP_HIP skipped (max %d co-resident CTAs on %d MPs, need >=64)\n",
+                     best_ctas, mp);
+        return;
+    }
+    if (cudaMalloc(&s.sq_half, (size_t) 32 * 32 * 4 * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&s.bar, (size_t) 64 * sizeof(uint32_t)) != cudaSuccess) {
+        if (s.sq_half) (void) cudaFree(s.sq_half);
+        if (s.bar) (void) cudaFree(s.bar);
+        s.sq_half = nullptr; s.bar = nullptr;
+        (void) cudaGetLastError();
+        return;
+    }
+    (void) cudaMemset(s.bar, 0, (size_t) 64 * sizeof(uint32_t));
+}
+
+}  // namespace
+#endif
+
+void gdn_mixer_coop_init_hip() {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (gdn_coop_hip_mode() <= 0) return;
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        gdn_coop_ensure_scratch(dev);
+    }
+#endif
+}
+
+bool gdn_mixer_coop_hip(float* state, const float* conv_hist, const float* qkv, const float* conv_w,
+                        float* h_out, const float* xm, const uint16_t* wa, const uint16_t* wb,
+                        const float* dt, const float* ssm_a, float* gate_out, float* beta_out,
+                        const float* z, const float* gamma, float eps, float* y_out,
+                        int conv_channels, int h_k, int h_v, int n_tok, void* xq_out, void* stream) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const int mode = gdn_coop_hip_mode();
+    if (mode <= 0) return false;
+    if (conv_channels != 8192 || h_k != 16 || h_v != 32 || n_tok < 2 || n_tok > 32) return false;
+    if ((((uintptr_t) h_out & 15u) != 0) || (((uintptr_t) qkv & 15u) != 0)) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (g_gdn_coop_scr[dev].sq_half == nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone)
+            gdn_coop_ensure_scratch(dev);
+    }
+    const auto& scr = g_gdn_coop_scr[dev];
+    const int vidx = (mode == 1 ? 0 : 4) + (n_tok <= 16 ? 0 : 2) + (xq_out != nullptr ? 1 : 0);
+    if (scr.res_ctas[vidx] < 64 || scr.sq_half == nullptr || scr.bar == nullptr) return false;
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "strata gdn: 64-CTA cooperative GDN mixer active (STRATA_GDN_COOP_HIP=%d, %s, %d MPs, %d resident CTAs)\n",
+                     mode, mode == 1 ? "0-ULP exact 8-wave" : "fast 16-wave", scr.mp_cnt, scr.res_ctas[vidx]);
+    }
+    GdnQ81* xq = static_cast<GdnQ81*>(xq_out);
+    if (mode == 1) {
+        if (n_tok <= 16) {
+            if (xq) gdn_mixer_coop_hip_kernel<1, true, true><<<64u, 256u, 0, st>>>(
+                state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
+                z, gamma, eps, y_out, xq, scr.sq_half, scr.bar, n_tok);
+            else gdn_mixer_coop_hip_kernel<1, false, true><<<64u, 256u, 0, st>>>(
+                state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
+                z, gamma, eps, y_out, nullptr, scr.sq_half, scr.bar, n_tok);
+        } else {
+            if (xq) gdn_mixer_coop_hip_kernel<2, true, true><<<64u, 256u, 0, st>>>(
+                state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
+                z, gamma, eps, y_out, xq, scr.sq_half, scr.bar, n_tok);
+            else gdn_mixer_coop_hip_kernel<2, false, true><<<64u, 256u, 0, st>>>(
+                state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
+                z, gamma, eps, y_out, nullptr, scr.sq_half, scr.bar, n_tok);
+        }
+    } else if (n_tok <= 16) {
+        if (xq) gdn_mixer_coop_hip_kernel<1, true, false><<<64u, 512u, 0, st>>>(
+            state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
+            z, gamma, eps, y_out, xq, scr.sq_half, scr.bar, n_tok);
+        else gdn_mixer_coop_hip_kernel<1, false, false><<<64u, 512u, 0, st>>>(
+            state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
+            z, gamma, eps, y_out, nullptr, scr.sq_half, scr.bar, n_tok);
+    } else {
+        if (xq) gdn_mixer_coop_hip_kernel<2, true, false><<<64u, 512u, 0, st>>>(
+            state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
+            z, gamma, eps, y_out, xq, scr.sq_half, scr.bar, n_tok);
+        else gdn_mixer_coop_hip_kernel<2, false, false><<<64u, 512u, 0, st>>>(
+            state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
+            z, gamma, eps, y_out, nullptr, scr.sq_half, scr.bar, n_tok);
+    }
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void) state; (void) conv_hist; (void) qkv; (void) conv_w; (void) h_out; (void) xm;
+    (void) wa; (void) wb; (void) dt; (void) ssm_a; (void) gate_out; (void) beta_out;
+    (void) z; (void) gamma; (void) eps; (void) y_out; (void) conv_channels;
+    (void) h_k; (void) h_v; (void) n_tok; (void) xq_out; (void) stream;
+    return false;
+#endif
 }
 
 }  // namespace strata::kernels

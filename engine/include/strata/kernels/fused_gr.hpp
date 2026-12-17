@@ -117,4 +117,8 @@ int fused_gr_variant();
 void fused_gr_persist_init();
 bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream);
 
+/// Opt-in STRATA_GR_COOP_HIP=1 (Wave D, Wave32 HIP >= 64 CUs, q4_lite 2048/4/256): pre-allocates the scratch and
+/// cooperative barrier counters needed by the 64-CTA 0-ULP exact cooperative HC kernel before graph capture.
+void fused_gr_coop_init_hip();
+
 }  // namespace strata::kernels

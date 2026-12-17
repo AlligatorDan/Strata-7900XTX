@@ -287,7 +287,8 @@ MtpDrafter::~MtpDrafter() {
     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_, h_floor_,
+    if (d_qsa_sel_) cudaFree(d_qsa_sel_);
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_, h_floor_, h_qsa_floor_,
                      h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_out_, h_bm_prob_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
@@ -903,6 +904,31 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
     }
 #endif
+    {
+        static const bool sparse_kv_env = [] {
+            const char* v = std::getenv("STRATA_MTP_SPARSE_KV");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        if (sparse_kv_env) {
+            void *hqf = nullptr, *mqf = nullptr;
+            if (cudaMalloc((void**) &d_qsa_sel_, 2064 * sizeof(int32_t)) == cudaSuccess &&
+                mapped(sizeof(int32_t), &hqf, &mqf)) {
+                h_qsa_floor_ = (int32_t*) hqf;
+                m_qsa_floor_ = (int32_t*) mqf;
+                *h_qsa_floor_ = 0;
+                (void) cudaMemset(d_qsa_sel_, 0, 2064 * sizeof(int32_t));
+                mtp_sparse_kv_on_ = true;
+                if (const char* e = std::getenv("STRATA_MTP_SPARSE_K"); e && e[0])
+                    mtp_sparse_k_ = std::clamp(std::atoi(e), 32, 1024);
+                if (const char* e = std::getenv("STRATA_MTP_LOCAL_WIN"); e && e[0])
+                    mtp_local_win_ = std::clamp(std::atoi(e), 64, 2048);
+                std::fprintf(stderr, "strata mtp: QSA-sparse attention active (STRATA_MTP_SPARSE_KV=1: sparse<=%d + local=%d cells)\n",
+                             mtp_sparse_k_, mtp_local_win_);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     if (shared != nullptr) {
         std::fprintf(stderr, "strata mtp: shared draft weights, %.0f MiB of private state and buffers\n",
@@ -1631,7 +1657,9 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
         g_mp.stamp(5, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);
-        if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
+        if (mtp_sparse_kv_on_ && d_qsa_sel_ != nullptr && m_qsa_floor_ != nullptr)
+            mtp_qsa_sparse_ids(const_cast<int32_t*>(step), T, d_qsa_sel_, 2064, mtp_sparse_k_, mtp_local_win_, ident_, cap_, m_qsa_floor_, cs);
+        else if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
             window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
         else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
@@ -2452,6 +2480,22 @@ void flush_mtp_profile_and_timing() {
 }
 }  // namespace
 
+void MtpDrafter::stage_qsa_sel(int64_t p_now) {
+    if (!mtp_sparse_kv_on_ || d_qsa_sel_ == nullptr || h_qsa_floor_ == nullptr) return;
+    int64_t fl = first_needed();
+    if (floor_on_ && h_floor_ != nullptr && *h_floor_ > fl) fl = *h_floor_;
+    if (window_ > 0 && p_now > window_ && p_now - window_ > fl) fl = p_now - window_;
+    *h_qsa_floor_ = (int32_t) fl;
+    if (qsa_sel_row_ != nullptr && qsa_sel_cap_ > 0) {
+        const int cp_n = std::min(qsa_sel_cap_, 2064);
+        (void) cudaMemcpyAsync(d_qsa_sel_, qsa_sel_row_, (size_t) cp_n * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_);
+        if (cp_n < 2064)
+            (void) cudaMemsetAsync(d_qsa_sel_ + cp_n, 0, (size_t) (2064 - cp_n) * sizeof(int32_t), cs_);
+    } else {
+        (void) cudaMemsetAsync(d_qsa_sel_, 0, 2064 * sizeof(int32_t), cs_);
+    }
+}
+
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
@@ -2505,6 +2549,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     h_row_[0] = a;
     h_row_[1] = 0;
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
+    stage_qsa_sel(p + T);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
 
@@ -2530,8 +2575,12 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         const char* v = std::getenv("STRATA_MTP_GREEDY_BURST");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
-    const bool greedy_burst = greedy_burst_env && !cp && max_steps > 0 && !g_dt.on && !g_mp.on;
-    const bool halo_pipe_minp = strata::core::halo_q4_active() && min_p > 0.0f && !cp && !chain_rule_ &&
+    static const bool early_stop_env = [] {
+        const char* v = std::getenv("STRATA_MTP_EARLY_STOP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    const bool greedy_burst = greedy_burst_env && !early_stop_env && !cp && max_steps > 0 && !g_dt.on && !g_mp.on;
+    const bool halo_pipe_minp = strata::core::halo_q4_active() && !early_stop_env && min_p > 0.0f && !cp && !chain_rule_ &&
                                 max_steps > 0 && !g_dt.on && !g_mp.on;
     if (((min_p <= 0.0f || halo_pipe_minp) && !chain_rule_ && max_steps > 0) || greedy_burst) {
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
@@ -2812,6 +2861,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
     h_row_[0] = a;
     h_row_[1] = 0;
+    stage_qsa_sel(p + T);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
@@ -3875,8 +3925,10 @@ bool MtpDrafter::record_rest_tree(int B, int step_row0, uint32_t spec_masks_pack
 
         const QsaAttnPools pools = qsa_attn_pools(st_);
         if (spec_masks_packed == 0u) {
-            // Root pass (B == 1): standard committed window
-            if (floor_on_ && m_floor_ != nullptr)
+            // Root pass (B == 1): standard committed window (or QSA-sparse window when STRATA_MTP_SPARSE_KV=1)
+            if (mtp_sparse_kv_on_ && d_qsa_sel_ != nullptr && m_qsa_floor_ != nullptr)
+                mtp_qsa_sparse_ids(step, B, d_qsa_sel_, 2064, mtp_sparse_k_, mtp_local_win_, ident_, cap_, m_qsa_floor_, cs);
+            else if (floor_on_ && m_floor_ != nullptr)
                 window_ids_floor(step, B, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
             else if (window_ > 0)
                 window_ids(step, B, (int) window_, ident_, cap_, cs);
@@ -4215,6 +4267,7 @@ bool MtpDrafter::draft_tree(int T, const int32_t* tokens, int64_t p, int a,
     h_row_[0] = n_cu - 1;
     h_row_[1] = 0;
     for (int u = 0; u < 8; ++u) ((volatile int32_t*) h_tree_tok_)[u] = -1;
+    stage_qsa_sel(p_base + 1);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(n_cu, err)) return false;
 

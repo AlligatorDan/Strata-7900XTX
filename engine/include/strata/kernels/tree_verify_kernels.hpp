@@ -94,4 +94,9 @@ void native_ple_postops_tree_snap(float* key, float* hidden, const float* value,
                                   float* query_norm, float* gated, float* gate,
                                   int T, const int32_t* d_parent, float* snap, void* stream);
 
+/// 64-CTA 1-pass online softmax + top-4 token/probability extractor (1-CTA fallback when scratch == nullptr or n_vocab < 4096).
+static constexpr size_t kMtpTop4ScratchBytes = 64 * 48;
+void mtp_top4_prob(const float* logits, int n_vocab, const int32_t* dvocab,
+                   int32_t* out_tok4, float* out_prob4, void* stream, void* scratch = nullptr);
+
 }  // namespace strata::kernels

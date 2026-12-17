@@ -347,6 +347,21 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 /// selects exactly what window_ids selects.  CUDA / HIP only.
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream);
+/// Opt-in STRATA_MTP_SPARSE_KV=1 (Wave D, QSA-sparse blk.40 MTP): builds up to `max_sparse` long-range cells from
+/// target Layer-39 `qsa_sel_row[0..sel_cap)` plus `local_win` recent cells (respecting `*floor_cell`), keeping MTP
+/// attention constant (<= 512 cells) from 4K to 256K.
+void mtp_qsa_sparse_ids(int32_t* steps, int n, const int32_t* qsa_sel_row, int sel_cap,
+                        int max_sparse, int local_win, int32_t* ids, int64_t ids_stride,
+                        const int32_t* floor_cell, void* stream);
+/// Opt-in STRATA_GDN_COOP_HIP=1|2 (Wave D, Wave32 HIP >= 64 CUs): 64-CTA persistent cooperative GDN mixer mega-kernel
+/// fusing conv_l2 + gdn_ab + zero-barrier split-8 recurrence + out_norm (+ optional Q8_1 quant) into one launch.
+/// Mode 1: 0-ULP exact (256 threads, RPG=32); Mode 2: 16-wave fast recurrence (512 threads, RPG=16).
+void gdn_mixer_coop_init_hip();
+bool gdn_mixer_coop_hip(float* state, const float* conv_hist, const float* qkv, const float* conv_w,
+                        float* h_out, const float* xm, const uint16_t* wa, const uint16_t* wb,
+                        const float* dt, const float* ssm_a, float* gate_out, float* beta_out,
+                        const float* z, const float* gamma, float eps, float* y_out,
+                        int conv_channels, int h_k, int h_v, int n_tok, void* xq_out, void* stream);
 
 #if !defined(STRATA_GPU_METAL)
 /// Self-contained Wave32 GDN/router kernel parity selftest against reference kernels (0-ULP bit-exact).

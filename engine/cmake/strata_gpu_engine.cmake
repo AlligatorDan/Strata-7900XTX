@@ -97,6 +97,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_pattn.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/tree_verify_kernels.cu
+                          src/kernels/cuda/r9700_suffix_sam.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/rdna_gr.cu
@@ -766,6 +767,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(rdna_rawbuf_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME rdna_rawbuf_parity COMMAND rdna_rawbuf_parity)
     set_tests_properties(rdna_rawbuf_parity PROPERTIES ENVIRONMENT "STRATA_RDNA_Q6K=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
+    # Wave D: 64-CTA 1-pass online softmax + top-4 MTP parity & timing test
+    add_executable(mtp_top4_parity src/kernels/mtp_top4_parity.cpp)
+    target_include_directories(mtp_top4_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(mtp_top4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME mtp_top4_parity COMMAND mtp_top4_parity)
+    set_tests_properties(mtp_top4_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # Wave D: 128K Incremental CPU SAM + GPU multi-order recency-ring suffix index parity & perf test
+    add_executable(r9700_suffix_sam_test src/kernels/r9700_suffix_sam_test.cpp)
+    target_include_directories(r9700_suffix_sam_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(r9700_suffix_sam_test PRIVATE strata_kernels strata_spec ${_strata_gpu_runtime_target})
+    add_test(NAME r9700_suffix_sam_test COMMAND r9700_suffix_sam_test)
+    set_tests_properties(r9700_suffix_sam_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     if(_strata_hip_tests)
       set_tests_properties(${_strata_hip_tests} PROPERTIES TIMEOUT 60)
     endif()

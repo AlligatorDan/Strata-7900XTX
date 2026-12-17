@@ -11919,6 +11919,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_COOP_HIP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2673,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 7182,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hip-kernels",
+   "note": "Opt-in 64-CTA Wave32 cooperative GDN mixer on HIP (1 = 0-ULP exact 8-wave RPG=32, 2 = fast 16-wave RPG=16; unset or 0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_DEFERRED",
    "backends": [
     "cuda-hip"
@@ -13842,6 +13876,34 @@
    "status": "research",
    "owner": "kernels/gr_parity.cpp",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GR_COOP_HIP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 10946,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hip-kernels",
+   "note": "Opt-in 64-CTA 0-ULP exact Wave32 cooperative HC gate-read kernel on HIP (1 = on when pack is off and >=64 CUs; unset or 0 = off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46120,6 +46182,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_EARLY_STOP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 2579,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "mtp",
+   "note": "Opt-in step-by-step MTP draft early stopping when min_p or chain_rule is active (suppresses greedy burst/halo pipe; unset or 0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_FULL_HEAD",
    "backends": [
     "cuda-hip",
@@ -46314,6 +46404,34 @@
    "status": "opt-in",
    "owner": "program",
    "note": "[auto] documented for users (docs/MULTI_GPU.md:226)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_LOCAL_WIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 923,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "mtp",
+   "note": "Recent local KV window size kept beside QSA-selected keys when STRATA_MTP_SPARSE_KV=1 (default 256).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46716,6 +46834,62 @@
    "status": "research",
    "owner": "core",
    "note": "[reviewed] gfx103x-only stream behaviour, no effect elsewhere; hardware-specific experiment. [_issues_dump/3695.md:156]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_SPARSE_K",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 921,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "mtp",
+   "note": "Maximum verifier QSA-selected long-range keys passed to blk.40 MTP attention when STRATA_MTP_SPARSE_KV=1 (default 256).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_SPARSE_KV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 909,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "mtp",
+   "note": "Opt-in QSA-sparse blk.40 MTP attention reusing verifier blk.39 selected keys plus a local window (unset or 0 = off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -72554,6 +72728,34 @@
    "status": "opt-in",
    "owner": "spec",
    "note": "Numeric progression drafter of the suffix drafter (Q4-C1): the token id of '0' ('0'..'9' consecutive ids, 15 for the Qwen4 tokenizer). Counting, ids and table columns that are polynomials of the row are proposed up to the window width; it wins over the lookup when it proposes at least as many tokens. Only the proposals change, greedy output is unchanged. Unset = off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SUFFIX_SAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/spec/suffix_drafter.cpp",
+     "line": 1710,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "spec",
+   "note": "Opt-in 128K incremental suffix automaton (SAM) drafter mode replacing or complementing Suffix V3 (unset or 0 = off).",
    "retire_after": "",
    "retired_in": ""
   },

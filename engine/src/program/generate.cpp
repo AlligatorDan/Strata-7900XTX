@@ -23904,6 +23904,7 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+            if (use_mtp) mtp.set_qsa_sel(nullptr, 0);   // STRATA_MTP_SPARSE_KV=1: clear stale QSA selection pointer
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
@@ -25195,6 +25196,8 @@ int main(int argc, char** argv) {
                         } else {
                             // the chain over A, forced through B's drafts: B's bonus guess and the next window's drafts
                             mtp.set_source_R(V1(A).final_R(0));
+                            if (V1(A).qsa_sel_dev() != nullptr && V1(A).qsa_sel_cap() > 0)
+                                mtp.set_qsa_sel(V1(A).qsa_sel_dev() + (size_t) a * (size_t) V1(A).qsa_sel_cap(), (int) V1(A).qsa_sel_cap());
                             // (lazy: the forced steps and B's row 0; the steps for its drafts follow if the gate would launch it)
                             chain_n = std::min(strata::kernels::kVerifyNarrowT - 1, lazy ? B.T : B.T + S_mtp - 1);
                             ++pl_chains;
@@ -25228,6 +25231,8 @@ int main(int argc, char** argv) {
                         B = PW{};
                         if (!last) {
                             mtp.set_source_R(V1(A).final_R(0));
+                            if (V1(A).qsa_sel_dev() != nullptr && V1(A).qsa_sel_cap() > 0)
+                                mtp.set_qsa_sel(V1(A).qsa_sel_dev() + (size_t) a * (size_t) V1(A).qsa_sel_cap(), (int) V1(A).qsa_sel_cap());
                             // (lazy: A's drafts; B's row 0 and drafts follow a step at a time while they can be used)
                             chain_n = lazy ? std::max(1, S_mtp - 1) : strata::kernels::kVerifyNarrowT - 1;
                             ++pl_chains;
@@ -25994,6 +25999,10 @@ int main(int argc, char** argv) {
                 }
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
+                if (use_mtp && ver.qsa_sel_dev() != nullptr && ver.qsa_sel_cap() > 0) {
+                    const int sel_row = round_is_mtp_tree ? tree_path[(size_t) a] : a;
+                    mtp.set_qsa_sel(ver.qsa_sel_dev() + (size_t) sel_row * (size_t) ver.qsa_sel_cap(), (int) ver.qsa_sel_cap());
+                }
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2) df2.note_rows(window.data(), a + 1, p);
                 // --draft auto: the drafter this request does not use keeps up with the commit (its context / its K/V), so a later request can use it
@@ -27576,6 +27585,7 @@ int main(int argc, char** argv) {
 #endif
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+        if (use_mtp) mtp.set_qsa_sel(nullptr, 0);   // STRATA_MTP_SPARSE_KV=1: clear stale QSA selection pointer
         ver.set_split(o.spec_split);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
         // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
@@ -28373,6 +28383,10 @@ int main(int argc, char** argv) {
                 break;
             }
             generation = {};
+            if (use_mtp && ver.qsa_sel_dev() != nullptr && ver.qsa_sel_cap() > 0) {
+                const int sel_row = round_is_tree ? tree_path[(size_t) a] : a;
+                mtp.set_qsa_sel(ver.qsa_sel_dev() + (size_t) sel_row * (size_t) ver.qsa_sel_cap(), (int) ver.qsa_sel_cap());
+            }
             const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
             const bool drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
 #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)

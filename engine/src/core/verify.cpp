@@ -2659,6 +2659,36 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!side_proj && !gdn_z_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
 #endif
                 stamp(l, 2, grp);
+                bool gdn_coop_done = false;
+                bool gdn_q_done = false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                if (!batch_rec_ && !tree_rec_ && !self_commit && tb == 0 &&
+#ifdef STRATA_WITH_LOOP
+                    !gdn_br && !gdn_sidem && !gdn_side_proj && !has_ab_l && !has_gdn_l &&
+#else
+                    !br && !sidem && !side_proj &&
+#endif
+                    N == 2048 && n >= 2 && n <= 32) {
+                    static const bool gdn_coop_opt = [] {
+                        const char* v = std::getenv("STRATA_GDN_COOP_HIP");
+                        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+                    }();
+                    if (gdn_coop_opt) {
+                        if (!gdn_z_fused) {
+                            mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                            gdn_z_fused = true;
+                        }
+                        ss.flush_gdn_deferred_layer(gi, cs);
+                        gdn_coop_done = gdn_mixer_coop_hip(
+                            state, conv, qkv, (const float*) wc->data, hb, xm,
+                            (const uint16_t*) wa->data, (const uint16_t*) wb->data,
+                            (const float*) wdt->data, (const float*) wsa->data,
+                            gate, beta, z_, (const float*) wnm->data, EPS, y_,
+                            (int) C, (int) HK, (int) HV, n, g_qfuse() ? (void*) xq_ : nullptr, cs);
+                    }
+                }
+#endif
+                if (!gdn_coop_done) {
 #if !defined(STRATA_GPU_METAL)
                 static const bool gdn_conv_hip_groups = [] {
                     const char* e = std::getenv("STRATA_BATCH_HIP_GROUPS");
@@ -2770,7 +2800,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         ++n_gdn_grp;
                     }
                 }
-                bool gdn_q_done = false;
                 static const bool gdn_step_hip_groups = [] {
                     const char* e = std::getenv("STRATA_BATCH_HIP_GROUPS");
                     return e != nullptr && e[0] != '\0' && e[0] != '0';
@@ -2861,6 +2890,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                         (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
                 }
+                }   // !gdn_coop_done
                 stamp(l, 6, grp);
                 // STRATA_QFUSE: done above by gdn_step_norm_multi (solo) or gdn_step_norm_groups_q8 (batch, tb==0);
                 // fallback batch paths pass no q8_1 destination (#1139) and quantize here as without QFUSE.
@@ -4743,6 +4773,10 @@ bool Verifier::capture(int T, std::string& err) {
     // #5636: an error an earlier unchecked call left in the thread's slot is said and cleared here; otherwise the first launch check of the capture
     // (copy_i32_from_mapped: "invalid argument" on sm_70 / sm_75) reads it and ends the engine as if that launch had failed
     (void) strata::core::take_pending_cuda_error("the verify window's capture");
+#endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    strata::kernels::gdn_mixer_coop_init_hip();
+    strata::kernels::fused_gr_coop_init_hip();
 #endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
@@ -6728,6 +6762,10 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    strata::kernels::gdn_mixer_coop_init_hip();
+    strata::kernels::fused_gr_coop_init_hip();
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;

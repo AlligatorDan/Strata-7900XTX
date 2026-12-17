@@ -378,3 +378,8 @@ namespace strata::prefill { void swiglu_interleaved(const float * p0, uint16_t *
 namespace strata::prefill { void swiglu_pair(const float * p0, const float * p1, uint16_t * p2, int64_t p3, void * p4) { strata::metal_engine::missing("strata::prefill::swiglu_pair"); } }
 namespace strata::prefill { void to_bf16(const float * p0, uint16_t * p1, int64_t p2, void * p3, uint16_t * p4) { strata::metal_engine::missing("strata::prefill::to_bf16"); } }
 namespace strata::prefill { void to_f16(const float * p0, uint16_t * p1, int64_t p2, void * p3) { strata::metal_engine::missing("strata::prefill::to_f16"); } }
+namespace strata::kernels { void mtp_qsa_sparse_ids(int32_t*, int, const int32_t*, int, int, int, int32_t*, int64_t, const int32_t*, void*) { strata::metal_engine::missing("strata::kernels::mtp_qsa_sparse_ids"); } }
+namespace strata::kernels { void gdn_mixer_coop_init_hip() {} }
+namespace strata::kernels { bool gdn_mixer_coop_hip(float*, const float*, const float*, const float*, float*, const float*, const uint16_t*, const uint16_t*, const float*, const float*, float*, float*, const float*, const float*, float, float*, int, int, int, int, void*, void*) { return false; } }
+namespace strata::kernels { void fused_gr_coop_init_hip() {} }
+namespace strata::kernels { void mtp_top4_prob(const float*, int, const int32_t*, int32_t*, float*, void*, void*) { strata::metal_engine::missing("strata::kernels::mtp_top4_prob"); } }
