@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -248,6 +249,247 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
         table[i] = (int32_t) (i % n_slots);
 }
 
+// ---- Opt-in STRATA_CPU_QSA_MISS=1: hybrid RAM-miss CPU offload resolve + kick ----
+// When misses > 0 and miss% <= max_miss_pct and every query's miss count <= kCpuQsaMaxMissPerQ,
+// leave missed blocks unmapped (page_table == -1), set m.ctl[2] = 0 (skipping PCIe copy & VRAM eviction),
+// and publish the missed cell list to CpuQsaMissCtrl so the CPU computes them in parallel with GPU attention.
+// When miss% > max_miss_pct (cold cache / phase shift), fall back to normal CLOCK eviction + PCIe copy.
+__device__ __forceinline__ int resolve_cpu_miss_core(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                     const int32_t* __restrict__ steps, int q_base, int n_q,
+                                                     int cap, int page_size, int max_miss_pct,
+                                                     const int8_t* hk, const int8_t* hv,
+                                                     const uint16_t* hks, const uint16_t* hvs,
+                                                     CpuQsaMissCtrl* ctrl) {
+    __shared__ int s_nmiss, s_lookups, s_cut, s_overflow;
+    __shared__ int s_qmiss[kCpuQsaMaxQ];
+    __shared__ int warp_sums[32];
+    const int epoch = m.ctl[0] + 1;
+    if (threadIdx.x == 0) {
+        s_nmiss = 0;
+        s_lookups = 0;
+        s_overflow = 0;
+    }
+    if (threadIdx.x < kCpuQsaMaxQ) s_qmiss[threadIdx.x] = 0;
+    __syncthreads();
+
+    int lookups = 0;
+    for (int q = 0; q < n_q; ++q) {
+        const int gq = q_base + q;
+        const int width = steps[q * kStepCount + kStepWidth];
+        const int32_t* qi = ids + (long long) q * cap;
+        for (int i = threadIdx.x; i < width; i += RT) {
+            const int cell = qi[i];
+            const int b = cell / page_size;
+            const bool first_in_blk = (i == 0) || (qi[i - 1] / page_size != b);
+            const int sl = m.page_table[b];
+            if (sl >= 0) {
+                if (first_in_blk) {
+                    ++lookups;
+                    m.slot_stamp[sl] = epoch;
+                    m.slot_ref[sl] = 1;
+                }
+            } else {
+                if (first_in_blk) {
+                    ++lookups;
+                    if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+                        m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+                    }
+                }
+                const int pos = atomicAdd(&s_qmiss[q], 1);
+                if (pos < kCpuQsaMaxMissPerQ) ctrl->miss_cells[gq][pos] = cell;
+                else s_overflow = 1;
+            }
+        }
+    }
+    if (lookups > 0) atomicAdd(&s_lookups, lookups);
+    __syncthreads();
+
+    const int need = s_nmiss;
+    const bool take_cpu = (need > 0) && (s_overflow == 0) &&
+                          ((long long) need * 100LL <= (long long) max_miss_pct * (long long) (s_lookups > 0 ? s_lookups : 1));
+    if (need == 0 || take_cpu) {
+        // Restore temporary -2 dedup markers back to -1 so GPU attention masks missed blocks cleanly.
+        for (int k = threadIdx.x; k < need; k += RT) {
+            m.page_table[m.miss_block[k]] = -1;
+        }
+        if (threadIdx.x < n_q) {
+            const int gq = q_base + threadIdx.x;
+            ctrl->n_miss[gq] = take_cpu ? s_qmiss[threadIdx.x] : 0;
+            ctrl->host_k_q[gq] = hk;
+            ctrl->host_v_q[gq] = hv;
+            ctrl->host_k_sc[gq] = hks;
+            ctrl->host_v_sc[gq] = hvs;
+        }
+        if (threadIdx.x == 0) {
+            m.ctl[0] = epoch;
+            m.ctl[2] = 0;   // copy_kernel does 0 work!
+            unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
+            c[0] += (unsigned long long) need;
+            c[1] += (unsigned long long) s_lookups;
+            c[2] += 1ull;
+        }
+        __syncthreads();
+        return take_cpu ? 1 : 0;
+    }
+
+    // Cold cache fallback: standard CLOCK eviction + PCIe copy to warm VRAM slots.
+    if (threadIdx.x < n_q) ctrl->n_miss[q_base + threadIdx.x] = 0;
+    const int n = (int) m.n_slots;
+    int hand = m.ctl[1], got = 0;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        const bool mine = m.slot_stamp[j] == epoch;
+        const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+        int total = 0;
+        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
+        const int want = need - got;
+        if (threadIdx.x == 0) s_cut = RT;
+        __syncthreads();
+        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;
+        __syncthreads();
+        const int cut = s_cut;
+        if (cand && rank < want) {
+            m.miss_slot[got + rank] = j;
+            m.slot_stamp[j] = epoch;
+        } else if (threadIdx.x < cut && !mine) {
+            m.slot_ref[j] = 0;
+        }
+        got += total < want ? total : want;
+        hand = (int) (((long long) hand + cut) % n);
+        __syncthreads();
+    }
+    const int placed = got < need ? got : need;
+    for (int k = threadIdx.x; k < need; k += RT) {
+        const int b = m.miss_block[k];
+        if (k >= placed) { m.page_table[b] = -1; continue; }
+        const int sl = m.miss_slot[k];
+        const int old = m.slot_block[sl];
+        if (old >= 0) m.page_table[old] = -1;
+        m.slot_block[sl] = b;
+        m.slot_stamp[sl] = epoch;
+        m.slot_ref[sl] = 1;
+        m.page_table[b] = sl;
+    }
+    if (threadIdx.x == 0) {
+        m.ctl[0] = epoch;
+        m.ctl[1] = hand;
+        m.ctl[2] = placed;
+        if (placed < need) m.ctl[3] += 1;
+        unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
+        c[0] += (unsigned long long) placed;
+        c[1] += (unsigned long long) s_lookups;
+        c[2] += 1ull;
+    }
+    __syncthreads();
+    return 0;
+}
+
+__global__ void __launch_bounds__(RT) resolve_cpu_miss_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                              const int32_t* __restrict__ steps,
+                                                              const float* __restrict__ qcur,
+                                                              int n_q, int cap, int page_size, int n_head,
+                                                              int n_head_kv, float scale, int max_miss_pct,
+                                                              const int8_t* hk, const int8_t* hv,
+                                                              const uint16_t* hks, const uint16_t* hvs,
+                                                              uint32_t* __restrict__ d_seq,
+                                                              int32_t* __restrict__ d_active,
+                                                              CpuQsaMissCtrl* ctrl) {
+    const int active = resolve_cpu_miss_core(m, ids, steps, 0, n_q, cap, page_size, max_miss_pct,
+                                             hk, hv, hks, hvs, ctrl);
+    if (active) {
+        const int q_v4 = (n_head * kCpuQsaHD) >> 2;
+        for (int q = 0; q < n_q; ++q) {
+            if (ctrl->n_miss[q] <= 0) continue;
+            const float4* src = reinterpret_cast<const float4*>(qcur + (size_t) q * (size_t) n_head * kCpuQsaHD);
+            float4* dst = reinterpret_cast<float4*>(ctrl->q_host[q]);
+            for (int i = (int) threadIdx.x; i < q_v4; i += RT) dst[i] = src[i];
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const uint32_t seq = (*d_seq) + 1u;
+            *d_seq = seq;
+            *d_active = 1;
+            ctrl->n_q = n_q;
+            ctrl->n_head = n_head;
+            ctrl->n_head_kv = n_head_kv;
+            ctrl->page_size = page_size;
+            ctrl->scale = scale;
+            __threadfence_system();
+            ctrl->req = seq;
+            __threadfence_system();
+        }
+    } else if (threadIdx.x == 0) {
+        *d_active = 0;
+    }
+}
+
+struct KvResolveHostCpuGroups {
+    const int8_t* k_q[kKvResolveMaxGroups];
+    const int8_t* v_q[kKvResolveMaxGroups];
+    const uint16_t* k_sc[kKvResolveMaxGroups];
+    const uint16_t* v_sc[kKvResolveMaxGroups];
+};
+
+__global__ void __launch_bounds__(RT) resolve_groups_cpu_miss_kernel(KvResolveMapGroups mg,
+                                                                     KvResolveHostCpuGroups hc,
+                                                                     const int32_t* __restrict__ ids,
+                                                                     const int32_t* __restrict__ steps,
+                                                                     int cap, int page_size, int max_miss_pct,
+                                                                     CpuQsaMissCtrl* ctrl) {
+    const unsigned g = blockIdx.x;
+    if ((int) g >= mg.ng) return;
+    const int first = mg.first[g];
+    const int n_q = mg.ntok[g];
+    const int active = resolve_cpu_miss_core(mg.map[g], ids + (long long) first * cap,
+                                             steps + (long long) first * kStepCount, first, n_q, cap, page_size,
+                                             max_miss_pct, hc.k_q[g], hc.v_q[g], hc.k_sc[g], hc.v_sc[g], ctrl);
+    if (threadIdx.x == 0) ctrl->grp_active[g] = active;
+}
+
+__global__ void __launch_bounds__(256) cpu_qsa_kick_groups_kernel(const float* __restrict__ qcur, int ng,
+                                                                  int n_q_total, uint32_t streamed_mask,
+                                                                  int n_head, int n_head_kv,
+                                                                  int page_size, float scale,
+                                                                  uint32_t* __restrict__ d_seq,
+                                                                  int32_t* __restrict__ d_active,
+                                                                  CpuQsaMissCtrl* ctrl) {
+    __shared__ int s_any;
+    if (threadIdx.x < (unsigned) n_q_total) {
+        if ((streamed_mask & (1u << threadIdx.x)) == 0u) ctrl->n_miss[threadIdx.x] = 0;
+    }
+    if (threadIdx.x == 0) {
+        int any = 0;
+        for (int g = 0; g < ng; ++g) any |= ctrl->grp_active[g];
+        s_any = any;
+    }
+    __syncthreads();
+    if (!s_any) {
+        if (threadIdx.x == 0) *d_active = 0;
+        return;
+    }
+    const int q_v4 = (n_head * kCpuQsaHD) >> 2;
+    for (int q = 0; q < n_q_total; ++q) {
+        if (ctrl->n_miss[q] <= 0) continue;
+        const float4* src = reinterpret_cast<const float4*>(qcur + (size_t) q * (size_t) n_head * kCpuQsaHD);
+        float4* dst = reinterpret_cast<float4*>(ctrl->q_host[q]);
+        for (int i = (int) threadIdx.x; i < q_v4; i += 256) dst[i] = src[i];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t seq = (*d_seq) + 1u;
+        *d_seq = seq;
+        *d_active = 1;
+        ctrl->n_q = n_q_total;
+        ctrl->n_head = n_head;
+        ctrl->n_head_kv = n_head_kv;
+        ctrl->page_size = page_size;
+        ctrl->scale = scale;
+        __threadfence_system();
+        ctrl->req = seq;
+        __threadfence_system();
+    }
+}
+
 }  // namespace
 
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
@@ -328,6 +570,75 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
     copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
     check("copy groups");
+}
+
+void kv_stream_resolve_cpu_miss(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host,
+                                const KvHostPools& host_cpu, const float* qcur, int fmt,
+                                const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
+                                const QsaShapes& s, uint32_t* d_seq, int32_t* d_active,
+                                CpuQsaMissCtrl* ctrl_dev, int max_miss_pct, void* stream) {
+    if (n_q <= 0) return;
+    if (fmt != kKvInt8 || n_q > kCpuQsaMaxQ || s.head_dim != kCpuQsaHD || s.n_head > kCpuQsaMaxHeads ||
+        !host_cpu.k_q || !host_cpu.v_q || !host_cpu.k_scale || !host_cpu.v_scale || !ctrl_dev || m.n_slots < RT) {
+        kv_stream_resolve(m, slots, host, fmt, ids, steps, n_q, cap, s, stream);
+        return;
+    }
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const float scale = 1.0f / std::sqrt((float) s.head_dim);
+    resolve_cpu_miss_kernel<<<1, RT, 0, cs>>>(m, ids, steps, qcur, (int) n_q, (int) cap, (int) s.page_size,
+                                              (int) s.n_head, (int) s.n_head_kv, scale, max_miss_pct,
+                                              host_cpu.k_q, host_cpu.v_q, host_cpu.k_scale, host_cpu.v_scale,
+                                              d_seq, d_active, ctrl_dev);
+    check("resolve cpu miss");
+    copy_kernel<<<96, 128, 0, cs>>>(m, runs_of(slots, host, fmt, s));
+    check("copy cpu miss");
+}
+
+void kv_stream_resolve_groups_cpu_miss(const KvResolveGroups& g, const KvHostPools* host_cpu, const float* qcur,
+                                       int n_q_total, const int32_t* ids, const int32_t* steps, int64_t cap,
+                                       const QsaShapes& s, uint32_t* d_seq, int32_t* d_active,
+                                       CpuQsaMissCtrl* ctrl_dev, int max_miss_pct, void* stream) {
+    if (g.ng <= 0) return;
+    if (g.ng > kKvResolveMaxGroups || n_q_total <= 0 || n_q_total > kCpuQsaMaxQ || s.head_dim != kCpuQsaHD ||
+        s.n_head > kCpuQsaMaxHeads || !host_cpu || !ctrl_dev) {
+        kv_stream_resolve_groups(g, ids, steps, cap, s, stream);
+        return;
+    }
+    KvResolveMapGroups mg{};
+    KvCopyGroups cg{};
+    KvResolveHostCpuGroups hc{};
+    mg.ng = cg.ng = g.ng;
+    uint32_t streamed_mask = 0u;
+    for (int i = 0; i < g.ng; ++i) {
+        if (g.fmt[i] != kKvInt8 || !host_cpu[i].k_q || !host_cpu[i].v_q || !host_cpu[i].k_scale || !host_cpu[i].v_scale ||
+            g.ntok[i] < 1 || g.map[i].n_slots < RT) {
+            kv_stream_resolve_groups(g, ids, steps, cap, s, stream);
+            return;
+        }
+        mg.map[i] = g.map[i];
+        mg.first[i] = g.first[i];
+        mg.ntok[i] = g.ntok[i];
+        for (int q = 0; q < g.ntok[i]; ++q) streamed_mask |= (1u << (g.first[i] + q));
+        cg.ctl[i] = g.map[i].ctl;
+        cg.miss_block[i] = g.map[i].miss_block;
+        cg.miss_slot[i] = g.map[i].miss_slot;
+        cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
+        hc.k_q[i] = host_cpu[i].k_q;
+        hc.v_q[i] = host_cpu[i].v_q;
+        hc.k_sc[i] = host_cpu[i].k_scale;
+        hc.v_sc[i] = host_cpu[i].v_scale;
+    }
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const float scale = 1.0f / std::sqrt((float) s.head_dim);
+    resolve_groups_cpu_miss_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, hc, ids, steps, (int) cap, (int) s.page_size,
+                                                                   max_miss_pct, ctrl_dev);
+    check("resolve groups cpu miss");
+    const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
+    copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
+    check("copy groups cpu miss");
+    cpu_qsa_kick_groups_kernel<<<1, 256, 0, cs>>>(qcur, g.ng, n_q_total, streamed_mask, (int) s.n_head, (int) s.n_head_kv,
+                                                  (int) s.page_size, scale, d_seq, d_active, ctrl_dev);
+    check("kick groups cpu miss");
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {

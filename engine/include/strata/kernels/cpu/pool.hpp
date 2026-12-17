@@ -280,6 +280,12 @@ public:
 
     /// Run `n_tasks` independent callbacks `fn(ctx, task_id)` across all spinning pool workers (and host when host_works_).
     void run_range(int n_tasks, void (*fn)(void*, int), void* ctx);
+    /// Run one fixed callback `fn(ctx, slot_id, total_slots)` per pinned physical core in topological core order
+    /// (slot 0 on host core when `include_host && host_works_`, workers `0..n_-1` on slots `1..n_` or `0..n_-1`),
+    /// preserving per-CCD L3 cache affinity across calls.
+    void run_static(void (*fn)(void*, int, int), void* ctx, bool include_host = true,
+                    bool caller_takes_last = false);
+    void set_spin_us(int us) { spin_before_sleep_ = std::chrono::microseconds(us > 0 ? us : 0); }
 
     /// **WHERE `run()` SPENDS ITS TIME, in milliseconds accumulated over its lifetime.**  Three phases per
     /// layer - wait for every worker to be parked, wait for the drain, wait for them to re-park - and until now
@@ -388,10 +394,15 @@ private:
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
     std::vector<std::thread> threads_;
     std::vector<ExpertScratch> scratch_;   // one per worker: no allocation, no false sharing of the hot data
-    // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts, 8 = generic parallel range
+    // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts, 8 = generic parallel range, 10 = static CCD-affine
     int mode_ = 0;
     void (*range_fn_)(void*, int) = nullptr;
     void* range_ctx_ = nullptr;
+    void (*static_fn_)(void*, int, int) = nullptr;
+    void* static_ctx_ = nullptr;
+    bool static_host_ = false;
+    bool static_skip_last_ = false;
+    int static_total_ = 1;
     int parts_a_ = 1, parts_b_ = 1;
     struct SplitBuf {
         alignas(64) float ff[FF];

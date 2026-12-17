@@ -685,6 +685,98 @@ void iq512x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void
     }
 }
 
+namespace {
+// Wide fused gate+up+SwiGLU for T >= 7: flips Q8_K activations to u8 ONCE per 16-token tile and shares ubuf
+// across both gate and up projections, keeping gate & up accumulators hot in L1 and applying SwiGLU per row-group.
+template <int TY>
+void gu_rows_wide(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int T,
+                  float* const* ff, int r0, int r1) {
+    constexpr int kTile = 16, kRows = 8;
+    const int nb = n / QK_K;
+    static thread_local std::vector<uint8_t> ubuf;
+    static thread_local std::vector<float> accg, accu;
+    ubuf.resize((size_t) (T < kTile ? T : kTile) * n);
+    accg.resize((size_t) kRows * kTile * 8);
+    accu.resize((size_t) kRows * kTile * 8);
+    const uint8_t* const gw = blob;
+    const uint8_t* const uw = blob + up_off;
+    const __m512i zero = _mm512_setzero_si512(), one8 = _mm512_set1_epi8(1), flip = _mm512_set1_epi8((char) 0x80);
+    for (int t0 = 0; t0 < T; t0 += kTile) {
+        const int tt = T - t0 < kTile ? T - t0 : kTile;
+        const block_q8_K* y[kTile];
+        for (int t = 0; t < tt; ++t) {
+            y[t] = (const block_q8_K*) act[t0 + t];
+            uint8_t* u = ubuf.data() + (size_t) t * n;
+            for (int i = 0; i < nb; ++i)
+                for (int j = 0; j < 4; ++j)
+                    _mm512_storeu_si512((void*) (u + (size_t) i * 256 + 64 * j),
+                                        _mm512_xor_si512(_mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j)), flip));
+        }
+        for (int rg = r0; rg < r1; rg += kRows) {
+            const int rr = r1 - rg < kRows ? r1 - rg : kRows;
+            for (int k = 0; k < rr * tt; ++k) {
+                _mm256_storeu_ps(&accg[(size_t) k * 8], _mm256_setzero_ps());
+                _mm256_storeu_ps(&accu[(size_t) k * 8], _mm256_setzero_ps());
+            }
+            for (int i = 0; i < nb; ++i) {
+                for (int q = 0; q < rr; ++q) {
+                    const uint8_t* gblk = gw + (size_t) (rg + q) * gu_row + (size_t) i * FmtX<TY>::bytes;
+                    const uint8_t* ublk = uw + (size_t) (rg + q) * gu_row + (size_t) i * FmtX<TY>::bytes;
+                    if (prefetch_ahead > 0) {
+                        _mm_prefetch((const char*) gblk + prefetch_ahead, _MM_HINT_T0);
+                        _mm_prefetch((const char*) gblk + prefetch_ahead + 64, _MM_HINT_T0);
+                        _mm_prefetch((const char*) ublk + prefetch_ahead, _MM_HINT_T0);
+                        _mm_prefetch((const char*) ublk + prefetch_ahead + 64, _MM_HINT_T0);
+                    }
+                    __m512i gw8[4], gsc[4], uw8[4], usc[4];
+                    __m512i gcorr = zero, ucorr = zero;
+                    for (int j = 0; j < 4; ++j) {
+                        __m512i g, s;
+                        __mmask64 m;
+                        FmtX<TY>::decode(gblk, j, g, m, s);
+                        gw8[j] = _mm512_mask_sub_epi8(g, m, zero, g);
+                        gsc[j] = s;
+                        gcorr = _mm512_dpwssd_epi32(gcorr, _mm512_maddubs_epi16(one8, gw8[j]), s);
+                        FmtX<TY>::decode(ublk, j, g, m, s);
+                        uw8[j] = _mm512_mask_sub_epi8(g, m, zero, g);
+                        usc[j] = s;
+                        ucorr = _mm512_dpwssd_epi32(ucorr, _mm512_maddubs_epi16(one8, uw8[j]), s);
+                    }
+                    const __m256i gcorr128 = _mm256_slli_epi32(fold256(gcorr), 7);
+                    const __m256i ucorr128 = _mm256_slli_epi32(fold256(ucorr), 7);
+                    const float dgx = h2f(u16(gblk));
+                    const float dux = h2f(u16(ublk));
+                    float* agq = &accg[(size_t) q * tt * 8];
+                    float* auq = &accu[(size_t) q * tt * 8];
+                    for (int t = 0; t < tt; ++t) {
+                        const uint8_t* u = ubuf.data() + (size_t) t * n + (size_t) i * 256;
+                        __m512i ag = zero, au = zero;
+                        for (int j = 0; j < 4; ++j) {
+                            const __m512i uv = _mm512_loadu_si512((const void*) (u + 64 * j));
+                            ag = _mm512_dpwssd_epi32(ag, _mm512_maddubs_epi16(uv, gw8[j]), gsc[j]);
+                            au = _mm512_dpwssd_epi32(au, _mm512_maddubs_epi16(uv, uw8[j]), usc[j]);
+                        }
+                        const __m256i sg = _mm256_sub_epi32(fold256(ag), gcorr128);
+                        const __m256i su = _mm256_sub_epi32(fold256(au), ucorr128);
+                        const float yd = y[t][i].d;
+                        float* apg = agq + (size_t) t * 8;
+                        float* apu = auq + (size_t) t * 8;
+                        _mm256_storeu_ps(apg, _mm256_fmadd_ps(_mm256_set1_ps(dgx * yd), _mm256_cvtepi32_ps(sg), _mm256_loadu_ps(apg)));
+                        _mm256_storeu_ps(apu, _mm256_fmadd_ps(_mm256_set1_ps(dux * yd), _mm256_cvtepi32_ps(su), _mm256_loadu_ps(apu)));
+                    }
+                }
+            }
+            for (int q = 0; q < rr; ++q)
+                for (int t = 0; t < tt; ++t) {
+                    const float gv = FmtX<TY>::K * hsum8_ggml(_mm256_loadu_ps(&accg[((size_t) q * tt + t) * 8]));
+                    const float uv = FmtX<TY>::K * hsum8_ggml(_mm256_loadu_ps(&accu[((size_t) q * tt + t) * 8]));
+                    ff[t0 + t][rg + q] = (gv / (1.f + std::exp(-gv))) * uv;
+                }
+        }
+    }
+}
+}  // namespace
+
 // ---- gate + up in ONE pass over the activations (the idea of PR 5243's row_gu_dot, bsorensen110): the weights of the two rows are decoded side by
 // side and each token's 64 activation bytes are loaded once and applied to both.  The sums are ggml's AVX2 dot's (the integer lanes folded to eight,
 // f16 scale times y.d, eight float lanes, its hsum, K last), so a token's gate and up are ggml-cpu's vec_dot bit for bit at any token count: the
@@ -766,6 +858,36 @@ void iq512_fused_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up
         case 18: gu_fused_nt<18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 21: gu_fused_nt<21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 22: gu_fused_nt<22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        default: break;
+    }
+}
+
+namespace {
+template <int TY>
+void iq512x_gu_dispatch(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                        float* const* ff, int r0, int r1) {
+    switch (nt) {
+        case 1: gu_fused<TY, 1>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 2: gu_fused<TY, 2>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 3: gu_fused<TY, 3>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 4: gu_fused<TY, 4>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 5: gu_fused<TY, 5>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 6: gu_fused<TY, 6>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        default: gu_rows_wide<TY>(blob, gu_row, up_off, n, act, nt, ff, r0, r1); break;
+    }
+}
+}  // namespace
+
+void iq512x_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                    float* const* ff, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
+    switch (type) {
+        case 16: iq512x_gu_dispatch<16>(blob, gu_row, up_off, n, act, nt, ff, r0, r1); break;
+        case 17: iq512x_gu_dispatch<17>(blob, gu_row, up_off, n, act, nt, ff, r0, r1); break;
+        case 18: iq512x_gu_dispatch<18>(blob, gu_row, up_off, n, act, nt, ff, r0, r1); break;
+        case 21: iq512x_gu_dispatch<21>(blob, gu_row, up_off, n, act, nt, ff, r0, r1); break;
+        case 22: iq512x_gu_dispatch<22>(blob, gu_row, up_off, n, act, nt, ff, r0, r1); break;
+        case 23: iq512x_gu_dispatch<23>(blob, gu_row, up_off, n, act, nt, ff, r0, r1); break;
         default: break;
     }
 }
@@ -853,6 +975,20 @@ void qd_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* c
 
 void q50_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out, int r0, int r1) {
     qd_rows_nt(nt, w, row_bytes, n, hq, out, r0, r1);
+}
+
+void iq512_f32_to_f16(const float* src, uint16_t* dst, int n) noexcept {
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512 v = _mm512_loadu_ps(src + i);
+        const __m256i h = _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm256_storeu_si256((__m256i*) (dst + i), h);
+    }
+    for (; i < n; ++i) {
+        const __m128 v = _mm_set_ss(src[i]);
+        const __m128i h = _mm_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        dst[i] = (uint16_t) _mm_extract_epi16(h, 0);
+    }
 }
 
 }  // namespace strata::kernels::cpu

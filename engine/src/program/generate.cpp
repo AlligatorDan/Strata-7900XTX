@@ -9852,6 +9852,7 @@ int main(int argc, char** argv) {
         o.pool_affinity = measure_pool_affinity(srcp, o.pool_workers, !o.no_host_worker, o.pool_tasks);
     strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker,
                                         o.pool_affinity, o.pool_tasks);
+    if (native_head.loaded() && native_head.cpu_split_active()) native_head.set_cpu_pool(&pool);
     std::fprintf(stderr, "strata generate: CPU pool tasks/phase: %d%s, participating threads: %d\n",
                  o.pool_tasks ? o.pool_tasks : 3 * (pool.workers() + (pool.host_works() ? 1 : 0)),
                  o.pool_tasks ? " (capped by rows)" : " (automatic)",
@@ -12856,7 +12857,9 @@ int main(int argc, char** argv) {
     // RAM is too tight.
     static const bool share_batch_env = [] {
         const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_BATCH");
-        return v != nullptr && v[0] == '1';
+        const char* r = std::getenv("STRATA_PF_CPU_RESIDENT");
+        const bool res_on = (r != nullptr && r[0] != '\0' && (std::strcmp(r, "auto") == 0 || std::atof(r) > 0.0));
+        return (v != nullptr && v[0] == '1') || res_on;
     }();
     const bool serve_share_pool = (o.batch <= 0 || share_batch_env) && !o.no_pool;
     bool serve_share_has_work = strata::prefill::share_rules::default_share_has_work(
@@ -14559,6 +14562,7 @@ int main(int argc, char** argv) {
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
                 return 1;
             }
+            ver_b.set_cpu_pool(&pool);
             // the setters reach the later stages; the pipeline never chains run/commit
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
@@ -14578,6 +14582,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
+        ver.set_cpu_pool(&pool);
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
@@ -20987,6 +20992,7 @@ int main(int argc, char** argv) {
                     move_spacer = nullptr;
                 }
                 const bool head_ok = native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device);
+                if (head_ok && native_head.cpu_split_active()) native_head.set_cpu_pool(&pool);
                 if (move_spacer != nullptr) (void) cudaFree(move_spacer);
                 if (!head_ok) {
                     std::printf("ERR restoring the native output head failed: %s\n", err.c_str());

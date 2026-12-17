@@ -1214,7 +1214,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             dvocab_host_.resize((size_t) n_dvocab_);
             std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
             const int head_dev = head->device();
-            if (head_dev >= 0 && head_dev != device_) {
+            if (head->cpu_split_active()) {
+                if (!head->gather_rows(dvocab_host_.data(), n_dvocab_, device_, dhead_, err)) return false;
+            } else if (head_dev >= 0 && head_dev != device_) {
                 // the main head is on another card (the drafter on the first stage of a layer split, 0.1.44): the rows are
                 // gathered where the head is and the subset copied over once
                 void* tmp = nullptr;
@@ -1858,8 +1860,12 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        if (!sub && head_->cpu_split_active()) {
+            head_->run_cpu_split(xq_, head_logits_, T, cs);
+        } else {
+            native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                        (int) nv, T, cs);
+        }
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
@@ -2251,7 +2257,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
         const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), (int64_t) 1 << 30);
         const Clock::time_point t0 = Clock::now();
-        int n = 0;
+        const NativeHead::CpuScope cpu_head_scope(head_);
+    int n = 0;
         if (!strata::metal_engine::mtp_draft(T, tokens, p, a, max_steps, drafts, probs, min_p, &n, err)) return false;
         for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
         if (n_drafts) *n_drafts = n;
@@ -2313,6 +2320,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         pss->ple.table->prefetch_rows(rows16);
     };
 
+    const NativeHead::CpuScope cpu_head_scope(head_);
     int n = 0;
     static const bool greedy_burst_env = [] {
         const char* v = std::getenv("STRATA_MTP_GREEDY_BURST");
@@ -2603,6 +2611,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
+    if (head_ != nullptr) head_->wake_cpu();
     bool ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
     if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
     for (int j = 1; ok && j < n_out; ++j) {
@@ -2632,6 +2641,7 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     const Clock::time_point t0 = Clock::now();
     if (!chain_live_) steps_seen_ = chain_n_;   // an ended chain's outputs are all in chain_tok_ (chain_poll)
     bool ok = true;
+    if (head_ != nullptr) head_->wake_cpu();
     for (int j = chain_n_; ok && j < n_out; ++j)
         ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
@@ -3153,8 +3163,12 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        if (!sub && head_->cpu_split_active()) {
+            head_->run_cpu_split(xq_, head_logits_, T, cs);
+        } else {
+            native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                        (int) nv, T, cs);
+        }
         if (argmax_rows_wanted()) {
             argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
         } else {
@@ -3360,6 +3374,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 return false;
             }
         }
+        const NativeHead::CpuScope cpu_head_scope(head_, chunk);
         if (cudaGraphLaunch(exec, cs_) != cudaSuccess) {
             err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -3813,8 +3828,12 @@ bool MtpDrafter::record_rest_tree(int B, int step_row0, uint32_t spec_masks_pack
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, B, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, B, cs);
+        if (!sub && head_->cpu_split_active()) {
+            head_->run_cpu_split(xq_, head_logits_, B, cs);
+        } else {
+            native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                        (int) nv, B, cs);
+        }
     } catch (const std::exception& e) {
         err = std::string("mtp tree rest: ") + e.what();
         return false;
@@ -3995,6 +4014,7 @@ bool MtpDrafter::draft_tree(int T, const int32_t* tokens, int64_t p, int a,
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(n_cu, err)) return false;
 
+    const NativeHead::CpuScope cpu_head_scope(head_);
     if (cudaGraphLaunch(tree_exec_[cp ? 1 : 0][shape_id][n_cu], cs_) != cudaSuccess) {
         err = std::string("mtp tree launch: ") + cudaGetErrorString(cudaGetLastError());
         return false;

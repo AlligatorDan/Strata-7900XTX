@@ -297,6 +297,20 @@ bool i8_cpu_avx512_supported(int gu_type, int d_type) noexcept {
            (d_type == 8 || d_type == 12 || d_type == 13 || d_type == 14);
 }
 
+bool iq512_wide_cpu_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_IQ512_WIDE_CPU");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+bool iq512x_wide_expert_supported(int gu_type, int d_type) noexcept {
+    if (!cpu_vnni_ok() || std::getenv("STRATA_NO_IQ512") != nullptr) return false;
+    auto ok_t = [](int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; };
+    return ok_t(gu_type) && ok_t(d_type) && iq512x_supported(gu_type) && iq512x_supported(d_type);
+}
+
 namespace {
 // BW-4 (0.2.17): the AVX-512 VNNI rows of UD-Q4_K_XL's Q4_K gate/up and Q5_1 / Q8_0 down (kq_avx512.cpp) are the AVX2 contract's one-token dot bit for bit.  They are
 // checked once per type against this build's dot (the quant layer's, or ggml-cpu's) on synthetic blocks - odd and even block counts, 1 to 13 tokens, the SwiGLU of the gate/up
@@ -382,6 +396,79 @@ bool kq512_ok(int type, bool direct) {
         }
     }
     memo[key] = ok;
+    return ok;
+}
+
+// Opt-in STRATA_IQ512_WIDE_CPU=1 self-check: verify iq512x_rows and iq512x_gu_rows match ggml-cpu's per-token dot
+// bit-for-bit across single-pass (nt=1,4,6) and L1-tiled wide (nt=7,16) paths before enabling for a type.
+bool iq512x_wide_ok(int type) {
+    static std::mutex mu;
+    static std::map<int, bool> memo;
+    std::lock_guard<std::mutex> lk(mu);
+    if (const auto it = memo.find(type); it != memo.end()) return it->second;
+    bool ok = false;
+    const Tr tr = traits(type);
+    if (cpu_vnni_ok() && iq512x_supported(type) && tr.has_dot() &&
+        (type == 16 || type == 17 || type == 18 || type == 21 || type == 22)) {
+        const Tr ta = traits(tr.vec_dot_type);
+        if (ta.has_from_float()) {
+            ok = true;
+            const size_t bb = type_size_of(type);
+            uint32_t seed = 41337u + (uint32_t) type;
+            auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+            for (const int n : {512, 2048}) {
+                if (!ok) break;
+                constexpr int rows = 16, kT = 16;
+                const size_t rb = row_size_of(type, (int64_t) n), nb = rb / bb;
+                std::vector<uint8_t> w((size_t) 2 * rows * rb);
+                for (auto& b : w) b = (uint8_t) rnd();
+                for (int r = 0; r < 2 * rows; ++r)
+                    for (size_t k = 0; k < nb; ++k) {
+                        uint8_t* d = &w[(size_t) r * rb + k * bb];
+                        d[0] = 0x66; d[1] = 0x2e;   // f16 ~0.1
+                    }
+                const size_t ab = row_size_of(tr.vec_dot_type, (int64_t) n);
+                std::vector<uint8_t> act((size_t) kT * ab);
+                const void* ap[kT];
+                for (int t = 0; t < kT; ++t) {
+                    std::vector<float> x((size_t) n);
+                    for (auto& v : x) v = ((float) (rnd() % 2001) - 1000.f) * 0.001f * (t % 3 == 0 ? 4.f : 1.f);
+                    ta.from_float(x.data(), act.data() + (size_t) t * ab, n);
+                    ap[t] = act.data() + (size_t) t * ab;
+                }
+                for (const int nt : {1, 4, 6, 7, 16}) {
+                    std::vector<float> got((size_t) nt * rows), want((size_t) nt * rows);
+                    float* gp[kT];
+                    for (int t = 0; t < nt; ++t) gp[t] = &got[(size_t) t * rows];
+                    iq512x_rows(type, w.data(), rb, n, ap, nt, gp, 0, rows);
+                    for (int t = 0; t < nt; ++t)
+                        for (int r = 0; r < rows; ++r)
+                            tr.dot(n, &want[(size_t) t * rows + r], w.data() + (size_t) r * rb, ap[t]);
+                    if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "strata: STRATA_IQ512_WIDE_CPU: iq512x_rows type %d mismatch (n=%d, nt=%d); disabled\n",
+                                     type, n, nt);
+                        ok = false;
+                        break;
+                    }
+                    iq512x_gu_rows(type, w.data(), rb, (size_t) rows * rb, n, ap, nt, gp, 0, rows);
+                    for (int t = 0; t < nt; ++t)
+                        for (int r = 0; r < rows; ++r) {
+                            float g = 0.f, u = 0.f;
+                            tr.dot(n, &g, w.data() + (size_t) r * rb, ap[t]);
+                            tr.dot(n, &u, w.data() + (size_t) rows * rb + (size_t) r * rb, ap[t]);
+                            want[(size_t) t * rows + r] = (g / (1.f + std::exp(-g))) * u;
+                        }
+                    if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "strata: STRATA_IQ512_WIDE_CPU: iq512x_gu_rows type %d mismatch (n=%d, nt=%d); disabled\n",
+                                     type, n, nt);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    memo[type] = ok;
     return ok;
 }
 }  // namespace
@@ -567,7 +654,7 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
 #if defined(STRATA_OWN_CPU_QUANT)
-    if (f.gu_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
+    if (f.gu_act == (int) kTQ8_K && (strata::core::rdna23_cpu_active() || (iq512_wide_cpu_enabled() && cpu_avx512_ok()))) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(x, dst, f.n_embd); return; }
     }
 #endif
@@ -585,7 +672,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
 #if defined(STRATA_OWN_CPU_QUANT)
-    if (f.d_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
+    if (f.d_act == (int) kTQ8_K && (strata::core::rdna23_cpu_active() || (iq512_wide_cpu_enabled() && cpu_avx512_ok()))) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(h, dst, f.n_ff); return; }
     }
 #endif
@@ -653,6 +740,14 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         static std::once_flag announced;
         std::call_once(announced, [] { std::fprintf(stderr, "strata ab: GATE=STRATA_CPU_IQ_ALL_EXACT1 active=1\n"); });
         iq256_gu_rows_exact_one(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1);
+        return;
+    }
+    // Opt-in STRATA_IQ512_WIDE_CPU=1: bit-exact AVX-512 VNNI+VPOPCNTDQ multi-token gate+up+SwiGLU for any nt >= 1
+    // (1-6 fused single-pass, 7+ L1-tiled shared-u8 wide pass; 1.86-3.03x faster on Zen 5).
+    if (iq512_wide_cpu_enabled() && avx512 && f.tail_off == 0 && nt >= 1 &&
+        (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22) &&
+        iq512x_wide_ok(f.gu_type)) {
+        iq512x_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
     // 0.2.5 (AVX-512 CPUs where a gather is cheap: Intel Sapphire Rapids and later): ONE token of an IQ3_XXS / IQ3_S expert on the
@@ -867,6 +962,15 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         tq_rows(tq_isa(), f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
+    // Opt-in STRATA_IQ512_WIDE_CPU=1: bit-exact AVX-512 VNNI+VPOPCNTDQ multi-token down projection for IQ2/IQ3/IQ4_XS
+    // (previously fell all the way through to single-token AVX2 ggml-cpu dot!).
+    static const bool avx512_dn = cpu_vnni_ok() && std::getenv("STRATA_NO_IQ512") == nullptr;
+    if (iq512_wide_cpu_enabled() && avx512_dn && f.tail_off == 0 && nt >= 1 &&
+        (f.d_type == 16 || f.d_type == 17 || f.d_type == 18 || f.d_type == 21 || f.d_type == 22) &&
+        iq512x_wide_ok(f.d_type)) {
+        iq512x_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     // BW-4: Q5_1 / Q8_0 (and under STRATA_RDNA23=1: Q4_K / Q5_K / Q6_K) down rows in AVX-512 VNNI lanes (kq_avx512.cpp), bit-exact (kq512_ok)
     const bool rdna23_cpu = strata::core::rdna23_cpu_active();
     static const bool kq512 = cpu_avx512_ok() && std::getenv("STRATA_NO_KQ512") == nullptr;
@@ -983,6 +1087,39 @@ void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const voi
 void native_down_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
                                 float* const* out, int r0, int r1) {
     native_down_rows_impl<NativeArithmetic::WindowInvariant>(f, blob, hq, nt, out, r0, r1);
+}
+
+void iq512x_expert_wide(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* out) {
+    if (nt <= 0) return;
+    thread_local std::vector<float> ff_buf;
+    thread_local std::vector<uint8_t> hq_buf;
+    thread_local std::vector<float*> ff_p;
+    thread_local std::vector<const void*> hq_p;
+    const size_t n_ff = (size_t) f.n_ff;
+    const size_t h_bytes = f.h_bytes;
+    ff_buf.resize((size_t) nt * n_ff);
+    hq_buf.resize((size_t) nt * h_bytes);
+    ff_p.resize((size_t) nt);
+    hq_p.resize((size_t) nt);
+    for (int t = 0; t < nt; ++t) {
+        ff_p[(size_t) t] = ff_buf.data() + (size_t) t * n_ff;
+        hq_p[(size_t) t] = hq_buf.data() + (size_t) t * h_bytes;
+    }
+    iq512x_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff_p.data(), 0, (int) f.n_ff);
+    for (int t = 0; t < nt; ++t) native_quant_h(f, ff_p[(size_t) t], hq_buf.data() + (size_t) t * h_bytes);
+    iq512x_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq_p.data(), nt, out, 0, (int) f.n_embd);
+}
+
+void iq512x_expert_wide_f16(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, uint16_t* const* out_f16) {
+    if (nt <= 0) return;
+    thread_local std::vector<float> out_buf;
+    thread_local std::vector<float*> out_p;
+    const size_t n_embd = (size_t) f.n_embd;
+    out_buf.resize((size_t) nt * n_embd);
+    out_p.resize((size_t) nt);
+    for (int t = 0; t < nt; ++t) out_p[(size_t) t] = out_buf.data() + (size_t) t * n_embd;
+    iq512x_expert_wide(f, blob, act, nt, out_p.data());
+    for (int t = 0; t < nt; ++t) iq512_f32_to_f16(out_p[(size_t) t], out_f16[t], (int) n_embd);
 }
 
 }  // namespace strata::kernels::cpu

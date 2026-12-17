@@ -26,6 +26,7 @@
 
 #include <immintrin.h>
 
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1527,6 +1528,339 @@ void i8_cpu_avx512_expert_wide(int gu_type, int d_type, int n_embd, int n_ff, co
                             [&](int t, const float* vals, int nout) noexcept {
                                 std::memcpy(out_ptrs[t] + r0, vals, (size_t) nout * sizeof(float));
                             });
+    }
+}
+
+namespace {
+
+constexpr int kQ6MaxCols = 16;
+constexpr int kQ6MaxNsb = 16;  // supports n_in <= 4096
+
+struct alignas(64) Q6Q81Prep {
+    alignas(64) int8_t qs[kQ6MaxCols][kQ6MaxNsb][4][64];
+    alignas(64) int32_t sum32[kQ6MaxCols][kQ6MaxNsb][16];
+    alignas(64) float d16[kQ6MaxCols][kQ6MaxNsb][16];
+};
+
+inline void prep_q81_for_q6k(const uint8_t* x_q8_1, int n_in, int nc, Q6Q81Prep& p) noexcept {
+    static constexpr int kTrans[16] = {0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15};
+    const int nsb = n_in / 256;
+    const size_t col_bytes = (size_t) (n_in / 32) * 36u;
+    for (int c = 0; c < nc; ++c) {
+        const uint8_t* xc = x_q8_1 + (size_t) c * col_bytes;
+        for (int sb = 0; sb < nsb; ++sb) {
+            float d_raw[16];
+            int32_t s_raw[16];
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t* blk = xc + (size_t) (sb * 8 + j) * 36u;
+                uint16_t dh = 0;
+                std::memcpy(&dh, blk, 2);
+                const float df = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) dh)));
+                const int8_t* q = reinterpret_cast<const int8_t*>(blk + 4);
+                std::memcpy(p.qs[c][sb][j >> 1] + (j & 1) * 32, q, 32);
+                int32_t s0 = 0, s1 = 0;
+                for (int i = 0; i < 16; ++i) s0 += (int32_t) q[i];
+                for (int i = 16; i < 32; ++i) s1 += (int32_t) q[i];
+                s_raw[2 * j + 0] = s0 * 32;
+                s_raw[2 * j + 1] = s1 * 32;
+                d_raw[2 * j + 0] = df;
+                d_raw[2 * j + 1] = df;
+            }
+            for (int lane = 0; lane < 16; ++lane) {
+                const int src = kTrans[lane];
+                p.sum32[c][sb][lane] = s_raw[src];
+                p.d16[c][sb][lane] = d_raw[src];
+            }
+        }
+    }
+}
+
+template <int NC>
+void q6k_q81_rows_nc(const uint8_t* w, int nsb, const Q6Q81Prep& p, int c_base, float* out, int ld_out, int r0, int r1) noexcept {
+    constexpr int kTileR = 16;
+    const size_t row_bytes = (size_t) nsb * 210u;
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i m0f = _mm512_set1_epi8(0x0f);
+    const __m256i m30 = _mm256_set1_epi8(0x30);
+    const __m128i kPerm = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    alignas(64) float tile[NC][kTileR];
+    for (int rb = r0; rb < r1; rb += kTileR) {
+        const int nr = imin(kTileR, r1 - rb);
+        for (int ri = 0; ri < nr; ++ri) {
+            const int r = rb + ri;
+            const uint8_t* wr = w + (size_t) r * row_bytes;
+            if (r + 2 < r1) {
+                const char* pf = reinterpret_cast<const char*>(wr + 2 * row_bytes);
+                _mm_prefetch(pf, _MM_HINT_T0);
+                _mm_prefetch(pf + 256, _MM_HINT_T0);
+                _mm_prefetch(pf + 512, _MM_HINT_T0);
+                _mm_prefetch(pf + 768, _MM_HINT_T0);
+            }
+            __m512 acc[NC];
+            for (int c = 0; c < NC; ++c) acc[c] = _mm512_setzero_ps();
+            for (int sb = 0; sb < nsb; ++sb) {
+                const uint8_t* b = wr + (size_t) sb * 210u;
+                const __m512i ql0 = _mm512_loadu_si512((const void*) b);
+                const __m512i ql1 = _mm512_loadu_si512((const void*) (b + 64));
+                const __m256i qh0 = _mm256_loadu_si256((const __m256i*) (b + 128));
+                const __m256i qh1 = _mm256_loadu_si256((const __m256i*) (b + 160));
+                const __m512i h0 = _mm512_inserti64x4(
+                    _mm512_castsi256_si512(_mm256_and_si256(_mm256_slli_epi16(qh0, 4), m30)),
+                    _mm256_and_si256(_mm256_slli_epi16(qh0, 2), m30), 1);
+                const __m512i h1 = _mm512_inserti64x4(
+                    _mm512_castsi256_si512(_mm256_and_si256(qh0, m30)),
+                    _mm256_and_si256(_mm256_srli_epi16(qh0, 2), m30), 1);
+                const __m512i h2 = _mm512_inserti64x4(
+                    _mm512_castsi256_si512(_mm256_and_si256(_mm256_slli_epi16(qh1, 4), m30)),
+                    _mm256_and_si256(_mm256_slli_epi16(qh1, 2), m30), 1);
+                const __m512i h3 = _mm512_inserti64x4(
+                    _mm512_castsi256_si512(_mm256_and_si256(qh1, m30)),
+                    _mm256_and_si256(_mm256_srli_epi16(qh1, 2), m30), 1);
+                const __m512i u6_0 = _mm512_or_si512(_mm512_and_si512(ql0, m0f), h0);
+                const __m512i u6_1 = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(ql0, 4), m0f), h1);
+                const __m512i u6_2 = _mm512_or_si512(_mm512_and_si512(ql1, m0f), h2);
+                const __m512i u6_3 = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(ql1, 4), m0f), h3);
+                uint16_t dw_h = 0;
+                std::memcpy(&dw_h, b + 208, 2);
+                const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) dw_h)));
+                const __m128i sc_raw = _mm_loadu_si128((const __m128i*) (b + 192));
+                const __m512i sc_i32 = _mm512_cvtepi8_epi32(_mm_shuffle_epi8(sc_raw, kPerm));
+                const __m512 d_sc = _mm512_mul_ps(_mm512_set1_ps(dw), _mm512_cvtepi32_ps(sc_i32));
+                for (int c = 0; c < NC; ++c) {
+                    const int cc = c_base + c;
+                    const __m512i y0 = _mm512_load_si512((const void*) p.qs[cc][sb][0]);
+                    const __m512i y1 = _mm512_load_si512((const void*) p.qs[cc][sb][1]);
+                    const __m512i y2 = _mm512_load_si512((const void*) p.qs[cc][sb][2]);
+                    const __m512i y3 = _mm512_load_si512((const void*) p.qs[cc][sb][3]);
+                    const __m512i d0 = _mm512_dpbusd_epi32(zero, u6_0, y0);
+                    const __m512i d1 = _mm512_dpbusd_epi32(zero, u6_1, y1);
+                    const __m512i d2 = _mm512_dpbusd_epi32(zero, u6_2, y2);
+                    const __m512i d3 = _mm512_dpbusd_epi32(zero, u6_3, y3);
+                    const __m512i a01 = _mm512_add_epi32(_mm512_unpacklo_epi32(d0, d1), _mm512_unpackhi_epi32(d0, d1));
+                    const __m512i a23 = _mm512_add_epi32(_mm512_unpacklo_epi32(d2, d3), _mm512_unpackhi_epi32(d2, d3));
+                    const __m512i dot16 = _mm512_add_epi32(_mm512_unpacklo_epi64(a01, a23), _mm512_unpackhi_epi64(a01, a23));
+                    const __m512i diff16 = _mm512_sub_epi32(dot16, _mm512_load_si512((const void*) p.sum32[cc][sb]));
+                    const __m512 scale16 = _mm512_mul_ps(d_sc, _mm512_load_ps(p.d16[cc][sb]));
+                    acc[c] = _mm512_fmadd_ps(scale16, _mm512_cvtepi32_ps(diff16), acc[c]);
+                }
+            }
+            for (int c = 0; c < NC; ++c) {
+                tile[c][ri] = _mm512_reduce_add_ps(acc[c]);
+            }
+        }
+        // Flush 16 contiguous floats (64B full cache line) per column to avoid WC-buffer thrashing on coherent host logits.
+        if (nr == kTileR) {
+            for (int c = 0; c < NC; ++c) {
+                _mm512_storeu_ps(out + (size_t) (c_base + c) * (size_t) ld_out + (size_t) rb, _mm512_load_ps(tile[c]));
+            }
+        } else {
+            for (int c = 0; c < NC; ++c) {
+                std::memcpy(out + (size_t) (c_base + c) * (size_t) ld_out + (size_t) rb, tile[c], (size_t) nr * sizeof(float));
+            }
+        }
+    }
+}
+
+inline void q6k_q81_dispatch8(int nc, const uint8_t* w, int nsb, const Q6Q81Prep& p, int c_base,
+                              float* out, int ld_out, int r0, int r1) noexcept {
+    switch (nc) {
+        case 1: q6k_q81_rows_nc<1>(w, nsb, p, c_base, out, ld_out, r0, r1); break;
+        case 2: q6k_q81_rows_nc<2>(w, nsb, p, c_base, out, ld_out, r0, r1); break;
+        case 3: q6k_q81_rows_nc<3>(w, nsb, p, c_base, out, ld_out, r0, r1); break;
+        case 4: q6k_q81_rows_nc<4>(w, nsb, p, c_base, out, ld_out, r0, r1); break;
+        case 5: q6k_q81_rows_nc<5>(w, nsb, p, c_base, out, ld_out, r0, r1); break;
+        case 6: q6k_q81_rows_nc<6>(w, nsb, p, c_base, out, ld_out, r0, r1); break;
+        case 7: q6k_q81_rows_nc<7>(w, nsb, p, c_base, out, ld_out, r0, r1); break;
+        default: q6k_q81_rows_nc<8>(w, nsb, p, c_base, out, ld_out, r0, r1); break;
+    }
+}
+
+}  // namespace
+
+void q6k_q81_rows_avx512(const uint8_t* w, int n_in, const void* x_q8_1, int ncols,
+                         float* out, int ld_out, int r0, int r1) noexcept {
+    if (ncols <= 0 || r0 >= r1 || n_in <= 0 || (n_in % 256) != 0) return;
+    const int nsb = n_in / 256;
+    if (nsb > kQ6MaxNsb) return;
+    const size_t col_bytes = (size_t) (n_in / 32) * 36u;
+    const auto* xb = static_cast<const uint8_t*>(x_q8_1);
+    thread_local Q6Q81Prep prep;
+    for (int c0 = 0; c0 < ncols; c0 += kQ6MaxCols) {
+        const int nc = imin(kQ6MaxCols, ncols - c0);
+        prep_q81_for_q6k(xb + (size_t) c0 * col_bytes, n_in, nc, prep);
+        float* oc = out + (size_t) c0 * (size_t) ld_out;
+        if (nc <= 8) {
+            q6k_q81_dispatch8(nc, w, nsb, prep, 0, oc, ld_out, r0, r1);
+        } else {
+            // 16-row L1d weight tiles (16 * 1680B = 26.8KB < 48KB L1d): both 8-col halves run with zero ZMM spills!
+            for (int rb = r0; rb < r1; rb += 16) {
+                const int re = imin(rb + 16, r1);
+                q6k_q81_rows_nc<8>(w, nsb, prep, 0, oc, ld_out, rb, re);
+                q6k_q81_dispatch8(nc - 8, w, nsb, prep, 8, oc, ld_out, rb, re);
+            }
+        }
+    }
+}
+
+namespace {
+
+inline float qsa_h2f(uint16_t u) noexcept {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) u)));
+}
+
+template <int GG>
+void qsa_miss_attn_q8_impl(const float* q_heads, const int32_t* miss_cells, int n_miss,
+                           const int8_t* k_q, const int8_t* v_q,
+                           const uint16_t* k_sc, const uint16_t* v_sc,
+                           int kvh, int n_head_kv, int page_size, float scale,
+                           float* m_out, float* l_out, float* acc_out) noexcept {
+    constexpr int HD = 256;
+    constexpr int kChunk = 128;
+    // Stage Q into L1-resident stack memory once (q_heads may live in coherent/uncacheable host memory).
+    alignas(64) float Q[GG][HD];
+    std::memcpy(Q, q_heads, sizeof(Q));
+
+    float m[GG], l[GG];
+    alignas(64) float O[GG][HD];
+    for (int h = 0; h < GG; ++h) {
+        m[h] = -FLT_MAX;
+        l[h] = 0.0f;
+    }
+    std::memset(O, 0, sizeof(O));
+
+    alignas(64) float sc_buf[kChunk][GG];
+    int32_t cells_local[kChunk];
+    int64_t row_buf[kChunk];
+
+    for (int c0 = 0; c0 < n_miss; c0 += kChunk) {
+        const int nc = imin(kChunk, n_miss - c0);
+        std::memcpy(cells_local, miss_cells + c0, (size_t) nc * sizeof(int32_t));
+        for (int i = 0; i < nc; ++i) {
+            const int cell = cells_local[i];
+            const int page = cell / page_size;
+            row_buf[i] = ((int64_t) page * n_head_kv + kvh) * page_size + (cell - page * page_size);
+        }
+        float cm[GG];
+        for (int h = 0; h < GG; ++h) cm[h] = -FLT_MAX;
+
+        // Pass 1: K dot products (exact INT8 dequant per 64-element group, reused across all GG query heads).
+        // Use NTA prefetch on host KV so cold RAM-miss scans do not evict L3-resident LM-head weights.
+        for (int i = 0; i < nc; ++i) {
+            if (i + 2 < nc) {
+                const char* pf = reinterpret_cast<const char*>(k_q + row_buf[i + 2] * HD);
+                _mm_prefetch(pf, _MM_HINT_NTA);
+                _mm_prefetch(pf + 64, _MM_HINT_NTA);
+                _mm_prefetch(pf + 128, _MM_HINT_NTA);
+                _mm_prefetch(pf + 192, _MM_HINT_NTA);
+            }
+            const int64_t row = row_buf[i];
+            const int8_t* kp = k_q + row * HD;
+            const uint16_t* ksp = k_sc + row * 4;
+            __m512 acc[GG];
+            for (int h = 0; h < GG; ++h) acc[h] = _mm512_setzero_ps();
+            for (int grp = 0; grp < 4; ++grp) {
+                const __m512 vsc = _mm512_set1_ps(qsa_h2f(ksp[grp]));
+                const int gbase = grp * 64;
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int d = gbase + sub * 16;
+                    const __m128i raw16 = _mm_loadu_si128((const __m128i*) (kp + d));
+                    const __m512 kf = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(raw16)), vsc);
+                    for (int h = 0; h < GG; ++h) {
+                        acc[h] = _mm512_fmadd_ps(kf, _mm512_load_ps(&Q[h][d]), acc[h]);
+                    }
+                }
+            }
+            for (int h = 0; h < GG; ++h) {
+                const float s = _mm512_reduce_add_ps(acc[h]) * scale;
+                sc_buf[i][h] = s;
+                if (s > cm[h]) cm[h] = s;
+            }
+        }
+
+        // Update online max & rescale previous chunk's accumulators if needed
+        for (int h = 0; h < GG; ++h) {
+            const float new_m = cm[h] > m[h] ? cm[h] : m[h];
+            if (c0 > 0 && new_m > m[h]) {
+                const float alpha = std::expf(m[h] - new_m);
+                l[h] *= alpha;
+                const __m512 va = _mm512_set1_ps(alpha);
+                for (int d = 0; d < HD; d += 16) {
+                    _mm512_store_ps(&O[h][d], _mm512_mul_ps(_mm512_load_ps(&O[h][d]), va));
+                }
+            }
+            m[h] = new_m;
+            float lsum = l[h];
+            for (int i = 0; i < nc; ++i) {
+                const float w = std::expf(sc_buf[i][h] - new_m);
+                sc_buf[i][h] = w;
+                lsum += w;
+            }
+            l[h] = lsum;
+        }
+
+        // Pass 2: V weighted accumulation (dequantize each V group once, reuse across all GG heads)
+        for (int i = 0; i < nc; ++i) {
+            if (i + 2 < nc) {
+                const char* pf = reinterpret_cast<const char*>(v_q + row_buf[i + 2] * HD);
+                _mm_prefetch(pf, _MM_HINT_NTA);
+                _mm_prefetch(pf + 64, _MM_HINT_NTA);
+                _mm_prefetch(pf + 128, _MM_HINT_NTA);
+                _mm_prefetch(pf + 192, _MM_HINT_NTA);
+            }
+            const int64_t row = row_buf[i];
+            const int8_t* vp = v_q + row * HD;
+            const uint16_t* vsp = v_sc + row * 4;
+            for (int grp = 0; grp < 4; ++grp) {
+                const __m512 vsc = _mm512_set1_ps(qsa_h2f(vsp[grp]));
+                const int gbase = grp * 64;
+                const __m512 vf0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*) (vp + gbase + 0)))), vsc);
+                const __m512 vf1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*) (vp + gbase + 16)))), vsc);
+                const __m512 vf2 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*) (vp + gbase + 32)))), vsc);
+                const __m512 vf3 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*) (vp + gbase + 48)))), vsc);
+                for (int h = 0; h < GG; ++h) {
+                    const __m512 wh = _mm512_set1_ps(sc_buf[i][h]);
+                    _mm512_store_ps(&O[h][gbase + 0],  _mm512_fmadd_ps(wh, vf0, _mm512_load_ps(&O[h][gbase + 0])));
+                    _mm512_store_ps(&O[h][gbase + 16], _mm512_fmadd_ps(wh, vf1, _mm512_load_ps(&O[h][gbase + 16])));
+                    _mm512_store_ps(&O[h][gbase + 32], _mm512_fmadd_ps(wh, vf2, _mm512_load_ps(&O[h][gbase + 32])));
+                    _mm512_store_ps(&O[h][gbase + 48], _mm512_fmadd_ps(wh, vf3, _mm512_load_ps(&O[h][gbase + 48])));
+                }
+            }
+        }
+    }
+
+    for (int h = 0; h < GG; ++h) {
+        m_out[h] = m[h];
+        l_out[h] = l[h];
+        std::memcpy(acc_out + (size_t) h * HD, O[h], HD * sizeof(float));
+    }
+}
+
+}  // namespace
+
+void qsa_miss_attn_q8_avx512(const float* q_heads, const int32_t* miss_cells, int n_miss,
+                             const int8_t* k_q, const int8_t* v_q,
+                             const uint16_t* k_sc, const uint16_t* v_sc,
+                             int kvh, int n_head_kv, int page_size, int G, float scale,
+                             float* m_out, float* l_out, float* acc_out) noexcept {
+    if (n_miss <= 0) {
+        for (int h = 0; h < G; ++h) {
+            m_out[h] = -FLT_MAX;
+            l_out[h] = 0.0f;
+        }
+        return;
+    }
+    if (G == 8) {
+        qsa_miss_attn_q8_impl<8>(q_heads, miss_cells, n_miss, k_q, v_q, k_sc, v_sc, kvh, n_head_kv, page_size, scale,
+                                 m_out, l_out, acc_out);
+    } else if (G == 12) {
+        qsa_miss_attn_q8_impl<12>(q_heads, miss_cells, n_miss, k_q, v_q, k_sc, v_sc, kvh, n_head_kv, page_size, scale,
+                                  m_out, l_out, acc_out);
+    } else if (G == 4) {
+        qsa_miss_attn_q8_impl<4>(q_heads, miss_cells, n_miss, k_q, v_q, k_sc, v_sc, kvh, n_head_kv, page_size, scale,
+                                 m_out, l_out, acc_out);
+    } else if (G == 16) {
+        qsa_miss_attn_q8_impl<16>(q_heads, miss_cells, n_miss, k_q, v_q, k_sc, v_sc, kvh, n_head_kv, page_size, scale,
+                                  m_out, l_out, acc_out);
     }
 }
 

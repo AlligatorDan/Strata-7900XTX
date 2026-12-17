@@ -1392,7 +1392,11 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
         if (id < 0 || id >= n_) return;
         wstate_[(size_t) id].store(id, std::memory_order_relaxed);
-        if (mode_ == 9) prefetch_task(id);
+        if (mode_ == 10) {
+            if (!(static_skip_last_ && id == n_ - 1))
+                static_fn_(static_ctx_, static_host_ ? (id + 1) : id, static_total_);
+        }
+        else if (mode_ == 9) prefetch_task(id);
         else {
             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
             const int r0 = (int) ((int64_t) per * id / n_), r1 = (int) ((int64_t) per * (id + 1) / n_);
@@ -1540,6 +1544,31 @@ void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
     range_fn_ = fn;
     range_ctx_ = ctx;
     run_phase(8, n_tasks);
+}
+
+void ExpertPool::run_static(void (*fn)(void*, int, int), void* ctx, bool include_host, bool caller_takes_last) {
+    if (fn == nullptr) return;
+    if (n_ <= 0) {
+        fn(ctx, 0, 1);
+        return;
+    }
+    wait_parked("before a static phase");
+    static_fn_ = fn;
+    static_ctx_ = ctx;
+    static_host_ = include_host && host_works_;
+    static_skip_last_ = (!static_host_ && caller_takes_last && n_ >= 2);
+    static_total_ = static_host_ ? (n_ + 1) : n_;
+    mode_ = 10;
+    njobs_ = n_;
+    per_worker_ = true;
+    (void) begin_batch(n_);
+    if (static_host_) fn(ctx, 0, static_total_);
+    else if (static_skip_last_) fn(ctx, n_ - 1, static_total_);
+    wait_done(n_);
+    wait_parked("after a static phase");
+    static_skip_last_ = false;
+    per_worker_ = false;
+    mode_ = 0;
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {

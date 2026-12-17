@@ -36,4 +36,20 @@ void i8_cpu_avx512_expert(int gu_type, int d_type, int n_embd, int n_ff, const u
 void i8_cpu_avx512_expert_wide(int gu_type, int d_type, int n_embd, int n_ff, const uint8_t* blob, size_t gu_row, size_t up_off,
                                size_t down_off, size_t d_row, const uint8_t* const* act_ptrs, int nt, float* const* out_ptrs);
 
+/// AVX-512 VNNI Q6_K x Q8_1 multi-column projection (matching GPU rdna_q6k / native_q6_k_mmvq).
+/// `w` holds GGUF Q6_K rows (row_bytes = (n_in / 256) * 210); `x_q8_1` holds `ncols` contiguous columns of
+/// GPU Q8_1 blocks (36 B per 32 elems: uint16 d, uint16 s, int8 qs[32]).
+/// Writes out[(size_t) c * ld_out + r] for r in [r0, r1) and c in [0, ncols).
+void q6k_q81_rows_avx512(const uint8_t* w, int n_in, const void* x_q8_1, int ncols,
+                         float* out, int ld_out, int r0, int r1) noexcept;
+
+/// AVX-512 exact INT8 QSA attention over host-resident missed cells for one (query, kv_head).
+/// Matches qsa_decode_attn.cu INT8 layout (HD=256, KV_Q8_GROUP=64). Writes unnormalized
+/// (m_out[G], l_out[G], acc_out[G * 256]) for exact online-softmax merge with GPU VRAM hits.
+void qsa_miss_attn_q8_avx512(const float* q_heads, const int32_t* miss_cells, int n_miss,
+                             const int8_t* k_q, const int8_t* v_q,
+                             const uint16_t* k_sc, const uint16_t* v_sc,
+                             int kvh, int n_head_kv, int page_size, int G, float scale,
+                             float* m_out, float* l_out, float* acc_out) noexcept;
+
 }  // namespace strata::kernels::cpu

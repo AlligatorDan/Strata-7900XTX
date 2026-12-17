@@ -21,6 +21,7 @@
 #include "strata/prefill/switch_point_rule.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/quant/types.hpp"
+#include "strata/quant/fp16.hpp"
 #include "strata/prefill/fewrows.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
@@ -727,6 +728,34 @@ inline double cpu_share_env() {   // -1: measured
     return v == -2.0 ? (g_share_default ? (g_share_fixed >= 0.0 ? g_share_fixed : -1.0) : 0.0) : v;
 }
 inline bool cpu_share_on() { return cpu_share_env() != 0.0; }
+// Opt-in STRATA_PF_CPU_RESIDENT=<0|auto|0.01..0.85>: allow the idle CPU ExpertPool to compute thin-tail routed experts
+// IN PARALLEL with the GPU even when all experts are VRAM-resident (host_res >= 0) and when STRATA_PF_COMPACT=1
+// (FP16 Dm, using pinned FP16 CPU output rows to halve H2D bandwidth and keep fused combine+write active).
+// Default 0 = OFF (byte-identical to upstream).
+inline double pf_cpu_resident_env() {   // 0.0: off; -1.0: auto closed-loop; (0, 0.85]: fixed fraction
+    static const double v = [] {
+        const char* e = std::getenv("STRATA_PF_CPU_RESIDENT");
+        if (e == nullptr || e[0] == '\0') return 0.0;
+        if (std::strcmp(e, "auto") == 0) return -1.0;
+        return std::clamp(std::atof(e), 0.0, 0.85);
+    }();
+    return v;
+}
+inline bool pf_cpu_resident_on() { return pf_cpu_resident_env() != 0.0; }
+inline int64_t pf_cpu_resident_max() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_PF_CPU_RESIDENT_MAX");
+        return e && e[0] ? std::max<int64_t>(64, (int64_t) std::atoll(e)) : (int64_t) 1024;
+    }();
+    return v;
+}
+inline int pf_cpu_resident_nt() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_PF_CPU_RESIDENT_NT");
+        return e && e[0] ? std::clamp(std::atoi(e), 1, 256) : 32;
+    }();
+    return v;
+}
 // STRATA_PF_PEER_CPU=1 (opt-in): the share also runs beside a peer GPU (--peer-device), which it otherwise leaves off.  It
 // takes only experts that neither card computes, and its rows go before the peer's block, so the peer's stays the tail
 // its combine reads from (back_at); the staged chunks then go up to cpu_share_max()'s 3072 tokens, not the default
@@ -1705,7 +1734,8 @@ struct Prefill::Impl {
     // (Dm's tail, in Dm's row order), ones for row_sd (the CPU's rows carry s_down already), all pinned; and the
     // pool's per-token activations and jobs.
     float *cpu_x = nullptr, *cpu_rows = nullptr, *cpu_ones = nullptr;
-    size_t cpu_x_n = 0, cpu_rows_n = 0, cpu_ones_n = 0;
+    uint16_t* cpu_rows16 = nullptr;
+    size_t cpu_x_n = 0, cpu_rows_n = 0, cpu_rows16_n = 0, cpu_ones_n = 0;
     cudaStream_t cpu_x_stream = nullptr;
     cudaEvent_t cpu_x_ready = nullptr, cpu_x_done = nullptr;
     bool cpu_dead = false;   // a pinned buffer of the share could not be had (host memory is short): the GPU does it all
@@ -1994,6 +2024,7 @@ void Prefill::release() {
     if (impl_->cpu_x_done) (void) cudaEventDestroy(impl_->cpu_x_done);
     for (float* p : {impl_->cpu_x, impl_->cpu_rows, impl_->cpu_ones})
         if (p) cudaFreeHost(p);
+    if (impl_->cpu_rows16) cudaFreeHost(impl_->cpu_rows16);
     for (cudaEvent_t e : impl_->cpu_ev)
         if (e) cudaEventDestroy(e);
     for (cudaEvent_t e : impl_->cpu_wall)
@@ -2918,6 +2949,37 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     // this class): the activations, the rows and their scales at the sizes the first CPU-sharing layer asks for, for the largest chunk
     // that shares (below cpu_share_max(), the floor of the full stream on an integrated GPU).  The prompt path keeps a buffer that is
     // large enough and regrows one that is not, as before; a failure here leaves it to the prompt path.
+    if (pf_cpu_resident_on() && T > 0 && cpu_pool_ != nullptr) {
+        const size_t ts = std::min<size_t>(T, (size_t) std::max<int64_t>(pf_cpu_resident_max(), 1));
+        const size_t rows = (size_t) std::min<int64_t>({(int64_t) ts * K, (int64_t) pf_cpu_resident_nt() * g.n_expert, share_rows_max()});
+        if (m.cpu_x_n < ts * N) {
+            if (m.cpu_x) { cudaFreeHost(m.cpu_x); m.cpu_x = nullptr; m.cpu_x_n = 0; }
+            if (cudaHostAlloc((void**) &m.cpu_x, ts * N * sizeof(float), cudaHostAllocDefault) == cudaSuccess) m.cpu_x_n = ts * N;
+            else (void) cudaGetLastError();
+        }
+        if (m.compact_bufs) {
+            if (m.cpu_rows16_n < rows * N) {
+                if (m.cpu_rows16) { cudaFreeHost(m.cpu_rows16); m.cpu_rows16 = nullptr; m.cpu_rows16_n = 0; }
+                if (cudaHostAlloc((void**) &m.cpu_rows16, rows * N * sizeof(uint16_t), cudaHostAllocDefault) == cudaSuccess) m.cpu_rows16_n = rows * N;
+                else (void) cudaGetLastError();
+            }
+        } else if (m.cpu_rows_n < rows * N) {
+            if (m.cpu_rows) { cudaFreeHost(m.cpu_rows); m.cpu_rows = nullptr; m.cpu_rows_n = 0; }
+            if (cudaHostAlloc((void**) &m.cpu_rows, rows * N * sizeof(float), cudaHostAllocDefault) == cudaSuccess) m.cpu_rows_n = rows * N;
+            else (void) cudaGetLastError();
+        }
+        if (!m.cpu_x_stream) {
+            if (cudaStreamCreateWithFlags(&m.cpu_x_stream, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&m.cpu_x_ready, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&m.cpu_x_done, cudaEventDisableTiming) != cudaSuccess) {
+                if (m.cpu_x_stream) { (void) cudaStreamDestroy(m.cpu_x_stream); m.cpu_x_stream = nullptr; }
+                if (m.cpu_x_ready) { (void) cudaEventDestroy(m.cpu_x_ready); m.cpu_x_ready = nullptr; }
+                if (m.cpu_x_done) { (void) cudaEventDestroy(m.cpu_x_done); m.cpu_x_done = nullptr; }
+                (void) cudaGetLastError();
+            }
+        }
+        m.cpu_share_now = 0.22;
+    }
     if (strata::core::rdna23_active() && T > 0 && cpu_pool_ != nullptr && cpu_share_on()) {
         const size_t ts = std::min<size_t>(T, (size_t) std::max<int64_t>(cpu_share_max(), 1));
         const int64_t nt_cap = std::max<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
@@ -4303,7 +4365,10 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
 #else
     (void) by_default;
 #endif
-    if (applies && cpu_share_on()) g_stream_min_share = cpu_share_max();
+    if (applies && (cpu_share_on() || (pf_cpu_resident_on() && pf_cpu_resident_max() > kStreamAllMinDefault))) {
+        g_stream_min_share = std::max<int64_t>(cpu_share_on() ? cpu_share_max() : 0,
+                                               pf_cpu_resident_on() ? pf_cpu_resident_max() : 0);
+    }
 #if defined(STRATA_PF_OWN_ONLY)
     {   // the floor is final now (the card answered before this call): the start-up line of a build without MMQ
         std::lock_guard<std::mutex> lk(g_own_line_mu);
@@ -5159,8 +5224,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             bool held = false;
             ~PoolHold() { if (held) g_cpu_pool_busy.store(false, std::memory_order_release); }
         } pool_hold;
-        if (cpu_pool_ != nullptr && cpu_share_on() && !stream_all && !pipe_chunked &&
-            !g_share_blocked.load(std::memory_order_acquire)) {
+        if (cpu_pool_ != nullptr && (cpu_share_on() || (pf_cpu_resident_on() && T <= pf_cpu_resident_max())) &&
+            !stream_all && !pipe_chunked && !g_share_blocked.load(std::memory_order_acquire)) {
             bool expect = false;
             pool_hold.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
         }
@@ -6592,6 +6657,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     double cpu_ms = 0;                    // the thread's time (the measured share)
                     std::future<bool> cpu_fut;
                     bool cpu_x_async = false;
+                    bool cpu_dm16 = false;                // compact_bufs: CPU writes FP16 rows matching FP16 m.Dm
                     int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0, cpu_at = 0;   // cpu_at: the CPU's first row of Dm
                     bool cpu_arm = true;                  // auto: this layer may share (false: the arm without)
                     int cpu_set = -1;                     // auto: the wall events' set, -1 when not measured
@@ -6756,6 +6822,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
                                          lay.native && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty();
+                        const bool cpu_res_mode = pf_cpu_resident_on() && T <= pf_cpu_resident_max();
+                        const bool cpu_compact_ok = !m.compact_bufs || cpu_res_mode;
+                        cpu_dm16 = m.compact_bufs && cpu_res_mode;
                         if (strata::core::rdna23_exact() && strata::core::rdna23_cpu_active()) {   // (EXACT alone, a refused card or a CUDA build: the default share)
                             bool exact_i8_pair = false;
 #if defined(__x86_64__) || defined(_M_X64)
@@ -6789,7 +6858,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // eligible layers alternate, without first, until CPU_MIN_RATIOS ratios are in; then the
                         // cheaper arm, and every CPU_PROBE-th layer the other one (a prime: the probes move across
                         // the layers from one chunk to the next), so both stay measured.
-                        if (cpu_maybe && cpu_share_env() < 0.0 && !strata::core::rdna23_active()) {
+                        if (cpu_maybe && cpu_share_env() < 0.0 && !strata::core::rdna23_active() && !cpu_res_mode) {
                             constexpr int64_t CPU_PROBE = 29;
                             constexpr int CPU_MIN_RATIOS = 3;
                             const int64_t i = m.cpu_layers++;
@@ -6816,7 +6885,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     m.cpu_x_n = want;
                                 }
                             }
-                            if (cpu_maybe && !m.compact_bufs) {
+                            if (cpu_maybe && cpu_compact_ok) {
                                 if (m.cpu_x_stream != nullptr && m.cpu_x_ready != nullptr && m.cpu_x_done != nullptr) {
                                     cudaEventRecord(m.cpu_x_ready, m.cs);
                                     cudaStreamWaitEvent(m.cpu_x_stream, m.cpu_x_ready, 0);
@@ -6835,7 +6904,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaStreamSynchronize(m.cs);
                         core::progress_at("reading the prompt (batched): layer", l, p0);
                         if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
-                        if (cpu_maybe && !m.compact_bufs) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)
+                        if (cpu_maybe && cpu_compact_ok && !cpu_dm16) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)
                             const int64_t nt_cap = std::max<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
                             const size_t cap = (strata::core::rdna23_active()
                                 ? (size_t) std::min<int64_t>({T * K, nt_cap * m.g->n_expert, share_rows_max()})
@@ -6861,9 +6930,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const double c = m.pend_cpu_ms / (double) m.pend_n_cpu, g = g_ms / (double) m.pend_n_gpu;
                                 m.cpu_c_ms = m.cpu_c_ms > 0 ? m.cpu_c_ms + a * (c - m.cpu_c_ms) : c;
                                 m.cpu_g_ms = m.cpu_g_ms > 0 ? m.cpu_g_ms + a * (g - m.cpu_g_ms) : g;
-                                if (strata::core::rdna23_active() && m.pend_cpu_ms > 0.05 && g_ms > 0.05f) {
-                                    const double cur = m.cpu_share_now > 0.0 ? m.cpu_share_now : 0.50;
-                                    const double target = std::clamp(cur * std::sqrt((0.95 * (double) g_ms) / m.pend_cpu_ms), 0.10, 0.78);
+                                if ((strata::core::rdna23_active() || cpu_res_mode) && m.pend_cpu_ms > 0.05 && g_ms > 0.05f) {
+                                    const double cur = m.cpu_share_now > 0.0 ? m.cpu_share_now : 0.22;
+                                    const double head_fac = cpu_res_mode ? 0.85 : 0.95;
+                                    const double lo = cpu_res_mode ? 0.04 : 0.10;
+                                    const double hi = cpu_res_mode ? 0.55 : 0.78;
+                                    const double target = std::clamp(cur * std::sqrt((head_fac * (double) g_ms) / m.pend_cpu_ms), lo, hi);
                                     m.cpu_share_now = cur + 0.50 * (target - cur);
                                 } else {
                                     m.cpu_share_now = std::clamp(m.cpu_g_ms / (m.cpu_c_ms + m.cpu_g_ms), 0.05, 0.9);
@@ -6926,22 +6998,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (!m.pp->ps_flag.empty() && m.pp->ps_flag[i]) return true;
                             return m.pp->peer != nullptr && m.pp->peer->has(l, e);
                         };
-                        if (cpu_maybe && !m.compact_bufs) {
+                        if (cpu_maybe && cpu_compact_ok) {
                             std::vector<std::pair<int32_t, int32_t>> cand;   // (tokens, expert)
                             int64_t nstream = 0;
+                            const int nt_lim = cpu_res_mode ? pf_cpu_resident_nt() : cpu_share_nt();
                             for (int32_t e = 0; e < m.g->n_expert; ++e) {
                                 const int32_t c = m.cnt[(size_t) e];
-                                if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0))
-                                    continue;
+                                if (c == 0) continue;
+                                const bool is_res = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
+                                if (!cpu_res_mode && is_res) continue;
                                 if (peer_takes(e)) continue;
                                 ++nstream;
                                 // a blob the CPU reads from RAM: page-locked, or any other that is not assembled into a
                                 // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages)
-                                if (c <= cpu_share_nt() && (m.src->pinned(l, e) || !m.src->transient(l, e)))
+                                if (c <= nt_lim && (m.src->pinned(l, e) || !m.src->transient(l, e)))
                                     cand.emplace_back(c, e);
                             }
                             std::sort(cand.begin(), cand.end());
-                            const double share = cpu_share_env() >= 0.0 ? cpu_share_env() : cpu_arm ? m.cpu_share_now : 0.0;
+                            const double share = cpu_res_mode
+                                ? (pf_cpu_resident_env() > 0.0 ? pf_cpu_resident_env() : m.cpu_share_now)
+                                : (cpu_share_env() >= 0.0 ? cpu_share_env() : cpu_arm ? m.cpu_share_now : 0.0);
                             const size_t take = std::min(cand.size(), (size_t) std::llround(share * (double) nstream));
                             n_stream = nstream;
                             // The CPU thread touches no ExpertSource (its blob() counts reads without a lock, and its
@@ -7117,17 +7193,35 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // unweighted rows land in Dm's row order, so the combine weights them as any other row
                         if (rows_cpu > 0) {
                             const size_t want = (size_t) rows_cpu * N;
-                            if (m.cpu_rows_n < want) {
-                                cpu_cold = true;
-                                if (m.cpu_rows) cudaFreeHost(m.cpu_rows);
-                                m.cpu_rows = nullptr;
-                                m.cpu_rows_n = 0;
-                                const size_t cap_rows = (size_t) rows_cpu * 2;   // headroom: few reallocations
-                                if (cudaHostAlloc((void**) &m.cpu_rows, cap_rows * N * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
-                                    err = "prefill: cannot allocate the CPU experts' rows";
-                                    return false;
+                            if (cpu_dm16) {
+                                if (m.cpu_rows16_n < want) {
+                                    cpu_cold = true;
+                                    if (m.cpu_rows16) cudaFreeHost(m.cpu_rows16);
+                                    m.cpu_rows16 = nullptr;
+                                    m.cpu_rows16_n = 0;
+                                    const size_t cap_rows = (size_t) rows_cpu * 2;
+                                    if (cudaHostAlloc((void**) &m.cpu_rows16, cap_rows * N * sizeof(uint16_t), cudaHostAllocDefault) != cudaSuccess) {
+                                        err = "prefill: cannot allocate the CPU experts' fp16 rows";
+                                        return false;
+                                    }
+                                    m.cpu_rows16_n = cap_rows * N;
                                 }
-                                m.cpu_rows_n = cap_rows * N;
+                            }
+                            if (!cpu_dm16 || !(strata::kernels::cpu::iq512_wide_cpu_enabled() &&
+                                               strata::kernels::cpu::iq512x_wide_expert_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type) &&
+                                               lay.fmt[(size_t) l].tail_off == 0 && !lay.fmt[(size_t) l].had_gu && !lay.fmt[(size_t) l].had_d)) {
+                                if (m.cpu_rows_n < want) {
+                                    cpu_cold = true;
+                                    if (m.cpu_rows) cudaFreeHost(m.cpu_rows);
+                                    m.cpu_rows = nullptr;
+                                    m.cpu_rows_n = 0;
+                                    const size_t cap_rows = (size_t) rows_cpu * 2;   // headroom: few reallocations
+                                    if (cudaHostAlloc((void**) &m.cpu_rows, cap_rows * N * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+                                        err = "prefill: cannot allocate the CPU experts' rows";
+                                        return false;
+                                    }
+                                    m.cpu_rows_n = cap_rows * N;
+                                }
                             }
                             // this fork (NVFP4): row_sd 1 for the CPU's rows, which carry s_down already - sized on its
                             // own, as the rows buffer is now taken once at its largest above (0.1.42)
@@ -7145,11 +7239,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             const int64_t r0c = cpu_at;
                             const strata::kernels::cpu::NativeFmt& cf = lay.fmt[(size_t) l];
-                            if (cpu_share_env() < 0.0) {
+                            const bool cpu_auto_ev = (cpu_share_env() < 0.0) || (cpu_res_mode && pf_cpu_resident_env() < 0.0);
+                            if (cpu_auto_ev) {
                                 if (m.cpu_ev[0] == nullptr) { cudaEventCreate(&m.cpu_ev[0]); cudaEventCreate(&m.cpu_ev[1]); }
                                 cudaEventRecord(m.cpu_ev[0], m.cs);
                             }
-                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, rows_cpu, cpu_x_async, this]() -> bool {
+                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, rows_cpu, cpu_x_async, cpu_dm16, this]() -> bool {
                                 const auto t0 = std::chrono::steady_clock::now();
                                 constexpr size_t AB = strata::kernels::cpu::kNativeActBytes;
                                 // a Q2_0 layer (gate/up on the pool's Q2_0 kernels): ActQ activations, as decode's
@@ -7231,7 +7326,61 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     }
                                 }
                                 m.cpu_jobs.clear();
-                                if (use_i8_cpu && strata::core::rdna23_active()) {
+                                const bool use_iq512_wide = !q2 && !use_i8_cpu && cf.tail_off == 0 && !cf.had_gu && !cf.had_d &&
+                                                            strata::kernels::cpu::iq512_wide_cpu_enabled() &&
+                                                            strata::kernels::cpu::iq512x_wide_expert_supported(cf.gu_type, cf.d_type);
+                                if (use_iq512_wide) {
+                                    constexpr int kIqWideChunk = 64;
+                                    struct IqWideJob {
+                                        const uint8_t* blob;
+                                        int offset;
+                                        int nt;
+                                    };
+                                    std::vector<IqWideJob> wjobs;
+                                    std::vector<const void*> wact;
+                                    std::vector<float*> wout32;
+                                    std::vector<uint16_t*> wout16;
+                                    wact.reserve((size_t) rows_cpu);
+                                    if (cpu_dm16) wout16.reserve((size_t) rows_cpu);
+                                    else wout32.reserve((size_t) rows_cpu);
+                                    for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                        if (!on_cpu[(size_t) e]) continue;
+                                        const int cnt_e = m.cnt[(size_t) e];
+                                        for (int r0j = 0; r0j < cnt_e; r0j += kIqWideChunk) {
+                                            IqWideJob wj;
+                                            wj.blob = cpu_blob[(size_t) e];
+                                            wj.offset = (int) wact.size();
+                                            wj.nt = std::min<int>(kIqWideChunk, cnt_e - r0j);
+                                            for (int r = 0; r < wj.nt; ++r) {
+                                                const int64_t p = (int64_t) m.off[(size_t) e] + r0j + r;
+                                                wact.push_back(m.cpu_nact.data() + (size_t) src_h[(size_t) p] * act_stride);
+                                                if (cpu_dm16) wout16.push_back(m.cpu_rows16 + (size_t) (p - r0c) * N);
+                                                else wout32.push_back(m.cpu_rows + (size_t) (p - r0c) * N);
+                                            }
+                                            wjobs.push_back(wj);
+                                        }
+                                    }
+                                    struct IqWideCtx {
+                                        const IqWideJob* jobs;
+                                        const void* const* act_base;
+                                        float* const* out32_base;
+                                        uint16_t* const* out16_base;
+                                        const strata::kernels::cpu::NativeFmt* cf;
+                                        bool dm16;
+                                    } iqctx{wjobs.data(), wact.data(),
+                                            cpu_dm16 ? nullptr : wout32.data(),
+                                            cpu_dm16 ? wout16.data() : nullptr, &cf, cpu_dm16};
+                                    cpu_pool_->run_range((int) wjobs.size(), [](void* vp, int idx) {
+                                        const auto* c = static_cast<const IqWideCtx*>(vp);
+                                        const auto& wj = c->jobs[idx];
+                                        if (c->dm16)
+                                            strata::kernels::cpu::iq512x_expert_wide_f16(
+                                                *c->cf, wj.blob, c->act_base + wj.offset, wj.nt, c->out16_base + wj.offset);
+                                        else
+                                            strata::kernels::cpu::iq512x_expert_wide(
+                                                *c->cf, wj.blob, c->act_base + wj.offset, wj.nt, c->out32_base + wj.offset);
+                                    }, &iqctx);
+                                } else if (use_i8_cpu && strata::core::rdna23_active()) {
 #if defined(__x86_64__) || defined(_M_X64)
                                     constexpr int kWideChunk = 96;
                                     struct WideJob {
@@ -7309,6 +7458,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                                     } else {
                                         cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
+                                    }
+                                    if (cpu_dm16) {
+                                        struct CvtCtx { const float* src; uint16_t* dst; int64_t rows; int64_t cols; } cctx{m.cpu_rows, m.cpu_rows16, rows_cpu, N};
+                                        cpu_pool_->run_range((int) rows_cpu, [](void* vp, int r) {
+                                            const auto* c = static_cast<const CvtCtx*>(vp);
+                                            const float* s = c->src + (size_t) r * (size_t) c->cols;
+                                            uint16_t* d = c->dst + (size_t) r * (size_t) c->cols;
+                                            for (int64_t j = 0; j < c->cols; ++j) d[j] = strata::quant::fp32_to_fp16(s[j]);
+                                        }, &cctx);
                                     }
                                 }
                                 cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -8221,7 +8379,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 fz_b.e0 = (int) fz_j0;
                                 fz_b.e1 = (int) (j + 1);
                                 pt.mark(kPfGemmGU, cs);
-                                const bool want_fz_dm16 = m.compact_bufs && !fz_fp4 && pf_dm16() && rows_cpu == 0 && !peer_now &&
+                                const bool want_fz_dm16 = m.compact_bufs && !fz_fp4 && pf_dm16() && (rows_cpu == 0 || cpu_dm16) && !peer_now &&
                                                           ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0;
                                 fused::want_dm_f16(want_fz_dm16);
                                 // Expose FP16 layer inputs (m.mixed_h) to native_h11p_kernel (STRATA_PF_F16=2) on staged partial-cache discrete gfx11
@@ -8620,18 +8778,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
-                        if (cpu_share_env() < 0.0) cudaEventRecord(m.cpu_ev[1], m.cs);   // after the GPU's expert work
+                        const bool cpu_auto_ev = (cpu_share_env() < 0.0) || (pf_cpu_resident_on() && pf_cpu_resident_env() < 0.0);
+                        if (cpu_auto_ev) cudaEventRecord(m.cpu_ev[1], m.cs);   // after the GPU's expert work
                         if (!cpu_fut.get()) { err = "prefill: a CPU expert has no blob"; return false; }
-                        if (cpu_share_env() < 0.0 && n_stream > n_cpu) {
+                        if (cpu_auto_ev && n_stream > n_cpu) {
                             m.cpu_pend = true;
                             m.pend_cpu_ms = cpu_ms;
                             m.pend_n_cpu = n_cpu;
                             m.pend_n_gpu = n_stream - n_cpu;
                         }
-                        stats_.cpu_share = cpu_share_env() >= 0.0 ? cpu_share_env() : m.cpu_share_now;
+                        stats_.cpu_share = pf_cpu_resident_on()
+                            ? (pf_cpu_resident_env() > 0.0 ? pf_cpu_resident_env() : m.cpu_share_now)
+                            : (cpu_share_env() >= 0.0 ? cpu_share_env() : m.cpu_share_now);
                         const int64_t r0c = cpu_at;
-                        cudaMemcpyAsync(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
-                                        cudaMemcpyHostToDevice, m.cs);
+                        if (cpu_dm16) {
+                            cudaMemcpyAsync(reinterpret_cast<uint16_t*>(m.Dm) + (size_t) r0c * N, m.cpu_rows16,
+                                            (size_t) rows_cpu * N * sizeof(uint16_t), cudaMemcpyHostToDevice, m.cs);
+                            dm16_used = true;
+                        } else {
+                            cudaMemcpyAsync(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
+                                            cudaMemcpyHostToDevice, m.cs);
+                        }
                         if (use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off)
                             cudaMemcpyAsync(m.row_sd + r0c, m.cpu_ones, (size_t) rows_cpu * sizeof(float),
                                             cudaMemcpyHostToDevice, m.cs);
@@ -8679,7 +8846,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const uintptr_t b0 = reinterpret_cast<uintptr_t>(b), b1 = b0 + bsz;
                             return a0 < b1 && b0 < a1;
                         };
-                        const bool dm16_def = dm16_used && rows_cpu == 0;
+                        const bool dm16_def = dm16_used && (rows_cpu == 0 || cpu_dm16);
                         const size_t xn16_bytes = (size_t) T * (size_t) ldx * sizeof(uint16_t);
                         const size_t dm_bytes = (size_t) T * K * N * (dm16_def ? sizeof(uint16_t) : sizeof(float));
                         const bool xn16_safe =
@@ -8688,7 +8855,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             !ranges_overlap(m.xn16, xn16_bytes, m.w, (size_t) T * K * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.shared, (size_t) T * N * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.sg, (size_t) T * sizeof(float));
-                        combine_deferred = !peer_now && !dbg_nan && !dual_coda_m && !row_sd_on && (!dm16_used || rows_cpu == 0) &&
+                        combine_deferred = !peer_now && !dbg_nan && !dual_coda_m && !row_sd_on && (!dm16_used || rows_cpu == 0 || cpu_dm16) &&
                                            !m.xn16_lo && xn16_safe && pf_fuse_combine_write_on() && T >= 64 && fuse_m;
                         moe_combine_dm16 = combine_deferred && dm16_def;
                     }
@@ -8698,7 +8865,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
                         else if (peer_now && m.pp->sums)
                             moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
-                        else if (dm16_used && rows_cpu == 0)
+                        else if (dm16_used && (rows_cpu == 0 || cpu_dm16))
                             moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
                         else
                             moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,

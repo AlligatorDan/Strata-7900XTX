@@ -42,6 +42,8 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/kernels/cpu/kq_avx512.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
 #ifdef STRATA_Q4_OPT
@@ -387,6 +389,12 @@ bool env_on(const char* name) {
 }
 #if defined(STRATA_USE_HIP)
 const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
+const bool g_cpu_qsa_miss = env_on("STRATA_CPU_QSA_MISS");
+const int g_cpu_qsa_miss_max_pct = [] {
+    const char* v = std::getenv("STRATA_CPU_QSA_MISS_MAX_PCT");
+    if (v == nullptr || v[0] == '\0') return 10;
+    return std::clamp(std::atoi(v), 1, 100);
+}();
 const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
 #endif
 const bool g_trace = env_on("STRATA_VERIFY_TRACE");
@@ -632,6 +640,52 @@ bool mapped(size_t bytes, void** h, void** d) {
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
 
+bool alloc_qsa_coherent(size_t bytes, void** h, void** d) {
+#if defined(STRATA_USE_HIP)
+    if (hipHostMalloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) return false;
+    std::memset(*h, 0, bytes);
+    if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess || *d == nullptr) {
+        (void) cudaGetLastError();
+        *d = *h;
+    }
+    return true;
+#else
+    if (cudaHostAlloc(h, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
+    std::memset(*h, 0, bytes);
+    if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess || *d == nullptr) {
+        cudaFreeHost(*h);
+        *h = nullptr;
+        return false;
+    }
+    return true;
+#endif
+}
+
+void free_qsa_coherent(void* h) {
+    if (!h) return;
+#if defined(STRATA_USE_HIP)
+    (void) hipHostFree(h);
+#else
+    (void) cudaFreeHost(h);
+#endif
+}
+
+strata::kernels::KvHostPools qsa_host_cpu_pools(const QsaState& st) {
+    strata::kernels::KvHostPools r{};
+    if (st.kv_mode != 1 || !st.kv_int8 || st.kv_hybrid || st.kv_q4 ||
+        st.host_cpu_base == nullptr || st.host_device_base == nullptr || !st.host.present())
+        return r;
+    const auto xlat = [&](const void* dev_p) -> void* {
+        if (!dev_p) return nullptr;
+        return st.host_cpu_base + (static_cast<const uint8_t*>(dev_p) - st.host_device_base);
+    };
+    r.k_q = static_cast<int8_t*>(xlat(st.host.k_q));
+    r.v_q = static_cast<int8_t*>(xlat(st.host.v_q));
+    r.k_scale = static_cast<uint16_t*>(xlat(st.host.k_scale));
+    r.v_scale = static_cast<uint16_t*>(xlat(st.host.v_scale));
+    return r;
+}
+
 strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes(g); }
 
 const WeightRef* need(const LayerView& v, const char* suffix, std::string& err) {
@@ -720,6 +774,133 @@ const int64_t g_test_drop = [] {
     return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
 }();
 }  // namespace
+
+struct Verifier::CpuQsaMissState {
+    strata::kernels::CpuQsaMissCtrl* ctrl_h = nullptr;
+    strata::kernels::CpuQsaMissCtrl* ctrl_d = nullptr;
+    uint32_t* d_seq = nullptr;
+    int32_t* d_active = nullptr;
+    int max_miss_pct = 35;
+    std::atomic<strata::kernels::cpu::ExpertPool*> pool{nullptr};
+    std::atomic<bool> stop{false};
+    std::atomic<int> active_scopes{0};
+    std::atomic<bool> sleeping{false};
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread thr;
+
+    void start_thread() {
+        thr = std::thread([this]() { poll_loop(); });
+    }
+    void stop_thread() {
+        stop.store(true, std::memory_order_release);
+        { std::lock_guard<std::mutex> lk(mu); }
+        cv.notify_all();
+        if (thr.joinable()) thr.join();
+    }
+    void poll_loop() {
+        const unsigned nlog = std::thread::hardware_concurrency();
+        if (nlog >= 6) (void) strata::kernels::cpu::pin_current_thread((int) nlog - 3);
+        uint32_t last_req = 0;
+        auto last_active = std::chrono::steady_clock::now();
+        struct Job { int q; int kvh; };
+        Job jobs[strata::kernels::kCpuQsaMaxQ * 4];
+        struct RunCtx {
+            strata::kernels::CpuQsaMissCtrl* ctrl;
+            const Job* jobs;
+            int G;
+            int n_head_kv;
+            int page_size;
+            float scale;
+        };
+        auto run_job = [](void* vp, int idx) {
+            const auto* c = static_cast<const RunCtx*>(vp);
+            const int q = c->jobs[idx].q;
+            const int kvh = c->jobs[idx].kvh;
+            const int h0 = kvh * c->G;
+            strata::kernels::cpu::qsa_miss_attn_q8_avx512(
+                c->ctrl->q_host[q] + (size_t) h0 * strata::kernels::kCpuQsaHD,
+                c->ctrl->miss_cells[q], c->ctrl->n_miss[q],
+                c->ctrl->host_k_q[q], c->ctrl->host_v_q[q],
+                c->ctrl->host_k_sc[q], c->ctrl->host_v_sc[q],
+                kvh, c->n_head_kv, c->page_size, c->G, c->scale,
+                &c->ctrl->m_cpu[q][h0], &c->ctrl->l_cpu[q][h0],
+                &c->ctrl->acc_cpu[q][(size_t) h0 * strata::kernels::kCpuQsaHD]);
+        };
+        while (!stop.load(std::memory_order_acquire)) {
+            const uint32_t r = ctrl_h->req;
+            if (r != last_req) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const int n_q = ctrl_h->n_q;
+                const int nh = ctrl_h->n_head;
+                const int nkv = ctrl_h->n_head_kv;
+                const int ps = ctrl_h->page_size;
+                const float sc = ctrl_h->scale;
+                const int G = (nkv > 0) ? (nh / nkv) : 0;
+                int nj = 0;
+                if (G > 0 && n_q > 0 && n_q <= strata::kernels::kCpuQsaMaxQ) {
+                    for (int q = 0; q < n_q; ++q) {
+                        if (ctrl_h->n_miss[q] > 0) {
+                            for (int kvh = 0; kvh < nkv; ++kvh) jobs[nj++] = {q, kvh};
+                        }
+                    }
+                }
+                if (nj > 0) {
+                    RunCtx ctx{ctrl_h, jobs, G, nkv, ps, sc};
+                    auto* p = pool.load(std::memory_order_acquire);
+                    if (nj >= 2 && p != nullptr) {
+                        p->run_range(nj, run_job, &ctx);
+                    } else {
+                        for (int j = 0; j < nj; ++j) run_job(&ctx, j);
+                    }
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                ctrl_h->ack = r;
+                last_req = r;
+                last_active = std::chrono::steady_clock::now();
+                continue;
+            }
+            if (active_scopes.load(std::memory_order_acquire) == 0 &&
+                std::chrono::steady_clock::now() - last_active > std::chrono::milliseconds(50)) {
+                std::unique_lock<std::mutex> lk(mu);
+                sleeping.store(true, std::memory_order_release);
+                cv.wait_for(lk, std::chrono::milliseconds(5), [&] {
+                    return stop.load(std::memory_order_acquire) ||
+                           active_scopes.load(std::memory_order_acquire) > 0 ||
+                           ctrl_h->req != last_req;
+                });
+                sleeping.store(false, std::memory_order_release);
+                last_active = std::chrono::steady_clock::now();
+            } else {
+                strata_cpu_pause();
+            }
+        }
+    }
+};
+
+void Verifier::set_cpu_pool(strata::kernels::cpu::ExpertPool* pool) {
+    if (cpu_qsa_ != nullptr) cpu_qsa_->pool.store(pool, std::memory_order_release);
+    if (next_ != nullptr) next_->set_cpu_pool(pool);
+}
+
+void Verifier::wake_cpu_qsa() const {
+    if (!cpu_qsa_) return;
+    if (cpu_qsa_->sleeping.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(cpu_qsa_->mu);
+        cpu_qsa_->cv.notify_one();
+    }
+}
+
+void Verifier::begin_cpu_qsa_scope() const {
+    if (!cpu_qsa_) return;
+    cpu_qsa_->active_scopes.fetch_add(1, std::memory_order_acq_rel);
+    wake_cpu_qsa();
+}
+
+void Verifier::end_cpu_qsa_scope() const {
+    if (!cpu_qsa_) return;
+    cpu_qsa_->active_scopes.fetch_sub(1, std::memory_order_acq_rel);
+}
 
 bool Verifier::release_gpu_waits(int timeout_ms) {
     released_.store(true);
@@ -834,6 +1015,14 @@ Verifier::~Verifier() {
     }
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
+    if (cpu_qsa_) {
+        cpu_qsa_->stop_thread();
+        if (cpu_qsa_->d_seq) cudaFree(cpu_qsa_->d_seq);
+        if (cpu_qsa_->d_active) cudaFree(cpu_qsa_->d_active);
+        free_qsa_coherent(cpu_qsa_->ctrl_h);
+        delete cpu_qsa_;
+        cpu_qsa_ = nullptr;
+    }
 #ifdef STRATA_WITH_LOOP
     if (bypass_loaded_) select_loop_bypass(false);
 #endif
@@ -1618,6 +1807,31 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                              cudaMemcpyHostToDevice) == cudaSuccess;
         }
         if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; device_hits_ = false; }
+    }
+    if (g_cpu_qsa_miss && cpu_qsa_ == nullptr && g.head_dim == strata::kernels::kCpuQsaHD &&
+        g.n_head <= strata::kernels::kCpuQsaMaxHeads && strata::kernels::cpu::cpu_avx512_ok()) {
+        auto* q = new CpuQsaMissState();
+        q->max_miss_pct = g_cpu_qsa_miss_max_pct;
+        void *ch = nullptr, *cd = nullptr;
+        const bool ok = alloc_qsa_coherent(sizeof(strata::kernels::CpuQsaMissCtrl), &ch, &cd) &&
+                        cudaMalloc((void**) &q->d_seq, sizeof(uint32_t)) == cudaSuccess &&
+                        cudaMemset(q->d_seq, 0, sizeof(uint32_t)) == cudaSuccess &&
+                        cudaMalloc((void**) &q->d_active, sizeof(int32_t)) == cudaSuccess &&
+                        cudaMemset(q->d_active, 0, sizeof(int32_t)) == cudaSuccess;
+        q->ctrl_h = static_cast<strata::kernels::CpuQsaMissCtrl*>(ch);
+        q->ctrl_d = static_cast<strata::kernels::CpuQsaMissCtrl*>(cd);
+        if (ok) {
+            cpu_qsa_ = q;
+            cpu_qsa_->start_thread();
+            std::fprintf(stderr, "strata verify: STRATA_CPU_QSA_MISS=1 enabled (max_miss_pct=%d%%, AVX-512 INT8 parallel RAM-miss attention)\n",
+                         q->max_miss_pct);
+        } else {
+            (void) cudaGetLastError();
+            if (q->d_seq) cudaFree(q->d_seq);
+            if (q->d_active) cudaFree(q->d_active);
+            free_qsa_coherent(q->ctrl_h);
+            delete q;
+        }
     }
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
@@ -2824,6 +3038,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 bool stream_opt_ok = batch_rec_ && batch_qsa_stream_opt_on() && te > tb;
                 strata::kernels::QsaScoreGroups sg{};
                 strata::kernels::KvResolveGroups rg{};
+                strata::kernels::KvHostPools rg_host_cpu[strata::kernels::kKvResolveMaxGroups]{};
+                bool rg_cpu_ok = (cpu_qsa_ != nullptr && (te - tb) <= strata::kernels::kCpuQsaMaxQ);
                 if (stream_opt_ok) {
                     const int64_t max_pages_per_q = (cap_ + s.page_size - 1) / s.page_size + 1;
                     for (int t = tb; t < te && stream_opt_ok;) {
@@ -2866,6 +3082,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             rg.fmt[rg.ng] = qsa_kv_format(sx);
                             rg.first[rg.ng] = first - tb;
                             rg.ntok[rg.ng] = ntok;
+                            if (rg_cpu_ok) {
+                                rg_host_cpu[rg.ng] = qsa_host_cpu_pools(sx);
+                                if (!rg_host_cpu[rg.ng].k_q) rg_cpu_ok = false;
+                            }
                             ++rg.ng;
                         }
                     }
@@ -3211,11 +3431,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return false;
                     }
                     stamp(l, 11, grp);
-                    if (rg.ng > 0)
-                        strata::kernels::kv_stream_resolve_groups(rg, sel_ + (size_t) tb * cap_,
-                                                                  step_ + tb * kStepCount, cap_, s, cs);
+                    bool qsa_cpu_used = false;
+                    bool pjoin_done = false;
+                    if (rg.ng > 0) {
+                        if (rg_cpu_ok && cpu_qsa_ != nullptr) {
+                            if (side_proj) {
+                                if (cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                                    err = "verify: the queries' branch could not join";
+                                    return false;
+                                }
+                                pjoin_done = true;
+                            }
+                            strata::kernels::kv_stream_resolve_groups_cpu_miss(
+                                rg, rg_host_cpu, qcur_ + (size_t) tb * NH * HD, te - tb,
+                                sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_, s,
+                                cpu_qsa_->d_seq, cpu_qsa_->d_active, cpu_qsa_->ctrl_d, cpu_qsa_->max_miss_pct, cs);
+                            qsa_cpu_used = true;
+                        } else {
+                            strata::kernels::kv_stream_resolve_groups(rg, sel_ + (size_t) tb * cap_,
+                                                                      step_ + tb * kStepCount, cap_, s, cs);
+                        }
+                    }
                     stamp(l, 12, grp);
-                    if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    if (side_proj && !pjoin_done && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
@@ -3232,6 +3470,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                       step_ + t * kStepCount, cap_, s,
                                                       attn_scratch_ + (size_t) t * attn_scratch_floats_,
                                                       attn_ + t * NH * HD, 1, cs);
+                    }
+                    if (qsa_cpu_used) {
+                        strata::kernels::qsa_decode_attn_cpu_miss_merge(
+                            cpu_qsa_->d_seq, cpu_qsa_->d_active, cpu_qsa_->ctrl_d,
+                            attn_scratch_ + (size_t) tb * attn_scratch_floats_, cap_, s,
+                            attn_ + (size_t) tb * NH * HD, te - tb, cs);
                     }
                 } else
                 if (rows_ok) {
@@ -3349,18 +3593,36 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             qsa_block_topk(scores_ + (size_t) first * max_blocks_, step_ + first * kStepCount, m, max_blocks_,
                                            cap_, s, sel_ + (size_t) first * cap_, cs);
                         }
-                        qsa_kv_resolve(sx, *g_, sel_ + (size_t) first * cap_, step_ + first * kStepCount, m, cap_, cs);
+                        const KvHostPools hc_sx = (cpu_qsa_ != nullptr && m <= strata::kernels::kCpuQsaMaxQ)
+                                                      ? qsa_host_cpu_pools(sx)
+                                                      : KvHostPools{};
+                        const bool use_cpu_sx = (cpu_qsa_ != nullptr && hc_sx.k_q != nullptr);
+                        if (use_cpu_sx) {
+                            strata::kernels::kv_stream_resolve_cpu_miss(
+                                sx.map, qsa_attn_pools(sx), sx.host, hc_sx, qcur_ + (size_t) first * NH * HD,
+                                qsa_kv_format(sx), sel_ + (size_t) first * cap_, step_ + first * kStepCount,
+                                m, cap_, s, cpu_qsa_->d_seq, cpu_qsa_->d_active, cpu_qsa_->ctrl_d,
+                                cpu_qsa_->max_miss_pct, cs);
+                        } else {
+                            qsa_kv_resolve(sx, *g_, sel_ + (size_t) first * cap_, step_ + first * kStepCount, m, cap_, cs);
+                        }
                         const QsaAttnPools px = qsa_attn_pools(sx);
                         static const bool split_attn_b = [] { const char* ev = std::getenv("STRATA_QSA_SPLIT_ATTN"); return ev != nullptr && std::atoi(ev) != 0; }();
-                        if (!(split_attn_b && qsa_decode_attn_split(qcur_ + first * NH * HD, px, sel_ + (size_t) first * cap_,
-                                                                    step_ + first * kStepCount, cap_, s,
-                                                                    attn_scratch_ + (size_t) first * attn_scratch_floats_,
-                                                                    (uint64_t) m * (uint64_t) attn_scratch_floats_,
-                                                                    attn_ + first * NH * HD, m, cs))) {
+                        if (!(split_attn_b && !use_cpu_sx && qsa_decode_attn_split(qcur_ + first * NH * HD, px, sel_ + (size_t) first * cap_,
+                                                                     step_ + first * kStepCount, cap_, s,
+                                                                     attn_scratch_ + (size_t) first * attn_scratch_floats_,
+                                                                     (uint64_t) m * (uint64_t) attn_scratch_floats_,
+                                                                     attn_ + first * NH * HD, m, cs))) {
                             qsa_decode_attn_batch(qcur_ + first * NH * HD, px, sel_ + (size_t) first * cap_,
                                                   step_ + first * kStepCount, cap_, s,
                                                   attn_scratch_ + (size_t) first * attn_scratch_floats_,
                                                   attn_ + first * NH * HD, m, cs);
+                        }
+                        if (use_cpu_sx) {
+                            strata::kernels::qsa_decode_attn_cpu_miss_merge(
+                                cpu_qsa_->d_seq, cpu_qsa_->d_active, cpu_qsa_->ctrl_d,
+                                attn_scratch_ + (size_t) first * attn_scratch_floats_, cap_, s,
+                                attn_ + (size_t) first * NH * HD, m, cs);
                         }
                     }
                 } else {
@@ -3375,14 +3637,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 11, grp);
                 const int32_t* const attn_step = tree_rec_ ? (step_tree_attn_ + tb * kStepCount) : (step_ + tb * kStepCount);
-                // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, attn_step, n, cap_, cs);
+                const KvHostPools hc_st = (cpu_qsa_ != nullptr && n <= strata::kernels::kCpuQsaMaxQ)
+                                              ? qsa_host_cpu_pools(st)
+                                              : KvHostPools{};
+                const bool use_cpu_st = (cpu_qsa_ != nullptr && hc_st.k_q != nullptr);
+                if (use_cpu_st) {
+                    if (qbr) join(0);   // queries ready before copying into ctrl->q_host
+                    strata::kernels::kv_stream_resolve_cpu_miss(
+                        st.map, qsa_attn_pools(st), st.host, hc_st, qcur_ + (size_t) tb * NH * HD,
+                        qsa_kv_format(st), sel_ + (size_t) tb * cap_, attn_step, n, cap_, s,
+                        cpu_qsa_->d_seq, cpu_qsa_->d_active, cpu_qsa_->ctrl_d, cpu_qsa_->max_miss_pct, cs);
+                } else {
+                    // KV streaming: the n selections' blocks resident (device-side, inside the graph)
+                    qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, attn_step, n, cap_, cs);
+                }
                 stamp(l, 12, grp);
-                if (qbr) join(0);   // the query, for attention
+                if (qbr && !use_cpu_st) join(0);   // the query, for attention
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                if (!(split_attn && !use_cpu_st && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                           attn_step, cap_, s,
                                                           attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                           (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
@@ -3390,6 +3664,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, attn_step, cap_,
                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                }
+                if (use_cpu_st) {
+                    strata::kernels::qsa_decode_attn_cpu_miss_merge(
+                        cpu_qsa_->d_seq, cpu_qsa_->d_active, cpu_qsa_->ctrl_d,
+                        attn_scratch_ + (size_t) tb * attn_scratch_floats_, cap_, s,
+                        attn_ + (size_t) tb * NH * HD, n, cs);
                 }
                 }
                 stamp(l, 13, grp);
@@ -4252,6 +4532,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (head_->is_split() && T <= head_->max_split_t()) {
                         head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
                                                 nf_dst, cs);
+                    } else if (head_->cpu_split_active()) {
+                        head_->run_cpu_split(xq_, hl, HT, cs);
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
                         head_bitplane_used_ = true;
@@ -4272,7 +4554,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (single_pass_head) {
             try {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;
-                if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
+                if (head_->cpu_split_active()) {
+                    head_->run_cpu_split(xq_, head_logits_, T, cs);
+                } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
                     head_bitplane_used_ = true;
                 } else {
@@ -5043,6 +5327,8 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+    if (head_ != nullptr && head_->cpu_split_uses_cpu(T)) head_->wake_cpu();
+    wake_cpu_qsa();
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -5245,6 +5531,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const int probe_idx = probe_on && !pre ? probe_count.fetch_add(1) : -1;
     const bool probe_this = probe_idx >= 0 && probe_idx < 12;
     Clock::time_point probe_t0 = Clock::now();
+    const NativeHead::CpuScope cpu_head_scope(head_, T);
+    const CpuQsaScope cpu_qsa_scope(this);
     if (!pre) {
         if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -5915,6 +6203,16 @@ void Verifier::ensure_head_logits(int T) {
     if (!head_bitplane_used_ || head_ == nullptr || !head_->loaded() || head_mixed_ == nullptr || head_logits_ == nullptr)
         return;
     const int64_t N = g_->n_embd;
+    if (head_->cpu_split_active()) {
+        NativeHead::CpuScope cpu_head_scope(head_);
+        for (int h0 = 0; h0 < T; h0 += strata::kernels::kFusedGrMaxT) {
+            const int HT = std::min(T - h0, strata::kernels::kFusedGrMaxT);
+            strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
+            head_->run_cpu_split(xq_, head_logits_ + (size_t) h0 * (size_t) n_vocab_, HT, cs_);
+        }
+        head_bitplane_used_ = false;
+        return;
+    }
     for (int h0 = 0; h0 < T; h0 += strata::kernels::kFusedGrMaxT) {
         const int HT = std::min(T - h0, strata::kernels::kFusedGrMaxT);
         strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
@@ -6823,6 +7121,8 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     staging_deferred_ = false;
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
     const auto key = bkey(rows, S, hbase);
+    if (head_ != nullptr && head_->cpu_split_uses_cpu(S)) head_->wake_cpu();
+    wake_cpu_qsa();
     cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
     if (le == cudaSuccess) le = cudaGraphLaunch(save_bm_[key], cs_);   // the rows the commit replays, kept for it
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
@@ -7266,6 +7566,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err, true)) return false;
+    const NativeHead::CpuScope cpu_head_scope(head_, S);
+    const CpuQsaScope cpu_qsa_scope(this);
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -7621,6 +7923,8 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
+    if (head_ != nullptr && head_->cpu_split_uses_cpu(S)) head_->wake_cpu();
+    wake_cpu_qsa();
     cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
     if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
         le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
@@ -7972,6 +8276,8 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             return false;
         }
     }
+    if (head_ != nullptr) head_->wake_cpu();
+    wake_cpu_qsa();
     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }

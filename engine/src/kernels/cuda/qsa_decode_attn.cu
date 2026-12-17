@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/kv_stream.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -2542,6 +2543,82 @@ bool qsa_prompt_attn_rx6700_batch(const float* q, const QsaAttnPools& pools, con
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) attn; (void) n_q; (void) stream;
     return false;
 #endif
+}
+
+namespace {
+
+__global__ void __launch_bounds__(64) qsa_cpu_miss_wait_kernel(const uint32_t* __restrict__ d_seq,
+                                                               const int32_t* __restrict__ d_active,
+                                                               const CpuQsaMissCtrl* ctrl) {
+    if (threadIdx.x == 0 && *d_active != 0) {
+        const uint32_t seq = *d_seq;
+        while (ctrl->ack < seq) {}
+        __threadfence_system();
+    }
+}
+
+__global__ void __launch_bounds__(HD) qsa_cpu_miss_merge_kernel(const int32_t* __restrict__ d_active,
+                                                                const CpuQsaMissCtrl* __restrict__ ctrl,
+                                                                const float* __restrict__ part_m_,
+                                                                const float* __restrict__ part_l_,
+                                                                int n_chunks, long long scratch_stride,
+                                                                float* __restrict__ attn_) {
+    if (*d_active == 0) return;
+    const int q = (int) blockIdx.y;
+    if (ctrl->n_miss[q] <= 0) return;
+    const int h = (int) blockIdx.x;
+    const int kvh = h / G;
+    const int hl = h % G;
+    const int d = (int) threadIdx.x;
+    const float m_cpu = ctrl->m_cpu[q][h];
+    const float l_cpu = ctrl->l_cpu[q][h];
+    if (m_cpu == -FLT_MAX || l_cpu <= 0.0f) return;
+
+    const float* pm = part_m_ + (size_t) q * (size_t) scratch_stride;
+    const float* pl = part_l_ + (size_t) q * (size_t) scratch_stride;
+    float M_gpu = -FLT_MAX;
+    for (int c = 0; c < n_chunks; ++c) {
+        M_gpu = fmaxf(M_gpu, pm[(kvh * n_chunks + c) * G + hl]);
+    }
+    float L_gpu = 0.0f;
+    if (M_gpu > -FLT_MAX) {
+        for (int c = 0; c < n_chunks; ++c) {
+            const float mc = pm[(kvh * n_chunks + c) * G + hl];
+            if (mc > -FLT_MAX) {
+                L_gpu = fmaf(pl[(kvh * n_chunks + c) * G + hl], __expf(mc - M_gpu), L_gpu);
+            }
+        }
+    }
+    float* out_row = attn_ + ((size_t) q * (size_t) gridDim.x + (size_t) h) * HD;
+    const float o_gpu = out_row[d];
+    const float acc_cpu = ctrl->acc_cpu[q][(size_t) h * HD + d];
+    const float M = fmaxf(M_gpu, m_cpu);
+    const float w_gpu = (M_gpu > -FLT_MAX) ? __expf(M_gpu - M) : 0.0f;
+    const float w_cpu = __expf(m_cpu - M);
+    const float lw_gpu = L_gpu * w_gpu;
+    const float L_tot = lw_gpu + l_cpu * w_cpu;
+    out_row[d] = (L_tot > 0.0f) ? (o_gpu * lw_gpu + acc_cpu * w_cpu) / L_tot : 0.0f;
+}
+
+}  // namespace
+
+void qsa_decode_attn_cpu_miss_merge(const uint32_t* d_seq, const int32_t* d_active, const CpuQsaMissCtrl* ctrl_dev,
+                                    const float* scratch, int64_t cap, const QsaShapes& s, float* attn,
+                                    int64_t n_q, void* stream) {
+    if (n_q <= 0 || !ctrl_dev || !d_seq || !d_active) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    const float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    const float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    qsa_cpu_miss_wait_kernel<<<1, 64, 0, st>>>(d_seq, d_active, ctrl_dev);
+    qsa_cpu_miss_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), dim3(HD), 0, st>>>(
+        d_active, ctrl_dev, part_m, part_l, n_chunks, stride, attn);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_decode_attn_cpu_miss_merge: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 }  // namespace strata::kernels

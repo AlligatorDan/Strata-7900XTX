@@ -85,4 +85,11 @@ void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const voi
 void native_down_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
                                 float* const* out, int r0, int r1);
 
+/// Opt-in STRATA_IQ512_WIDE_CPU=1: AVX-512 VNNI+VPOPCNTDQ wide IQ2/IQ3 multi-token expert path
+/// (bit-exact against ggml-cpu AVX2 vec_dot at any nt >= 1, both gate/up and down).
+bool iq512_wide_cpu_enabled() noexcept;
+bool iq512x_wide_expert_supported(int gu_type, int d_type) noexcept;
+void iq512x_expert_wide(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* out);
+void iq512x_expert_wide_f16(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, uint16_t* const* out_f16);
+
 }  // namespace strata::kernels::cpu

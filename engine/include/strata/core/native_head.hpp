@@ -7,6 +7,9 @@
 
 namespace strata::kernels {
 struct BitplaneHeadHandle;
+namespace cpu {
+class ExpertPool;
+}
 }
 
 namespace strata::core {
@@ -54,7 +57,31 @@ public:
                           void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0) const;
     void materialize_logits(float* head_logits_dev0, int T, void* stream0) const;
 
+    /// Opt-in L3-resident CPU+GPU parallel Q6_K output head (STRATA_CPU_HEAD_ROWS=N, default 0 = off).
+    bool cpu_split_active() const { return cpu_split_ != nullptr; }
+    bool cpu_split_uses_cpu(int ncols) const;
+    int cpu_split_rows() const;
+    int cpu_split_gpu_rows() const;
+    void set_cpu_pool(strata::kernels::cpu::ExpertPool* pool);
+    void wake_cpu() const;
+    void begin_cpu_scope() const;
+    void end_cpu_scope() const;
+    struct CpuScope {
+        const NativeHead* h = nullptr;
+        bool active = false;
+        explicit CpuScope(const NativeHead* p, int ncols = 1)
+            : h(p), active(p && p->cpu_split_uses_cpu(ncols)) {
+            if (active) h->begin_cpu_scope();
+        }
+        ~CpuScope() { if (active) h->end_cpu_scope(); }
+        CpuScope(const CpuScope&) = delete;
+        CpuScope& operator=(const CpuScope&) = delete;
+    };
+    void run_cpu_split(const void* xq, float* head_logits, int ncols, void* stream) const;
+
 private:
+    struct CpuSplitState;
+    CpuSplitState* cpu_split_ = nullptr;
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;

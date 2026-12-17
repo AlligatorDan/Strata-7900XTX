@@ -46,6 +46,9 @@
 #include <string>
 #include <vector>
 
+namespace strata::kernels {
+namespace cpu { class ExpertPool; }
+}
 namespace strata::core {
 
 class PeerExperts;
@@ -233,6 +236,8 @@ public:
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
     void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
+    /// Bind the shared CPU ExpertPool for opt-in CPU parallel QSA miss attention (STRATA_CPU_QSA_MISS=1).
+    void set_cpu_pool(strata::kernels::cpu::ExpertPool* pool);
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
@@ -787,6 +792,18 @@ private:
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
+    struct CpuQsaMissState;
+    CpuQsaMissState* cpu_qsa_ = nullptr;
+    void wake_cpu_qsa() const;
+    void begin_cpu_qsa_scope() const;
+    void end_cpu_qsa_scope() const;
+    struct CpuQsaScope {
+        const Verifier* v = nullptr;
+        explicit CpuQsaScope(const Verifier* p) : v(p) { if (v && v->cpu_qsa_) v->begin_cpu_qsa_scope(); }
+        ~CpuQsaScope() { if (v && v->cpu_qsa_) v->end_cpu_qsa_scope(); }
+        CpuQsaScope(const CpuQsaScope&) = delete;
+        CpuQsaScope& operator=(const CpuQsaScope&) = delete;
+    };
     mutable bool split_logits_materialized_ = false;
     void ensure_full_logits(int T, bool sync) const;
     int max_t_ = 0;

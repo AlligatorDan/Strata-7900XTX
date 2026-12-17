@@ -62,6 +62,7 @@ namespace strata::kernels {
 
 bool rdna_q6k_enabled();
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q6k_mmvq_strided(const void* w, const void* xq, float* y, int n_in, int n_out, int ld_y, int ncols, void* stream);
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2v, float* y2, int n_out2);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
@@ -4026,6 +4027,74 @@ void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     validate_stream(stream);
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q6_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+bool native_q6_k_mmvq_strided(const void* weights, const void* x_q8_1, float* y,
+                              int n_in, int n_out, int ld_y, int ncols, void* stream) {
+    if (n_out <= 0 || ld_y < n_out) return false;
+    if (rdna_q6k_mmvq_strided(weights, x_q8_1, y, n_in, n_out, ld_y, ncols, stream)) {
+        launch_check();
+        return true;
+    }
+    return false;
+}
+
+namespace {
+
+__global__ void __launch_bounds__(256) cpu_head_kick_kernel(const uint32_t* __restrict__ src, int n_u32, int ncols,
+                                                            int v_cpu, uint32_t* __restrict__ d_seq, CpuHeadCtrl* ctrl) {
+    uint32_t* dst = reinterpret_cast<uint32_t*>(ctrl->xq_host);
+    for (int i = (int) threadIdx.x; i < n_u32; i += 256) dst[i] = src[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t seq = (*d_seq) + 1u;
+        *d_seq = seq;
+        ctrl->T = ncols;
+        ctrl->v_cpu = v_cpu;
+        __threadfence_system();
+        ctrl->req = seq;
+        __threadfence_system();
+    }
+}
+
+__global__ void __launch_bounds__(64) cpu_head_wait_kernel(const uint32_t* __restrict__ d_seq, CpuHeadCtrl* ctrl) {
+    if (threadIdx.x == 0) {
+        const uint32_t seq = *d_seq;
+        while (ctrl->ack < seq) {}
+        __threadfence_system();
+    }
+}
+
+__global__ void __launch_bounds__(256) cpu_head_scatter_kernel(const float* __restrict__ logits_host,
+                                                               float* __restrict__ head_logits,
+                                                               int n_vocab, int v_gpu, int v_cpu, int ncols) {
+    const int v4 = v_cpu >> 2;
+    const int total = ncols * v4;
+    const int idx = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    if (idx >= total) return;
+    const int c = idx / v4;
+    const int r4 = idx - c * v4;
+    const float4 val = reinterpret_cast<const float4*>(logits_host + (size_t) c * (size_t) v_cpu)[r4];
+    reinterpret_cast<float4*>(head_logits + (size_t) c * (size_t) n_vocab + (size_t) v_gpu)[r4] = val;
+}
+
+}  // namespace
+
+void native_cpu_head_kick(const void* xq, int q8_bytes, int ncols, int v_cpu, uint32_t* d_seq,
+                          CpuHeadCtrl* ctrl_dev, void* stream) {
+    auto s = static_cast<cudaStream_t>(stream);
+    cpu_head_kick_kernel<<<1, 256, 0, s>>>(static_cast<const uint32_t*>(xq), q8_bytes >> 2, ncols, v_cpu, d_seq, ctrl_dev);
+    launch_check();
+}
+
+void native_cpu_head_wait_scatter(uint32_t* d_seq, CpuHeadCtrl* ctrl_dev, const float* logits_host_dev,
+                                  float* head_logits, int n_vocab, int v_gpu, int v_cpu, int ncols, void* stream) {
+    auto s = static_cast<cudaStream_t>(stream);
+    cpu_head_wait_kernel<<<1, 64, 0, s>>>(d_seq, ctrl_dev);
+    const int total_v4 = ncols * (v_cpu >> 2);
+    const unsigned blocks = (unsigned) ((total_v4 + 255) / 256);
+    cpu_head_scatter_kernel<<<blocks, 256, 0, s>>>(logits_host_dev, head_logits, n_vocab, v_gpu, v_cpu, ncols);
+    launch_check();
 }
 
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,

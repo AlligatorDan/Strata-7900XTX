@@ -106,6 +106,47 @@ struct KvResolveGroups {
 void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
                               const QsaShapes& s, void* stream);
 
+/// Opt-in STRATA_CPU_QSA_MISS=1: coherent single-stream doorbell for CPU AVX-512 parallel evaluation of
+/// RAM-resident QSA KV misses (INT8 KV, zero VRAM eviction / zero PCIe KV copy when miss% <= threshold).
+inline constexpr int kCpuQsaMaxQ = 16;
+inline constexpr int kCpuQsaMaxMissPerQ = 1024;
+inline constexpr int kCpuQsaMaxHeads = 16;
+inline constexpr int kCpuQsaHD = 256;
+
+struct alignas(64) CpuQsaMissCtrl {
+    volatile uint32_t req;
+    volatile int32_t n_q;
+    volatile int32_t n_head;
+    volatile int32_t n_head_kv;
+    volatile int32_t page_size;
+    volatile float scale;
+    uint32_t pad0[10];
+    volatile uint32_t ack;
+    uint32_t pad1[15];
+    int32_t grp_active[kCpuQsaMaxQ];
+    int32_t n_miss[kCpuQsaMaxQ];
+    const int8_t* host_k_q[kCpuQsaMaxQ];
+    const int8_t* host_v_q[kCpuQsaMaxQ];
+    const uint16_t* host_k_sc[kCpuQsaMaxQ];
+    const uint16_t* host_v_sc[kCpuQsaMaxQ];
+    alignas(64) int32_t miss_cells[kCpuQsaMaxQ][kCpuQsaMaxMissPerQ];
+    alignas(64) float q_host[kCpuQsaMaxQ][kCpuQsaMaxHeads * kCpuQsaHD];
+    alignas(64) float m_cpu[kCpuQsaMaxQ][kCpuQsaMaxHeads];
+    alignas(64) float l_cpu[kCpuQsaMaxQ][kCpuQsaMaxHeads];
+    alignas(64) float acc_cpu[kCpuQsaMaxQ][kCpuQsaMaxHeads * kCpuQsaHD];
+};
+
+void kv_stream_resolve_cpu_miss(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host,
+                                const KvHostPools& host_cpu, const float* qcur, int fmt,
+                                const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
+                                const QsaShapes& s, uint32_t* d_seq, int32_t* d_active,
+                                CpuQsaMissCtrl* ctrl_dev, int max_miss_pct, void* stream);
+
+void kv_stream_resolve_groups_cpu_miss(const KvResolveGroups& g, const KvHostPools* host_cpu, const float* qcur,
+                                       int n_q_total, const int32_t* ids, const int32_t* steps, int64_t cap,
+                                       const QsaShapes& s, uint32_t* d_seq, int32_t* d_active,
+                                       CpuQsaMissCtrl* ctrl_dev, int max_miss_pct, void* stream);
+
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);
 

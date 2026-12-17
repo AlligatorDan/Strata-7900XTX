@@ -101,4 +101,10 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 bool qsa_prompt_attn_rx6700_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                   int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 
+struct CpuQsaMissCtrl;
+/// Opt-in STRATA_CPU_QSA_MISS=1: wait for CPU AVX-512 miss attention and exact online-softmax merge into `attn`.
+void qsa_decode_attn_cpu_miss_merge(const uint32_t* d_seq, const int32_t* d_active, const CpuQsaMissCtrl* ctrl_dev,
+                                    const float* scratch, int64_t cap, const QsaShapes& s, float* attn,
+                                    int64_t n_q, void* stream);
+
 }  // namespace strata::kernels

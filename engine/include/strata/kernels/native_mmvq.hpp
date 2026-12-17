@@ -81,6 +81,24 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
+/// Strided Q6_K MMVQ writing `y[(size_t) c * ld_y + row]` for `row in [0, n_out)` (zero-copy split LM head).
+bool native_q6_k_mmvq_strided(const void* weights, const void* x_q8_1, float* y,
+                              int n_in, int n_out, int ld_y, int ncols, void* stream);
+
+/// Coherent single-stream CPU+GPU parallel LM head doorbell (opt-in STRATA_CPU_HEAD_ROWS).
+struct alignas(64) CpuHeadCtrl {
+    volatile uint32_t req;      ///< GPU writes monotonically increasing seq after filling xq_host, T, and v_cpu
+    volatile int32_t T;         ///< Active columns in [1, 16]
+    volatile int32_t v_cpu;     ///< Active CPU vocabulary rows for this call (<= v_cpu_max)
+    uint32_t pad0[13];
+    volatile uint32_t ack;      ///< CPU writes seq after filling logits_host
+    uint32_t pad1[15];
+    alignas(64) uint8_t xq_host[16 * 128 * 36];  ///< Up to 16 tokens * n_in<=4096 Q8_1 (73,728 B)
+};
+void native_cpu_head_kick(const void* xq, int q8_bytes, int ncols, int v_cpu, uint32_t* d_seq,
+                          CpuHeadCtrl* ctrl_dev, void* stream);
+void native_cpu_head_wait_scatter(uint32_t* d_seq, CpuHeadCtrl* ctrl_dev, const float* logits_host_dev,
+                                  float* head_logits, int n_vocab, int v_gpu, int v_cpu, int ncols, void* stream);
 
 void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream);
