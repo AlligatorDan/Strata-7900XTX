@@ -3237,6 +3237,117 @@ static void bench_wddm_and_dense_q8() {
     cudaStreamDestroy(stream);
 }
 
+static bool test_phase4b4_kernels() {
+#define CUDA_OK(call) do { cudaError_t _e = (call); if (_e != cudaSuccess) { std::printf("[FAIL] phase4b4 CUDA err=%d\n", (int)_e); return false; } } while (0)
+    cudaStream_t stream = nullptr;
+    CUDA_OK(cudaStreamCreate(&stream));
+
+    // 1. Test nc_split_3_bf16 (e.g. DSA KV-only split: k=256, v=256, idx_k=128)
+    {
+        const int T = 7, d0 = 256, d1 = 256, d2 = 128, tot = d0 + d1 + d2;
+        std::vector<uint16_t> h_in((size_t)T * tot);
+        for (size_t i = 0; i < h_in.size(); ++i) h_in[i] = (uint16_t)((i * 37u + 13u) & 0xFFFFu);
+        __nv_bfloat16 *d_in = nullptr, *d_o0 = nullptr, *d_o1 = nullptr, *d_o2 = nullptr;
+        CUDA_OK(cudaMalloc(&d_in, h_in.size() * 2));
+        CUDA_OK(cudaMalloc(&d_o0, (size_t)T * d0 * 2));
+        CUDA_OK(cudaMalloc(&d_o1, (size_t)T * d1 * 2));
+        CUDA_OK(cudaMalloc(&d_o2, (size_t)T * d2 * 2));
+        CUDA_OK(cudaMemcpy(d_in, h_in.data(), h_in.size() * 2, cudaMemcpyHostToDevice));
+        nc_split_3_bf16(d_in, d_o0, d0, d_o1, d1, d_o2, d2, T, stream);
+        CUDA_OK(cudaStreamSynchronize(stream));
+        std::vector<uint16_t> h0((size_t)T * d0), h1((size_t)T * d1), h2((size_t)T * d2);
+        CUDA_OK(cudaMemcpy(h0.data(), d_o0, h0.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(h1.data(), d_o1, h1.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(h2.data(), d_o2, h2.size() * 2, cudaMemcpyDeviceToHost));
+        int bad = 0;
+        for (int t = 0; t < T; ++t) {
+            const uint16_t* row = h_in.data() + (size_t)t * tot;
+            for (int i = 0; i < d0; ++i) if (h0[(size_t)t * d0 + i] != row[i]) ++bad;
+            for (int i = 0; i < d1; ++i) if (h1[(size_t)t * d1 + i] != row[d0 + i]) ++bad;
+            for (int i = 0; i < d2; ++i) if (h2[(size_t)t * d2 + i] != row[d0 + d1 + i]) ++bad;
+        }
+        cudaFree(d_in); cudaFree(d_o0); cudaFree(d_o1); cudaFree(d_o2);
+        if (bad != 0) {
+            std::printf("[FAIL] nc_split_3_bf16: bad=%d\n", bad);
+            cudaStreamDestroy(stream);
+            return false;
+        }
+    }
+
+    // 2. Test nc_gdp_rollback_batched across 4 layers and accepted in {0, 1, 2}
+    {
+        const int n_layers = 4;
+        const int n_slots = 4;
+        const size_t q_el = 3 * 256, k_el = 3 * 256, v_el = 3 * 512, ssm_el = 4 * 16 * 16;
+        std::vector<GdpRollbackEntry> h_ent(n_layers);
+        std::vector<std::vector<uint16_t>> h_qh(n_layers), h_kh(n_layers), h_vh(n_layers);
+        std::vector<std::vector<float>> h_sh(n_layers);
+        for (int l = 0; l < n_layers; ++l) {
+            h_qh[l].resize(n_slots * q_el);
+            h_kh[l].resize(n_slots * k_el);
+            h_vh[l].resize(n_slots * v_el);
+            h_sh[l].resize(n_slots * ssm_el);
+            for (size_t i = 0; i < h_qh[l].size(); ++i) h_qh[l][i] = (uint16_t)(0x3C00u ^ ((l + 1) * 131u + i));
+            for (size_t i = 0; i < h_kh[l].size(); ++i) h_kh[l][i] = (uint16_t)(0x4000u ^ ((l + 2) * 197u + i));
+            for (size_t i = 0; i < h_vh[l].size(); ++i) h_vh[l][i] = (uint16_t)(0x4200u ^ ((l + 3) * 251u + i));
+            for (size_t i = 0; i < h_sh[l].size(); ++i) h_sh[l][i] = (float)(l * 10000 + (int)i) * 0.0125f - 1.5f;
+            __nv_bfloat16 *dq_d = nullptr, *dq_h = nullptr, *dk_d = nullptr, *dk_h = nullptr, *dv_d = nullptr, *dv_h = nullptr;
+            float *ds_d = nullptr, *ds_h = nullptr;
+            CUDA_OK(cudaMalloc(&dq_d, q_el * 2));
+            CUDA_OK(cudaMalloc(&dq_h, h_qh[l].size() * 2));
+            CUDA_OK(cudaMalloc(&dk_d, k_el * 2));
+            CUDA_OK(cudaMalloc(&dk_h, h_kh[l].size() * 2));
+            CUDA_OK(cudaMalloc(&dv_d, v_el * 2));
+            CUDA_OK(cudaMalloc(&dv_h, h_vh[l].size() * 2));
+            CUDA_OK(cudaMalloc(&ds_d, ssm_el * 4));
+            CUDA_OK(cudaMalloc(&ds_h, h_sh[l].size() * 4));
+            CUDA_OK(cudaMemcpy(dq_h, h_qh[l].data(), h_qh[l].size() * 2, cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(dk_h, h_kh[l].data(), h_kh[l].size() * 2, cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(dv_h, h_vh[l].data(), h_vh[l].size() * 2, cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(ds_h, h_sh[l].data(), h_sh[l].size() * 4, cudaMemcpyHostToDevice));
+            h_ent[l] = {dq_d, dq_h, dk_d, dk_h, dv_d, dv_h, ds_d, ds_h};
+        }
+        GdpRollbackEntry* d_ent = nullptr;
+        CUDA_OK(cudaMalloc(&d_ent, h_ent.size() * sizeof(GdpRollbackEntry)));
+        CUDA_OK(cudaMemcpy(d_ent, h_ent.data(), h_ent.size() * sizeof(GdpRollbackEntry), cudaMemcpyHostToDevice));
+
+        int bad = 0;
+        for (int acc = 0; acc < 3; ++acc) {
+            nc_gdp_rollback_batched(d_ent, n_layers, acc, q_el, k_el, v_el, ssm_el, stream);
+            CUDA_OK(cudaStreamSynchronize(stream));
+            std::vector<uint16_t> gq(q_el), gk(k_el), gv(v_el);
+            std::vector<float> gs(ssm_el);
+            for (int l = 0; l < n_layers; ++l) {
+                CUDA_OK(cudaMemcpy(gq.data(), h_ent[l].q_dst, q_el * 2, cudaMemcpyDeviceToHost));
+                CUDA_OK(cudaMemcpy(gk.data(), h_ent[l].k_dst, k_el * 2, cudaMemcpyDeviceToHost));
+                CUDA_OK(cudaMemcpy(gv.data(), h_ent[l].v_dst, v_el * 2, cudaMemcpyDeviceToHost));
+                CUDA_OK(cudaMemcpy(gs.data(), h_ent[l].ssm_dst, ssm_el * 4, cudaMemcpyDeviceToHost));
+                if (std::memcmp(gq.data(), h_qh[l].data() + (size_t)acc * q_el, q_el * 2) != 0) ++bad;
+                if (std::memcmp(gk.data(), h_kh[l].data() + (size_t)acc * k_el, k_el * 2) != 0) ++bad;
+                if (std::memcmp(gv.data(), h_vh[l].data() + (size_t)acc * v_el, v_el * 2) != 0) ++bad;
+                if (std::memcmp(gs.data(), h_sh[l].data() + (size_t)acc * ssm_el, ssm_el * 4) != 0) ++bad;
+            }
+        }
+        cudaFree(d_ent);
+        for (int l = 0; l < n_layers; ++l) {
+            cudaFree(h_ent[l].q_dst); cudaFree((void*)h_ent[l].q_hist);
+            cudaFree(h_ent[l].k_dst); cudaFree((void*)h_ent[l].k_hist);
+            cudaFree(h_ent[l].v_dst); cudaFree((void*)h_ent[l].v_hist);
+            cudaFree(h_ent[l].ssm_dst); cudaFree((void*)h_ent[l].ssm_hist);
+        }
+        if (bad != 0) {
+            std::printf("[FAIL] nc_gdp_rollback_batched: bad=%d\n", bad);
+            cudaStreamDestroy(stream);
+            return false;
+        }
+    }
+
+    cudaStreamDestroy(stream);
+    std::printf("[PASS/CHECK] Phase 4B.4 kernels (nc_split_3_bf16 + nc_gdp_rollback_batched): 0 byte diff\n");
+    return true;
+#undef CUDA_OK
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -3283,6 +3394,7 @@ int main(int argc, char** argv) {
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();
+    ok &= test_phase4b4_kernels();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

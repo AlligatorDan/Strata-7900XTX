@@ -786,6 +786,32 @@ void nc_split_4_bf16(const __nv_bfloat16* fused,
         fused, o0, d0, o1, d1, o2, d2, o3, d3, T);
 }
 
+__global__ void k_split_3_bf16(const __nv_bfloat16* __restrict__ fused,
+                               __nv_bfloat16* __restrict__ o0, int d0,
+                               __nv_bfloat16* __restrict__ o1, int d1,
+                               __nv_bfloat16* __restrict__ o2, int d2, int T) {
+    const int tot = d0 + d1 + d2;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)T * tot) return;
+    int t = (int)(idx / tot);
+    int c = (int)(idx - (int64_t)t * tot);
+    __nv_bfloat16 v = fused[idx];
+    if (c < d0) { o0[(int64_t)t * d0 + c] = v; return; }
+    c -= d0;
+    if (c < d1) { o1[(int64_t)t * d1 + c] = v; return; }
+    c -= d1;
+    o2[(int64_t)t * d2 + c] = v;
+}
+
+void nc_split_3_bf16(const __nv_bfloat16* fused,
+                     __nv_bfloat16* o0, int d0,
+                     __nv_bfloat16* o1, int d1,
+                     __nv_bfloat16* o2, int d2,
+                     int T, cudaStream_t stream) {
+    int64_t total = (int64_t)T * (d0 + d1 + d2);
+    k_split_3_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(fused, o0, d0, o1, d1, o2, d2, T);
+}
+
 __global__ void k_split_2_bf16(const __nv_bfloat16* __restrict__ fused,
                                __nv_bfloat16* __restrict__ o0, int d0,
                                __nv_bfloat16* __restrict__ o1, int d1, int T) {
@@ -1835,6 +1861,50 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
         x, z, w, out, n_heads, head_v_dim, eps,
         fuse_q8 ? out_act_q8 : nullptr, K_tot,
         fuse_q8 ? nc_act_img_col_bytes(K_tot) : 0, fuse_q8 ? nc_act_img_dsz(K_tot) : 0);
+}
+
+__global__ void k_gdp_rollback_batched(const GdpRollbackEntry* __restrict__ entries,
+                                       int accepted,
+                                       size_t q_elems, size_t k_elems,
+                                       size_t v_elems, size_t ssm_elems) {
+    const GdpRollbackEntry e = entries[blockIdx.y];
+    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+
+    auto copy_bf16 = [&](__nv_bfloat16* dst, const __nv_bfloat16* src, size_t n) {
+        if ((n & 7u) == 0u && (((uintptr_t)dst | (uintptr_t)src) & 15u) == 0u) {
+            uint4* d4 = reinterpret_cast<uint4*>(dst);
+            const uint4* s4 = reinterpret_cast<const uint4*>(src);
+            const size_t n4 = n >> 3;
+            for (size_t i = tid; i < n4; i += stride) d4[i] = s4[i];
+        } else {
+            for (size_t i = tid; i < n; i += stride) dst[i] = src[i];
+        }
+    };
+    copy_bf16(e.q_dst, e.q_hist + (size_t)accepted * q_elems, q_elems);
+    copy_bf16(e.k_dst, e.k_hist + (size_t)accepted * k_elems, k_elems);
+    copy_bf16(e.v_dst, e.v_hist + (size_t)accepted * v_elems, v_elems);
+    {
+        float* d = e.ssm_dst;
+        const float* s = e.ssm_hist + (size_t)accepted * ssm_elems;
+        if ((ssm_elems & 3u) == 0u && (((uintptr_t)d | (uintptr_t)s) & 15u) == 0u) {
+            uint4* d4 = reinterpret_cast<uint4*>(d);
+            const uint4* s4 = reinterpret_cast<const uint4*>(s);
+            const size_t n4 = ssm_elems >> 2;
+            for (size_t i = tid; i < n4; i += stride) d4[i] = s4[i];
+        } else {
+            for (size_t i = tid; i < ssm_elems; i += stride) d[i] = s[i];
+        }
+    }
+}
+
+void nc_gdp_rollback_batched(const GdpRollbackEntry* d_entries, int n_layers, int accepted,
+                             size_t q_elems, size_t k_elems, size_t v_elems, size_t ssm_elems,
+                             cudaStream_t stream) {
+    if (!d_entries || n_layers <= 0) return;
+    dim3 grid(16, n_layers);
+    k_gdp_rollback_batched<<<grid, 256, 0, stream>>>(
+        d_entries, accepted, q_elems, k_elems, v_elems, ssm_elems);
 }
 
 // ============================================================================

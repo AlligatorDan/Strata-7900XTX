@@ -123,6 +123,12 @@ void nc_split_4_bf16(const __nv_bfloat16* fused,
                      __nv_bfloat16* o3, int d3,
                      int T, cudaStream_t stream);
 
+void nc_split_3_bf16(const __nv_bfloat16* fused,
+                     __nv_bfloat16* o0, int d0,
+                     __nv_bfloat16* o1, int d1,
+                     __nv_bfloat16* o2, int d2,
+                     int T, cudaStream_t stream);
+
 void nc_split_2_bf16(const __nv_bfloat16* fused,
                      __nv_bfloat16* o0, int d0,
                      __nv_bfloat16* o1, int d1,
@@ -225,6 +231,21 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
                          int T, int n_heads, int head_v_dim, float eps, cudaStream_t stream,
                          uint8_t* out_act_q8 = nullptr);
+
+struct GdpRollbackEntry {
+    __nv_bfloat16* q_dst;
+    const __nv_bfloat16* q_hist;
+    __nv_bfloat16* k_dst;
+    const __nv_bfloat16* k_hist;
+    __nv_bfloat16* v_dst;
+    const __nv_bfloat16* v_hist;
+    float* ssm_dst;
+    const float* ssm_hist;
+};
+
+void nc_gdp_rollback_batched(const GdpRollbackEntry* d_entries, int n_layers, int accepted,
+                             size_t q_elems, size_t k_elems, size_t v_elems, size_t ssm_elems,
+                             cudaStream_t stream);
 
 // ---- DSA Lightning Indexer + Sparse/Full MQA Attention (NoPE, n_kv=1, d=256) ----
 enum class NcKvType : uint8_t {
