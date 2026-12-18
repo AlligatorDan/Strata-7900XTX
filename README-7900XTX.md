@@ -1,10 +1,10 @@
 # Strata-7900XTX (`q4-turbo-gfx1100`)
 
-RX 7900 XTX (`gfx1100` / RDNA3 Wave32) optimized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), focused on **100% lossless 5-slot Qwen4-35B-A3B (`q4_lite`, Pure `Q6_K` Head)** with 256K elastic INT8 KV context (`16,384` GPU-resident KV tokens, `10,240/10,240` experts VRAM-resident with zero evictions and zero prefill expert-cache borrowing), layer-major coalesced multi-slot prefill (`STRATA_LM_HIP`, `STRATA_COALESCE_PREFILL=5`), slim batch slots + in-slot follow-up reads (`STRATA_SLOT_SLIM=1`, `STRATA_KV_SHORT_FAST=1`, `STRATA_SLOT_READ=1`), MTP `1207` + step-by-step early stop (`STRATA_MTP_EARLY_STOP=1`, exact `STRATA_SPEC_PROB_GATE=top`) + coupled Gumbel / suffix-v3 speculative decoding, SSD conversation streaming with `WindowsSegmentPoolOs`, opt-in agent loop guards, and custom ROCm/HIP Wave32 kernels.
+RX 7900 XTX (`gfx1100` / RDNA3 Wave32) optimized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), focused on **100% lossless 6-slot Qwen4-35B-A3B (`q4_lite`, Pure `Q6_K` Head)** with 256K elastic INT8 KV context (`8,192` GPU-resident KV tokens, `8,192` compacted prefill workspace, `--ple-io mmap`, `10,240/10,240` experts VRAM-resident with zero evictions, zero prefill expert-cache borrowing, and `~2.15 GiB` free VRAM), layer-major coalesced multi-slot prefill (`STRATA_LM_HIP`, `STRATA_COALESCE_PREFILL=6`), slim batch slots + in-slot follow-up reads (`STRATA_SLOT_SLIM=1`, `STRATA_KV_SHORT_FAST=1`, `STRATA_SLOT_READ=1`), MTP `1207` + step-by-step early stop (`STRATA_MTP_EARLY_STOP=1`, exact `STRATA_SPEC_PROB_GATE=top`) + coupled Gumbel / suffix-v3 speculative decoding, SSD conversation streaming with `WindowsSegmentPoolOs`, opt-in agent loop guards, and custom ROCm/HIP Wave32 kernels.
 
 ## Branch Layout
 
-- `q4-turbo-gfx1100` *(default)* — RX 7900 XTX (`gfx1100`) Wave 1–12 kernel stack, 5-slot HIP batching + layer-major coalesced prefill + in-slot reads, PR `#8894` Wave32 verify-window kernels, Waves A–D selective upstream integrations (including opt-in Wave32 cooperative GDN/HC, QSA-sparse MTP, 64-CTA top-4, 128K SAM, slim batch slots, and KV-short fast path), opt-in AVX-512 CPU offload paths, opt-in shell/OpenCode loop guards, and SSD-swap stack.
+- `q4-turbo-gfx1100` *(default)* — RX 7900 XTX (`gfx1100`) Wave 1–12 kernel stack, 6-slot HIP batching + layer-major coalesced prefill + in-slot reads, PR `#8894` Wave32 verify-window kernels, Waves A–D selective upstream integrations (including opt-in Wave32 cooperative GDN/HC, QSA-sparse MTP, 64-CTA top-4, 128K SAM, slim batch slots, and KV-short fast path), opt-in AVX-512 CPU offload paths, opt-in shell/read-only/OpenCode loop guards, and SSD-swap stack.
 - `main` — Clean mirror of `upstream/main` (`Niko1221/Strata`) for rebasing and upstream syncs.
 
 ## Key Additions Over `upstream/main`
@@ -28,9 +28,9 @@ All fork optimizations are strictly **opt-in via environment variables or CLI fl
 - **DFlash-2 Reliability Fixes (`97559a22b`, `187b4be46`)** — Fixed `STRATA_PF_COMPACT` BF16 residual aliasing with `--draft-tap block-input`, added `STRATA_DRAFT_CONF` env fallback, and fixed an OOB FP32 write into the FP16 KV ring in `Dflash2Drafter::rebuild_ring()` (`STRATA_DF2_KV_F16=1`) that caused post-restore collapse.
 
 ### Multi-Slot Batching, Layer-Major Coalesced Prefill & Windows SSD-Swap (`gfx1100`)
-- **5-Slot HIP Batched Decode, In-Slot Follow-Up Reads & Wide T=9..16 Kernels (`STRATA_BATCH_QSA_STREAM_OPT=1`, `STRATA_BATCH_HIP_GROUPS=1`, `STRATA_BATCH_SHARE_ROPE=1`, `STRATA_SLOT_SLIM=1`, `STRATA_KV_SHORT_FAST=1`, `STRATA_SLOT_READ=1`, `STRATA_BATCH_MTP=1`, `STRATA_BATCH_MTP_FUSED=1`, `STRATA_BATCH_ASYNC_COMMIT=1`, `STRATA_BATCH_MTP_DYNAMIC=2`, `STRATA_BATCH_MTP_SFX=1`, `STRATA_ROUTER_HIP_WIDE=1`, `STRATA_QSA_ATTN_BATCH64=1`, `STRATA_ATTN_MERGE_V2=1`, `STRATA_ATTN_V3_SLOTS=1`, `STRATA_PAIR2_WIDE_HIP=1`, `STRATA_RDNA_Q80_PAIR_WIDE=1`, `STRATA_GR_WIDE_HIP=2`)** — Eliminates RDNA3 `T=9..16` batched decode cliffs with opt-in wide HIP kernels, slim slot sessions (`-360.2 MiB` across 5 slots), in-slot follow-up reads (`0.3 ms` setup without pausing active slots), batch layer-commit, MTP pick skip, dynamic multi-draft, and batch suffix.
-- **Layer-Major Coalesced Prefill & LCP Prefix Sharing (`STRATA_LM_HIP=1`, `STRATA_COALESCE_LCP=1`, `STRATA_PREFILL_LM_TOKENS=80000`, `STRATA_COALESCE_PREFILL=5`, `STRATA_COALESCE_TOKENS=524288`, `STRATA_COALESCE_DELTA_BUDGET=1`, `STRATA_COALESCE_MIN_REQS=2`, `STRATA_COALESCE_BURST_MS=500`, `STRATA_COALESCE_WAIT_MS=150`, `STRATA_COALESCE_SOLO_WAIT_MS=100`)** — Ports `Prefill::run_multi` to HIP with Windows WDDM headroom (`960 MiB` super-chunk floor), KV prefetch, warm follower-slot LCP preservation, and delta-budget coalescing (`28,023 tok/s` effective prefill on `5×16K` shared agent prompts).
-- **Windows Segment Pool & Direct KV DMA (`STRATA_PARK_SEGPOOL_MIB=2048`, `STRATA_PARK_ASYNC=0`, `STRATA_KV_HOST_DMA=1`, `STRATA_PLE_COMPACT=1`, `STRATA_PLE_COPY_STREAM=1`, `STRATA_ARENA_PIN_GIB=none`)** — `WindowsSegmentPoolOs` backing for parked conversation segments plus host-DMA KV transfers and compacted PLE copies.
+- **6-Slot HIP Batched Decode, In-Slot Follow-Up Reads & Wide T=9..16 Kernels (`STRATA_BATCH_QSA_STREAM_OPT=1`, `STRATA_BATCH_HIP_GROUPS=1`, `STRATA_BATCH_SHARE_ROPE=1`, `STRATA_SLOT_SLIM=1`, `STRATA_KV_SHORT_FAST=1`, `STRATA_SLOT_READ=1`, `STRATA_BATCH_MTP=1`, `STRATA_BATCH_MTP_FUSED=1`, `STRATA_BATCH_ASYNC_COMMIT=1`, `STRATA_BATCH_MTP_DYNAMIC=2`, `STRATA_BATCH_MTP_SFX=1`, `STRATA_ROUTER_HIP_WIDE=1`, `STRATA_QSA_ATTN_BATCH64=1`, `STRATA_ATTN_MERGE_V2=1`, `STRATA_ATTN_V3_SLOTS=1`, `STRATA_PAIR2_WIDE_HIP=1`, `STRATA_RDNA_Q80_PAIR_WIDE=1`, `STRATA_GR_WIDE_HIP=2`)** — Eliminates RDNA3 `T=9..16` batched decode cliffs with opt-in wide HIP kernels, slim slot sessions (`-432.3 MiB` across 6 slots), in-slot follow-up reads (`0.3 ms` setup without pausing active slots), batch layer-commit, MTP pick skip, dynamic multi-draft, and batch suffix.
+- **Layer-Major Coalesced Prefill & LCP Prefix Sharing (`STRATA_LM_HIP=1`, `STRATA_COALESCE_LCP=1`, `STRATA_PREFILL_LM_TOKENS=80000`, `STRATA_COALESCE_PREFILL=6`, `STRATA_COALESCE_TOKENS=524288`, `STRATA_COALESCE_DELTA_BUDGET=1`, `STRATA_COALESCE_MIN_REQS=2`, `STRATA_COALESCE_BURST_MS=500`, `STRATA_COALESCE_WAIT_MS=150`, `STRATA_COALESCE_SOLO_WAIT_MS=100`)** — Ports `Prefill::run_multi` to HIP with Windows WDDM headroom (`960 MiB` super-chunk floor), KV prefetch, warm follower-slot LCP preservation, and delta-budget coalescing (`31,001 tok/s` effective prefill on `6×16K` shared agent prompts).
+- **Windows Segment Pool & Direct KV DMA (`STRATA_PARK_SEGPOOL_MIB=1024`, `STRATA_PARK_ASYNC=0`, `STRATA_KV_HOST_DMA=1`, `STRATA_PLE_COMPACT=1`, `STRATA_PLE_COPY_STREAM=1`, `STRATA_ARENA_PIN_GIB=none`)** — `WindowsSegmentPoolOs` backing for parked conversation segments plus host-DMA KV transfers and compacted PLE copies.
 
 ### Serve Reliability, Loop Guards, Suffix V3 & Upstream PRs
 - **Serve Reliability Fixes (`bdf4d2be1`, `0eea10dfe`)** — Integrates `a16119dac`, `#8073`, `#8249` + `@Keoian`, `#8268`, `#8679`, `#8215`, `#9089`, `#9051`, `#9052`, `#6315`, `#9103`, `#9105` (tool-call envelope handling, `tool_name_case: "fold"`, `</think>` quote parsing, bare reasoning call extraction, tool markup retry, SSE nodelay burst, and `reasoning_loop_recovery: "wrap"`).
@@ -67,17 +67,17 @@ Unit tests:
 .\build-q4lite-gfx1100\suffix_drafter_test.exe
 ```
 
-## Recommended RX 7900 XTX Production Configuration (`Qwen4-35B-A3B` IQ3_S, 5-Slot 256K + MTP `1207`)
+## Recommended RX 7900 XTX Production Configuration (`Qwen4-35B-A3B` IQ3_S, 6-Slot 256K + MTP `1207`)
 
 **Key CLI args:**
-`--kv int8 --kv-resident 16384 --max-context 262144 --prefill 16384 --vram-reserve-mib 1024 --spec 8 --spec-min-p 0.5 --lookup-max-t 16 --lookup-sizes 10,12,16 --conversation-cache-mib 16384 --conversation-cache-min-free-mib 8192 --ssd-experts --vision`
+`--kv int8 --kv-resident 8192 --ple-io mmap --max-context 262144 --prefill 8192 --vram-reserve-mib 1024 --spec 8 --spec-min-p 0.5 --lookup-max-t 16 --lookup-sizes 10,12,16 --conversation-cache-mib 6144 --conversation-cache-min-free-mib 8192 --ssd-experts --vision`
 (using the original `Qwen4-35B-A3B` `IQ3_S` weights with shared `IQ4_NL` PLE table, `"qwen4_mtp": "<path/to/mtp-rt-1207>"`, `"qwen4_mtp_mode": "auto"`, `"qwen4_mtp_spec": 8`, and elastic CPU vision).
 
 **Server & sampling settings:**
 
 ```json
 {
-  "parallel": 5,
+  "parallel": 6,
   "effort": "high",
   "thinking": "on",
   "sampling": {
@@ -98,7 +98,7 @@ Unit tests:
 
 **Recommended client settings (e.g. OpenCode):**
 - **Reasoning caps:** Default (`high`) `8,192` tokens · `low` `2,048` tokens *(recommended for parallel subagents)* · `xhigh` `16,384` tokens · `off` disabled (`32,768` max output tokens)
-- **Parallelism:** Check `/props` → `total_slots` (`5`). An external orchestrator can dispatch up to **5 concurrent workers** (`5 → 5`); a local Qwen 4 orchestrator holds 1 slot itself (`5 → 4` workers).
+- **Parallelism:** Check `/props` → `total_slots` (`6`). An external orchestrator can dispatch up to **6 concurrent workers** (`6 → 6`); a local Qwen 4 orchestrator holds 1 slot itself (`6 → 5` workers).
 - **Non-thinking (`off`) sampling preset:** `temperature: 0.7`, `top_p: 0.80`, `top_k: 20`, `min_p: 0.0`, `presence_penalty: 1.5` (thinking turns keep the server defaults above: `temperature: 0.6`, `top_p: 0.95`, `top_k: 20`, `presence_penalty: 0.0`).
 
 **Environment variables (`env`):**
@@ -219,7 +219,7 @@ Unit tests:
   "STRATA_LM_HIP": "1",
   "STRATA_COALESCE_LCP": "1",
   "STRATA_PREFILL_LM_TOKENS": "80000",
-  "STRATA_COALESCE_PREFILL": "5",
+  "STRATA_COALESCE_PREFILL": "6",
   "STRATA_COALESCE_TOKENS": "524288",
   "STRATA_COALESCE_DELTA_BUDGET": "1",
   "STRATA_COALESCE_MIN_REQS": "2",
@@ -227,13 +227,13 @@ Unit tests:
   "STRATA_COALESCE_WAIT_MS": "150",
   "STRATA_COALESCE_SOLO_WAIT_MS": "100",
   "STRATA_PARALLEL_STICKY_S": "120",
-  "STRATA_PARK_SEGPOOL_MIB": "2048",
+  "STRATA_PARK_SEGPOOL_MIB": "1024",
   "STRATA_PARK_ASYNC": "0",
   "STRATA_KV_HOST_DMA": "1"
 }
 ```
 
-> **Why 5 slots (`parallel: 5`) + `STRATA_SLOT_READ=1` + `STRATA_SPEC_PROB_GATE=top` is the RX 7900 XTX sweet spot:** With **Pure `Q6_K` LM Head (`STRATA_HEAD_Q4=0`)** and **`STRATA_SLOT_SLIM=1`** (`-360.2 MiB` saved across 5 slots), `--batch 5` keeps all `10,240/10,240` experts VRAM-resident (`12.22 GiB`), fits dedicated `STRATA_SERVE_OWN_BUFFERS=1` prefill buffers (`2.35 GiB of 3.74–3.85 GiB free: no loan`), and leaves **`1,239–1,277 MiB` VRAM free** (`~280–317 MiB` above `Prefill::run_multi`'s `960 MiB` Windows-HIP super-chunk guard). That unlocks **working `BCO` coalesced prefills** (`28,023 tok/s` effective on `5×16K` shared agent prompts; `4/7` real swarm co-reads succeeded vs `0/7` at `--batch 6`, where free VRAM hovered at `914–1,011 MiB` and every swarm co-read declined). Paired with **`STRATA_SLOT_READ=1`** (in-slot follow-up reads with `0.3 ms` setup instead of pausing active slots for serial copy-out/prefill/copy-in) and **`STRATA_SPEC_PROB_GATE=top`** (exact rejection-sampling target distribution in `--batch` mode), `--batch 5` beats `--batch 6` on real end-to-end swarm wall-clock throughput (**`320.9` vs `315.7 rows/s`**, **`74.2%` vs `68.5%` decode duty**) while delivering **+15% faster per-agent decode** (`~125` vs `~108 tok/s` short) and zero KV overflows. Moving to `--batch 8` (`4.37 GiB` slot sessions) drops below `STRATA_SERVE_OWN_BUFFERS=1`'s `need + 1 GiB` threshold and falls back to borrowing expert cache slots (`8.5K → 3.4K tok/s` prefill). Set `"STRATA_HEAD_Q4": "1"` only if you need an extra `+125 MiB` VRAM.
+> **Why 6 slots (`parallel: 6`) + `--prefill 8192 --kv-resident 8192 --ple-io mmap` + `STRATA_SLOT_READ=1` + `STRATA_SPEC_PROB_GATE=top` is the RX 7900 XTX sweet spot:** Earlier `--batch 6` runs with `--prefill 16384 --kv-resident 16384 --ple-io ram` left only `914–1,011 MiB` free VRAM (below `Prefill::run_multi`'s `960 MiB` Windows-HIP super-chunk guard, causing `0/7` live swarm `BCO` coalescing) and locked `33.7+ GiB` RAM. Combining **`--prefill 8192`** (`+952 MiB` VRAM, prompt buffers `2.35 → 1.42 GiB`), **`--kv-resident 8192`** (`+500 MiB` VRAM, `73.0%` VRAM hit rate even at 64K with zero quality loss), **`--ple-io mmap`** (`-10.2 GiB` working-set RAM, `-13.7 s` faster cold boot, zero steady-state slowdown vs `-30.3%` B5 loss with `direct`), and **`--conversation-cache-mib 6144` / `STRATA_PARK_SEGPOOL_MIB=1024`** (`-10 GiB` peak cache RAM backed by `STRATA_SPILL_STREAM=1`) unlocks **full 6-slot production with `~2,156 MiB` free VRAM** (`+1,196 MiB` above `BCO`'s `960 MiB` floor → **`5/5` `BCO` coalesced prefills at `31,001 tok/s`**), **`26.4 GiB` working-set RAM** (`-7.3 GiB` less than old Batch 5!), **`14.5 s` cold start**, **`592–606 agg tok/s`** batched decode, **`268.5 tok/s`** solo decode, and **`8,725 pp / 223.2 dec`** at 64K — all with Pure `Q6_K` LM Head (`STRATA_HEAD_Q4=0`), `10,240/10,240` resident experts, `no loan` dedicated prompt buffers, `STRATA_SLOT_READ=1`, and exact `STRATA_SPEC_PROB_GATE=top`. Use `parallel: 5` with the same headroom flags if you want **`2,660 MiB` free VRAM / `23.5 GiB` RAM WS** and faster per-slot 16K decode (`101/slot` vs `90/slot`). Even `--batch 8` now fits `no loan` dedicated prompt buffers (`8.8K` prefill, `659 agg tok/s`), though `1,148 MiB` free VRAM still triggers occasional 8-way `BCO` declines. Set `"STRATA_HEAD_Q4": "1"` only if you need an extra `+125 MiB` VRAM.
 
 ## Benchmarks (RX 7900 XTX · Qwen4-35B-A3B IQ3_S · 256K INT8 KV)
 
@@ -292,20 +292,30 @@ Only `int8` activates RDNA3 WMMA fused-gated prefill attention on `gfx1100`:
 | **Vision OCR + Strict JSON + 250K Needle** | 7 / 7 | **7 / 7 + 250K Needle** | **PASS** |
 | **Tier-1 Qwen4 Serve Reliability Suite** | — | **105 / 105** | 0 failures (tool/think/rescue) |
 
-### 5. Multi-Slot Batch Scaling (`B4 / B5 / B6 / B8`), Live T3 Swarm E2E & Wave D Measurements
+### 5. Multi-Slot Batch Scaling (`B4 / B5 / B6 / B8`), Headroom A/B & Live T3 Swarm Verification
 
-Measured on RX 7900 XTX (`gfx1100`, 24 GiB VRAM, Windows 11, HIP `q4_lite`, `Qwen4-35B-A3B` `IQ3_S` + Pure `Q6_K` head, `--kv int8 --kv-resident 16384 --prefill 16384`, MTP `1207`, `STRATA_SPEC_COST=1`):
+Measured on RX 7900 XTX (`gfx1100`, 24 GiB VRAM, Windows 11, HIP `q4_lite`, `Qwen4-35B-A3B` `IQ3_S` + Pure `Q6_K` head, `--kv int8`, MTP `1207`, `STRATA_SPEC_COST=1`, `STRATA_SPEC_PROB_GATE=top`):
 
-| Concurrency / Arm | `BGEN-1` Short / 8K / 16.5K Decode | `BGEN-1` 8K / 16.5K Prefill | Full-Batch Short Decode (agg / slot) | Full-Batch Seq Prefill / Decode | Full-Batch `BCO` / `LCP` (pp / dec agg) | Prefill Buffers & Free VRAM |
-|---|---:|---:|---:|---:|---:|---|
-| **`--batch 4`** (`HEAD` default) | `243.0` / `234.4` / `226.6` | `8,840` / `8,434` | `485.8` (`138.0/s`) | `4×4K`: `8,153` / `499.6` | `4×4K`: BCO `7,881`/`504.8` · LCP `10,590`/`494.6` | Own buffers (`no loan`), `~2.20 GiB` free |
-| **`--batch 5` (recommended)** (`SLIM` + `KV_SHORT` + `EARLY_STOP` + `SLOT_READ`) | **`244.5`** / **`231.8`** / **`227.5`** *(Solo `262.6` / `261.9`)* | **`9,094`** / **`8,703`** | **`587.8–593.2`** (**`125/s`**) | `5×3K`: `7,677` / `549.5` | `5×3K` BCO **`6,875`** (`4/4` OK) · `5×4K` LCP **`10,567`** · `5×16K` LCP **`28,023`**/`564.4` | **Own buffers (`no loan`), `1,239–1,277 MiB` free** |
-| **`--batch 6`** (`HEAD` + `SLIM` + `KV_SHORT`) | `242.4` / `226.5` / `247.2` | `8,449` / `8,407` | `598.3–602.8` (`108/s`) | `6×4K`: `7,971–8,117` / `580.5` | `6×4K`: Seq fallback (`>16K`) · LCP `9,679`/`585.6` *(live swarm: `0/7` BCO)* | Own buffers (`no loan`), `914–1,055 MiB` free |
-| **`--batch 8`** (`HEAD` + `SLIM` + `KV_SHORT`) | `264.7` / `245.1` / `215.8` | `3,355` / `3,378` *(-60%)* | `639.6` (`83.8/s`) | `8×4K`: `2,396` *(-70%)* / `626.0` | `8×4K`: BCO `6,163`/`635.5` · LCP `7,297`/`605.3` | **Borrows expert cache** during prefill |
+**Combined Headroom & Batch Scaling (`--prefill 8192 --kv-resident 8192 --ple-io mmap` vs prior `pf16K/kvr16K/ram` baseline):**
 
-**End-to-End Multi-Agent T3 Code Swarm Verification (`Qwen4-35B-A3B` IQ3_S, `T=0.6`, real OpenCode tool-calling codebase audits, 17K–193K contexts):**
+| Concurrency / Arm | Boot | Free VRAM | RAM WS | Solo / `B1 64K` (pp / dec) | Full-Batch Short (agg / slot) | `N×16K LCP` `BCO` (pp / dec agg) | `N×16K T2` (`slot_read`) & Buffers |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`--batch 4`** *(prior `pf16K/kvr16K/ram`)* | — | `~2,250 MiB` | — | `B1 16K`: `8,434`/`226.6` | `485.8` (`138.0/s`) | `4×4K` LCP: `10,590`/`494.6` | Own buffers (`no loan`) |
+| **`--batch 5`** *(prior `pf16K/kvr16K/ram`)* | `28.2 s` | `1,211 MiB` | `33.7 GiB` | `259.7` · `8,926`/`217.2` | `551.7` (`124.4/s`) | `28,745` (`4/4`) / `547.6` (`101/s`) | Own (`2.35G`), `2.15 s` (`sr=5`) |
+| **`--batch 5`** *(`pf8K + kvr8K + mmap`)* | `15.0 s` | **`2,660 MiB`** | **`23.5 GiB`** | `260.1` · `8,704`/`220.8` | `554.2` (`122.1/s`) | `27,851` (`4/4`) / `556.2` (**`101/s`**) | Own (`1.42G`), `2.22 s` (`sr=5`) |
+| **`--batch 6` (recommended)** *(`pf8K + kvr8K + mmap`)* | **`14.5 s`** | **`2,156 MiB`** | **`26.4 GiB`** | **`268.5`** · `8,725`/`223.2` | **`605.6`** (`107.2/s`) | **`31,001`** (**`5/5`**) / **`592.4`** (`90/s`) | **Own (`1.42G`), `2.51 s` (`sr=6`)** |
+| **`--batch 8`** *(`pf8K + kvr8K + mmap`)* | `16.6 s` | `1,148 MiB` | `33.3 GiB` | `275.0` · `8,695`/`221.0` | **`659.3`** (`84.9/s`) | `30,674` (`0/7`, `decl=1`) / `629.8` (`53/s`) | **Own (`1.42G`, no loan!)**, `3.12 s` (`sr=8`) |
 
-| Live Swarm Metric | `--batch 6` (6 agents, `SLOT_READ=0`) | **`--batch 5` (5 agents, `SLOT_READ=1`)** | Delta |
+- **10-Arm Single-Knob Headroom A/B Summary (`--batch 5`):**
+  - `--ple-io mmap` vs `ram`: **`-10.2 GiB` working-set RAM**, **`-12.4 s` boot** (`26.5 → 14.1 s`), **`+2.5%`** on `5×16K` decode; by contrast `--ple-io direct` dropped `5×16K` decode by **`-30.3%`** (`531.4 → 370.6 tok/s`).
+  - `--prefill 8192` vs `16384`: **`+952 MiB` free VRAM** (`1,274 → 2,226 MiB`), **`+6.2%`** faster `5×16K` decode, only `-1.9%` at 16.5K / `-5.2%` at 32K solo prefill (`pf8K` also beat `pf12K` by `+10–12%` on batched 16K decode).
+  - `--kv-resident 8192` vs `16384`: **`+500 MiB` free VRAM**, **`73.0%`** VRAM hit rate at 64K (`78.9%` at 32K), **`+5.4%`** faster `5×16K LCP` prefill, zero quality loss.
+  - `STRATA_CPU_HEAD_ROWS` + `STRATA_CPU_HEAD_FREE_VRAM=1`: `32K` rows (L3-resident) freed `+55 MiB` at `-6.0%` solo / `+4.5%` B5; `65K`/`124K` spilled past L3 into DDR5 and cut solo decode `-22%` to `-51%` — kept off in production.
+- **Live Batch-6 Production HTTP Verification (`pf8K + kvr8K + mmap`, `T=0.6`, Vision + Loop Guards active):** `10,240/10,240` experts resident, `CUDA0 keeps its own prompt buffers (1.42 GiB of 3.77 GiB free): no loan`, **`2,113 MiB` VRAM free**, **`24.09 GiB` working-set RAM** (`10 s` ready), exact `top gate` active; Solo `T=0.6` **173.4 tok/s** e2e (`160` tok in `0.92 s`); 6-way shared-system burst coalesced all 6 prompts in **`242 ms`** (`2,055 MiB` free before; **`450.0 rows/s`** wall-clock, **`99.9%` decode duty**, `333.4 agg e2e tok/s`); 6-way follow-up ran 6/6 turns in-slot via `STRATA_SLOT_READ=1` (`0.0 ms` setup, **`98.1%` decode duty**, `311.4 agg e2e tok/s`).
+
+**Prior Live T3 Code Multi-Agent Swarm Comparison (`pf16K/kvr16K/ram` before headroom tuning — why restoring `BCO` + `STRATA_SLOT_READ=1` mattered):**
+
+| Live Swarm Metric | Prior `--batch 6` (`914 MiB` free, `SLOT_READ=0`) | Prior `--batch 5` (`1,239 MiB` free, `SLOT_READ=1`) | Delta |
 |---|---:|---:|---:|
 | **Agents completed cleanly** | 5 / 6 *(1 interrupted on `grep` loop)* | **5 / 5** *(0 loops, 0 cancels)* | **100% clean** |
 | **Pure GPU batched decode** | `460.6 rows/s` (`17.91 ms/w`) | `432.6 rows/s` (**`15.38 ms/w`**, `-14.1%` ITL) | Faster per-slot |
@@ -315,10 +325,8 @@ Measured on RX 7900 XTX (`gfx1100`, 24 GiB VRAM, Windows 11, HIP `q4_lite`, `Qwe
 | **`BCO` coalesced prefills** | `0 / 7` *(all 7 declined: `914 < 978 MiB`)* | **`4 / 7`** *(`4/4` post-warmup at `1,128–1,134 MiB`)* | **Restored** |
 | **`STRATA_SLOT_READ=1` in-slot turns** | `0` | **`26` turns** (`0.30 ms` median setup) | **Zero-pause reads** |
 | **Batch MTP acceptance** | `80.3%` (`92,918 / 115,672`) | **`89.6%`** (`60,545 / 67,555`) | **+9.3 pp** |
-| **Per-turn HTTP decode (`tok/s`)** | — | **median `88.0` · mean `95.2` · max `214.1`** (`128,662` tok) | Crisp latency |
 | **KV `OVERFLOW` warnings** | `51` | **`0`** | **Zero overflow** |
 
-- **Live Batch-5 HTTP Smoke (`T=0.6`, Vision + Loop Guards active):** `10,240/10,240` experts resident, `CUDA0 keeps its own prompt buffers (2.35 GiB of 3.74 GiB free): no loan`, `1,239 MiB` VRAM free; 5-way shared-system burst coalesced all 5 prompts in **209 ms** (`429.7 rows/s` wall-clock, **`99.8%` decode duty**); 5-way follow-up ran all 5 turns via `STRATA_SLOT_READ=1` (`0.0 ms` setup, **`97.9%` decode duty**).
 - **Wave D Opt-In Highlights (`6ecc693f5` + audit hardening on RX 7900 XTX):**
   - `STRATA_MTP_EARLY_STOP=1` (`STRATA_SPEC_PROB=1`, `STRATA_SPEC_MIN_P=0.5`): Solo `GEN` decode **204.6 → 262.6 tok/s** short (**+28.3%** at B5; **+17.2%** at B6), **222.4 → 261.9 tok/s** at 8K (**+17.8%** at B5; **+23.6%** at B6), **186.8 → 216.2 tok/s** at 32K (**+15.7%**), with 0% regression on `BGEN-1`/`BGEN-5`/`BGEN-6`.
   - `mtp_top4_parity.exe`: 64-CTA 1-pass online softmax + top-4 **46.59 → 8.75 µs (5.32×)** at `nv=49152` and **234.45 → 11.37 µs (20.63×)** at `nv=248320`.
