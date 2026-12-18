@@ -195,9 +195,82 @@ static bool test_gdp_recurrence_parity() {
     }
     std::printf("[PASS/CHECK] GDP Householder=3 recurrence GPU vs CPU ref: max_abs=%.6f\n", max_diff);
 
+    // Also verify Exact FP32 WY Chunked Prefill vs sequential GPU recurrence on T=1024 (both output & final ssm_state!)
+    bool wy_ok = true;
+    {
+        const int Tw = 1024;
+        auto hqw = rand_bf16((size_t)Tw * H * dk);
+        auto hkw = rand_bf16((size_t)Tw * H * hh * dk);
+        auto hvw = rand_bf16((size_t)Tw * H * hh * dv);
+        auto hdecw = rand_bf16((size_t)Tw * H);
+        auto hbetw = rand_bf16((size_t)Tw * H * hh);
+        __nv_bfloat16 *dqw, *dkw, *dvw, *ddecw, *dbetw, *dout_seq, *dout_wy;
+        float *dssm_seq, *dssm_wy;
+        void* dws = nullptr;
+        const size_t ws_bytes = nc_gdp_wy_workspace_bytes(384, H);
+        cudaMalloc(&dqw, hqw.size() * 2); cudaMalloc(&dkw, hkw.size() * 2); cudaMalloc(&dvw, hvw.size() * 2);
+        cudaMalloc(&ddecw, hdecw.size() * 2); cudaMalloc(&dbetw, hbetw.size() * 2);
+        cudaMalloc(&dout_seq, (size_t)Tw * H * dv * 2); cudaMalloc(&dout_wy, (size_t)Tw * H * dv * 2);
+        cudaMalloc(&dssm_seq, state.size() * 4); cudaMalloc(&dssm_wy, state.size() * 4);
+        cudaMalloc(&dws, ws_bytes);
+        cudaMemcpy(dqw, hqw.data(), hqw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dkw, hkw.data(), hkw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvw, hvw.data(), hvw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(ddecw, hdecw.data(), hdecw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dbetw, hbetw.data(), hbetw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemset(dssm_seq, 0, state.size() * 4);
+        cudaMemset(dssm_wy, 0, state.size() * 4);
+
+        cublasHandle_t cublas = nullptr;
+        cublasCreate(&cublas);
+        nc_gdp_recurrence(dqw, dkw, dvw, ddecw, dbetw, dA, ddt, dssm_seq, dout_seq, Tw, H, dk, dv, hh, -1e30f, 0, nullptr, false, true);
+        bool ran = nc_gdp_wy_prefill(cublas, dws, ws_bytes, dqw, dkw, dvw, ddecw, dbetw, dA, ddt, dssm_wy, dout_wy, Tw, H, -1e30f, 0, false, true);
+        cudaDeviceSynchronize();
+
+        std::vector<uint16_t> o_seq((size_t)Tw * H * dv), o_wy((size_t)Tw * H * dv);
+        std::vector<float> s_seq(state.size()), s_wy(state.size());
+        cudaMemcpy(o_seq.data(), dout_seq, o_seq.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_wy.data(),  dout_wy,  o_wy.size() * 2,  cudaMemcpyDeviceToHost);
+        cudaMemcpy(s_seq.data(), dssm_seq, s_seq.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(s_wy.data(),  dssm_wy,  s_wy.size() * 4,  cudaMemcpyDeviceToHost);
+
+        double odot = 0, ona = 0, onb = 0, sdot = 0, sna = 0, snb = 0;
+        for (size_t i = 0; i < o_seq.size(); ++i) {
+            double a = bf16_to_f32(o_seq[i]), b = bf16_to_f32(o_wy[i]);
+            odot += a * b; ona += a * a; onb += b * b;
+        }
+        for (size_t i = 0; i < s_seq.size(); ++i) {
+            double a = s_seq[i], b = s_wy[i];
+            sdot += a * b; sna += a * a; snb += b * b;
+        }
+        double o_cos = odot / (std::sqrt(ona * onb) + 1e-12);
+        double s_cos = sdot / (std::sqrt(sna * snb) + 1e-12);
+
+        cudaEvent_t e0, e1, e2;
+        cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
+        cudaEventRecord(e0);
+        for (int it = 0; it < 3; ++it)
+            nc_gdp_recurrence(dqw, dkw, dvw, ddecw, dbetw, dA, ddt, dssm_seq, dout_seq, Tw, H, dk, dv, hh, -1e30f, 0, nullptr, false, true);
+        cudaEventRecord(e1);
+        for (int it = 0; it < 3; ++it)
+            nc_gdp_wy_prefill(cublas, dws, ws_bytes, dqw, dkw, dvw, ddecw, dbetw, dA, ddt, dssm_wy, dout_wy, Tw, H, -1e30f, 0, false, true);
+        cudaEventRecord(e2);
+        cudaEventSynchronize(e2);
+        float ms_seq = 0, ms_wy = 0;
+        cudaEventElapsedTime(&ms_seq, e0, e1);
+        cudaEventElapsedTime(&ms_wy,  e1, e2);
+        wy_ok = ran && (o_cos > 0.9999) && (s_cos > 0.9999);
+        std::printf("[%s] GDP WY Chunked Prefill (T=%d, H=%d): out_cos=%.7f state_cos=%.7f | seq=%.3fms wy=%.3fms (%.2fx)\n",
+                    wy_ok ? "PASS/CHECK" : "FAIL", Tw, H, o_cos, s_cos, ms_seq / 3.0f, ms_wy / 3.0f, ms_seq / (ms_wy + 1e-6f));
+        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
+        cublasDestroy(cublas);
+        cudaFree(dqw); cudaFree(dkw); cudaFree(dvw); cudaFree(ddecw); cudaFree(dbetw);
+        cudaFree(dout_seq); cudaFree(dout_wy); cudaFree(dssm_seq); cudaFree(dssm_wy); cudaFree(dws);
+    }
+
     cudaFree(dq); cudaFree(dkp); cudaFree(dvp); cudaFree(ddec); cudaFree(dbet); cudaFree(dout);
     cudaFree(dA); cudaFree(ddt); cudaFree(dssm);
-    return max_diff < 1e-2;
+    return (max_diff < 1e-2) && wy_ok;
 }
 
 static bool test_dsa_radix_topk_and_mqa() {
@@ -1857,10 +1930,57 @@ static bool test_mxfp4_tc_grouped_parity() {
     std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC (T=%d, L=%d, I=%d): cos=%.7f | 64x32-tok (L=3072,I=1024): ref=%.3fms tc=%.3fms (%.2fx)\n",
                 T, L, I, cos_sim, ref_ms * 0.2f, tc_ms * 0.2f, ref_ms / (tc_ms + 1e-6f));
 
+    // Also verify single-pass 64-token WMMA TC on non-multiple-of-32 T=47 and full T=64 (exercises c_acc0 + c_acc1 + pure-int dequant!)
+    bool ok64 = true;
+    for (int T2 : {47, 64}) {
+        std::vector<uint16_t> hlat2((size_t)T2 * L);
+        for (auto& x : hlat2) x = f32_to_bf16(dist(rng));
+        std::vector<int32_t> htk2(T2);
+        std::vector<float> hwt2(T2, 0.25f);
+        for (int t = 0; t < T2; ++t) htk2[t] = t;
+        __nv_bfloat16 *dlat2, *dint2;
+        float *dacc_r2, *dacc_t2, *dwt2;
+        int32_t *dtk2;
+        GpuExpertGroup *dg_r2, *dg_t2;
+        cudaMalloc(&dlat2, (size_t)T2 * L * 2);
+        cudaMalloc(&dint2, (size_t)T2 * I * 2);
+        cudaMalloc(&dacc_r2, (size_t)T2 * L * 4);
+        cudaMalloc(&dacc_t2, (size_t)T2 * L * 4);
+        cudaMalloc(&dtk2, (size_t)T2 * 4);
+        cudaMalloc(&dwt2, (size_t)T2 * 4);
+        cudaMemcpy(dlat2, hlat2.data(), (size_t)T2 * L * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dtk2, htk2.data(), (size_t)T2 * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dwt2, hwt2.data(), (size_t)T2 * 4, cudaMemcpyHostToDevice);
+        cudaMemset(dacc_r2, 0, (size_t)T2 * L * 4);
+        cudaMemset(dacc_t2, 0, (size_t)T2 * L * 4);
+        std::vector<GpuExpertGroup> vr2;
+        for (int off = 0; off < T2; off += 8)
+            vr2.push_back(GpuExpertGroup{dw1p, dw1s, dw2p, dw2s, off, std::min(8, T2 - off)});
+        GpuExpertGroup vt2{dw1p, dw1s, dw2p, dw2s, 0, T2};
+        cudaMalloc(&dg_r2, vr2.size() * sizeof(GpuExpertGroup));
+        cudaMalloc(&dg_t2, sizeof(GpuExpertGroup));
+        cudaMemcpy(dg_r2, vr2.data(), vr2.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+        cudaMemcpy(dg_t2, &vt2, sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+        nc_mxfp4_experts_gpu_grouped(dlat2, dg_r2, (int)vr2.size(), dtk2, dwt2, dint2, dacc_r2, L, I, clamp_s, nullptr, false);
+        nc_mxfp4_experts_gpu_grouped(dlat2, dg_t2, 1, dtk2, dwt2, dint2, dacc_t2, L, I, clamp_s, nullptr, true);
+        cudaDeviceSynchronize();
+        std::vector<float> hr2((size_t)T2 * L), ht2((size_t)T2 * L);
+        cudaMemcpy(hr2.data(), dacc_r2, hr2.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ht2.data(), dacc_t2, ht2.size() * 4, cudaMemcpyDeviceToHost);
+        double d2 = 0, a2 = 0, b2 = 0;
+        for (size_t i = 0; i < hr2.size(); ++i) { d2 += (double)hr2[i] * ht2[i]; a2 += (double)hr2[i] * hr2[i]; b2 += (double)ht2[i] * ht2[i]; }
+        double c2 = d2 / (std::sqrt(a2 * b2) + 1e-12);
+        std::printf("[%s] MXFP4 Grouped WMMA TC Single-Pass (T=%d, L=%d, I=%d): cos=%.7f\n",
+                    (c2 > 0.9999) ? "PASS/CHECK" : "FAIL", T2, L, I, c2);
+        if (c2 <= 0.9999) ok64 = false;
+        cudaFree(dlat2); cudaFree(dint2); cudaFree(dacc_r2); cudaFree(dacc_t2);
+        cudaFree(dtk2); cudaFree(dwt2); cudaFree(dg_r2); cudaFree(dg_t2);
+    }
+
     cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
     cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc_ref); cudaFree(d_acc_tc);
     cudaFree(d_toks); cudaFree(d_wts); cudaFree(d_grp);
-    return cos_sim > 0.999;
+    return (cos_sim > 0.999) && ok64;
 }
 
 static bool test_mmproj_gguf() {

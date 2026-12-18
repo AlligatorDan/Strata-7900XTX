@@ -283,6 +283,15 @@ static int nc_cpu_max_group() {
     return v;
 }
 
+static bool nc_gdp_wy_enabled() {
+    static const bool on = []() {
+        const char* s = std::getenv("STRATA_NC_GDP_WY");
+        if (!s || !s[0]) return true; // default ON for T >= 32 (exact FP32 WY chunked Householder-3!)
+        return s[0] != '0';
+    }();
+    return on;
+}
+
 static bool nc_zerocopy_t6_enabled() {
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     static const bool on = []() {
@@ -2324,12 +2333,22 @@ struct NcEngine::Impl {
                                rec ? st.k_conv_hist : nullptr,
                                rec ? st.v_conv_hist : nullptr);
 
-        nc_gdp_recurrence(g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
-                          p_d, p_b,
-                          w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
-                          T, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
-                          cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream,
-                          rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
+        const bool try_wy = (T >= 32 && !rec && nc_gdp_wy_enabled() &&
+                             cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
+                             cfg.gdp_num_householder == 3 && g.d_fp8_deq != nullptr &&
+                             g.fp8_deq_elems * sizeof(__nv_bfloat16) >= nc_gdp_wy_workspace_bytes(32, cfg.gdp_n_v_heads));
+        if (!try_wy || !nc_gdp_wy_prefill(g.cublas, g.d_fp8_deq, g.fp8_deq_elems * sizeof(__nv_bfloat16),
+                                          g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+                                          p_d, p_b, w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
+                                          T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, g.stream,
+                                          cfg.is_gguf, cfg.gdp_hh_outer)) {
+            nc_gdp_recurrence(g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+                              p_d, p_b,
+                              w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
+                              T, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
+                              cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream,
+                              rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
+        }
         prof.end_gpu(sp_gdp_rec, g.stream);
 
         const int sp_gdp_wo = prof.begin_gpu(ProfStage::GdpLinear, g.dev_id, g.stream);
