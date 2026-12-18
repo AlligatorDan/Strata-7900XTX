@@ -77,7 +77,7 @@
 #define cudaHostAllocMapped hipHostAllocMapped
 #define cudaHostAllocPortable hipHostAllocPortable
 #endif
-#define cudaHostGetDevicePointer hipHostGetDevicePointer
+#define cudaHostGetDevicePointer(...) (::strata::hip_compat::host_get_device_pointer(__VA_ARGS__))
 #define cudaHostRegister hipHostRegister
 #define cudaHostRegisterMapped hipHostRegisterMapped
 #define cudaHostRegisterPortable hipHostRegisterPortable
@@ -118,6 +118,7 @@ bool wddm_local_info(int device, uint64_t* budget_bytes, uint64_t* usage_bytes);
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
 #define cudaErrorInvalidValue hipErrorInvalidValue
+#define cudaErrorNoKernelImageForDevice hipErrorNoBinaryForGpu
 #ifndef CUDART_CB
 #define CUDART_CB
 #endif
@@ -154,6 +155,11 @@ inline hipError_t host_alloc(T** pointer, size_t bytes, unsigned int flags = cud
     }
 #endif
     return hipHostMalloc(reinterpret_cast<void**>(pointer), bytes, flags);
+}
+// CUDA's runtime API takes any T** here; HIP's C signature takes void** only.
+template <typename T>
+inline hipError_t host_get_device_pointer(T** device_pointer, void* host_pointer, unsigned int flags) {
+    return hipHostGetDevicePointer(reinterpret_cast<void**>(device_pointer), host_pointer, flags);
 }
 template <typename T>
 inline hipError_t malloc_host(T** pointer, size_t bytes) {
