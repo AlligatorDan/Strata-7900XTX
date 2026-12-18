@@ -3799,6 +3799,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_wide_v2_kernel(GrWideQ8Raw
     constexpr int RG_ = LR / WARPS;
     constexpr int ST_COLS = 512;
     constexpr int NST = Q8_KC / ST_COLS;
+    static_assert(NST >= 1 && NST * 4 <= WARPS, "gr_down_q8_wide_v2_kernel: NST*4 must fit in WARPS");
     constexpr int SPB_ST = ST_COLS / 128;
     __shared__ __align__(16) float xs[T][ST_COLS];
     __shared__ float red[WARPS][16];
@@ -3898,7 +3899,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_wide_v2_kernel(GrWideQ8Raw
     if (rg == 0 && t < T) {
         float s = 0.0f;
 #pragma unroll
-        for (int w = 0; w < WARPS; ++w) s += red[w][t];
+        for (int w = 0; w < NST * 4; ++w) s += red[w][t];
         ssg[(size_t) t * Q8_NKC + kc] = s;
     }
     if (active_row) {

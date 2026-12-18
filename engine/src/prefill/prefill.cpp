@@ -9616,6 +9616,7 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
 static uint64_t g_lm_wddm_before[64] = {};
 static uint64_t g_lm_wddm_alloc[64] = {};
 static uint64_t g_lm_wddm_retained[64] = {};
+static uint64_t g_lm_wddm_after_free[64] = {};
 #endif
 
 void Prefill::lm_release() {
@@ -9632,8 +9633,10 @@ void Prefill::lm_release() {
         if (strata::hip_compat::wddm_local_info(m.device, &bud, &use)) {
             const uint64_t delta = use > g_lm_wddm_before[m.device] ? (use - g_lm_wddm_before[m.device]) : uint64_t{0};
             g_lm_wddm_retained[m.device] = std::min(g_lm_wddm_alloc[m.device], delta);
+            g_lm_wddm_after_free[m.device] = use;
         } else {
             g_lm_wddm_retained[m.device] = 0;
+            g_lm_wddm_after_free[m.device] = 0;
         }
         g_lm_wddm_alloc[m.device] = 0;
     }
@@ -9809,7 +9812,16 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
         uint64_t wddm_budget = 0;
         if (strata::hip_compat::wddm_local_info(m.device, &wddm_budget, &wddm_usage_now)) {
             have_wddm = true;
-            const uint64_t retained = (m.device >= 0 && m.device < 64) ? g_lm_wddm_retained[m.device] : uint64_t{0};
+            uint64_t retained = 0;
+            if (m.device >= 0 && m.device < 64) {
+                uint64_t& ret_slot = g_lm_wddm_retained[m.device];
+                if (g_lm_wddm_after_free[m.device] > wddm_usage_now) {
+                    const uint64_t reclaimed = g_lm_wddm_after_free[m.device] - wddm_usage_now;
+                    ret_slot = ret_slot > reclaimed ? (ret_slot - reclaimed) : uint64_t{0};
+                    g_lm_wddm_after_free[m.device] = wddm_usage_now;
+                }
+                retained = ret_slot;
+            }
             const uint64_t net_usage = wddm_usage_now > retained ? (wddm_usage_now - retained) : uint64_t{0};
             const uint64_t dxgi_headroom = wddm_budget > net_usage ? (wddm_budget - net_usage) : uint64_t{0};
             static const int64_t dxgi_margin = [] {
@@ -9917,7 +9929,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     if (have_wddm && m.device >= 0 && m.device < 64) {
         const uint64_t ret = g_lm_wddm_retained[m.device];
         g_lm_wddm_before[m.device] = wddm_usage_now > ret ? (wddm_usage_now - ret) : uint64_t{0};
-        g_lm_wddm_alloc[m.device] = bytes;
+        g_lm_wddm_alloc[m.device] = std::max(bytes, ret);
     }
 #endif
     lb.dev = d;

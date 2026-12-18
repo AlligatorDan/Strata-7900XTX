@@ -2144,10 +2144,14 @@ class StrataEngine:
     def _release_preslot(self, cancel):
         """STRATA_COALESCE_PREFILL: the request that was given a slot ahead of its turn left before using it."""
         slot = getattr(cancel, "_strata_preslot", None)
+        pre_gen = getattr(cancel, "_strata_preslot_gen", None)
         if slot is None:
             return
         cancel._strata_preslot = None
+        cancel._strata_preslot_gen = None
         with self.slot_cv:
+            if pre_gen is not None and self.gen != pre_gen:
+                return
             self.slot_busy[slot] = False
             self.slot_claims.discard(slot)
             self.slot_cv.notify_all()
@@ -2177,6 +2181,7 @@ class StrataEngine:
         if COALESCE_WAIT_MS > 0:
             time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
         with self.slot_cv:
+            co_gen = self.gen
             for e in list(self.wait_lens):
                 if len(picked) >= COALESCE_PREFILL - 1:
                     break
@@ -2198,12 +2203,26 @@ class StrataEngine:
                 self.slot_claims.add(slot)
                 self.slot_held[slot] = []
                 rq._strata_preslot = slot
+                rq._strata_preslot_gen = co_gen
                 rq._strata_co = True
                 total += cost
                 total_full += len(prompt)
-                picked.append((slot, prompt))
-        for slot, prompt in picked:
-            self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+                picked.append((slot, prompt, rq))
+        try:
+            for slot, prompt, _rq in picked:
+                self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+        except BaseException:
+            with self.slot_cv:
+                for slot, _prompt, rq in picked:
+                    if getattr(rq, "_strata_preslot", None) == slot and getattr(rq, "_strata_preslot_gen", None) == co_gen:
+                        rq._strata_preslot = None
+                        rq._strata_preslot_gen = None
+                        rq._strata_co = False
+                        if self.gen == co_gen:
+                            self.slot_busy[slot] = False
+                            self.slot_claims.discard(slot)
+                self.slot_cv.notify_all()
+            raise
         if picked:
             if COALESCE_DELTA_BUDGET:
                 print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - lead_cost} unread / "
@@ -2329,7 +2348,8 @@ class StrataEngine:
             return any(
                 e[0] * 2 <= plen and (
                     free or (len(e) > 5 and e[5])
-                    or (len(e) > 4 and getattr(e[4], "_strata_preslot", None) is not None)
+                    or (len(e) > 4 and getattr(e[4], "_strata_preslot", None) is not None
+                        and getattr(e[4], "_strata_preslot_gen", None) in (None, self.gen))
                 )
                 for e in self.wait_lens
             )
@@ -2396,8 +2416,12 @@ class StrataEngine:
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
         pre = getattr(cancel, "_strata_preslot", None)
+        pre_gen = getattr(cancel, "_strata_preslot_gen", None)
         if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
-            slot, cancel._strata_preslot = pre, None
+            cancel._strata_preslot = None
+            cancel._strata_preslot_gen = None
+            if pre_gen is None or pre_gen == born:
+                slot = pre
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
@@ -9769,18 +9793,11 @@ def make_handler(svc: Service):
                 svc.note_client_disconnect(cancel)
                 events.close()
             except EngineDied as e:                          # mid-stream: Anthropic's error event
-                err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
-                self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._anthropic_failed(died_note(e), "api_error")
             except QueueWaitExpired as e:
-                err = {"type": "error", "error": {"type": "rate_limit_error", "code": "queue_wait_timeout",
-                                                   "message": str(e)}}
-                self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._anthropic_failed(str(e), "rate_limit_error", code="queue_wait_timeout")
             except ValueError as e:                          # the engine's ERR after the stream started
-                err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-                self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._anthropic_failed(str(e), "api_error")
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
                 self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
             except ClientGone:
@@ -9788,8 +9805,9 @@ def make_handler(svc: Service):
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._anthropic_failed(self._stream_crashed(), "api_error")
 
-        def _anthropic_failed(self, message, kind):
-            err = {"type": "error", "error": {"type": kind, "message": message}}
+        def _anthropic_failed(self, message, kind, code=None):
+            body = {"type": kind, "code": code, "message": message} if code is not None else {"type": kind, "message": message}
+            err = {"type": "error", "error": body}
             self._note(error=err["error"])
             try:
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")

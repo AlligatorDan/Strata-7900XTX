@@ -3583,7 +3583,12 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
         }
         gdn_wmma_prep_kernel<true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(nullptr, h16, gate, beta, tp, T);
         if (do_sub) cudaEventRecord(e2, s);
-        if (gdn_chunked_env() >= 4 && !z_f16 && S == 128 && C >= 2 * HV * S) {
+        static const bool compact_gdn_hbuf = [] {
+            const char* c = std::getenv("STRATA_PF_COMPACT");
+            const char* g = std::getenv("STRATA_PF_GDN_F16");
+            return c != nullptr && c[0] == '1' && g != nullptr && g[0] == '1';
+        }();
+        if (gdn_chunked_env() >= 4 && !compact_gdn_hbuf && !z_f16 && S == 128 && C >= 2 * HV * S) {
             float* o_buf = hbuf + T * (C / 2);
             float* part_ss = y + nch * HV * 256;
             gdn_wmma_scan_split_kernel<<<dim3(HV, 4), 64, 0, s>>>(state, h16, gate, beta,

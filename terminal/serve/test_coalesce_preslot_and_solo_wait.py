@@ -19,6 +19,8 @@ def _make_stub_engine(batch=4):
     eng.arrivals = []
     eng.slot_busy = [False] * batch
     eng.slot_order = list(range(batch))
+    eng.slot_group = [0] * batch
+    eng.slot_groups = 1
     eng.slot_claims = set()
     eng.slot_releasing = set()
     eng.slot_held = [[] for _ in range(batch)]
@@ -86,6 +88,89 @@ class PreslotReleaseTest(unittest.TestCase):
         self.assertFalse(eng.slot_busy[1])
         self.assertNotIn(1, eng.slot_claims)
         self.assertIsNone(getattr(cancel, "_strata_preslot", None))
+
+    def test_preslot_release_ignores_stale_generation_after_restart(self):
+        eng = _make_stub_engine(batch=2)
+        eng.gen = 2  # engine restarted; new generation owns slot 1
+        eng.slot_busy[1] = True
+        eng.slot_claims.add(1)
+        cancel = threading.Event()
+        cancel._strata_preslot = 1
+        cancel._strata_preslot_gen = 1  # from the old generation before restart
+
+        eng._release_preslot(cancel)
+
+        self.assertTrue(eng.slot_busy[1])
+        self.assertIn(1, eng.slot_claims)
+        self.assertIsNone(getattr(cancel, "_strata_preslot", None))
+        self.assertIsNone(getattr(cancel, "_strata_preslot_gen", None))
+
+    def test_stale_preslot_not_consumed_after_restart(self):
+        import queue
+        eng = _make_stub_engine(batch=2)
+        eng.gen = 2  # engine restarted
+        eng.slot_busy = [False, True]  # slot 1 is now owned by another request on gen 2
+        eng.lines = queue.Queue()
+        eng.slot_q = [queue.Queue() for _ in range(2)]
+        sent = []
+        eng._send = lambda line: sent.append(line)
+        eng.pick_slot = lambda p, patience_until=None: 0
+
+        def stop_at_control(*args, **kwargs):
+            raise RuntimeError("STOP_TEST_AFTER_SEND")
+            yield None
+
+        eng._control = stop_at_control
+        cancel = threading.Event()
+        cancel._strata_preslot = 1
+        cancel._strata_preslot_gen = 1  # stale preslot from gen 1
+
+        gen = eng.generate_batched([1, 2, 3, 4], 8, {}, cancel)
+        with self.assertRaisesRegex(RuntimeError, "STOP_TEST_AFTER_SEND"):
+            next(gen)
+
+        self.assertIsNone(getattr(cancel, "_strata_preslot", None))
+        self.assertIsNone(getattr(cancel, "_strata_preslot_gen", None))
+        self.assertTrue(any(s.startswith("BGEN 0 ") for s in sent), sent)
+        self.assertFalse(any(s.startswith("BGEN 1 ") for s in sent), sent)
+        self.assertTrue(eng.slot_busy[1])
+
+    def test_coalesce_rolls_back_preslots_when_bco_send_fails(self):
+        eng = _make_stub_engine(batch=4)
+        eng.slot_busy = [True, False, False, False]
+        sent = []
+
+        def fail_second_bco(line):
+            sent.append(line)
+            if len(sent) == 2:
+                raise server.EngineDied("died mid-bco")
+
+        eng._send = fail_second_bco
+        lead_cancel = threading.Event()
+        f1_cancel = threading.Event()
+        f2_cancel = threading.Event()
+        p_lead = list(range(1, 65))
+        p_f1 = list(range(101, 165))
+        p_f2 = list(range(201, 265))
+        eng.wait_lens = [
+            [len(p_f1), time.monotonic(), True, p_f1, f1_cancel],
+            [len(p_f2), time.monotonic(), True, p_f2, f2_cancel],
+        ]
+
+        with mock.patch.object(server, "COALESCE_PREFILL", 4), \
+                mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                mock.patch.object(server, "COALESCE_MIN_REQS", 2), \
+                mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+            with self.assertRaises(server.EngineDied):
+                eng._coalesce(lead_cancel, p_lead, lead_slot=0)
+
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(eng.slot_busy, [True, False, False, False])
+        self.assertEqual(eng.slot_claims, set())
+        for fc in (f1_cancel, f2_cancel):
+            self.assertIsNone(getattr(fc, "_strata_preslot", None))
+            self.assertIsNone(getattr(fc, "_strata_preslot_gen", None))
+            self.assertFalse(getattr(fc, "_strata_co", False))
 
 
 class CoalesceSoloWaitTest(unittest.TestCase):

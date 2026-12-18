@@ -18861,10 +18861,20 @@ int main(int argc, char** argv) {
                     if (b < 64) df2_extra[b] = room_cap > 0 ? std::max(1, want) : 0;
                 }
             }
-            // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA/HIP graphs are reused 100%!
+            // When all active slots (including their draft rows) fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA/HIP graphs are reused 100%!
             const size_t saved_next_slot = next_slot;
+            int rows_needed = 0;
+            for (size_t b = 0; b < bs.size(); ++b) {
+                if (!bs[b].active) continue;
+                const BSlot& q = bs[b];
+                const int mtp_plain_extra = (q.p + 2 <= o.max_context && (q.rd_on || strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1 > 0)) ? 1 : 0;
+                const int extra = (batch_df2 || (batch_mtp && (batch_mtp_dyn || batch_mtp_sfx)))
+                                      ? (b < (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : mtp_plain_extra)
+                                      : (batch_mtp ? mtp_plain_extra : 0);
+                rows_needed += 1 + extra;
+            }
             const bool canon_order = ((batch_df2 && batch_wide_df2) || (batch_mtp && !batch_df2 && (batch_mtp_dyn || batch_mtp_sfx))) &&
-                                     nact_all > 0 && nact_all <= win_cap;
+                                     nact_all > 0 && rows_needed <= win_cap;
             const size_t start_slot = canon_order ? 0 : next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((start_slot + offset) % bs.size());
