@@ -65,6 +65,14 @@ SHELLS = frozenset((
     "exec_command", "run_command", "terminal", "run_terminal_cmd",
 ))
 
+READONLY_ALIASES = {
+    "grep": "grep", "ripgrep": "grep", "grep_search": "grep",
+    "read": "read", "read_file": "read",
+    "glob": "glob", "find_by_name": "glob",
+    "list": "list", "list_dir": "list",
+}
+READONLY_TOOLS = frozenset(READONLY_ALIASES)
+
 
 def command_key(command: str) -> str:
     names = {}
@@ -170,9 +178,29 @@ def shell_key(call):
     return name + "\0" + directory + "\0" + cmd.strip()
 
 
+def readonly_tool_key(call):
+    """Canonical key for repeated identical read-only inspection calls (grep/read/glob/list)."""
+    fn = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(fn, dict):
+        return None
+    name = fn.get("name")
+    args = fn.get("arguments")
+    if not isinstance(name, str) or not isinstance(args, dict):
+        return None
+    canon_name = READONLY_ALIASES.get(name.lower())
+    if canon_name is None:
+        return None
+    try:
+        canon = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except TypeError:
+        return None
+    return "ro\0" + canon_name + "\0" + canon
+
+
 def with_shell_loop_feedback(messages):
     """Replay only supplied history. No shared session state or client mutations."""
     guard = LoopGuard()
+    ro_guard = LoopGuard()
     out = []
     i = 0
     latest = None
@@ -183,6 +211,7 @@ def with_shell_loop_feedback(messages):
         calls = m.get("tool_calls") if m.get("role") == "assistant" else None
         if not calls:
             guard = LoopGuard()
+            ro_guard = LoopGuard()
             continue
         start = i
         while i < len(messages) and messages[i].get("role") == "tool":
@@ -190,22 +219,47 @@ def with_shell_loop_feedback(messages):
             i += 1
         if i - start != len(calls):
             guard = LoopGuard()
+            ro_guard = LoopGuard()
             continue
         notice = None
+        ro_notice = None
         for call in calls:
             cmd = shell_key(call)
-            if not cmd:
-                guard = LoopGuard()
-                notice = None
+            if cmd:
+                ro_guard = LoopGuard()
+                ro_notice = None
+                notice = guard.observe(cmd) or notice
                 continue
-            notice = guard.observe(cmd) or notice
-        if notice is not None:
+            guard = LoopGuard()
+            notice = None
+            rk = readonly_tool_key(call)
+            if rk:
+                ro_notice = ro_guard.observe(rk) or ro_notice
+            else:
+                ro_guard = LoopGuard()
+                ro_notice = None
+        active = notice or ro_notice
+        if active is not None:
             # Existing benchmark/client feedback or a real user turn takes priority.
             if i < len(messages) and messages[i].get("role") in ("user", "system", "developer"):
                 continue
-            out.append({"role": "user", "content": notice.message(False)})
+            parts = []
+            if notice is not None:
+                parts.append(notice.message(False))
+            if ro_notice is not None:
+                pat = (
+                    "the same read-only tool call"
+                    if ro_notice.period == 1
+                    else f"the same sequence of {ro_notice.period} read-only tool calls"
+                )
+                parts.append(
+                    f"Agent feedback: you issued {pat} {ro_notice.copies} times in a row. "
+                    "You already have those tool results in context. Stop re-reading or re-grepping "
+                    "the same target; synthesize your findings or finish your response now."
+                )
+            out.append({"role": "user", "content": "\n".join(parts)})
             if i == len(messages):
-                latest = notice
+                latest = active
     return (out if len(out) != len(messages) else messages), latest
 
 

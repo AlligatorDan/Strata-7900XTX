@@ -203,6 +203,29 @@ class ShellFeedbackAdapterTests(unittest.TestCase):
         self.assertIsNone(with_shell_loop_feedback(group[:-1])[1])
         self.assertEqual(with_shell_loop_feedback(group)[0][:-1], group)
 
+    def test_readonly_tool_loop(self):
+        grep_turn = [
+            {"role": "assistant", "tool_calls": [{"function": {"name": "grep", "arguments": {"pattern": "foo", "path": "bar.cu"}}}]},
+            {"role": "tool", "content": "matches"},
+        ]
+        m2 = grep_turn * 2
+        self.assertIs(with_shell_loop_feedback(m2)[0], m2)
+        r, e = with_shell_loop_feedback(grep_turn * 3)
+        self.assertIsNotNone(e)
+        self.assertEqual(e.period, 1)
+        self.assertIn("read-only tool call", r[-1]["content"])
+        # Distinct args do not trigger
+        grep_a = [{"role": "assistant", "tool_calls": [{"function": {"name": "grep", "arguments": {"pattern": "a"}}}]}, {"role": "tool", "content": "1"}]
+        grep_b = [{"role": "assistant", "tool_calls": [{"function": {"name": "grep", "arguments": {"pattern": "b"}}}]}, {"role": "tool", "content": "2"}]
+        grep_c = [{"role": "assistant", "tool_calls": [{"function": {"name": "grep", "arguments": {"pattern": "c"}}}]}, {"role": "tool", "content": "3"}]
+        self.assertFalse(feedback_notices(with_shell_loop_feedback(grep_a + grep_b + grep_c)[0]))
+        # Shell interleaving breaks a read-only streak
+        self.assertFalse(feedback_notices(with_shell_loop_feedback(grep_turn * 2 + shell_turn("pwd") + grep_turn * 2)[0]))
+        # Aliases canonicalize together
+        gs_turn = [{"role": "assistant", "tool_calls": [{"function": {"name": "grep_search", "arguments": {"pattern": "foo", "path": "bar.cu"}}}]}, {"role": "tool", "content": "matches"}]
+        rg_turn = [{"role": "assistant", "tool_calls": [{"function": {"name": "ripgrep", "arguments": {"pattern": "foo", "path": "bar.cu"}}}]}, {"role": "tool", "content": "matches"}]
+        self.assertIsNotNone(with_shell_loop_feedback(grep_turn + gs_turn + rg_turn)[1])
+
     def test_isolation(self):
         with ThreadPoolExecutor(4) as pool:
             a = list(pool.map(lambda n: bool(with_shell_loop_feedback(shell_turn() * n)[1]), [2, 3] * 20))
