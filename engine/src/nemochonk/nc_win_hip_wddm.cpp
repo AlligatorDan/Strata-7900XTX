@@ -95,7 +95,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     // page tables, and Windows DWM never trigger silent WDDM demotion of expert slabs to system RAM over PCIe.
     static const size_t margin_b = [] {
         const char* v = std::getenv("STRATA_WDDM_MARGIN_MB");
-        const long long mb = (v && v[0]) ? std::atoll(v) : 2048LL;
+        const long long mb = (v && v[0]) ? std::atoll(v) : 3072LL;
         return (mb > 0) ? (static_cast<size_t>(mb) << 20) : size_t(0);
     }();
     const size_t safe_budget = (local.Budget > margin_b) ? (static_cast<size_t>(local.Budget) - margin_b) : 0;

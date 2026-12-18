@@ -142,7 +142,10 @@ Mxfp4IsaMode nc_select_mxfp4_isa() noexcept {
             return nc_cpu_has_avx2() ? Mxfp4IsaMode::AVX2 : Mxfp4IsaMode::Fallback;
         }
     }
-    // Default path stays AVX2-FMA until measured faster (AGENTS.md policy); opt-in via STRATA_NC_AVX512=1|2|3|f32|vnni|hybrid.
+    // Measured faster on Zen 5 (AVX-512 F32 for decode T<=6 + Fused AVX-512 VNNI for prefill T>=8);
+    // override via STRATA_NC_AVX512=0|1|2|3|avx2|f32|vnni|hybrid.
+    if (nc_cpu_has_avx512_vnni()) return Mxfp4IsaMode::AVX512_HYBRID;
+    if (nc_cpu_has_avx512()) return Mxfp4IsaMode::AVX512_F32;
     if (nc_cpu_has_avx2()) return Mxfp4IsaMode::AVX2;
     return Mxfp4IsaMode::Fallback;
 }

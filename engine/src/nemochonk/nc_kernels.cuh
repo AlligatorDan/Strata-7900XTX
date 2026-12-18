@@ -71,6 +71,16 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    float max_forget, int T, int H, int R, cudaStream_t stream,
                    bool prebaked = false);
 
+// Fused WideResidual write + next read + RMSNorm (+ optional T<=6 Q8_1 epilogue), bit-exact with unfused pair
+void nc_wide_write_read_rmsnorm(float* streams, const __nv_bfloat16* update,
+                                const __nv_bfloat16* extra_update,
+                                const float* d_write_param, const float* d_ret_param,
+                                float max_forget,
+                                const float* d_read_param, const __nv_bfloat16* norm_w,
+                                __nv_bfloat16* out,
+                                int T, int H, int R, float eps, cudaStream_t stream,
+                                bool prebaked = false, uint8_t* out_act_q8 = nullptr);
+
 // ---- Norms, Activations, Elementwise & Fused Projection Splitters ----
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                      __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream);
@@ -154,10 +164,28 @@ struct NcLinearWeight {
         uint8_t*   fp8;                   // alias for FP8_B32 callers
     };
     uint8_t*       e8m0   = nullptr;      // [N, K/32] UE8M0 block scales when qtype == FP8_B32
-    int            N      = 0;
-    int            K      = 0;
-    bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    int            N         = 0;
+    int            K         = 0;
+    bool           is_fp8    = false;     // kept in sync with qtype == FP8_B32 for unit tests
+    bool           planar_q8 = false;     // Q8_0 repacked to 16B-aligned planar layout: int8 qs[N*K] + fp16 d[N*(K/32)]
 };
+
+// Repack standard Q8_0 [N, K/32 * 34B] -> row-local planar Q8_0 (0 extra bytes, requires K % 256 == 0):
+// Each row is [int8 qs[K], fp16 d[K/32]] = (K/32)*34B (16B-aligned AND odd-17 stride -> zero 4KB DRAM bank camping!)
+inline void nc_repack_q8_0_to_planar_host(const uint8_t* src, uint8_t* dst, int N, int K) noexcept {
+    const size_t nb = (size_t)(K >> 5);
+    const size_t row_b = nb * 34u;
+    for (int r = 0; r < N; ++r) {
+        const uint8_t* srow = src + (size_t)r * row_b;
+        uint8_t* d_qs = dst + (size_t)r * row_b;
+        uint8_t* d_d  = d_qs + (size_t)K;
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* sb = srow + b * 34u;
+            std::memcpy(d_d + b * 2u, sb, 2u);
+            std::memcpy(d_qs + b * 32u, sb + 2u, 32u);
+        }
+    }
+}
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
 void nc_linear(cublasHandle_t handle,
@@ -186,6 +214,12 @@ void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
 
 void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
                        int64_t total_elems, cudaStream_t stream);
+
+void nc_dequant_q8_0_planar_to_bf16(const uint8_t* src, __nv_bfloat16* dst,
+                                    int N, int K, cudaStream_t stream);
+
+void nc_dequant_q8_0_planar_to_f16(const uint8_t* src, __half* dst,
+                                   int N, int K, cudaStream_t stream);
 
 void nc_kquant_linear(cublasHandle_t handle,
                       const __nv_bfloat16* A, const uint8_t* A_act_img,

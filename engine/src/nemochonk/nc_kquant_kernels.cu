@@ -423,6 +423,47 @@ __device__ __forceinline__ void warp_dot_q8_0(const uint8_t* const (&wr)[R], int
     }
 }
 
+// Planar 16B-aligned Q8_0 (0 extra bytes: int8 qs[N*K] followed by fp16 d[N*(K/32)]):
+// Replaces 9 unaligned 16-bit loads/lane with 1 coalesced int4 load + 1 coalesced fp16 load!
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_q8_0_planar(const uint8_t* const (&qr)[R],
+                                                     const __half* const (&dr)[R],
+                                                     int nb,
+                                                     const uint8_t* xb, size_t cs, int K,
+                                                     int nc, int lane, float (&acc)[R][NC]) {
+    const int bl = lane >> 1;
+    const int hf = lane & 1;
+    #pragma unroll 1
+    for (int b0 = 0; b0 < nb; b0 += 16) {
+        const int b = b0 + bl;
+        if (b < nb) {
+            int4 w4[R];
+            float dw[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                dw[r] = __half2float(__ldg(dr[r] + b));
+                w4[r] = __ldg(reinterpret_cast<const int4*>(qr[r] + (size_t)32 * b + (size_t)16 * hf));
+            }
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < nc) {
+                    const uint8_t* xc = xb + (size_t)j * cs;
+                    const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xc + K + 4 * b));
+                    const int4 a4 = kq_ld_act<Smem>(reinterpret_cast<const int4*>(xc + 32 * b + 16 * hf));
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        int isum = STRATA_DP4A(w4[r].x, a4.x, 0);
+                        isum = STRATA_DP4A(w4[r].y, a4.y, isum);
+                        isum = STRATA_DP4A(w4[r].z, a4.z, isum);
+                        isum = STRATA_DP4A(w4[r].w, a4.w, isum);
+                        acc[r][j] = fmaf((float)isum, dw[r] * da, acc[r][j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ int iq_pack4_signed(uint32_t g, uint8_t signs4) {
     int out = 0;
     #pragma unroll
@@ -1237,6 +1278,64 @@ k_kquant_gemv(const uint8_t* __restrict__ W,
     }
 }
 
+template <int NC, int R, typename OutT, int WPB = 4>
+__global__ void __launch_bounds__(WPB * 32, 4)
+k_q8_0_planar_gemv(const uint8_t* __restrict__ W,
+                   const uint8_t* __restrict__ act_img,
+                   OutT* __restrict__ C,
+                   int M, int N, int K, size_t col_bytes) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row0    = (blockIdx.x * WPB + warp_id) * R;
+    if (row0 >= N) return;
+
+    const int nb = K >> 5;
+    const size_t rb = (size_t)nb * 34u;
+    const uint8_t* qr[R];
+    const __half*  dr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = (row0 + r < N) ? (row0 + r) : (N - 1);
+        qr[r] = W + (size_t)rr * rb;
+        dr[r] = reinterpret_cast<const __half*>(qr[r] + (size_t)K);
+    }
+
+    float acc[R][NC];
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
+
+    warp_dot_q8_0_planar<NC, R, false>(qr, dr, nb, act_img, col_bytes, K, M, lane, acc);
+
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < M) acc[r][j] = kq_warp_sum(acc[r][j]);
+        }
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            if (row < N) {
+                #pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    if (j < M) {
+                        if constexpr (sizeof(OutT) == 4) {
+                            C[(int64_t)j * N + row] = acc[r][j];
+                        } else {
+                            C[(int64_t)j * N + row] = kq_f32_to_bf16(acc[r][j]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Vectorized F16 / F32 GEMV for M <= 4 (e.g. ffn_gate_inp F32 [512, 3072] or F16 weights)
 template <typename OutT>
 __global__ void __launch_bounds__(128, 4)
@@ -1456,6 +1555,36 @@ k_dequant_q8_0(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     const float d = ld_f16_f32(p);
     const int8_t q = (int8_t)__ldg(p + 2 + lane);
     dst[b * 32 + lane] = cvt_f32_dst<DstT>(d * (float)q);
+}
+
+// Vectorized row-local planar Q8_0 dequant: 1 thread processes 16 contiguous weights (1x int4 load + 1x fp16 scale -> 2x uint4 store)
+template <typename DstT>
+__global__ void __launch_bounds__(256, 4)
+k_dequant_q8_0_planar(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int N, int K) {
+    const int hb_per_row = K >> 4;
+    const int64_t total_hb = (int64_t)N * (int64_t)hb_per_row;
+    const int64_t hb = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (hb >= total_hb) return;
+    const int r = (int)(hb / hb_per_row);
+    const int c = (int)(hb - (int64_t)r * hb_per_row);
+    const size_t rb = (size_t)(K >> 5) * 34u;
+    const uint8_t* row_p = src + (size_t)r * rb;
+    const __half* d_row = reinterpret_cast<const __half*>(row_p + (size_t)K);
+    const float d = __half2float(__ldg(d_row + (c >> 1)));
+    const int4 q4 = __ldg(reinterpret_cast<const int4*>(row_p) + c);
+    const int32_t qw[4] = {q4.x, q4.y, q4.z, q4.w};
+    DstT out_vals[16];
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int32_t w = qw[u];
+        out_vals[u * 4 + 0] = cvt_f32_dst<DstT>(d * (float)(int8_t)(w & 0xFF));
+        out_vals[u * 4 + 1] = cvt_f32_dst<DstT>(d * (float)(int8_t)((w >> 8) & 0xFF));
+        out_vals[u * 4 + 2] = cvt_f32_dst<DstT>(d * (float)(int8_t)((w >> 16) & 0xFF));
+        out_vals[u * 4 + 3] = cvt_f32_dst<DstT>(d * (float)(int8_t)(w >> 24));
+    }
+    uint4* dst_u4 = reinterpret_cast<uint4*>(dst + hb * 16);
+    dst_u4[0] = *reinterpret_cast<const uint4*>(&out_vals[0]);
+    dst_u4[1] = *reinterpret_cast<const uint4*>(&out_vals[8]);
 }
 
 __global__ void k_kq_bf16_to_f16(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, int64_t n) {
@@ -1826,6 +1955,37 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
     }
 }
 
+template <typename OutT>
+void launch_q8_0_planar_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
+                               int M, int N, int K, cudaStream_t stream) {
+    const size_t cs = nc_act_img_col_bytes(K);
+    if (M == 1) {
+        if (N >= 1536) {
+            k_q8_0_planar_gemv<1, 2, OutT, 4><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs);
+        } else if (N >= 384) {
+            k_q8_0_planar_gemv<1, 2, OutT, 2><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs);
+        } else {
+            k_q8_0_planar_gemv<1, 1, OutT, 2><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs);
+        }
+    } else if (M <= 4) {
+        if (N >= 1536) {
+            k_q8_0_planar_gemv<4, 2, OutT, 4><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, M, N, K, cs);
+        } else if (N >= 384) {
+            k_q8_0_planar_gemv<4, 2, OutT, 2><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
+        } else {
+            k_q8_0_planar_gemv<4, 1, OutT, 2><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
+        }
+    } else {
+        if (N >= 1536) {
+            k_q8_0_planar_gemv<6, 2, OutT, 4><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, M, N, K, cs);
+        } else if (N >= 384) {
+            k_q8_0_planar_gemv<6, 2, OutT, 2><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
+        } else {
+            k_q8_0_planar_gemv<6, 1, OutT, 2><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
+        }
+    }
+}
+
 template <typename DstT>
 void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t total_elems, cudaStream_t stream) {
     if (qt == NcQuantType::Q8_0) {
@@ -1865,6 +2025,18 @@ void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
 void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
                        int64_t total_elems, cudaStream_t stream) {
     launch_dequant_t<__half>(qt, src, dst, total_elems, stream);
+}
+
+void nc_dequant_q8_0_planar_to_bf16(const uint8_t* src, __nv_bfloat16* dst,
+                                    int N, int K, cudaStream_t stream) {
+    const int64_t total_hb = ((int64_t)N * (int64_t)K) >> 4;
+    k_dequant_q8_0_planar<__nv_bfloat16><<<(int)((total_hb + 255) / 256), 256, 0, stream>>>(src, dst, N, K);
+}
+
+void nc_dequant_q8_0_planar_to_f16(const uint8_t* src, __half* dst,
+                                   int N, int K, cudaStream_t stream) {
+    const int64_t total_hb = ((int64_t)N * (int64_t)K) >> 4;
+    k_dequant_q8_0_planar<__half><<<(int)((total_hb + 255) / 256), 256, 0, stream>>>(src, dst, N, K);
 }
 
 void nc_kquant_linear(cublasHandle_t handle,
@@ -1933,7 +2105,10 @@ void nc_kquant_linear(cublasHandle_t handle,
             case NcQuantType::Q6_K: launch_kquant_gemv_t<NcQuantType::Q6_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q8_0:
+                if (W.planar_q8) launch_q8_0_planar_gemv_t<__nv_bfloat16>(W.raw, img, C, M, N, K, stream);
+                else             launch_kquant_gemv_t<NcQuantType::Q8_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream);
+                break;
             case NcQuantType::IQ2_XXS: launch_kquant_gemv_t<NcQuantType::IQ2_XXS, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ2_XS:  launch_kquant_gemv_t<NcQuantType::IQ2_XS, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ3_XXS: launch_kquant_gemv_t<NcQuantType::IQ3_XXS, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
@@ -1967,7 +2142,11 @@ void nc_kquant_linear(cublasHandle_t handle,
     float alpha = 1.0f, beta = 0.0f;
     nc_cublas_check_after(cublasSetStream(handle, stream), "nc_kquant_linear:SetStream", M, N, K);
     if (has_bf16_tc) {
-        nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
+        if (W.qtype == NcQuantType::Q8_0 && W.planar_q8) {
+            nc_dequant_q8_0_planar_to_bf16(W.raw, deq_scratch, N, K, stream);
+        } else {
+            nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
+        }
         nc_cublas_check_before("nc_kquant_linear:BF16", M, N, K);
         nc_cublas_check_after(
             cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
@@ -1978,7 +2157,11 @@ void nc_kquant_linear(cublasHandle_t handle,
         __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
         __half* c_f16 = a_f16 + (int64_t)M * K;
-        nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream);
+        if (W.qtype == NcQuantType::Q8_0 && W.planar_q8) {
+            nc_dequant_q8_0_planar_to_f16(W.raw, w_f16, N, K, stream);
+        } else {
+            nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream);
+        }
         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
         nc_cublas_check_before("nc_kquant_linear:F16", M, N, K);
         nc_cublas_check_after(
@@ -2052,7 +2235,10 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
             case NcQuantType::Q6_K: launch_kquant_gemv_t<NcQuantType::Q6_K, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q8_0:
+                if (W.planar_q8) launch_q8_0_planar_gemv_t<float>(W.raw, img, C, M, N, K, stream);
+                else             launch_kquant_gemv_t<NcQuantType::Q8_0, float>(W.raw, img, C, M, N, K, stream);
+                break;
             case NcQuantType::IQ2_XXS: launch_kquant_gemv_t<NcQuantType::IQ2_XXS, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ2_XS:  launch_kquant_gemv_t<NcQuantType::IQ2_XS, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ3_XXS: launch_kquant_gemv_t<NcQuantType::IQ3_XXS, float>(W.raw, img, C, M, N, K, stream); break;
@@ -2086,7 +2272,11 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     float alpha = 1.0f, beta = 0.0f;
     nc_cublas_check_after(cublasSetStream(handle, stream), "nc_kquant_linear_f32:SetStream", M, N, K);
     if (has_bf16_tc) {
-        nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
+        if (W.qtype == NcQuantType::Q8_0 && W.planar_q8) {
+            nc_dequant_q8_0_planar_to_bf16(W.raw, deq_scratch, N, K, stream);
+        } else {
+            nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
+        }
         nc_cublas_check_before("nc_kquant_linear_f32:BF16", M, N, K);
         nc_cublas_check_after(
             cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
@@ -2096,7 +2286,11 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
-        nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream);
+        if (W.qtype == NcQuantType::Q8_0 && W.planar_q8) {
+            nc_dequant_q8_0_planar_to_f16(W.raw, w_f16, N, K, stream);
+        } else {
+            nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream);
+        }
         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
         nc_cublas_check_before("nc_kquant_linear_f32:F16", M, N, K);
         nc_cublas_check_after(
