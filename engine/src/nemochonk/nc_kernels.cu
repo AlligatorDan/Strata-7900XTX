@@ -3512,23 +3512,39 @@ __global__ void k_dsa_finish12(const float* __restrict__ scores, int score_strid
 void nc_dsa_topk_from_scores(const float* scores, int score_stride,
                              int32_t* topk_out, int pos_start, int T, int topk,
                              cudaStream_t stream, uint32_t* topk_scratch,
-                             size_t topk_scratch_stride) {
+                             size_t topk_scratch_stride, int topk_scratch_slots) {
     const int max_kv = pos_start + T;
-    if (T <= 6 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr &&
+    if (max_kv > 8192 && max_kv > topk && topk_scratch != nullptr &&
         topk_scratch_stride >= nc_dsa_topk_scratch_row_u32(max_kv)) {
-        NcInt6 kv_lens{};
-        for (int t = 0; t < T; ++t) kv_lens.v[t] = pos_start + t + 1;
-        int nb = (max_kv + 4095) / 4096;
-        if (nb > 96) nb = 96;
-        k_dsa_zero_hist12<<<dim3(4, T), 256, 0, stream>>>(kv_lens, topk, topk_scratch, topk_scratch_stride, topk_out);
-        k_dsa_hist12<<<dim3(nb, T), 256, 0, stream>>>(scores, score_stride, kv_lens, topk, topk_scratch, topk_scratch_stride);
-        k_dsa_find_bin12<<<dim3(1, T), 256, 0, stream>>>(kv_lens, topk, topk_scratch, topk_scratch_stride);
-        k_dsa_emit12<<<dim3(nb, T), 256, 0, stream>>>(scores, score_stride, kv_lens, topk, topk_scratch, topk_scratch_stride, topk_out);
-        k_dsa_finish12<<<dim3(1, T), 256, 0, stream>>>(scores, score_stride, kv_lens, topk, topk_scratch, topk_scratch_stride, topk_out);
-    } else {
-        k_dsa_radix_topk<<<T, 256, 0, stream>>>(
-            scores, score_stride, topk_out, pos_start, topk);
+        const int max_batch = (topk_scratch_slots > 0)
+            ? ((topk_scratch_slots < 6) ? topk_scratch_slots : 6)
+            : ((T <= 6) ? T : 1);
+        if (T <= max_batch || (max_batch >= 4 && max_kv >= 32768)) {
+            for (int t0 = 0; t0 < T; t0 += max_batch) {
+                const int tb = (T - t0 < max_batch) ? (T - t0) : max_batch;
+                NcInt6 kv_lens{};
+                int local_max = 0;
+                for (int i = 0; i < tb; ++i) {
+                    kv_lens.v[i] = pos_start + t0 + i + 1;
+                    if (kv_lens.v[i] > local_max) local_max = kv_lens.v[i];
+                }
+                int nb = (local_max + 4095) / 4096;
+                const int nb_cap = (tb == 1) ? 96 : ((96 + tb - 1) / tb);
+                if (nb > nb_cap) nb = nb_cap;
+                if (nb < 1) nb = 1;
+                const float* sc_sub = scores + (int64_t)t0 * score_stride;
+                int32_t* out_sub    = topk_out + (int64_t)t0 * topk;
+                k_dsa_zero_hist12<<<dim3(4, tb), 256, 0, stream>>>(kv_lens, topk, topk_scratch, topk_scratch_stride, out_sub);
+                k_dsa_hist12<<<dim3(nb, tb), 256, 0, stream>>>(sc_sub, score_stride, kv_lens, topk, topk_scratch, topk_scratch_stride);
+                k_dsa_find_bin12<<<dim3(1, tb), 256, 0, stream>>>(kv_lens, topk, topk_scratch, topk_scratch_stride);
+                k_dsa_emit12<<<dim3(nb, tb), 256, 0, stream>>>(sc_sub, score_stride, kv_lens, topk, topk_scratch, topk_scratch_stride, out_sub);
+                k_dsa_finish12<<<dim3(1, tb), 256, 0, stream>>>(sc_sub, score_stride, kv_lens, topk, topk_scratch, topk_scratch_stride, out_sub);
+            }
+            return;
+        }
     }
+    k_dsa_radix_topk<<<T, 256, 0, stream>>>(
+        scores, score_stride, topk_out, pos_start, topk);
 }
 
 template <NcIdxKvType IKV>
@@ -3572,7 +3588,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch, bool use_tc,
                          size_t topk_scratch_stride,
-                         const __half* idx_k_scale, NcIdxKvType idx_kv_type) {
+                         const __half* idx_k_scale, NcIdxKvType idx_kv_type,
+                         int topk_scratch_slots) {
     int max_kv = pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
     if (idx_kv_type == NcIdxKvType::Q8_0) {
@@ -3585,7 +3602,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
             pos_start, T, max_kv, idx_heads, idx_dim, w_scale, stream, use_tc);
     }
     nc_dsa_topk_from_scores(score_scratch, max_kv, topk_out, pos_start, T, topk,
-                            stream, topk_scratch, topk_scratch_stride);
+                            stream, topk_scratch, topk_scratch_stride, topk_scratch_slots);
 }
 
 void nc_dsa_indexer_topk_batch(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,

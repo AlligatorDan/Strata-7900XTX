@@ -1557,7 +1557,8 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         while (true) {
             int g_i = next_work_.fetch_add(1, std::memory_order_relaxed);
             if (g_i >= n_groups) break;
-            const auto& grp = cur_groups_[g_i];
+            const int ord = (static_cast<size_t>(g_i) < grp_order_.size()) ? grp_order_[static_cast<size_t>(g_i)] : g_i;
+            const auto& grp = cur_groups_[ord];
             nc_mxfp4_expert_fused_avx512_vnni_impl(
                 grp.w1_packed, w1_pstride, grp.w1_scale, w1_sstride,
                 grp.w2_packed, w2_pstride, grp.w2_scale, w2_sstride,
@@ -1574,6 +1575,13 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         const size_t i0 = static_cast<size_t>(tid) * span;
         const size_t i1 = std::min(out_elems, i0 + span);
         if (i0 < i1) {
+#if defined(NC_HAVE_AVX512_TU)
+            if (mxfp4_mode_ >= Mxfp4IsaMode::AVX512_F32) {
+                nc_f32_reduce_add_avx512_impl(cur_out_ + i0, tls_out_.data() + i0, out_elems,
+                                              active_threads_, i1 - i0);
+                return;
+            }
+#endif
             for (int t = 0; t < active_threads_; ++t) {
                 const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
                 for (size_t i = i0; i < i1; ++i) cur_out_[i] += src[i];
@@ -1893,6 +1901,12 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
 
     const auto prof_t0 = profile_timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (use_fused_vnni_) {
+        // Schedule heaviest cold experts first to eliminate straggler tail across workers
+        grp_order_.resize(static_cast<size_t>(n_groups));
+        for (int g = 0; g < n_groups; ++g) grp_order_[static_cast<size_t>(g)] = g;
+        std::sort(grp_order_.begin(), grp_order_.end(), [&](int a, int b) {
+            return groups[a].count > groups[b].count;
+        });
         run_phase(4);
     } else {
         run_phase(0);
@@ -1915,9 +1929,16 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     if (active_threads_ > 1 && out_elems >= 4096u) {
         run_phase(3);
     } else {
-        for (int t = 0; t < active_threads_; ++t) {
-            const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
-            for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
+#if defined(NC_HAVE_AVX512_TU)
+        if (mxfp4_mode_ >= Mxfp4IsaMode::AVX512_F32) {
+            nc_f32_reduce_add_avx512_impl(out_accum, tls_out_.data(), out_elems, active_threads_, out_elems);
+        } else
+#endif
+        {
+            for (int t = 0; t < active_threads_; ++t) {
+                const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
+                for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
+            }
         }
     }
     if (profile_timing_) {

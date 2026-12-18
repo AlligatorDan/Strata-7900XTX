@@ -157,6 +157,7 @@ private:
     std::vector<NcCpuActQ8_1> kq_x_q8_;
     std::vector<NcCpuActQ8_1> kq_inter_q8_;
     std::vector<int> grp_inter_off_;
+    std::vector<int> grp_order_;
     std::vector<float> inter_buf_;
     std::vector<float> tls_out_;
     std::vector<uint8_t> tls_fused_scratch_;
@@ -242,6 +243,8 @@ void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_
                                             int H, int I, float clamp_scale,
                                             float* my_out,
                                             void* tls_scratch, size_t tls_scratch_bytes) noexcept;
+void nc_f32_reduce_add_avx512_impl(float* dst, const float* base, size_t stride,
+                                   int n_srcs, size_t n) noexcept;
 #endif
 
 }  // namespace strata::nemochonk

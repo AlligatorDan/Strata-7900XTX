@@ -2402,8 +2402,9 @@ struct NcEngine::Impl {
 #else
                                     (nc_hip_has_gfx11_wmma(g.dev_id) && nc_hip_wmma_enabled()),
 #endif
-                                    (tc <= g.idx_topk_scratch_slots) ? g.idx_topk_scratch_stride : 0u,
-                                    c.idx_k_scale, c.idx_kv_type);
+                                    g.idx_topk_scratch_stride,
+                                    c.idx_k_scale, c.idx_kv_type,
+                                    g.idx_topk_scratch_slots);
             }
             sparse_ptr = g.d_idx_topk;
         }
@@ -4238,7 +4239,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_idx_w         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax_alloc * cfg_.dsa_n_heads, err))) return false;
         const size_t idx_tile_rows = (size_t)std::min(Tmax_alloc, GpuCtx::IDX_TILE);
         if (!(g.d_idx_scores       = g.dev_alloc<float>(idx_tile_rows * (size_t)opts.max_ctx, err))) return false;
-        g.idx_topk_scratch_slots  = std::max(opts_.parallel_slots, (opts.load_mtp || opts.lookup_min_match > 0) ? 6 : 1);
+        g.idx_topk_scratch_slots  = 6;
         g.idx_topk_scratch_stride = nc_dsa_topk_scratch_row_u32(opts.max_ctx);
         if (!(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>((size_t)g.idx_topk_scratch_slots * g.idx_topk_scratch_stride, err))) return false;
         if (!(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmax_alloc * cfg_.dsa_topk, err))) return false;

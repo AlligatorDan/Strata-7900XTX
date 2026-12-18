@@ -4201,6 +4201,147 @@ static bool test_phase5c_idx_kv_q8() {
 #undef CUDA_OK
 }
 
+static bool test_phase5d_vnni_panel_and_prefill_topk() {
+#define CUDA_OK(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { \
+    std::printf("[FAIL] Phase5D CUDA err: %s\n", cudaGetErrorString(_e)); return false; } } while (0)
+    std::mt19937 rng(50504);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_int_distribution<int> exp_dist(121, 130);
+
+    // 1) Panel-transposed 16x8 AVX-512 VNNI fused expert microkernel parity vs exact F32 reference (H=768, I=4096)
+#if defined(NC_HAVE_AVX512_TU)
+    if (nc_cpu_has_avx512_vnni()) {
+        const int H = 768, I = 4096, n_tokens = 37;
+        const size_t w1_ps = (size_t)H / 2, w1_ss = (size_t)H / 32;
+        const size_t w2_ps = (size_t)I / 2, w2_ss = (size_t)I / 32;
+        std::vector<uint8_t> w1p((size_t)I * w1_ps), w1s((size_t)I * w1_ss);
+        std::vector<uint8_t> w2p((size_t)H * w2_ps), w2s((size_t)H * w2_ss);
+        for (auto& b : w1p) b = (uint8_t)byte_dist(rng);
+        for (auto& b : w1s) b = (uint8_t)exp_dist(rng);
+        for (auto& b : w2p) b = (uint8_t)byte_dist(rng);
+        for (auto& b : w2s) b = (uint8_t)exp_dist(rng);
+        // Zero out a few scale blocks to verify w_live skipping + e==0 zero safety
+        for (size_t i = 0; i < w1s.size(); i += 19) w1s[i] = 0;
+        for (size_t i = 0; i < w2s.size(); i += 23) w2s[i] = 0;
+
+        std::vector<float> lat((size_t)n_tokens * H);
+        for (auto& x : lat) x = dist(rng);
+        std::vector<NcCpuActQ8_1> xq8((size_t)n_tokens * (H / 32));
+        for (int t = 0; t < n_tokens; ++t) {
+            nc_quant_f32_to_q8_1_avx512_impl(lat.data() + (size_t)t * H, xq8.data() + (size_t)t * (H / 32), H);
+        }
+        std::vector<int> tids(n_tokens);
+        std::vector<float> twts(n_tokens);
+        for (int t = 0; t < n_tokens; ++t) { tids[t] = t; twts[t] = 0.3f + 0.02f * t; }
+
+        // Exact F32 reference using mxfp4_dot_f32_avx2
+        std::vector<float> ref((size_t)n_tokens * H, 0.0f);
+        std::vector<float> inter(I);
+        const float clamp_scale = 16.0f;
+        for (int t = 0; t < n_tokens; ++t) {
+            const float* xt = lat.data() + (size_t)t * H;
+            for (int r = 0; r < I; ++r) {
+                float v = mxfp4_dot_f32_avx2(w1p.data() + (size_t)r * w1_ps, w1s.data() + (size_t)r * w1_ss, xt, H);
+                float c = (v > 0.0f) ? bf16_to_f32(f32_to_bf16(clamp_scale * std::tanh(v / clamp_scale))) : 0.0f;
+                inter[r] = (c > 0.0f) ? bf16_to_f32(f32_to_bf16(c * c)) : 0.0f;
+            }
+            for (int r = 0; r < H; ++r) {
+                float o = mxfp4_dot_f32_avx2(w2p.data() + (size_t)r * w2_ps, w2s.data() + (size_t)r * w2_ss, inter.data(), I);
+                ref[(size_t)t * H + r] = o * twts[t];
+            }
+        }
+
+        // New panel-transposed fused VNNI microkernel
+        std::vector<float> got((size_t)n_tokens * H, 0.0f);
+        std::vector<uint8_t> scratch(nc_mxfp4_expert_fused_scratch_bytes(H, I));
+        nc_mxfp4_expert_fused_avx512_vnni_impl(
+            w1p.data(), w1_ps, w1s.data(), w1_ss,
+            w2p.data(), w2_ps, w2s.data(), w2_ss,
+            xq8.data(), (size_t)(H / 32), tids.data(), twts.data(), n_tokens,
+            H, I, clamp_scale, got.data(), scratch.data(), scratch.size());
+
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            dot += (double)ref[i] * got[i]; na += (double)ref[i] * ref[i]; nb += (double)got[i] * got[i];
+        }
+        const double cs = dot / (std::sqrt(na * nb) + 1e-12);
+        if (cs < 0.999) {
+            std::printf("[FAIL] Phase5D 16x8 panel VNNI expert cos=%.7f (H=%d I=%d cnt=%d)\n", cs, H, I, n_tokens);
+            return false;
+        }
+
+        // Quick throughput measurement of 16x8 panel vs 1-expert work (single-thread GOPS)
+        const auto bt0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < 20; ++it) {
+            nc_mxfp4_expert_fused_avx512_vnni_impl(
+                w1p.data(), w1_ps, w1s.data(), w1_ss,
+                w2p.data(), w2_ps, w2s.data(), w2_ss,
+                xq8.data(), (size_t)(H / 32), tids.data(), twts.data(), n_tokens,
+                H, I, clamp_scale, got.data(), scratch.data(), scratch.size());
+        }
+        const double ms_1t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bt0).count() / 20.0;
+        const double gops_1t = (4.0 * (double)n_tokens * H * I) / (ms_1t * 1e6);
+
+        // 2) Vectorized AVX-512 tls_out_ reduction bit-exact vs scalar
+        const int n_srcs = 22;
+        const size_t n_el = 768 * 3 + 19; // intentionally non-multiple of 64 to test tail!
+        std::vector<float> buf((size_t)n_srcs * n_el);
+        for (auto& x : buf) x = dist(rng);
+        std::vector<float> d_ref(n_el, 0.5f), d_got(n_el, 0.5f);
+        for (int t = 0; t < n_srcs; ++t) {
+            for (size_t i = 0; i < n_el; ++i) d_ref[i] += buf[(size_t)t * n_el + i];
+        }
+        nc_f32_reduce_add_avx512_impl(d_got.data(), buf.data(), n_el, n_srcs, n_el);
+        if (std::memcmp(d_ref.data(), d_got.data(), n_el * sizeof(float)) != 0) {
+            std::printf("[FAIL] Phase5D nc_f32_reduce_add_avx512_impl mismatch vs scalar\n");
+            return false;
+        }
+        std::printf("[PASS/CHECK] Phase 5D AVX-512 16x8 panel VNNI (cnt=%d cos=%.7f 1T=%.2fms/%.1f GOPS) + reduce_add 0-diff\n",
+                    n_tokens, cs, ms_1t, gops_1t);
+    }
+#endif
+
+    // 3) 96-CU prefill 12-bit Top-K (T=32, KV=65536, 6 scratch slots) exact parity vs k_dsa_radix_topk!
+    {
+        const int T = 32, KV = 65536, TOPK = 2048;
+        const size_t scr_stride = nc_dsa_topk_scratch_row_u32(KV);
+        std::vector<float> hsc((size_t)T * KV);
+        for (auto& x : hsc) x = dist(rng) * 5.0f;
+        float* d_sc = nullptr;
+        int32_t *d_r = nullptr, *d_p = nullptr;
+        uint32_t* d_scr = nullptr;
+        cudaStream_t stream = nullptr;
+        CUDA_OK(cudaStreamCreate(&stream));
+        CUDA_OK(cudaMalloc(&d_sc, hsc.size() * 4));
+        CUDA_OK(cudaMalloc(&d_r, (size_t)T * TOPK * 4));
+        CUDA_OK(cudaMalloc(&d_p, (size_t)T * TOPK * 4));
+        CUDA_OK(cudaMalloc(&d_scr, (size_t)6 * scr_stride * 4));
+        CUDA_OK(cudaMemcpy(d_sc, hsc.data(), hsc.size() * 4, cudaMemcpyHostToDevice));
+
+        nc_dsa_topk_from_scores(d_sc, KV, d_r, KV - T, T, TOPK, stream, nullptr, 0, 0);
+        nc_dsa_topk_from_scores(d_sc, KV, d_p, KV - T, T, TOPK, stream, d_scr, scr_stride, 6);
+        CUDA_OK(cudaStreamSynchronize(stream));
+        std::vector<int32_t> hr((size_t)T * TOPK), hp((size_t)T * TOPK);
+        CUDA_OK(cudaMemcpy(hr.data(), d_r, hr.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(hp.data(), d_p, hp.size() * 4, cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t) {
+            std::vector<int32_t> a(hr.begin() + (std::ptrdiff_t)t * TOPK, hr.begin() + (std::ptrdiff_t)(t + 1) * TOPK);
+            std::vector<int32_t> b(hp.begin() + (std::ptrdiff_t)t * TOPK, hp.begin() + (std::ptrdiff_t)(t + 1) * TOPK);
+            std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+            if (a != b) {
+                std::printf("[FAIL] Phase5D 96-CU prefill Top-K mismatch at row t=%d\n", t);
+                return false;
+            }
+        }
+        cudaFree(d_sc); cudaFree(d_r); cudaFree(d_p); cudaFree(d_scr);
+        cudaStreamDestroy(stream);
+        std::printf("[PASS/CHECK] Phase 5D 96-CU 12-bit prefill Top-K (T=32, KV=65536, 6 slots): 0 mismatch\n");
+    }
+    return true;
+#undef CUDA_OK
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -4251,6 +4392,7 @@ int main(int argc, char** argv) {
     ok &= test_phase4b5_kernels();
     ok &= test_phase5b_batched_and_topk();
     ok &= test_phase5c_idx_kv_q8();
+    ok &= test_phase5d_vnni_panel_and_prefill_topk();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

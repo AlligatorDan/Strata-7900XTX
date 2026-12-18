@@ -379,7 +379,7 @@ void nc_dsa_kv_idx_append_batch(const __nv_bfloat16* k, const __nv_bfloat16* v,
 void nc_dsa_topk_from_scores(const float* scores, int score_stride,
                              int32_t* topk_out, int pos_start, int T, int topk,
                              cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                             size_t topk_scratch_stride = 0);
+                             size_t topk_scratch_stride = 0, int topk_scratch_slots = 0);
 
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const void* idx_k_cache,
@@ -388,7 +388,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false, size_t topk_scratch_stride = 0,
                          const __half* idx_k_scale = nullptr,
-                         NcIdxKvType idx_kv_type = NcIdxKvType::BF16);
+                         NcIdxKvType idx_kv_type = NcIdxKvType::BF16,
+                         int topk_scratch_slots = 0);
 
 void nc_dsa_indexer_topk_batch(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                const NcDsaBatchArgs& args, int B,
