@@ -83,11 +83,17 @@ void nc_wide_write_read_rmsnorm(float* streams, const __nv_bfloat16* update,
 
 // ---- Norms, Activations, Elementwise & Fused Projection Splitters ----
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
-                     __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream);
+                     __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream,
+                     uint8_t* out_act_q8 = nullptr);
 
 void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w,
                             __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream,
                             uint8_t* out_act_q8 = nullptr);
+
+// Fused (a + b) -> RMSNorm -> BF16 (+ optional T<=6 Q8_1 epilogue); single read of mapped host `b` when H<=1024
+void nc_add_rmsnorm_f32_to_bf16(const float* a, const float* b, const __nv_bfloat16* w,
+                                __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream,
+                                uint8_t* out_act_q8 = nullptr);
 
 void nc_layernorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                        const __nv_bfloat16* b, __nv_bfloat16* out,
@@ -103,10 +109,11 @@ void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
 void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
 
 void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,
-                    uint8_t* out_act_q8 = nullptr);
+                    uint8_t* out_act_q8 = nullptr, float* zero_buf = nullptr);
 
 void nc_concat_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
-                    __nv_bfloat16* out, int T, int H, cudaStream_t stream);
+                    __nv_bfloat16* out, int T, int H, cudaStream_t stream,
+                    uint8_t* out_act_q8 = nullptr);
 
 // Deinterleave fused [T, N_total] into contiguous output buffers (used for T>1 prefill; T=1 is zero-copy!)
 void nc_split_6_bf16(const __nv_bfloat16* fused,
@@ -252,6 +259,25 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
                        float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
 
+struct NcGdpBatchPtrs {
+    __nv_bfloat16* q_st[6];
+    __nv_bfloat16* k_st[6];
+    __nv_bfloat16* v_st[6];
+    float*         ssm[6];
+};
+
+void nc_gdp_conv1d_silu_qkv_batch(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, const __nv_bfloat16* q_w, int dq,
+                                  const __nv_bfloat16* k_in, __nv_bfloat16* k_out, const __nv_bfloat16* k_w, int dk,
+                                  const __nv_bfloat16* v_in, __nv_bfloat16* v_out, const __nv_bfloat16* v_w, int dv,
+                                  const NcGdpBatchPtrs& ptrs, int B, cudaStream_t stream);
+
+void nc_gdp_recurrence_batch(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                             const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                             const float* A_log, const float* dt_bias,
+                             const NcGdpBatchPtrs& ptrs, __nv_bfloat16* out,
+                             int B, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound,
+                             cudaStream_t stream, bool neg_exp_a_prebaked = false, bool hh_outer = false);
+
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads);
 bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes,
                        const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
@@ -306,6 +332,17 @@ inline const char* nc_kv_type_name(NcKvType kv_type) {
     }
 }
 
+inline size_t nc_dsa_topk_scratch_row_u32(int max_kv) noexcept {
+    return (size_t)4100u + (size_t)(max_kv > 0 ? max_kv : 0);
+}
+
+struct NcDsaBatchArgs {
+    void*          k_cache[6];
+    void*          v_cache[6];
+    __nv_bfloat16* idx_k_cache[6];
+    int32_t        pos[6];
+};
+
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* k_cache, void* v_cache,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
@@ -314,12 +351,30 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream);
 
+void nc_dsa_kv_idx_append_batch(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                                const __nv_bfloat16* k_idx,
+                                const NcDsaBatchArgs& args, int B,
+                                int head_dim, int idx_dim, cudaStream_t stream,
+                                NcKvType kv_type = NcKvType::BF16);
+
+void nc_dsa_topk_from_scores(const float* scores, int score_stride,
+                             int32_t* topk_out, int pos_start, int T, int topk,
+                             cudaStream_t stream, uint32_t* topk_scratch = nullptr,
+                             size_t topk_scratch_stride = 0);
+
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                         bool use_tc = false);
+                         bool use_tc = false, size_t topk_scratch_stride = 0);
+
+void nc_dsa_indexer_topk_batch(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                               const NcDsaBatchArgs& args, int B,
+                               float* score_scratch, int32_t* topk_out,
+                               int idx_heads, int idx_dim, int topk,
+                               cudaStream_t stream, uint32_t* topk_scratch = nullptr,
+                               size_t topk_scratch_stride = 0);
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
@@ -330,6 +385,16 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8 = nullptr,
                       NcKvType kv_type = NcKvType::BF16);
+
+void nc_mqa_attention_batch(const __nv_bfloat16* q,
+                            const NcDsaBatchArgs& args, int B,
+                            const int32_t* sparse_idx, int topk,
+                            __nv_bfloat16* out,
+                            float* split_out_scratch, float* split_ml_scratch,
+                            int n_heads, int head_dim,
+                            cudaStream_t stream,
+                            uint8_t* out_act_q8 = nullptr,
+                            NcKvType kv_type = NcKvType::BF16);
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
