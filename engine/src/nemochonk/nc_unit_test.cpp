@@ -4032,6 +4032,175 @@ static bool test_phase5b_batched_and_topk() {
 #undef CUDA_OK
 }
 
+static bool test_phase5c_idx_kv_q8() {
+#define CUDA_OK(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { \
+    std::printf("[FAIL] Phase5C CUDA err: %s\n", cudaGetErrorString(_e)); return false; } } while (0)
+    std::mt19937 rng(50503);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    cudaStream_t stream = nullptr;
+    CUDA_OK(cudaStreamCreate(&stream));
+
+    const int KV = 16384, IH = 4, ID = 128, TOPK = 2048, T = 64;
+    const size_t scr_stride = nc_dsa_topk_scratch_row_u32(KV);
+    std::vector<uint16_t> hq((size_t)T * IH * ID), hw((size_t)T * IH), hk((size_t)KV * ID);
+    for (auto& x : hq) x = f32_to_bf16(dist(rng));
+    for (auto& x : hw) x = f32_to_bf16(0.2f + std::abs(dist(rng)));
+    for (auto& x : hk) x = f32_to_bf16(dist(rng));
+
+    __nv_bfloat16 *dq = nullptr, *dw = nullptr, *dk_src = nullptr, *dk_bf16 = nullptr;
+    int8_t* dk_q8 = nullptr;
+    __half* dsc_q8 = nullptr;
+    float *ds_bf = nullptr, *ds_q8 = nullptr, *ds_tc = nullptr;
+    int32_t *dt_bf = nullptr, *dt_q8 = nullptr, *dt_tc = nullptr;
+    uint32_t *dscr = nullptr;
+    CUDA_OK(cudaMalloc(&dq, hq.size() * 2));
+    CUDA_OK(cudaMalloc(&dw, hw.size() * 2));
+    CUDA_OK(cudaMalloc(&dk_src, hk.size() * 2));
+    CUDA_OK(cudaMalloc(&dk_bf16, hk.size() * 2));
+    CUDA_OK(cudaMalloc(&dk_q8, (size_t)KV * ID));
+    CUDA_OK(cudaMalloc(&dsc_q8, (size_t)KV * (ID / 32) * sizeof(__half)));
+    CUDA_OK(cudaMalloc(&ds_bf, (size_t)T * KV * 4));
+    CUDA_OK(cudaMalloc(&ds_q8, (size_t)T * KV * 4));
+    CUDA_OK(cudaMalloc(&ds_tc, (size_t)T * KV * 4));
+    CUDA_OK(cudaMalloc(&dt_bf, (size_t)T * TOPK * 4));
+    CUDA_OK(cudaMalloc(&dt_q8, (size_t)T * TOPK * 4));
+    CUDA_OK(cudaMalloc(&dt_tc, (size_t)T * TOPK * 4));
+    CUDA_OK(cudaMalloc(&dscr, (size_t)4 * scr_stride * 4));
+    CUDA_OK(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(dk_src, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice));
+
+    // Append full KV in BF16 and Q8_0
+    nc_idx_k_cache_append(dk_src, dk_bf16, 0, KV, ID, stream, nullptr, NcIdxKvType::BF16);
+    nc_idx_k_cache_append(dk_src, dk_q8,   0, KV, ID, stream, dsc_q8,  NcIdxKvType::Q8_0);
+
+    // 1) B=1 decode Q8_0 vs BF16 (cosine & Top-2048 recall)
+    nc_dsa_indexer_topk(dq, dw, dk_bf16, ds_bf, dt_bf, KV - 1, 1, IH, ID, TOPK, stream, dscr, false, scr_stride, nullptr, NcIdxKvType::BF16);
+    nc_dsa_indexer_topk(dq, dw, dk_q8,   ds_q8, dt_q8, KV - 1, 1, IH, ID, TOPK, stream, dscr, false, scr_stride, dsc_q8,  NcIdxKvType::Q8_0);
+    CUDA_OK(cudaStreamSynchronize(stream));
+    std::vector<float> sbf(KV), sq8(KV);
+    std::vector<int32_t> tbf(TOPK), tq8(TOPK);
+    CUDA_OK(cudaMemcpy(sbf.data(), ds_bf, (size_t)KV * 4, cudaMemcpyDeviceToHost));
+    CUDA_OK(cudaMemcpy(sq8.data(), ds_q8, (size_t)KV * 4, cudaMemcpyDeviceToHost));
+    CUDA_OK(cudaMemcpy(tbf.data(), dt_bf, (size_t)TOPK * 4, cudaMemcpyDeviceToHost));
+    CUDA_OK(cudaMemcpy(tq8.data(), dt_q8, (size_t)TOPK * 4, cudaMemcpyDeviceToHost));
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int i = 0; i < KV; ++i) { dot += (double)sbf[i] * sq8[i]; na += (double)sbf[i] * sbf[i]; nb += (double)sq8[i] * sq8[i]; }
+    const double cos_b1 = dot / (std::sqrt(na * nb) + 1e-12);
+    std::vector<uint8_t> in_bf(KV, 0);
+    for (int j : tbf) if (j >= 0 && j < KV) in_bf[(size_t)j] = 1;
+    int hit_b1 = 0;
+    for (int j : tq8) if (j >= 0 && j < KV && in_bf[(size_t)j]) hit_b1++;
+    const double rec_b1 = 100.0 * (double)hit_b1 / (double)TOPK;
+    if (cos_b1 < 0.9999 || rec_b1 < 98.5) {
+        std::printf("[FAIL] Phase5C idx_kv Q8_0 B=1 cos=%.7f recall=%.2f%%\n", cos_b1, rec_b1);
+        return false;
+    }
+
+    // 2) MTP T=4 shared-K MQ Q8_0 bit-exact vs 4 solo Q8_0 calls
+    nc_dsa_indexer_topk(dq, dw, dk_q8, ds_q8, dt_q8, KV - 4, 4, IH, ID, TOPK, stream, dscr, false, scr_stride, dsc_q8, NcIdxKvType::Q8_0);
+    CUDA_OK(cudaStreamSynchronize(stream));
+    std::vector<float> smq((size_t)4 * KV);
+    CUDA_OK(cudaMemcpy(smq.data(), ds_q8, smq.size() * 4, cudaMemcpyDeviceToHost));
+    for (int t = 0; t < 4; ++t) {
+        nc_dsa_indexer_topk(dq + (size_t)t * IH * ID, dw + (size_t)t * IH, dk_q8, ds_bf, dt_bf,
+                            KV - 4 + t, 1, IH, ID, TOPK, stream, dscr, false, scr_stride, dsc_q8, NcIdxKvType::Q8_0);
+        CUDA_OK(cudaStreamSynchronize(stream));
+        const int nv = KV - 4 + t + 1;
+        std::vector<float> ss(nv);
+        CUDA_OK(cudaMemcpy(ss.data(), ds_bf, (size_t)nv * 4, cudaMemcpyDeviceToHost));
+        for (int j = 0; j < nv; ++j) {
+            if (smq[(size_t)t * KV + j] != ss[j]) {
+                std::printf("[FAIL] Phase5C idx_kv Q8_0 MQ mismatch t=%d j=%d\n", t, j);
+                return false;
+            }
+        }
+    }
+
+    // 3) B=4 batched Q8_0 append + scorer (unequal lengths) bit-exact vs solo Q8_0
+    {
+        const int B = 4, D = 256;
+        const int pos_a[4] = {100, 4096, 8500, 12000};
+        NcDsaBatchArgs a_bat{};
+        __nv_bfloat16 *dkv = nullptr;
+        CUDA_OK(cudaMalloc(&dkv, (size_t)B * D * 2));
+        CUDA_OK(cudaMemset(dkv, 0, (size_t)B * D * 2));
+        for (int b = 0; b < B; ++b) {
+            a_bat.pos[b] = pos_a[b];
+            CUDA_OK(cudaMalloc(&a_bat.k_cache[b], (size_t)(pos_a[b] + 1) * nc_kv_row_bytes(D, NcKvType::Q8_0)));
+            CUDA_OK(cudaMalloc(&a_bat.v_cache[b], (size_t)(pos_a[b] + 1) * nc_kv_row_bytes(D, NcKvType::Q8_0)));
+            CUDA_OK(cudaMalloc(&a_bat.idx_k_cache[b], (size_t)(pos_a[b] + 1) * ID));
+            CUDA_OK(cudaMalloc(&a_bat.idx_k_scale[b], (size_t)(pos_a[b] + 1) * (ID / 32) * sizeof(__half)));
+            CUDA_OK(cudaMemcpy(a_bat.idx_k_cache[b], dk_q8, (size_t)pos_a[b] * ID, cudaMemcpyDeviceToDevice));
+            CUDA_OK(cudaMemcpy(a_bat.idx_k_scale[b], dsc_q8, (size_t)pos_a[b] * (ID / 32) * sizeof(__half), cudaMemcpyDeviceToDevice));
+        }
+        // Append row pos_a[b] from dk_src[b] using fused batch append and compare with dk_q8[b]
+        nc_dsa_kv_idx_append_batch(dkv, dkv, dk_src, a_bat, B, D, ID, stream, NcKvType::Q8_0, NcIdxKvType::Q8_0);
+        nc_dsa_indexer_topk_batch(dq, dw, a_bat, B, ds_q8, dt_q8, IH, ID, TOPK, stream, dscr, scr_stride, NcIdxKvType::Q8_0);
+        CUDA_OK(cudaStreamSynchronize(stream));
+        for (int b = 0; b < B; ++b) {
+            std::vector<int8_t> r_bat(ID), r_ref(ID);
+            std::vector<uint16_t> s_bat(ID / 32), s_ref(ID / 32);
+            CUDA_OK(cudaMemcpy(r_bat.data(), static_cast<int8_t*>(a_bat.idx_k_cache[b]) + (size_t)pos_a[b] * ID, ID, cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(r_ref.data(), dk_q8 + (size_t)b * ID, ID, cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(s_bat.data(), a_bat.idx_k_scale[b] + (size_t)pos_a[b] * (ID / 32), (ID / 32) * 2, cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(s_ref.data(), dsc_q8 + (size_t)b * (ID / 32), (ID / 32) * 2, cudaMemcpyDeviceToHost));
+            if (r_bat != r_ref || s_bat != s_ref) {
+                std::printf("[FAIL] Phase5C batched idx_k Q8_0 append mismatch slot=%d\n", b);
+                return false;
+            }
+            if (pos_a[b] + 1 > TOPK) {
+                nc_dsa_indexer_topk(dq + (size_t)b * IH * ID, dw + (size_t)b * IH, a_bat.idx_k_cache[b],
+                                    ds_bf, dt_bf, pos_a[b], 1, IH, ID, TOPK, stream, dscr, false, scr_stride,
+                                    a_bat.idx_k_scale[b], NcIdxKvType::Q8_0);
+                CUDA_OK(cudaStreamSynchronize(stream));
+                std::vector<int32_t> tb0(TOPK), tb1(TOPK);
+                CUDA_OK(cudaMemcpy(tb0.data(), dt_bf, (size_t)TOPK * 4, cudaMemcpyDeviceToHost));
+                CUDA_OK(cudaMemcpy(tb1.data(), dt_q8 + (size_t)b * TOPK, (size_t)TOPK * 4, cudaMemcpyDeviceToHost));
+                std::sort(tb0.begin(), tb0.end()); std::sort(tb1.begin(), tb1.end());
+                if (tb0 != tb1) {
+                    std::printf("[FAIL] Phase5C batched idx_k Q8_0 Top-K mismatch slot=%d\n", b);
+                    return false;
+                }
+            }
+            cudaFree(a_bat.k_cache[b]); cudaFree(a_bat.v_cache[b]);
+            cudaFree(a_bat.idx_k_cache[b]); cudaFree(a_bat.idx_k_scale[b]);
+        }
+        cudaFree(dkv);
+    }
+
+    // 4) Prefill WMMA TC (T=64, KV=16384) Q8_0 vs BF16
+    nc_dsa_indexer_topk(dq, dw, dk_bf16, ds_bf, dt_bf, KV - T, T, IH, ID, TOPK, stream, nullptr, true, 0, nullptr, NcIdxKvType::BF16);
+    nc_dsa_indexer_topk(dq, dw, dk_q8,   ds_tc, dt_tc, KV - T, T, IH, ID, TOPK, stream, nullptr, true, 0, dsc_q8,  NcIdxKvType::Q8_0);
+    CUDA_OK(cudaStreamSynchronize(stream));
+    std::vector<float> sbf_t((size_t)T * KV), stc_t((size_t)T * KV);
+    CUDA_OK(cudaMemcpy(sbf_t.data(), ds_bf, sbf_t.size() * 4, cudaMemcpyDeviceToHost));
+    CUDA_OK(cudaMemcpy(stc_t.data(), ds_tc, stc_t.size() * 4, cudaMemcpyDeviceToHost));
+    double min_tc_cos = 1.0;
+    for (int t = 0; t < T; ++t) {
+        const int nv = KV - T + t + 1;
+        double d0 = 0.0, a0 = 0.0, b0 = 0.0;
+        for (int j = 0; j < nv; ++j) {
+            double u = sbf_t[(size_t)t * KV + j], v = stc_t[(size_t)t * KV + j];
+            d0 += u * v; a0 += u * u; b0 += v * v;
+        }
+        double c = d0 / (std::sqrt(a0 * b0) + 1e-12);
+        if (c < min_tc_cos) min_tc_cos = c;
+    }
+    if (min_tc_cos < 0.9999) {
+        std::printf("[FAIL] Phase5C idx_kv Q8_0 WMMA TC min_cos=%.7f\n", min_tc_cos);
+        return false;
+    }
+
+    cudaFree(dq); cudaFree(dw); cudaFree(dk_src); cudaFree(dk_bf16); cudaFree(dk_q8); cudaFree(dsc_q8);
+    cudaFree(ds_bf); cudaFree(ds_q8); cudaFree(ds_tc); cudaFree(dt_bf); cudaFree(dt_q8); cudaFree(dt_tc); cudaFree(dscr);
+    cudaStreamDestroy(stream);
+    std::printf("[PASS/CHECK] Phase 5C Planar-Int8 idx_k_cache (B=1 cos=%.7f rec=%.2f%% | MQ/Batch 0-diff | TC T=64 min_cos=%.7f)\n",
+                cos_b1, rec_b1, min_tc_cos);
+    return true;
+#undef CUDA_OK
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -4081,6 +4250,7 @@ int main(int argc, char** argv) {
     ok &= test_phase4b4_kernels();
     ok &= test_phase4b5_kernels();
     ok &= test_phase5b_batched_and_topk();
+    ok &= test_phase5c_idx_kv_q8();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

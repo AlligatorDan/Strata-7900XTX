@@ -124,6 +124,7 @@ void print_usage() {
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
+        "  --idx-kv bf16|q8_0     DSA indexer K cache format (default: bf16; q8_0 halves 512K idx_k VRAM & BW)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --freeze-eprof         Read-only .eprof (never overwrite/update on exit)\n"
@@ -585,6 +586,16 @@ int main(int argc, char** argv) {
             else if (v == "q4_0" || v == "q4") opts.kv_type = strata::nemochonk::NcKvType::Q4_0;
             else {
                 std::fprintf(stderr, "Unknown --kv format '%s' (expected bf16, q8_0, or q4_0)\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--idx-kv") {
+            std::string v = nx();
+            for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
+            if (v == "bf16" || v == "f16" || v == "fp16") opts.idx_kv_type = strata::nemochonk::NcIdxKvType::BF16;
+            else if (v == "q8_0" || v == "q8" || v == "int8") opts.idx_kv_type = strata::nemochonk::NcIdxKvType::Q8_0;
+            else {
+                std::fprintf(stderr, "Unknown --idx-kv format '%s' (expected bf16 or q8_0)\n", v.c_str());
                 return 2;
             }
         }

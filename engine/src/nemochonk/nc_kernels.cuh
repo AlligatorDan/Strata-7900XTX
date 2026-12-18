@@ -332,15 +332,31 @@ inline const char* nc_kv_type_name(NcKvType kv_type) {
     }
 }
 
+enum class NcIdxKvType : uint8_t {
+    BF16 = 0, // [max_ctx, idx_dim] BF16 (256 B/tok at idx_dim=128)
+    Q8_0 = 1, // Planar per-32-block symmetric Int8: int8 [max_ctx, idx_dim] + __half [max_ctx, idx_dim/32] (136 B/tok at idx_dim=128)
+};
+
+inline size_t nc_idx_kv_row_bytes(int idx_dim, NcIdxKvType t) {
+    return (t == NcIdxKvType::Q8_0)
+        ? ((size_t)idx_dim + (size_t)(idx_dim / 32) * sizeof(uint16_t))
+        : ((size_t)idx_dim * sizeof(uint16_t));
+}
+
+inline const char* nc_idx_kv_type_name(NcIdxKvType t) {
+    return (t == NcIdxKvType::Q8_0) ? "q8_0" : "bf16";
+}
+
 inline size_t nc_dsa_topk_scratch_row_u32(int max_kv) noexcept {
     return (size_t)4100u + (size_t)(max_kv > 0 ? max_kv : 0);
 }
 
 struct NcDsaBatchArgs {
-    void*          k_cache[6];
-    void*          v_cache[6];
-    __nv_bfloat16* idx_k_cache[6];
-    int32_t        pos[6];
+    void*    k_cache[6];
+    void*    v_cache[6];
+    void*    idx_k_cache[6];
+    __half*  idx_k_scale[6];
+    int32_t  pos[6];
 };
 
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
@@ -348,14 +364,17 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
                         NcKvType kv_type = NcKvType::BF16);
 
-void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
-                           int pos_start, int T, int idx_dim, cudaStream_t stream);
+void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, void* idx_k_cache,
+                           int pos_start, int T, int idx_dim, cudaStream_t stream,
+                           __half* idx_k_scale = nullptr,
+                           NcIdxKvType idx_kv_type = NcIdxKvType::BF16);
 
 void nc_dsa_kv_idx_append_batch(const __nv_bfloat16* k, const __nv_bfloat16* v,
                                 const __nv_bfloat16* k_idx,
                                 const NcDsaBatchArgs& args, int B,
                                 int head_dim, int idx_dim, cudaStream_t stream,
-                                NcKvType kv_type = NcKvType::BF16);
+                                NcKvType kv_type = NcKvType::BF16,
+                                NcIdxKvType idx_kv_type = NcIdxKvType::BF16);
 
 void nc_dsa_topk_from_scores(const float* scores, int score_stride,
                              int32_t* topk_out, int pos_start, int T, int topk,
@@ -363,18 +382,21 @@ void nc_dsa_topk_from_scores(const float* scores, int score_stride,
                              size_t topk_scratch_stride = 0);
 
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
-                         const __nv_bfloat16* idx_k_cache,
+                         const void* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                         bool use_tc = false, size_t topk_scratch_stride = 0);
+                         bool use_tc = false, size_t topk_scratch_stride = 0,
+                         const __half* idx_k_scale = nullptr,
+                         NcIdxKvType idx_kv_type = NcIdxKvType::BF16);
 
 void nc_dsa_indexer_topk_batch(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                const NcDsaBatchArgs& args, int B,
                                float* score_scratch, int32_t* topk_out,
                                int idx_heads, int idx_dim, int topk,
                                cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                               size_t topk_scratch_stride = 0);
+                               size_t topk_scratch_stride = 0,
+                               NcIdxKvType idx_kv_type = NcIdxKvType::BF16);
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
