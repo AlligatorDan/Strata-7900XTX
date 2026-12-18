@@ -29,7 +29,7 @@ All fork optimizations are strictly **opt-in via environment variables or CLI fl
 
 ### Multi-Slot Batching, Layer-Major Coalesced Prefill & Windows SSD-Swap (`gfx1100`)
 - **6-Slot HIP Batched Decode, In-Slot Follow-Up Reads & Wide T=9..16 Kernels (`STRATA_BATCH_QSA_STREAM_OPT=1`, `STRATA_BATCH_HIP_GROUPS=1`, `STRATA_BATCH_SHARE_ROPE=1`, `STRATA_SLOT_SLIM=1`, `STRATA_KV_SHORT_FAST=1`, `STRATA_SLOT_READ=1`, `STRATA_BATCH_MTP=1`, `STRATA_BATCH_MTP_FUSED=1`, `STRATA_BATCH_ASYNC_COMMIT=1`, `STRATA_BATCH_MTP_DYNAMIC=2`, `STRATA_BATCH_MTP_SFX=1`, `STRATA_ROUTER_HIP_WIDE=1`, `STRATA_QSA_ATTN_BATCH64=1`, `STRATA_ATTN_MERGE_V2=1`, `STRATA_ATTN_V3_SLOTS=1`, `STRATA_PAIR2_WIDE_HIP=1`, `STRATA_RDNA_Q80_PAIR_WIDE=1`, `STRATA_GR_WIDE_HIP=2`)** — Eliminates RDNA3 `T=9..16` batched decode cliffs with opt-in wide HIP kernels, slim slot sessions (`-432.3 MiB` across 6 slots), in-slot follow-up reads (`0.3 ms` setup without pausing active slots), batch layer-commit, MTP pick skip, dynamic multi-draft, and batch suffix.
-- **Layer-Major Coalesced Prefill & LCP Prefix Sharing (`STRATA_LM_HIP=1`, `STRATA_COALESCE_LCP=1`, `STRATA_PREFILL_LM_TOKENS=80000`, `STRATA_COALESCE_PREFILL=6`, `STRATA_COALESCE_TOKENS=524288`, `STRATA_COALESCE_DELTA_BUDGET=1`, `STRATA_COALESCE_MIN_REQS=2`, `STRATA_COALESCE_BURST_MS=500`, `STRATA_COALESCE_WAIT_MS=150`, `STRATA_COALESCE_SOLO_WAIT_MS=100`)** — Ports `Prefill::run_multi` to HIP with Windows WDDM headroom (`960 MiB` super-chunk floor), KV prefetch, warm follower-slot LCP preservation, and delta-budget coalescing (`31,001 tok/s` effective prefill on `6×16K` shared agent prompts).
+- **Layer-Major Coalesced Prefill & LCP Prefix Sharing (`STRATA_LM_HIP=1`, `STRATA_COALESCE_LCP=1`, `STRATA_PREFILL_LM_TOKENS=16384`, `STRATA_COALESCE_PREFILL=6`, `STRATA_COALESCE_TOKENS=524288`, `STRATA_COALESCE_DELTA_BUDGET=1`, `STRATA_COALESCE_MIN_REQS=2`, `STRATA_COALESCE_BURST_MS=500`, `STRATA_COALESCE_WAIT_MS=150`, `STRATA_COALESCE_SOLO_WAIT_MS=100`)** — Ports `Prefill::run_multi` to HIP with Windows WDDM headroom (`960 MiB` super-chunk floor; capping `STRATA_PREFILL_LM_TOKENS=16384` keeps every super-chunk `<= ~460 MiB` so Windows WDDM never spills multi-prompt bursts to RAM), KV prefetch, warm follower-slot LCP preservation, and delta-budget coalescing (`31,001 tok/s` effective prefill on `6×16K` shared agent prompts).
 - **Windows Segment Pool & Direct KV DMA (`STRATA_PARK_SEGPOOL_MIB=1024`, `STRATA_PARK_ASYNC=0`, `STRATA_KV_HOST_DMA=1`, `STRATA_PLE_COMPACT=1`, `STRATA_PLE_COPY_STREAM=1`, `STRATA_ARENA_PIN_GIB=none`)** — `WindowsSegmentPoolOs` backing for parked conversation segments plus host-DMA KV transfers and compacted PLE copies.
 
 ### Serve Reliability, Loop Guards, Suffix V3 & Upstream PRs
@@ -218,7 +218,7 @@ Unit tests:
   "STRATA_ARENA_PIN_GIB": "none",
   "STRATA_LM_HIP": "1",
   "STRATA_COALESCE_LCP": "1",
-  "STRATA_PREFILL_LM_TOKENS": "80000",
+  "STRATA_PREFILL_LM_TOKENS": "16384",
   "STRATA_COALESCE_PREFILL": "6",
   "STRATA_COALESCE_TOKENS": "524288",
   "STRATA_COALESCE_DELTA_BUDGET": "1",
@@ -313,19 +313,21 @@ Measured on RX 7900 XTX (`gfx1100`, 24 GiB VRAM, Windows 11, HIP `q4_lite`, `Qwe
   - `STRATA_CPU_HEAD_ROWS` + `STRATA_CPU_HEAD_FREE_VRAM=1`: `32K` rows (L3-resident) freed `+55 MiB` at `-6.0%` solo / `+4.5%` B5; `65K`/`124K` spilled past L3 into DDR5 and cut solo decode `-22%` to `-51%` — kept off in production.
 - **Live Batch-6 Production HTTP Verification (`pf8K + kvr8K + mmap`, `T=0.6`, Vision + Loop Guards active):** `10,240/10,240` experts resident, `CUDA0 keeps its own prompt buffers (1.42 GiB of 3.77 GiB free): no loan`, **`2,113 MiB` VRAM free**, **`24.09 GiB` working-set RAM** (`10 s` ready), exact `top gate` active; Solo `T=0.6` **173.4 tok/s** e2e (`160` tok in `0.92 s`); 6-way shared-system burst coalesced all 6 prompts in **`242 ms`** (`2,055 MiB` free before; **`450.0 rows/s`** wall-clock, **`99.9%` decode duty**, `333.4 agg e2e tok/s`); 6-way follow-up ran 6/6 turns in-slot via `STRATA_SLOT_READ=1` (`0.0 ms` setup, **`98.1%` decode duty**, `311.4 agg e2e tok/s`).
 
-**Prior Live T3 Code Multi-Agent Swarm Comparison (`pf16K/kvr16K/ram` before headroom tuning — why restoring `BCO` + `STRATA_SLOT_READ=1` mattered):**
+**Live T3 Code Multi-Agent Swarm Comparison (`Qwen4-35B-A3B` IQ3_S, `T=0.6`, real OpenCode multi-turn codebase audits):**
 
-| Live Swarm Metric | Prior `--batch 6` (`914 MiB` free, `SLOT_READ=0`) | Prior `--batch 5` (`1,239 MiB` free, `SLOT_READ=1`) | Delta |
+| Live Swarm Metric | Prior `--batch 6` (`pf16K/kvr16K/ram`, `914 MiB` free, `SLOT_READ=0`) | Prior `--batch 5` (`pf16K/kvr16K/ram`, `1,239 MiB` free, `SLOT_READ=1`) | **New `--batch 6` Headroom** (`pf8K/kvr8K/mmap`, `2,113 MiB` free, `SLOT_READ=1`)* |
 |---|---:|---:|---:|
-| **Agents completed cleanly** | 5 / 6 *(1 interrupted on `grep` loop)* | **5 / 5** *(0 loops, 0 cancels)* | **100% clean** |
-| **Pure GPU batched decode** | `460.6 rows/s` (`17.91 ms/w`) | `432.6 rows/s` (**`15.38 ms/w`**, `-14.1%` ITL) | Faster per-slot |
-| **Wall-clock batch throughput (incl. admissions)** | `315.7 rows/s` over `660.8 s` | **`320.9 rows/s`** over `399.2 s` *(main burst `326.7`)* | **+1.6% faster e2e** |
-| **Batch decode duty cycle** | `68.5%` *(31.5% paused in admissions)* | **`74.2%`** *(25.8% paused; tail bursts `85.6%–94.0%`)* | **+5.7 pp GPU duty** |
-| **Real new-token prefill rate** | `3,286.5 tok/s` (`133` small `<500` turns = `43.6 s`) | **`3,843.8 tok/s`** (`33` small `<500` turns = `12.1 s`) | **+17.0% faster** |
-| **`BCO` coalesced prefills** | `0 / 7` *(all 7 declined: `914 < 978 MiB`)* | **`4 / 7`** *(`4/4` post-warmup at `1,128–1,134 MiB`)* | **Restored** |
-| **`STRATA_SLOT_READ=1` in-slot turns** | `0` | **`26` turns** (`0.30 ms` median setup) | **Zero-pause reads** |
-| **Batch MTP acceptance** | `80.3%` (`92,918 / 115,672`) | **`89.6%`** (`60,545 / 67,555`) | **+9.3 pp** |
-| **KV `OVERFLOW` warnings** | `51` | **`0`** | **Zero overflow** |
+| **Agents completed cleanly** | 5 / 6 *(1 interrupted on `grep` loop)* | **5 / 5** *(0 loops, 0 cancels)* | **6 / 6** *(0 loops, 0 cancels)* |
+| **Pure GPU batched decode** | `460.6 rows/s` (`17.91 ms/w`) | `432.6 rows/s` (`15.38 ms/w`) | **`410.2 rows/s` (`15.28 ms/w`, `-14.7%` ITL)** |
+| **Wall-clock batch throughput (incl. admissions)** | `315.7 rows/s` over `660.8 s` | **`320.9 rows/s`** over `399.2 s` | `274.9 rows/s` over `369.4 s` *(tail burst `99.7%` duty)*\* |
+| **Batch decode duty cycle** | `68.5%` | **`74.2%`** | `67.0%` *(includes `37.4 s` WDDM spill before `LM_TOKENS=16384` cap)*\* |
+| **Small `<500` tok non-BCO serial prefill turns** | `133` turns (`43.6 s`) | `33` turns (`12.1 s`) | **`23` turns (`7.3 s`, `-83%` vs prior B6)** |
+| **`BCO` coalesced prefills** | `0 / 7` *(all 7 declined)* | `4 / 7` | **`5 / 7`** *(2 followers + 3 lead+followers; 13K super-chunk `8,137 tok/s`)* |
+| **`STRATA_SLOT_READ=1` in-slot turns** | `0` | **`26` turns** (`0.30 ms` setup) | **`20` turns** (`0.30 ms` setup) |
+| **Batch MTP acceptance** | `80.3%` (`92,918 / 115,672`) | `89.6%` (`60,545 / 67,555`) | **`90.1%`** (`48,139 / 53,451`, exact `top` gate) |
+| **KV `OVERFLOW` warnings** | `51` | **`0`** | `3` *(masked safely on 90K–114K wide solo windows)* |
+
+*\*Note on `STRATA_PREFILL_LM_TOKENS=16384`: During the New Batch-6 swarm (which ran with `STRATA_PREFILL_LM_TOKENS=80000`), two giant `37.7K` / `23.8K` single super-chunks (`~1.05 GiB`) exceeded Windows WDDM's retained-pool headroom (`23.1 s` + `14.3 s` = `37.4 s` PCIe spill and temporarily lowered DXGI headroom to `256 MiB`, causing the 2 `BCO` declines), whereas the 2-pass `13.3K` super-chunk in the same run flew at `8,137 tok/s`. Production configs now cap `"STRATA_PREFILL_LM_TOKENS": "16384"` (`<= ~460 MiB`/super-chunk) to prevent WDDM super-chunk paging.*
 
 - **Wave D Opt-In Highlights (`6ecc693f5` + audit hardening on RX 7900 XTX):**
   - `STRATA_MTP_EARLY_STOP=1` (`STRATA_SPEC_PROB=1`, `STRATA_SPEC_MIN_P=0.5`): Solo `GEN` decode **204.6 → 262.6 tok/s** short (**+28.3%** at B5; **+17.2%** at B6), **222.4 → 261.9 tok/s** at 8K (**+17.8%** at B5; **+23.6%** at B6), **186.8 → 216.2 tok/s** at 32K (**+15.7%**), with 0% regression on `BGEN-1`/`BGEN-5`/`BGEN-6`.
