@@ -4417,6 +4417,190 @@ static bool test_phase5e_multislot_prefix_and_sampling() {
     return true;
 }
 
+static bool test_dsa_topk_zero_tie_edge_cases() {
+    const int KV = 32768;
+    const int TOPK = 2048;
+    const size_t scr_stride = nc_dsa_topk_scratch_row_u32(KV);
+    float* d_scores = nullptr;
+    int32_t* d_topk = nullptr;
+    uint32_t* d_scr = nullptr;
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+    cudaMalloc(&d_scores, (size_t)KV * sizeof(float));
+    cudaMalloc(&d_topk, (size_t)TOPK * sizeof(int32_t));
+    cudaMalloc(&d_scr, scr_stride * sizeof(uint32_t));
+
+    auto verify_case = [&](const char* name, const std::vector<float>& h_scores) -> bool {
+        cudaMemcpy(d_scores, h_scores.data(), (size_t)KV * sizeof(float), cudaMemcpyHostToDevice);
+        nc_dsa_topk_from_scores(d_scores, KV, d_topk, KV - 1, 1, TOPK, stream, d_scr, scr_stride, 1);
+        std::vector<int32_t> gpu_out(TOPK, -1);
+        cudaMemcpy(gpu_out.data(), d_topk, (size_t)TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaStreamSynchronize(stream);
+
+        // Exact reference ordering: NaN < -inf < ... < -0.0f == +0.0f < subnormals < normals; ties broken by lowest j.
+        auto ord_key = [](float f) -> uint32_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
+            if (u == 0x80000000u) u = 0u;
+            return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+        };
+        std::vector<int32_t> ref(KV);
+        for (int i = 0; i < KV; ++i) ref[i] = i;
+        std::stable_sort(ref.begin(), ref.end(), [&](int a, int b) {
+            return ord_key(h_scores[a]) > ord_key(h_scores[b]);
+        });
+        ref.resize(TOPK);
+        std::sort(ref.begin(), ref.end());
+        std::sort(gpu_out.begin(), gpu_out.end());
+        if (ref != gpu_out) {
+            int first_diff = -1;
+            for (int i = 0; i < TOPK; ++i) {
+                if (ref[i] != gpu_out[i]) { first_diff = i; break; }
+            }
+            std::printf("[FAIL] %s mismatch at sorted idx %d: ref=%d gpu=%d\n",
+                        name, first_diff, ref[first_diff], gpu_out[first_diff]);
+            return false;
+        }
+        return true;
+    };
+
+    bool ok = true;
+    // Case 1: All +0.0f / -0.0f mixed
+    {
+        std::vector<float> s(KV, 0.0f);
+        for (int i = 0; i < KV; i += 2) s[i] = -0.0f;
+        ok &= verify_case("all_zero_pos_neg", s);
+    }
+    // Case 2: Negatives at front [0..4999], 100 positives, 5 positive subnormals, NaNs, zeros elsewhere
+    {
+        std::vector<float> s(KV, 0.0f);
+        for (int i = 0; i < 5000; ++i) s[i] = -1.5f;
+        for (int i = 0; i < 100; ++i) s[6000 + i * 200] = 0.25f + 0.01f * i;
+        for (int i = 0; i < 5; ++i) {
+            uint32_t sub = 1u + (uint32_t)(i * 10);
+            std::memcpy(&s[7000 + i * 500], &sub, 4);
+        }
+        s[5000] = std::numeric_limits<float>::quiet_NaN();
+        s[5001] = -0.0f;
+        s[5002] = std::numeric_limits<float>::quiet_NaN();
+        ok &= verify_case("neg_front_pos_subnormals_nan_zeros", s);
+    }
+    // Case 3: >2048 positive subnormals (exercises bound_bin==0x800 with n_cand > rem0!)
+    {
+        std::vector<float> s(KV, 0.0f);
+        for (int i = 0; i < 3000; ++i) {
+            uint32_t sub = 1u + (uint32_t)(i % 500);
+            std::memcpy(&s[100 + i * 7], &sub, 4);
+        }
+        for (int i = 0; i < 50; ++i) s[20000 + i * 3] = 2.0f;
+        ok &= verify_case("many_subnormals_n_cand_gt_rem0", s);
+    }
+
+    cudaFree(d_scores); cudaFree(d_topk); cudaFree(d_scr);
+    cudaStreamDestroy(stream);
+    if (ok) std::printf("[PASS/CHECK] DSA Top-K 0.0f ReLU tie & subnormal fast-path exact parity: PASS\n");
+    return ok;
+}
+
+static void bench_512k_dsa_indexer() {
+    const int IH = 4, ID = 128, TOPK = 2048;
+    const int MAX_KV = 524288;
+    std::mt19937 rng(7771);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<uint16_t> hq(IH * ID), hw(IH);
+    for (auto& x : hq) x = f32_to_bf16(dist(rng));
+    for (auto& x : hw) x = f32_to_bf16(0.2f + std::abs(dist(rng)));
+    std::vector<uint16_t> hk_bf16((size_t)MAX_KV * ID);
+    std::vector<int8_t>   hk_q8((size_t)MAX_KV * ID);
+    std::vector<uint16_t> hsc_q8((size_t)MAX_KV * (ID / 32));
+    for (int j = 0; j < MAX_KV; ++j) {
+        // Make half the keys negatively correlated so ~50-80% of scores are 0.0f (realistic ReLU sparsity!)
+        const float sgn = (j % 5 == 0) ? 1.0f : -1.0f;
+        for (int b = 0; b < ID / 32; ++b) {
+            float vals[32], amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                float v = sgn * std::abs(dist(rng));
+                vals[i] = v;
+                amax = std::max(amax, std::abs(v));
+                hk_bf16[(size_t)j * ID + b * 32 + i] = f32_to_bf16(v);
+            }
+            float sc = amax / 127.0f;
+            float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            hsc_q8[(size_t)j * (ID / 32) + b] = __half_as_ushort(__float2half(sc));
+            for (int i = 0; i < 32; ++i) {
+                hk_q8[(size_t)j * ID + b * 32 + i] = (int8_t)std::max(-127, std::min(127, (int)std::lrintf(vals[i] * inv)));
+            }
+        }
+    }
+    __nv_bfloat16 *dq = nullptr, *dw = nullptr, *dk_bf = nullptr;
+    int8_t* dk_q8 = nullptr;
+    __half* dsc_q8 = nullptr;
+    float* d_scores = nullptr;
+    int32_t* d_topk = nullptr;
+    uint32_t* d_scr = nullptr;
+    const size_t scr_stride = nc_dsa_topk_scratch_row_u32(MAX_KV);
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+    cudaMalloc(&dq, hq.size() * 2);
+    cudaMalloc(&dw, hw.size() * 2);
+    cudaMalloc(&dk_bf, hk_bf16.size() * 2);
+    cudaMalloc(&dk_q8, hk_q8.size());
+    cudaMalloc(&dsc_q8, hsc_q8.size() * 2);
+    cudaMalloc(&d_scores, (size_t)MAX_KV * 4);
+    cudaMalloc(&d_topk, (size_t)TOPK * 4);
+    cudaMalloc(&d_scr, scr_stride * 4);
+    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk_bf, hk_bf16.data(), hk_bf16.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk_q8, hk_q8.data(), hk_q8.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dsc_q8, hsc_q8.data(), hsc_q8.size() * 2, cudaMemcpyHostToDevice);
+    cudaEvent_t ea, eb;
+    cudaEventCreate(&ea); cudaEventCreate(&eb);
+    for (int kv : {32768, 131072, 262144, 524160}) {
+        for (int is_q8 : {0, 1}) {
+            auto run_once = [&]() {
+                nc_dsa_indexer_topk(dq, dw, is_q8 ? (void*)dk_q8 : (void*)dk_bf, d_scores, d_topk,
+                                    kv - 1, 1, IH, ID, TOPK, stream, d_scr, false, scr_stride,
+                                    is_q8 ? dsc_q8 : nullptr, is_q8 ? NcIdxKvType::Q8_0 : NcIdxKvType::BF16, 1);
+            };
+            for (int w = 0; w < 5; ++w) run_once();
+            cudaStreamSynchronize(stream);
+            cudaEventRecord(ea, stream);
+            for (int r = 0; r < 20; ++r) run_once();
+            cudaEventRecord(eb, stream);
+            cudaStreamSynchronize(stream);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ea, eb);
+            ms /= 20.0f;
+            std::printf("[BENCH-512K-DSA] kv=%6d idx_kv=%s : %.3f ms/layer (8 layers = %.2f ms/tok)\n",
+                        kv, is_q8 ? "q8_0" : "bf16", ms, ms * 8.0f);
+        }
+    }
+    // Worst-case ReLU tie test: all scores == 0.0f -> bound_bin=0x800, n_cand=kv
+    cudaMemsetAsync(d_scores, 0, (size_t)MAX_KV * 4, stream);
+    for (int kv : {32768, 131072, 262144, 524160}) {
+        auto run_tie = [&]() {
+            nc_dsa_topk_from_scores(d_scores, kv, d_topk, kv - 1, 1, TOPK, stream, d_scr, scr_stride, 1);
+        };
+        for (int w = 0; w < 3; ++w) run_tie();
+        cudaStreamSynchronize(stream);
+        cudaEventRecord(ea, stream);
+        for (int r = 0; r < 10; ++r) run_tie();
+        cudaEventRecord(eb, stream);
+        cudaStreamSynchronize(stream);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, ea, eb);
+        ms /= 10.0f;
+        std::printf("[BENCH-512K-DSA] kv=%6d ALL-ZERO-TIE topk : %.3f ms/layer (8 layers = %.2f ms/tok)\n",
+                    kv, ms, ms * 8.0f);
+    }
+    cudaEventDestroy(ea); cudaEventDestroy(eb);
+    cudaFree(dq); cudaFree(dw); cudaFree(dk_bf); cudaFree(dk_q8); cudaFree(dsc_q8);
+    cudaFree(d_scores); cudaFree(d_topk); cudaFree(d_scr);
+    cudaStreamDestroy(stream);
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -4430,6 +4614,10 @@ int main(int argc, char** argv) {
         }
         if (std::strcmp(argv[i], "--bench-wddm") == 0) {
             bench_wddm_and_dense_q8();
+            return 0;
+        }
+        if (std::strcmp(argv[i], "--bench-512k-dsa") == 0) {
+            bench_512k_dsa_indexer();
             return 0;
         }
     }
@@ -4469,6 +4657,7 @@ int main(int argc, char** argv) {
     ok &= test_phase5c_idx_kv_q8();
     ok &= test_phase5d_vnni_panel_and_prefill_topk();
     ok &= test_phase5e_multislot_prefix_and_sampling();
+    ok &= test_dsa_topk_zero_tie_edge_cases();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

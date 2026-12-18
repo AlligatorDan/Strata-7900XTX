@@ -109,6 +109,7 @@ void print_usage() {
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
         "  --prompt TEXT          Raw text prompt (BOS + BPE, no chat tags)\n"
+        "  --prompt-file PATH     Read raw text prompt from file (supports 128K-512K prompts on Windows)\n"
         "  --ids CSV              Comma-separated token IDs\n"
         "  --gen N                Max tokens to generate (default: 128)\n"
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
@@ -529,7 +530,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 int main(int argc, char** argv) {
     NcEngineOpts opts;
-    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path, bench_prompt_file;
+    std::string chat_msg, system_msg, prompt_txt, prompt_file, ids_csv, image_path, bench_prompt_file;
     std::string save_state_path, load_state_path;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
@@ -568,6 +569,7 @@ int main(int argc, char** argv) {
         else if (a == "--system") system_msg = nx();
         else if (a == "--reasoning") reasoning_effort = nx();
         else if (a == "--prompt") prompt_txt = nx();
+        else if (a == "--prompt-file") prompt_file = nx();
         else if (a == "--ids") ids_csv = nx();
         else if (a == "--gen") gen_n = std::atoi(nx().c_str());
         else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
@@ -650,7 +652,7 @@ int main(int argc, char** argv) {
     // Load tokenizer when needed
     TekkenTokenizer tok;
     std::string err;
-    if (!do_serve && (http_port > 0 || do_bench || do_bench_verify_batch || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
+    if (!do_serve && (http_port > 0 || do_bench || do_bench_verify_batch || !chat_msg.empty() || !prompt_txt.empty() || !prompt_file.empty() || gen_n > 0)) {
         auto tt0 = std::chrono::steady_clock::now();
         if (!tok.load_auto(opts.model_dir, err)) {
             std::fprintf(stderr, "ERROR loading tokenizer: %s\n", err.c_str());
@@ -1177,6 +1179,13 @@ int main(int argc, char** argv) {
         prompt_ids = parse_csv_ints(ids_csv);
     } else if (!chat_msg.empty()) {
         prompt_ids = tok.encode_chat_v15(chat_msg, system_msg, reasoning_effort);
+    } else if (!prompt_file.empty()) {
+        std::ifstream pf(prompt_file, std::ios::binary);
+        if (!pf) { std::fprintf(stderr, "ERROR: cannot open --prompt-file '%s'\n", prompt_file.c_str()); return 2; }
+        std::string content((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+        prompt_ids.push_back(TekkenTokenizer::ID_BOS);
+        auto e = tok.encode_plain(content);
+        prompt_ids.insert(prompt_ids.end(), e.begin(), e.end());
     } else if (!prompt_txt.empty()) {
         prompt_ids.push_back(TekkenTokenizer::ID_BOS);
         auto e = tok.encode_plain(prompt_txt);

@@ -3214,9 +3214,21 @@ k_dsa_hist12(const float* __restrict__ scores, int score_stride,
 
     const float* sc = scores + (int64_t)b * score_stride;
     const int stride = gridDim.x * 256;
+    uint32_t zero_cnt = 0u;
     for (int j = blockIdx.x * 256 + threadIdx.x; j < kv_len; j += stride) {
         const uint32_t bin = float_to_ordered_u32(__ldg(sc + j)) >> 20;
-        atomicAdd(&s_hist[bin], 1u);
+        if (bin == 0x800u) {
+            zero_cnt++;
+        } else {
+            atomicAdd(&s_hist[bin], 1u);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        zero_cnt += __shfl_down_sync(0xFFFFFFFFu, zero_cnt, off);
+    }
+    if ((threadIdx.x & 31) == 0 && zero_cnt) {
+        atomicAdd(&s_hist[0x800u], zero_cnt);
     }
     __syncthreads();
 
@@ -3309,11 +3321,14 @@ k_dsa_emit12(const float* __restrict__ scores, int score_stride,
     for (int base = blockIdx.x * 256; base < kv_len; base += stride) {
         const int j = base + tid;
         if (j < kv_len) {
-            const uint32_t bin = float_to_ordered_u32(__ldg(sc + j)) >> 20;
+            const uint32_t key = float_to_ordered_u32(__ldg(sc + j));
+            const uint32_t bin = key >> 20;
             if (bin > bound_bin) {
                 const uint32_t p = atomicAdd(&s_out_n, 1u);
                 s_out_buf[p] = (uint32_t)j;
-            } else if (bin == bound_bin) {
+            } else if (bin == bound_bin && (bound_bin != 0x800u || key != 0x80000000u)) {
+                // When bound_bin == 0x800u (ReLU 0.0f bin), emit ONLY positive subnormals into g_cand;
+                // exact 0.0f ties (key == 0x80000000u) are filled in lowest-j order by k_dsa_finish12.
                 const uint32_t p = atomicAdd(&s_cand_n, 1u);
                 s_cand_buf[p] = (uint32_t)j;
             }
@@ -3379,7 +3394,7 @@ __global__ void k_dsa_finish12(const float* __restrict__ scores, int score_strid
     const uint32_t rem0      = g_meta[1];
     const uint32_t out_base  = g_meta[2];
     const uint32_t n_cand    = g_meta[3];
-    if (rem0 == 0u || n_cand == 0u || (int)out_base >= topk) return;
+    if (rem0 == 0u || (int)out_base >= topk || (n_cand == 0u && bound_bin != 0x800u)) return;
 
     const float* sc = scores + (int64_t)b * score_stride;
     int32_t* dst    = topk_out + (int64_t)b * topk;
@@ -3391,120 +3406,185 @@ __global__ void k_dsa_finish12(const float* __restrict__ scores, int score_strid
     __shared__ uint32_t s_rem;
     __shared__ uint32_t s_wcnt;
     __shared__ uint32_t s_eq_cnt;
+    __shared__ uint32_t s_any;
 
-    if (tid == 0) {
-        s_prefix = bound_bin << 20;
-        s_rem    = rem0;
-        s_wcnt   = out_base;
-        s_eq_cnt = 0u;
-    }
-    __syncthreads();
-
-    // 2 radix passes covering remaining 20 bits: [19..10] (10b), [9..0] (10b)
-    const int shifts[2] = {10, 0};
-    #pragma unroll
-    for (int p = 0; p < 2; ++p) {
-        const int shift = shifts[p];
-        const uint32_t mask = ~0u << (shift + 10);
-        for (int i = tid; i < 1024; i += 256) hist[i] = 0u;
-        __syncthreads();
-        const uint32_t pref = s_prefix;
+    uint32_t wcnt = out_base;
+    if (n_cand <= rem0) {
+        // All candidates in g_cand (e.g., exact bound_bin fit or positive subnormals when bound_bin==0x800) belong in Top-K.
         for (uint32_t i = (uint32_t)tid; i < n_cand; i += 256u) {
-            const uint32_t key = float_to_ordered_u32(__ldg(sc + g_cand[i]));
-            if ((key & mask) == pref) {
-                atomicAdd(&hist[(key >> shift) & 0x3FFu], 1u);
-            }
+            const uint32_t pos = out_base + i;
+            if ((int)pos < topk) dst[pos] = (int32_t)g_cand[i];
         }
+        wcnt = out_base + n_cand;
         __syncthreads();
-        const int b_hi = 1023 - tid * 4;
-        s_grp[tid] = hist[b_hi] + hist[b_hi - 1] + hist[b_hi - 2] + hist[b_hi - 3];
-        __syncthreads();
+    } else {
         if (tid == 0) {
-            uint32_t rem = s_rem;
-            uint32_t chosen = 0u;
-            for (int g = 0; g < 256; ++g) {
-                const uint32_t gs = s_grp[g];
-                if (gs >= rem) {
-                    const int bh = 1023 - g * 4;
-                    for (int k = 0; k < 4; ++k) {
-                        const uint32_t c = hist[bh - k];
-                        if (c >= rem) { chosen = (uint32_t)(bh - k); break; }
-                        rem -= c;
-                    }
-                    break;
-                }
-                rem -= gs;
-            }
-            s_prefix = pref | (chosen << shift);
-            s_rem = rem;
+            s_prefix = bound_bin << 20;
+            s_rem    = rem0;
+            s_wcnt   = out_base;
+            s_eq_cnt = 0u;
         }
         __syncthreads();
-    }
 
-    const uint32_t thresh = s_prefix;
-    for (uint32_t i = (uint32_t)tid; i < n_cand; i += 256u) {
-        const uint32_t j = g_cand[i];
-        const uint32_t key = float_to_ordered_u32(__ldg(sc + j));
-        if (key > thresh) {
-            const uint32_t pos = atomicAdd(&s_wcnt, 1u);
-            if ((int)pos < topk) dst[pos] = (int32_t)j;
-        } else if (key == thresh) {
-            atomicAdd(&s_eq_cnt, 1u);
+        // 2 radix passes covering remaining 20 bits: [19..10] (10b), [9..0] (10b)
+        const int shifts[2] = {10, 0};
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int shift = shifts[p];
+            const uint32_t mask = ~0u << (shift + 10);
+            for (int i = tid; i < 1024; i += 256) hist[i] = 0u;
+            __syncthreads();
+            const uint32_t pref = s_prefix;
+            for (uint32_t i = (uint32_t)tid; i < n_cand; i += 256u) {
+                const uint32_t key = float_to_ordered_u32(__ldg(sc + g_cand[i]));
+                if ((key & mask) == pref) {
+                    atomicAdd(&hist[(key >> shift) & 0x3FFu], 1u);
+                }
+            }
+            __syncthreads();
+            const int b_hi = 1023 - tid * 4;
+            s_grp[tid] = hist[b_hi] + hist[b_hi - 1] + hist[b_hi - 2] + hist[b_hi - 3];
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t rem = s_rem;
+                uint32_t chosen = 0u;
+                for (int g = 0; g < 256; ++g) {
+                    const uint32_t gs = s_grp[g];
+                    if (gs >= rem) {
+                        const int bh = 1023 - g * 4;
+                        for (int k = 0; k < 4; ++k) {
+                            const uint32_t c = hist[bh - k];
+                            if (c >= rem) { chosen = (uint32_t)(bh - k); break; }
+                            rem -= c;
+                        }
+                        break;
+                    }
+                    rem -= gs;
+                }
+                s_prefix = pref | (chosen << shift);
+                s_rem = rem;
+            }
+            __syncthreads();
         }
-    }
-    __syncthreads();
 
-    const uint32_t wcnt = s_wcnt;
-    const uint32_t rem_eq = ((int)wcnt < topk) ? ((uint32_t)topk - wcnt) : 0u;
-    const uint32_t eq_cnt = s_eq_cnt;
-    if (rem_eq == 0u || eq_cnt == 0u) return;
-
-    if (eq_cnt <= rem_eq) {
+        const uint32_t thresh = s_prefix;
+        uint32_t local_eq = 0u;
         for (uint32_t i = (uint32_t)tid; i < n_cand; i += 256u) {
             const uint32_t j = g_cand[i];
-            if (float_to_ordered_u32(__ldg(sc + j)) == thresh) {
+            const uint32_t key = float_to_ordered_u32(__ldg(sc + j));
+            if (key > thresh) {
                 const uint32_t pos = atomicAdd(&s_wcnt, 1u);
                 if ((int)pos < topk) dst[pos] = (int32_t)j;
+            } else if (key == thresh) {
+                local_eq++;
             }
         }
-        return;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            local_eq += __shfl_down_sync(0xFFFFFFFFu, local_eq, off);
+        }
+        if ((tid & 31) == 0 && local_eq) atomicAdd(&s_eq_cnt, local_eq);
+        __syncthreads();
+
+        wcnt = s_wcnt;
+        const uint32_t rem_eq = ((int)wcnt < topk) ? ((uint32_t)topk - wcnt) : 0u;
+        const uint32_t eq_cnt = s_eq_cnt;
+        if (rem_eq > 0u && eq_cnt > 0u) {
+            if (eq_cnt <= rem_eq) {
+                for (uint32_t i = (uint32_t)tid; i < n_cand; i += 256u) {
+                    const uint32_t j = g_cand[i];
+                    if (float_to_ordered_u32(__ldg(sc + j)) == thresh) {
+                        const uint32_t pos = atomicAdd(&s_wcnt, 1u);
+                        if ((int)pos < topk) dst[pos] = (int32_t)j;
+                    }
+                }
+            } else {
+                // Deterministic lowest-j tie-breaking over g_cand: find rem_eq-th smallest j with key == thresh
+                if (tid == 0) { s_prefix = 0u; s_rem = rem_eq; }
+                __syncthreads();
+                const int j_start_shift = (kv_len > 16777216) ? 24 : ((kv_len > 65536) ? 16 : 8);
+                for (int shift = j_start_shift; shift >= 0; shift -= 8) {
+                    hist[tid] = 0u;
+                    __syncthreads();
+                    const uint32_t pref = s_prefix;
+                    const uint32_t mask = (shift == 24) ? 0u : (~0u << (shift + 8));
+                    for (uint32_t i = (uint32_t)tid; i < n_cand; i += 256u) {
+                        const uint32_t j = g_cand[i];
+                        if ((j & mask) == pref && float_to_ordered_u32(__ldg(sc + j)) == thresh) {
+                            atomicAdd(&hist[(j >> shift) & 0xFFu], 1u);
+                        }
+                    }
+                    __syncthreads();
+                    if (tid == 0) {
+                        uint32_t rem = s_rem;
+                        uint32_t chosen = 0u;
+                        for (int bb = 0; bb < 256; ++bb) {
+                            const uint32_t c = hist[bb];
+                            if (c >= rem) { chosen = (uint32_t)bb; break; }
+                            rem -= c;
+                        }
+                        s_prefix = pref | (chosen << shift);
+                        s_rem = rem;
+                    }
+                    __syncthreads();
+                }
+                const uint32_t j_thresh = s_prefix;
+                for (uint32_t i = (uint32_t)tid; i < n_cand; i += 256u) {
+                    const uint32_t j = g_cand[i];
+                    if (j <= j_thresh && float_to_ordered_u32(__ldg(sc + j)) == thresh) {
+                        const uint32_t pos = atomicAdd(&s_wcnt, 1u);
+                        if ((int)pos < topk) dst[pos] = (int32_t)j;
+                    }
+                }
+            }
+            __syncthreads();
+            wcnt = s_wcnt;
+        }
     }
 
-    // Deterministic lowest-j tie-breaking over g_cand: find rem_eq-th smallest j with key == thresh
-    if (tid == 0) { s_prefix = 0u; s_rem = rem_eq; }
-    __syncthreads();
-    const int j_start_shift = (kv_len > 16777216) ? 24 : ((kv_len > 65536) ? 16 : 8);
-    for (int shift = j_start_shift; shift >= 0; shift -= 8) {
-        hist[tid] = 0u;
-        __syncthreads();
-        const uint32_t pref = s_prefix;
-        const uint32_t mask = (shift == 24) ? 0u : (~0u << (shift + 8));
-        for (uint32_t i = (uint32_t)tid; i < n_cand; i += 256u) {
-            const uint32_t j = g_cand[i];
-            if ((j & mask) == pref && float_to_ordered_u32(__ldg(sc + j)) == thresh) {
-                atomicAdd(&hist[(j >> shift) & 0xFFu], 1u);
+    // Fast exact lowest-j fill for ReLU 0.0f ties (key == 0x80000000u) when bound_bin == 0x800u.
+    // Zero LDS atomics, coalesced sequential reads, exits immediately once topk slots are filled.
+    if (bound_bin == 0x800u && (int)wcnt < topk) {
+        uint32_t cur_w = wcnt;
+        for (int base = 0; base < kv_len && (int)cur_w < topk; base += 256) {
+            if (tid == 0) s_any = 0u;
+            __syncthreads();
+            const int j = base + tid;
+            const uint32_t is_z = (j < kv_len && float_to_ordered_u32(__ldg(sc + j)) == 0x80000000u) ? 1u : 0u;
+            if (is_z) s_any = 1u;
+            hist[tid] = is_z;
+            __syncthreads();
+            if (!s_any) continue;
+            if (tid < 8) {
+                uint32_t s = 0u;
+                const int g0 = tid * 32;
+                #pragma unroll
+                for (int k = 0; k < 32; ++k) {
+                    const uint32_t v = hist[g0 + k];
+                    hist[g0 + k] = s;
+                    s += v;
+                }
+                s_grp[tid] = s;
             }
-        }
-        __syncthreads();
-        if (tid == 0) {
-            uint32_t rem = s_rem;
-            uint32_t chosen = 0u;
-            for (int bb = 0; bb < 256; ++bb) {
-                const uint32_t c = hist[bb];
-                if (c >= rem) { chosen = (uint32_t)bb; break; }
-                rem -= c;
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t acc = 0u;
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const uint32_t c = s_grp[g];
+                    s_grp[g] = acc;
+                    acc += c;
+                }
+                s_grp[8] = acc;
             }
-            s_prefix = pref | (chosen << shift);
-            s_rem = rem;
-        }
-        __syncthreads();
-    }
-    const uint32_t j_thresh = s_prefix;
-    for (uint32_t i = (uint32_t)tid; i < n_cand; i += 256u) {
-        const uint32_t j = g_cand[i];
-        if (j <= j_thresh && float_to_ordered_u32(__ldg(sc + j)) == thresh) {
-            const uint32_t pos = atomicAdd(&s_wcnt, 1u);
-            if ((int)pos < topk) dst[pos] = (int32_t)j;
+            __syncthreads();
+            const uint32_t batch_cnt = s_grp[8];
+            if (is_z) {
+                const uint32_t pos = cur_w + s_grp[tid >> 5] + hist[tid];
+                if ((int)pos < topk) dst[pos] = j;
+            }
+            cur_w += batch_cnt;
+            __syncthreads();
         }
     }
 }
