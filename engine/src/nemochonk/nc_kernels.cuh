@@ -10,8 +10,38 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 namespace strata::nemochonk {
+
+// Checked cuBLAS/hipBLAS helpers: catch pre-existing sticky errors, fail fast on BLAS errors,
+// and on Windows HIP absorb only a stale hipErrorInvalidValue left behind by a successful GEMM
+// (matching engine/src/prefill/gemm.cu:169-184).
+inline void nc_cublas_check_before(const char* what, int M, int N, int K) {
+    cudaError_t pre = cudaGetLastError();
+    if (pre != cudaSuccess) {
+        std::fprintf(stderr, "[nc] ERROR: pre-GEMM sticky CUDA/HIP error before %s (M=%d N=%d K=%d): %s\n",
+                     what, M, N, K, cudaGetErrorString(pre));
+        std::exit(1);
+    }
+}
+
+inline void nc_cublas_check_after(cublasStatus_t st, const char* what, int M, int N, int K) {
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "[nc] ERROR: %s failed (M=%d N=%d K=%d): cublasStatus=%d\n",
+                     what, M, N, K, static_cast<int>(st));
+        std::exit(1);
+    }
+#if defined(__HIPCC__) && defined(_WIN32)
+    hipError_t sticky = hipGetLastError();
+    if (sticky != hipSuccess && sticky != hipErrorInvalidValue) {
+        std::fprintf(stderr, "[nc] ERROR: %s left HIP error (M=%d N=%d K=%d): %s\n",
+                     what, M, N, K, hipGetErrorString(sticky));
+        std::exit(1);
+    }
+#endif
+}
 
 // Runtime SM capability query (cached per device): true on sm_80+ (Ampere/Ada/Hopper/Blackwell), false on sm_75 (Turing)
 bool nc_device_has_bf16_tc(int dev_id);

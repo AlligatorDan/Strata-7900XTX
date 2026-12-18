@@ -1887,10 +1887,13 @@ void nc_kquant_linear(cublasHandle_t handle,
         __half* c_f16 = a_f16 + (int64_t)M * K;
         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
         float alpha = 1.0f, beta = 0.0f;
-        cublasSetStream(handle, stream);
-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                     W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
-                     c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        nc_cublas_check_before("nc_kquant_linear:F16", M, N, K);
+        nc_cublas_check_after(cublasSetStream(handle, stream), "nc_kquant_linear:F16:SetStream", M, N, K);
+        nc_cublas_check_after(
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
+                         c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "nc_kquant_linear:F16", M, N, K);
         k_kq_f16_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f16, C, (int64_t)M * N);
         return;
     }
@@ -1908,10 +1911,13 @@ void nc_kquant_linear(cublasHandle_t handle,
         float* c_f32 = a_f32 + (int64_t)M * K;
         k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
         float alpha = 1.0f, beta = 0.0f;
-        cublasSetStream(handle, stream);
-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                     W.raw, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
-                     c_f32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        nc_cublas_check_before("nc_kquant_linear:F32", M, N, K);
+        nc_cublas_check_after(cublasSetStream(handle, stream), "nc_kquant_linear:F32:SetStream", M, N, K);
+        nc_cublas_check_after(
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         W.raw, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                         c_f32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+            "nc_kquant_linear:F32", M, N, K);
         k_kq_f32_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f32, C, (int64_t)M * N);
         return;
     }
@@ -1956,24 +1962,30 @@ void nc_kquant_linear(cublasHandle_t handle,
     if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
         std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear scratch undersized (have=%zu need=%zu ptr=%p)\n",
                      scratch_elems, need, (const void*)deq_scratch);
-        return;
+        std::exit(1);
     }
     float alpha = 1.0f, beta = 0.0f;
-    cublasSetStream(handle, stream);
+    nc_cublas_check_after(cublasSetStream(handle, stream), "nc_kquant_linear:SetStream", M, N, K);
     if (has_bf16_tc) {
         nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                     deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
-                     C, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        nc_cublas_check_before("nc_kquant_linear:BF16", M, N, K);
+        nc_cublas_check_after(
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
+                         C, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "nc_kquant_linear:BF16", M, N, K);
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
         __half* c_f16 = a_f16 + (int64_t)M * K;
         nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream);
         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                     w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
-                     c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        nc_cublas_check_before("nc_kquant_linear:F16", M, N, K);
+        nc_cublas_check_after(
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
+                         c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "nc_kquant_linear:F16", M, N, K);
         k_kq_f16_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f16, C, (int64_t)M * N);
     }
 }
@@ -1997,10 +2009,13 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         __half* a_f16 = reinterpret_cast<__half*>(deq_scratch);
         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
         float alpha = 1.0f, beta = 0.0f;
-        cublasSetStream(handle, stream);
-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                     W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
-                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        nc_cublas_check_before("nc_kquant_linear_f32:F16", M, N, K);
+        nc_cublas_check_after(cublasSetStream(handle, stream), "nc_kquant_linear_f32:F16:SetStream", M, N, K);
+        nc_cublas_check_after(
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
+                         C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "nc_kquant_linear_f32:F16", M, N, K);
         return;
     }
     if (W.qtype == NcQuantType::F32) {
@@ -2016,10 +2031,13 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         float* a_f32 = reinterpret_cast<float*>(deq_scratch);
         k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
         float alpha = 1.0f, beta = 0.0f;
-        cublasSetStream(handle, stream);
-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                     W.raw, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
-                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        nc_cublas_check_before("nc_kquant_linear_f32:F32", M, N, K);
+        nc_cublas_check_after(cublasSetStream(handle, stream), "nc_kquant_linear_f32:F32:SetStream", M, N, K);
+        nc_cublas_check_after(
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         W.raw, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                         C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+            "nc_kquant_linear_f32:F32", M, N, K);
         return;
     }
 
@@ -2063,23 +2081,29 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
         std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear_f32 scratch undersized (have=%zu need=%zu ptr=%p)\n",
                      scratch_elems, need, (const void*)deq_scratch);
-        return;
+        std::exit(1);
     }
     float alpha = 1.0f, beta = 0.0f;
-    cublasSetStream(handle, stream);
+    nc_cublas_check_after(cublasSetStream(handle, stream), "nc_kquant_linear_f32:SetStream", M, N, K);
     if (has_bf16_tc) {
         nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                     deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
-                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        nc_cublas_check_before("nc_kquant_linear_f32:BF16", M, N, K);
+        nc_cublas_check_after(
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
+                         C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "nc_kquant_linear_f32:BF16", M, N, K);
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
         nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream);
         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                     w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
-                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        nc_cublas_check_before("nc_kquant_linear_f32:F16", M, N, K);
+        nc_cublas_check_after(
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
+                         C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "nc_kquant_linear_f32:F16", M, N, K);
     }
 }
 

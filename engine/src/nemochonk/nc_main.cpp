@@ -125,6 +125,9 @@ void print_usage() {
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
+        "  --freeze-eprof         Read-only .eprof (never overwrite/update on exit)\n"
+        "  --profile-stages       Print low-perturbation per-stage GPU+CPU timing & hit breakdown\n"
+        "  --bench-prompt-file F  Use text from file F (non-repeating held-out prompt) for --bench\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
         "  --cpu-threads N        AVX2 CPU cold-expert threads (default: auto)\n"
         "  --temp F               Sampling temperature (default: 0.0 greedy; recommended: 1.0)\n"
@@ -520,7 +523,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 int main(int argc, char** argv) {
     NcEngineOpts opts;
-    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
+    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path, bench_prompt_file;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -583,6 +586,9 @@ int main(int argc, char** argv) {
         }
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--expert-profile") opts.expert_profile = nx();
+        else if (a == "--freeze-eprof") opts.freeze_eprof = true;
+        else if (a == "--profile-stages") opts.profile_stages = true;
+        else if (a == "--bench-prompt-file") bench_prompt_file = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
         else if (a == "--temp") temp = std::strtof(nx().c_str(), nullptr);
@@ -670,13 +676,33 @@ int main(int argc, char** argv) {
         if (unit.empty()) unit = {1500, 1600, 1700, 1800};
         std::vector<int> tail = tok.encode_plain(
             "Summarize the architecture and write a concise Python implementation of binary search.");
+        std::vector<int> file_tokens;
+        if (!bench_prompt_file.empty()) {
+            std::ifstream pf(bench_prompt_file, std::ios::binary);
+            if (!pf) {
+                std::fprintf(stderr, "ERROR: cannot open --bench-prompt-file '%s'\n", bench_prompt_file.c_str());
+                return 2;
+            }
+            std::string content((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+            file_tokens = tok.encode_plain(content);
+            std::fprintf(stderr, "[bench] loaded held-out prompt file '%s' (%zu bytes -> %zu tokens)\n",
+                         bench_prompt_file.c_str(), content.size(), file_tokens.size());
+        }
         auto make_prompt = [&](int pp_n) {
             std::vector<int> pr;
             pr.reserve((size_t)pp_n + 64);
             pr.push_back(TekkenTokenizer::ID_BOS);
             pr.push_back(TekkenTokenizer::ID_INST);
-            while ((int)pr.size() + (int)tail.size() + 1 < pp_n) {
-                pr.insert(pr.end(), unit.begin(), unit.end());
+            if (!file_tokens.empty()) {
+                size_t need = (size_t)std::max(0, pp_n - (int)tail.size() - 3);
+                while (pr.size() < 2 + need) {
+                    size_t take = std::min(file_tokens.size(), 2 + need - pr.size());
+                    pr.insert(pr.end(), file_tokens.begin(), file_tokens.begin() + (std::ptrdiff_t)take);
+                }
+            } else {
+                while ((int)pr.size() + (int)tail.size() + 1 < pp_n) {
+                    pr.insert(pr.end(), unit.begin(), unit.end());
+                }
             }
             pr.resize((size_t)std::max(2, pp_n - (int)tail.size() - 1));
             pr.insert(pr.end(), tail.begin(), tail.end());
@@ -694,6 +720,7 @@ int main(int argc, char** argv) {
             for (int rep = 0; rep < bench_repeats; ++rep) {
                 eng.reset_state();
                 eng.reset_stats();
+                if (opts.profile_stages) eng.reset_stage_profile();
                 int next_id = 0;
                 auto t0 = std::chrono::steady_clock::now();
                 if (!eng.forward_tokens(cur_prompt.data(), pp_n, false, nullptr, &next_id, err)) {
@@ -703,10 +730,22 @@ int main(int argc, char** argv) {
                 auto t1 = std::chrono::steady_clock::now();
                 double pp_s = std::chrono::duration<double>(t1 - t0).count();
                 double pp_tps = (double)pp_n / pp_s;
+                if (opts.profile_stages && rep + 1 == bench_repeats) {
+                    char plbl[64];
+                    std::snprintf(plbl, sizeof(plbl), "PP%d", pp_n);
+                    eng.print_stage_profile(plbl);
+                }
 
                 eng.reset_stats();
+                if (opts.profile_stages) eng.reset_stage_profile();
                 auto tg0 = std::chrono::steady_clock::now();
                 int generated = 0;
+                uint64_t tok_hash = 14695981039346656037ULL;
+                auto hash_tok = [&](int tid) {
+                    tok_hash ^= (uint64_t)(uint32_t)tid;
+                    tok_hash *= 1099511628211ULL;
+                };
+                hash_tok(next_id);
                 while (generated < bench_tg) {
                     if (next_id == TekkenTokenizer::ID_EOS) next_id = 1500 + (generated % 5000);
                     if (opts.load_mtp || opts.lookup_min_match > 0) {
@@ -715,6 +754,7 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "BENCH ERROR (mtp): %s\n", err.c_str());
                             return 1;
                         }
+                        for (int st_id : step_toks) hash_tok(st_id);
                         generated += (int)step_toks.size();
                         next_id = step_toks.back();
                     } else {
@@ -722,12 +762,18 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "BENCH ERROR (tg): %s\n", err.c_str());
                             return 1;
                         }
+                        hash_tok(next_id);
                         generated++;
                     }
                 }
                 auto tg1 = std::chrono::steady_clock::now();
                 double tg_s = std::chrono::duration<double>(tg1 - tg0).count();
                 double tg_tps = (double)generated / tg_s;
+                if (opts.profile_stages && rep + 1 == bench_repeats) {
+                    char tlbl[64];
+                    std::snprintf(tlbl, sizeof(tlbl), "TG%d@PP%d", generated, pp_n);
+                    eng.print_stage_profile(tlbl);
+                }
 
                 const auto& st = eng.stats();
                 double hit_pct = st.total_expert_lookups > 0
@@ -738,6 +784,8 @@ int main(int argc, char** argv) {
                             mode_lbl,
                             eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
                             (unsigned long long)st.lru_promotions);
+                std::fprintf(stderr, "[nc] parity_hash=0x%016llx (pp=%d tg=%d)\n",
+                             (unsigned long long)tok_hash, pp_n, generated);
     if (st.mtp_steps > 0) {
         std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,

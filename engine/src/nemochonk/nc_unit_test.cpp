@@ -2629,6 +2629,285 @@ static void bench_gpu_mxfp4_cold_vram() {
     cudaFree(d_wts); cudaFree(d_toks); cudaFree(d_grps_tc); cudaFree(d_grps_u4);
 }
 
+__global__ void k_wddm_noop() {}
+
+__global__ void k_wddm_write_flag(uint32_t* d_flag, uint32_t seq) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        __threadfence_system();
+        atomicExch(d_flag, seq);
+        __threadfence_system();
+    }
+}
+
+__global__ void k_graph_probe_add1(int32_t* p) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) p[0] += 1;
+}
+
+static void bench_wddm_and_dense_q8() {
+    cudaSetDevice(0);
+    cudaStream_t stream = nullptr;
+    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    cudaEvent_t ev = nullptr;
+    cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+
+    const int N_LAUNCH = 900;
+    const int N_SYNC   = 28;
+    const int PER_SYNC = N_LAUNCH / N_SYNC;
+    const int IT       = 20;
+
+    uint8_t* d_d2h = nullptr;
+    uint8_t* h_d2h = nullptr;
+    cudaMalloc(&d_d2h, 4096);
+    cudaHostAlloc(&h_d2h, 4096, cudaHostAllocDefault);
+
+    volatile uint32_t* h_flag = nullptr;
+    uint32_t* d_flag = nullptr;
+    cudaHostAlloc((void**)&h_flag, sizeof(uint32_t), cudaHostAllocPortable | cudaHostAllocMapped);
+    cudaHostGetDevicePointer(&d_flag, (void*)h_flag, 0);
+    *h_flag = 0;
+
+    // Warmup
+    for (int i = 0; i < 64; ++i) k_wddm_noop<<<1, 32, 0, stream>>>();
+    cudaStreamSynchronize(stream);
+
+    std::printf("\n=== WDDM Launch / Sync / Flush / Doorbell Probe (900 launches, 28 router syncs) ===\n");
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < IT; ++it) {
+            for (int i = 0; i < N_LAUNCH; ++i) k_wddm_noop<<<1, 32, 0, stream>>>();
+            cudaStreamSynchronize(stream);
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / IT;
+        std::printf("1) 900 empty launches + 1 final sync:              %7.3f ms (%.2f us/launch)\n", ms, ms * 1000.0 / N_LAUNCH);
+    }
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < IT; ++it) {
+            for (int s = 0; s < N_SYNC; ++s) {
+                for (int i = 0; i < PER_SYNC; ++i) k_wddm_noop<<<1, 32, 0, stream>>>();
+                cudaEventRecord(ev, stream);
+                cudaEventSynchronize(ev);
+            }
+            cudaStreamSynchronize(stream);
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / IT;
+        std::printf("2) 900 launches + 28x evRecord+evSync:             %7.3f ms\n", ms);
+    }
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < IT; ++it) {
+            for (int s = 0; s < N_SYNC; ++s) {
+                for (int i = 0; i < PER_SYNC / 2; ++i) k_wddm_noop<<<1, 32, 0, stream>>>();
+                cudaEventRecord(ev, stream);
+                (void)cudaStreamQuery(stream); // WDDM kick
+                for (int i = 0; i < PER_SYNC / 2; ++i) k_wddm_noop<<<1, 32, 0, stream>>>();
+                cudaEventSynchronize(ev);
+            }
+            cudaStreamSynchronize(stream);
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / IT;
+        std::printf("3) 900 launches + 28x evRec+QueryKick+mix+evSync:  %7.3f ms\n", ms);
+    }
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < IT; ++it) {
+            for (int s = 0; s < N_SYNC; ++s) {
+                for (int i = 0; i < PER_SYNC / 2; ++i) k_wddm_noop<<<1, 32, 0, stream>>>();
+                cudaMemcpyAsync(h_d2h, d_d2h, 3200, cudaMemcpyDeviceToHost, stream);
+                cudaEventRecord(ev, stream);
+                for (int i = 0; i < PER_SYNC / 2; ++i) k_wddm_noop<<<1, 32, 0, stream>>>();
+                cudaEventSynchronize(ev);
+            }
+            cudaStreamSynchronize(stream);
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / IT;
+        std::printf("4) 900 launches + 28x 3.2KB D2H + mix + evSync:    %7.3f ms\n", ms);
+    }
+    {
+        uint32_t seq = 0;
+        int timeouts = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < IT; ++it) {
+            for (int s = 0; s < N_SYNC; ++s) {
+                for (int i = 0; i < PER_SYNC / 2; ++i) k_wddm_noop<<<1, 32, 0, stream>>>();
+                cudaMemcpyAsync(h_d2h, d_d2h, 3200, cudaMemcpyDeviceToHost, stream);
+                ++seq;
+                k_wddm_write_flag<<<1, 32, 0, stream>>>(d_flag, seq);
+                (void)cudaStreamQuery(stream); // WDDM kick
+                for (int i = 0; i < PER_SYNC / 2; ++i) k_wddm_noop<<<1, 32, 0, stream>>>();
+                auto w0 = std::chrono::steady_clock::now();
+                while (*h_flag < seq) {
+                    if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() > 25.0) {
+                        timeouts++;
+                        cudaStreamSynchronize(stream);
+                        break;
+                    }
+                }
+            }
+            cudaStreamSynchronize(stream);
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / IT;
+        std::printf("5) 900 launches + 28x D2H + doorbell+QueryKick:    %7.3f ms (timeouts=%d)\n", ms, timeouts);
+    }
+
+    // 6) Windows HIP / CUDA Graph Capture Probe
+    {
+        int32_t* d_val = nullptr;
+        cudaMalloc(&d_val, sizeof(int32_t));
+        cudaMemset(d_val, 0, sizeof(int32_t));
+#if defined(STRATA_USE_HIP)
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        hipError_t e1 = hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal);
+        if (e1 == hipSuccess) {
+            for (int i = 0; i < 8; ++i) k_graph_probe_add1<<<1, 32, 0, stream>>>(d_val);
+            hipError_t e2 = hipStreamEndCapture(stream, &graph);
+            if (e2 == hipSuccess && graph != nullptr) {
+                hipError_t e3 = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+                if (e3 == hipSuccess && exec != nullptr) {
+                    hipError_t e4 = hipGraphLaunch(exec, stream);
+                    hipStreamSynchronize(stream);
+                    int32_t hv = -1;
+                    hipMemcpy(&hv, d_val, sizeof(int32_t), hipMemcpyDeviceToHost);
+                    std::printf("6) HIP Graph Capture Probe:                        %s (val=%d, expect=8, launch=%s)\n",
+                                (e4 == hipSuccess && hv == 8) ? "SUPPORTED+VERIFIED" : "LAUNCH_FAIL",
+                                hv, hipGetErrorString(e4));
+                    hipGraphExecDestroy(exec);
+                } else {
+                    std::printf("6) HIP Graph Capture Probe:                        INSTANTIATE_FAIL (%s)\n", hipGetErrorString(e3));
+                }
+                hipGraphDestroy(graph);
+            } else {
+                std::printf("6) HIP Graph Capture Probe:                        END_CAPTURE_FAIL (%s)\n", hipGetErrorString(e2));
+            }
+        } else {
+            std::printf("6) HIP Graph Capture Probe:                        BEGIN_CAPTURE_UNSUPPORTED (%s)\n", hipGetErrorString(e1));
+        }
+#else
+        std::printf("6) CUDA Graph Capture Probe:                       skipped (non-HIP)\n");
+#endif
+        cudaFree(d_val);
+    }
+
+    // 7) Cold-VRAM Q8_0 Dense GEMV (M=1, M=4) + Prefill (T=1024) Microbench at real NemoChonk shapes
+    {
+        std::printf("\n=== Cold-VRAM Q8_0 Dense Microbench (NemoChonk shapes, ~280 MiB pool) ===\n");
+        cublasHandle_t cublas = nullptr;
+        cublasCreate(&cublas);
+        struct Shape { const char* name; int N; int K; int reps; };
+        // Use multiple independent weight copies so working set > 256 MiB (>2.6x 96 MiB Infinity Cache)
+        const Shape shapes[] = {
+            {"GDP_fused6 [18528x3072]", 18528, 3072, 5},
+            {"Shared_W1  [ 4096x3072]",  4096, 3072, 20},
+            {"Shared_W2  [ 3072x4096]",  3072, 4096, 20},
+            {"LM_Head   [262144x3072]",262144, 3072, 1},
+        };
+        const int max_M = 1024;
+        __nv_bfloat16* d_A = nullptr;
+        __nv_bfloat16* d_C = nullptr;
+        float* d_Cf32 = nullptr;
+        __nv_bfloat16* d_deq = nullptr;
+        uint8_t* d_act = nullptr;
+        cudaMalloc(&d_A, (size_t)max_M * 4096 * 2);
+        cudaMalloc(&d_C, (size_t)max_M * 18528 * 2);
+        cudaMalloc(&d_Cf32, (size_t)6 * 262144 * 4);
+        cudaMalloc(&d_deq, (size_t)18528 * 3072 * 2);
+        cudaMalloc(&d_act, (size_t)6 * nc_act_img_col_bytes(4096));
+        cudaMemset(d_A, 0x3C, (size_t)max_M * 4096 * 2);
+
+        cudaEvent_t ea = nullptr, eb = nullptr;
+        cudaEventCreate(&ea); cudaEventCreate(&eb);
+
+        for (const auto& sh : shapes) {
+            const size_t row_b = (size_t)(sh.K / 32) * 34u;
+            const size_t mat_b = (size_t)sh.N * row_b;
+            uint8_t* d_pool = nullptr;
+            if (cudaMalloc(&d_pool, mat_b * (size_t)sh.reps) != cudaSuccess) {
+                std::printf("  %-26s SKIP (alloc %.1f MiB failed)\n", sh.name, (double)(mat_b * sh.reps) / (1024.0 * 1024.0));
+                continue;
+            }
+            cudaMemset(d_pool, 0x11, mat_b * (size_t)sh.reps);
+            std::vector<NcLinearWeight> ws((size_t)sh.reps);
+            for (int r = 0; r < sh.reps; ++r) {
+                ws[(size_t)r].qtype = NcQuantType::Q8_0;
+                ws[(size_t)r].N = sh.N;
+                ws[(size_t)r].K = sh.K;
+                ws[(size_t)r].raw = d_pool + (size_t)r * mat_b;
+            }
+            const bool f32_out = (sh.N > 65536);
+
+            // M=1 decode
+            nc_quant_bf16_to_act_img(d_A, d_act, 1, sh.K, stream);
+            for (int r = 0; r < sh.reps; ++r) {
+                if (f32_out) nc_linear_f32(cublas, d_A, ws[(size_t)r], d_Cf32, 1, d_deq, stream, d_act, d_act, (size_t)18528 * 3072);
+                else nc_linear(cublas, d_A, ws[(size_t)r], d_C, 1, d_deq, stream, d_act, d_act, (size_t)18528 * 3072);
+            }
+            cudaStreamSynchronize(stream);
+            const int it1 = f32_out ? 6 : 4;
+            cudaEventRecord(ea, stream);
+            for (int it = 0; it < it1; ++it) {
+                for (int r = 0; r < sh.reps; ++r) {
+                    if (f32_out) nc_linear_f32(cublas, d_A, ws[(size_t)r], d_Cf32, 1, d_deq, stream, d_act, d_act, (size_t)18528 * 3072);
+                    else nc_linear(cublas, d_A, ws[(size_t)r], d_C, 1, d_deq, stream, d_act, d_act, (size_t)18528 * 3072);
+                }
+            }
+            cudaEventRecord(eb, stream);
+            cudaEventSynchronize(eb);
+            float ms_m1 = 0.0f;
+            cudaEventElapsedTime(&ms_m1, ea, eb);
+            ms_m1 /= (float)(it1 * sh.reps);
+            double bw_m1 = ((double)mat_b / 1e9) / (ms_m1 / 1e3);
+
+            // M=4 MTP verify
+            nc_quant_bf16_to_act_img(d_A, d_act, 4, sh.K, stream);
+            cudaEventRecord(ea, stream);
+            for (int it = 0; it < it1; ++it) {
+                for (int r = 0; r < sh.reps; ++r) {
+                    if (f32_out) nc_linear_f32(cublas, d_A, ws[(size_t)r], d_Cf32, 4, d_deq, stream, d_act, d_act, (size_t)18528 * 3072);
+                    else nc_linear(cublas, d_A, ws[(size_t)r], d_C, 4, d_deq, stream, d_act, d_act, (size_t)18528 * 3072);
+                }
+            }
+            cudaEventRecord(eb, stream);
+            cudaEventSynchronize(eb);
+            float ms_m4 = 0.0f;
+            cudaEventElapsedTime(&ms_m4, ea, eb);
+            ms_m4 /= (float)(it1 * sh.reps);
+            double bw_m4 = ((double)mat_b / 1e9) / (ms_m4 / 1e3);
+
+            // T=1024 prefill (dequant + cublasGemmEx), skip lm_head
+            if (!f32_out) {
+                nc_linear(cublas, d_A, ws[0], d_C, 1024, d_deq, stream, nullptr, d_act, (size_t)18528 * 3072);
+                cudaStreamSynchronize(stream);
+                cudaEventRecord(ea, stream);
+                for (int r = 0; r < sh.reps; ++r) {
+                    nc_linear(cublas, d_A, ws[(size_t)r], d_C, 1024, d_deq, stream, nullptr, d_act, (size_t)18528 * 3072);
+                }
+                cudaEventRecord(eb, stream);
+                cudaEventSynchronize(eb);
+                float ms_pf = 0.0f;
+                cudaEventElapsedTime(&ms_pf, ea, eb);
+                ms_pf /= (float)sh.reps;
+                double tflops = (2.0 * 1024.0 * (double)sh.N * (double)sh.K / 1e12) / (ms_pf / 1e3);
+                std::printf("  %-26s | M=1: %6.3f ms (%5.1f GB/s) | M=4: %6.3f ms (%5.1f GB/s) | T=1024: %6.3f ms (%5.1f TFLOPS)\n",
+                            sh.name, ms_m1, bw_m1, ms_m4, bw_m4, ms_pf, tflops);
+            } else {
+                std::printf("  %-26s | M=1: %6.3f ms (%5.1f GB/s) | M=4: %6.3f ms (%5.1f GB/s)\n",
+                            sh.name, ms_m1, bw_m1, ms_m4, bw_m4);
+            }
+            cudaFree(d_pool);
+        }
+        cudaEventDestroy(ea); cudaEventDestroy(eb);
+        cudaFree(d_A); cudaFree(d_C); cudaFree(d_Cf32); cudaFree(d_deq); cudaFree(d_act);
+        cublasDestroy(cublas);
+    }
+
+    cudaFreeHost((void*)h_flag);
+    cudaFreeHost(h_d2h);
+    cudaFree(d_d2h);
+    cudaEventDestroy(ev);
+    cudaStreamDestroy(stream);
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -2638,6 +2917,10 @@ int main(int argc, char** argv) {
         }
         if (std::strcmp(argv[i], "--bench-gpu-mxfp4") == 0) {
             bench_gpu_mxfp4_cold_vram();
+            return 0;
+        }
+        if (std::strcmp(argv[i], "--bench-wddm") == 0) {
+            bench_wddm_and_dense_q8();
             return 0;
         }
     }

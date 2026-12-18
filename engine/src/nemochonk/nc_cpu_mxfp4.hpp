@@ -87,6 +87,9 @@ public:
     int num_threads() const { return num_threads_; }
     Mxfp4IsaMode isa_mode() const { return mxfp4_mode_; }
     bool pinned() const { return pin_enabled_; }
+    void set_profile_timing(bool on) { profile_timing_ = on; }
+    double last_compute_ms() const { return last_compute_ms_; }
+    double last_merge_ms() const { return last_merge_ms_; }
 
     // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
     void run_groups(const CpuExpertGroup* groups, int n_groups,
@@ -146,6 +149,9 @@ private:
     std::vector<float> tls_out_;
     std::atomic<int> phase_{0};
     std::atomic<int> next_work_{0};
+    bool profile_timing_ = false;
+    double last_compute_ms_ = 0.0;
+    double last_merge_ms_ = 0.0;
 
     // Persistent async coordinator thread for GPU/CPU overlap
     std::thread async_thread_;

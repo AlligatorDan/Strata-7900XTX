@@ -46,6 +46,8 @@ struct NcEngineOpts {
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
+    bool freeze_eprof = false;          // --freeze-eprof: read-only .eprof (never overwrite on unload)
+    bool profile_stages = false;        // --profile-stages: low-perturbation GPU+CPU stage telemetry
     bool quiet = false;
 };
 
@@ -298,6 +300,8 @@ public:
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
+    void reset_stage_profile();
+    void print_stage_profile(const char* label) const;
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
 

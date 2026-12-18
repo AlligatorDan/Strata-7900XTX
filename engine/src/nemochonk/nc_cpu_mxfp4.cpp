@@ -1759,6 +1759,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         }
     };
 
+    const auto prof_t0 = profile_timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     run_phase(0);
     if (has_kq_groups_) {
         if (total_toks >= 4 && num_threads_ > 1) {
@@ -1772,11 +1773,17 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         }
     }
     run_phase(1);
+    const auto prof_t1 = profile_timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
     for (int t = 0; t < num_threads_; ++t) {
         const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
         for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
+    }
+    if (profile_timing_) {
+        const auto prof_t2 = std::chrono::steady_clock::now();
+        last_compute_ms_ = std::chrono::duration<double, std::milli>(prof_t1 - prof_t0).count();
+        last_merge_ms_   = std::chrono::duration<double, std::milli>(prof_t2 - prof_t1).count();
     }
 }
 
