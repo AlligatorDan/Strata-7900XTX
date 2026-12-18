@@ -119,7 +119,6 @@ Unit tests:
   "STRATA_PF_DM16": "1",
   "STRATA_PF_HCDOWN": "2",
   "STRATA_PF_FUSED": "1",
-  "STRATA_MTP_DRAFT_VOCAB": "<path/to/draft_vocab_en.bin>",
   "STRATA_ATTN_V3": "1",
   "STRATA_SELECT_LONG": "1",
   "STRATA_SELECT_LONG_AT": "16384",
