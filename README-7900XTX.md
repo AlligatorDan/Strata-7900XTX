@@ -315,19 +315,20 @@ Measured on RX 7900 XTX (`gfx1100`, 24 GiB VRAM, Windows 11, HIP `q4_lite`, `Qwe
 
 **Live T3 Code Multi-Agent Swarm Comparison (`Qwen4-35B-A3B` IQ3_S, `T=0.6`, real OpenCode multi-turn codebase audits):**
 
-| Live Swarm Metric | Prior `--batch 6` (`pf16K/kvr16K/ram`, `914 MiB` free, `SLOT_READ=0`) | Prior `--batch 5` (`pf16K/kvr16K/ram`, `1,239 MiB` free, `SLOT_READ=1`) | **New `--batch 6` Headroom** (`pf8K/kvr8K/mmap`, `2,113 MiB` free, `SLOT_READ=1`)* |
+| Live Swarm Metric | Prior `--batch 6` (`pf16K/kvr16K/ram`, `914 MiB` free, `SLOT_READ=0`) | Prior `--batch 5` (`pf16K/kvr16K/ram`, `1,239 MiB` free, `SLOT_READ=1`) | **New `--batch 6` Headroom** (`pf8K/kvr8K/mmap`, `LM_TOKENS=16384`, `2,109 MiB` free, `SLOT_READ=1`) |
 |---|---:|---:|---:|
-| **Agents completed cleanly** | 5 / 6 *(1 interrupted on `grep` loop)* | **5 / 5** *(0 loops, 0 cancels)* | **6 / 6** *(0 loops, 0 cancels)* |
-| **Pure GPU batched decode** | `460.6 rows/s` (`17.91 ms/w`) | `432.6 rows/s` (`15.38 ms/w`) | **`410.2 rows/s` (`15.28 ms/w`, `-14.7%` ITL)** |
-| **Wall-clock batch throughput (incl. admissions)** | `315.7 rows/s` over `660.8 s` | **`320.9 rows/s`** over `399.2 s` | `274.9 rows/s` over `369.4 s` *(tail burst `99.7%` duty)*\* |
-| **Batch decode duty cycle** | `68.5%` | **`74.2%`** | `67.0%` *(includes `37.4 s` WDDM spill before `LM_TOKENS=16384` cap)*\* |
-| **Small `<500` tok non-BCO serial prefill turns** | `133` turns (`43.6 s`) | `33` turns (`12.1 s`) | **`23` turns (`7.3 s`, `-83%` vs prior B6)** |
-| **`BCO` coalesced prefills** | `0 / 7` *(all 7 declined)* | `4 / 7` | **`5 / 7`** *(2 followers + 3 lead+followers; 13K super-chunk `8,137 tok/s`)* |
-| **`STRATA_SLOT_READ=1` in-slot turns** | `0` | **`26` turns** (`0.30 ms` setup) | **`20` turns** (`0.30 ms` setup) |
-| **Batch MTP acceptance** | `80.3%` (`92,918 / 115,672`) | `89.6%` (`60,545 / 67,555`) | **`90.1%`** (`48,139 / 53,451`, exact `top` gate) |
-| **KV `OVERFLOW` warnings** | `51` | **`0`** | `3` *(masked safely on 90K–114K wide solo windows)* |
+| **Agents completed cleanly** | 5 / 6 *(1 interrupted on `grep` loop)* | **5 / 5** *(0 loops, 0 cancels)* | **6 / 6** *(0 loops, 0 cancels, `178.5K` max ctx)* |
+| **Window latency (`ms/window`)** | `17.91 ms` (`460.6` pure r/s) | `15.38 ms` (`432.6` pure r/s) | **`13.73 ms`** (`-23.3%` ITL; main 6-slot burst `439.5` pure / `311.9` wall r/s) |
+| **Batch decode duty cycle** | `68.5%` *(31.5% paused)* | `74.2%` *(25.8% paused)* | **`78.0%`** *(only `22.0%` paused; tail bursts `99.7%–100.0%`)* |
+| **`BCO` coalesced prefills** | `0 / 7` *(all 7 declined)* | `4 / 7` | **`3 / 3` (`100%`, `0` declines!)** — `33.1K` burst in `3.87 s` (**`8,547 tok/s`**), `24.9K` in `2.89 s` (**`8,634 tok/s`**) |
+| **VRAM free before `BCO` super-chunks** | `914 MiB` *(declined)* | `1,128–1,134 MiB` | **`2,022–2,032 MiB`** *(rock-solid; `0` DXGI collapse)* |
+| **`STRATA_SLOT_READ=1` in-slot turns** | `0` | `26` turns (`0.30 ms` setup) | **`25` turns** (**`0.20 ms`** median setup) |
+| **Small `<500` tok non-BCO serial prefill** | `133` turns (`43.6 s`) | `33` turns (`12.1 s`) | `40` turns (**`14.7 s`**, `-66%` vs prior B6) |
+| **Batch MTP acceptance** | `80.3%` (`92,918 / 115,672`) | `89.6%` (`60,545 / 67,555`) | **`98.1%`** (`54,844 / 55,911`, exact `top` gate) |
+| **Per-turn HTTP decode (`tok/s`)** | — | med `88.0` · mean `95.2` · max `214.1` | **med `91.5` · mean `114.1` · min `28.0` · max `239.8`** (`150` turns, `119,307` tok) |
+| **KV `OVERFLOW` warnings / Post-swarm RAM** | `51` / `~11.9 GiB` free | **`0`** / `~11.9 GiB` free | `12` *(masked safely at `178.5K`)* / **`14.41 GiB` free** |
 
-*\*Note on `STRATA_PREFILL_LM_TOKENS=16384`: During the New Batch-6 swarm (which ran with `STRATA_PREFILL_LM_TOKENS=80000`), two giant `37.7K` / `23.8K` single super-chunks (`~1.05 GiB`) exceeded Windows WDDM's retained-pool headroom (`23.1 s` + `14.3 s` = `37.4 s` PCIe spill and temporarily lowered DXGI headroom to `256 MiB`, causing the 2 `BCO` declines), whereas the 2-pass `13.3K` super-chunk in the same run flew at `8,137 tok/s`. Production configs now cap `"STRATA_PREFILL_LM_TOKENS": "16384"` (`<= ~460 MiB`/super-chunk) to prevent WDDM super-chunk paging.*
+*Why `STRATA_PREFILL_LM_TOKENS=16384` matters on Windows WDDM: an earlier New Batch-6 swarm run with `STRATA_PREFILL_LM_TOKENS=80000` allowed a single `37,716`-token (`~1.05 GiB`) super-chunk that spilled in WDDM (`23.1 s` at `1,633 tok/s`) and shrank DXGI headroom to `256 MiB` (`5/7` `BCO`, `67.0%` duty, `74.0` median HTTP tok/s). Capping `STRATA_PREFILL_LM_TOKENS=16384` (`<= ~460 MiB`/super-chunk) eliminated the spill completely (`8,547–8,634 tok/s`, `3/3` `BCO`, `2,022–2,032 MiB` steady free VRAM, `78.0%` duty, `91.5` median / `114.1` mean HTTP tok/s).*
 
 - **Wave D Opt-In Highlights (`6ecc693f5` + audit hardening on RX 7900 XTX):**
   - `STRATA_MTP_EARLY_STOP=1` (`STRATA_SPEC_PROB=1`, `STRATA_SPEC_MIN_P=0.5`): Solo `GEN` decode **204.6 → 262.6 tok/s** short (**+28.3%** at B5; **+17.2%** at B6), **222.4 → 261.9 tok/s** at 8K (**+17.8%** at B5; **+23.6%** at B6), **186.8 → 216.2 tok/s** at 32K (**+15.7%**), with 0% regression on `BGEN-1`/`BGEN-5`/`BGEN-6`.
