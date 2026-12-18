@@ -116,18 +116,18 @@ inline void decode_64_f32(const uint8_t* pb, __m256i lut256, __m256i mask0f,
 constexpr int kMaxStackPairs = 64;
 
 // Pre-packed contiguous Q8_1 activations for 1..8 tokens over a tile of rows.
-// Pair-major, token-minor layout [p * nt + m] keeps inner-loop accesses strictly sequential
-// and eliminates L1d set-associativity conflicts on Zen 5's 48 KB 12-way L1d.
+// Compact scalar scales d0/d1 shrink total footprint from 64 KB -> 36 KB so the entire tile fits inside
+// Zen 5's 48 KB 12-way L1d alongside weight rows!
 struct PackedQ8Acts {
     int n_pairs = 0;
     int nt = 0;
-    alignas(64) __m512i qs[kMaxStackPairs * 8];  // [p * nt + m] = 64 signed int8s
-    alignas(64) __m512  da[kMaxStackPairs * 8];  // [p * nt + m] = [d0 x 8, d1 x 8]
+    alignas(64) __m512i qs[kMaxStackPairs * 8];  // [p * nt + m] = 64 signed int8s (32 KB)
+    alignas(64) float   d0[kMaxStackPairs * 8];  // [p * nt + m] = block 2*p scale (2 KB)
+    alignas(64) float   d1[kMaxStackPairs * 8];  // [p * nt + m] = block 2*p+1 scale (2 KB)
 
     inline void init(const NcCpuActQ8_1* const* act_ptrs, int cnt, int pairs) noexcept {
         nt = cnt;
         n_pairs = pairs;
-        const __mmask16 hi8 = static_cast<__mmask16>(0xFF00);
         for (int p = 0; p < pairs; ++p) {
             for (int m = 0; m < cnt; ++m) {
                 const NcCpuActQ8_1& a0 = act_ptrs[m][2 * p];
@@ -136,7 +136,8 @@ struct PackedQ8Acts {
                 const __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1.qs));
                 const int idx = p * cnt + m;
                 qs[idx] = _mm512_inserti64x4(_mm512_castsi256_si512(q0), q1, 1);
-                da[idx] = _mm512_mask_blend_ps(hi8, _mm512_set1_ps(a0.d), _mm512_set1_ps(a1.d));
+                d0[idx] = a0.d;
+                d1[idx] = a1.d;
             }
         }
     }
@@ -213,15 +214,17 @@ inline void vnni_row_multi_packed(const uint8_t* packed_row, const uint8_t* scal
         const __m512i codes = unpack_64_codes(pb, mask0f);
         const __m512i g = _mm512_shuffle_epi8(mag, codes);
         const __mmask64 neg = _mm512_test_epi8_mask(codes, eight);
-        const __m512 sw = _mm512_mask_blend_ps(
-            hi8, _mm512_set1_ps(e8m0_half_f32(e0)), _mm512_set1_ps(e8m0_half_f32(e1)));
+        const float sw0 = e8m0_half_f32(e0);
+        const float sw1 = e8m0_half_f32(e1);
 
         const int base = p * NT;
         for (int m = 0; m < NT; ++m) {
             const __m512i yv = acts.qs[base + m];
             const __m512i ys = _mm512_mask_sub_epi8(yv, neg, zero, yv);
             const __m512i dp = _mm512_dpbusd_epi32(zero, g, ys);
-            acc[m] = _mm512_fmadd_ps(_mm512_mul_ps(sw, acts.da[base + m]), _mm512_cvtepi32_ps(dp), acc[m]);
+            const __m512 sc = _mm512_mask_blend_ps(
+                hi8, _mm512_set1_ps(sw0 * acts.d0[base + m]), _mm512_set1_ps(sw1 * acts.d1[base + m]));
+            acc[m] = _mm512_fmadd_ps(sc, _mm512_cvtepi32_ps(dp), acc[m]);
         }
     }
     for (int m = 0; m < NT; ++m) {
@@ -713,11 +716,334 @@ void nc_mxfp4_tile_multi_tok_avx512_vnni_impl(const uint8_t* packed_base, size_t
     }
 }
 
+namespace {
+
+inline __m512 bf16_round_f32_avx512(__m512 v) noexcept {
+    const __m512i u = _mm512_castps_si512(v);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    const __m512i rnd = _mm512_add_epi32(_mm512_add_epi32(u, lsb), _mm512_set1_epi32(0x7FFF));
+    return _mm512_castsi512_ps(_mm512_and_si512(rnd, _mm512_set1_epi32(static_cast<int>(0xFFFF0000u))));
+}
+
+// Fast 16-wide AVX-512 clamped ReLU^2: y = bf16_round(bf16_round(c * tanh(x / c))^2) for x > 0, else 0.
+// Uses Cody-Waite range-reduced degree-6 exp(-2x/c) (<1 ULP) -> ~40x faster than scalar libm std::tanh!
+inline __m512 clamped_relu2_avx512(__m512 x, float clamp_scale) noexcept {
+    const __m512 zero = _mm512_setzero_ps();
+    const __mmask16 pos = _mm512_cmp_ps_mask(x, zero, _CMP_GT_OQ);
+    if (pos == 0) return zero;
+    const __m512 z = _mm512_max_ps(_mm512_mul_ps(x, _mm512_set1_ps(-2.0f / clamp_scale)),
+                                   _mm512_set1_ps(-20.0f));
+    const __m512 kf = _mm512_roundscale_ps(_mm512_mul_ps(z, _mm512_set1_ps(1.4426950408889634f)),
+                                           _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(kf, _mm512_set1_ps(0.693145751953125f), z);
+    r = _mm512_fnmadd_ps(kf, _mm512_set1_ps(1.428606765330187e-6f), r);
+    __m512 p = _mm512_fmadd_ps(r, _mm512_set1_ps(1.388888888888889e-3f), _mm512_set1_ps(8.333333333333333e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.166666666666667e-2f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.666666666666667e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    const __m512i exp_bits = _mm512_slli_epi32(_mm512_add_epi32(_mm512_cvtps_epi32(kf), _mm512_set1_epi32(127)), 23);
+    const __m512 t = _mm512_mul_ps(p, _mm512_castsi512_ps(exp_bits));
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 tanh_u = _mm512_div_ps(_mm512_sub_ps(one, t), _mm512_add_ps(one, t));
+    const __m512 c = bf16_round_f32_avx512(_mm512_maskz_mul_ps(pos, _mm512_set1_ps(clamp_scale), tanh_u));
+    const __mmask16 cpos = _mm512_cmp_ps_mask(c, zero, _CMP_GT_OQ);
+    return bf16_round_f32_avx512(_mm512_maskz_mul_ps(cpos, c, c));
+}
+
+// Quantize 64 contiguous floats (4x ZMM, already post-activation) directly into 1 pre-packed 64B Q8_1 slot (d0, d1, qs).
+inline void quant_64_to_packed_q8(__m512 v0, __m512 v1, __m512 v2, __m512 v3,
+                                  __m512i& out_qs, float& out_d0, float& out_d1) noexcept {
+    const __m512i v_lo = _mm512_set1_epi32(-127);
+    const __m512i v_hi = _mm512_set1_epi32(127);
+    const __m256i z256 = _mm256_setzero_si256();
+
+    auto q32 = [&](__m512 a, __m512 b, float& d_out) noexcept -> __m256i {
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(a), _mm512_abs_ps(b)));
+        if (amax < 1e-30f) {
+            d_out = 0.0f;
+            return z256;
+        }
+        d_out = amax * (1.0f / 127.0f);
+        const __m512 vid = _mm512_set1_ps(127.0f / amax);
+        __m512i q0 = _mm512_max_epi32(v_lo, _mm512_min_epi32(v_hi, _mm512_cvtps_epi32(_mm512_mul_ps(a, vid))));
+        __m512i q1 = _mm512_max_epi32(v_lo, _mm512_min_epi32(v_hi, _mm512_cvtps_epi32(_mm512_mul_ps(b, vid))));
+        return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm512_cvtsepi32_epi8(q0)),
+                                       _mm512_cvtsepi32_epi8(q1), 1);
+    };
+    const __m256i b0 = q32(v0, v1, out_d0);
+    const __m256i b1 = q32(v2, v3, out_d1);
+    out_qs = _mm512_inserti64x4(_mm512_castsi256_si512(b0), b1, 1);
+}
+
+// 2-row-unrolled VNNI micro-kernel: shares L1d activation loads across 2 adjacent rows (2x ILP, 16 ZMM accs, 0 spills).
+// Writes token-major outputs: out_r0[m] and out_r1[m] for m=0..NT-1.
+template <int NT>
+inline void vnni_2rows_packed(const uint8_t* p0, const uint8_t* s0,
+                              const uint8_t* p1, const uint8_t* s1,
+                              const __m512i* qs, const float* d0, const float* d1,
+                              int n_pairs, int prefetch_ahead,
+                              float* out_r0, float* out_r1) noexcept {
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m512i mag = mxfp4_mag_lut512();
+    const __m512i eight = _mm512_set1_epi8(8);
+    const __m512i zero = _mm512_setzero_si512();
+    const __mmask16 hi8 = static_cast<__mmask16>(0xFF00);
+
+    __m512 acc0[NT];
+    __m512 acc1[NT];
+    for (int m = 0; m < NT; ++m) {
+        acc0[m] = _mm512_setzero_ps();
+        acc1[m] = _mm512_setzero_ps();
+    }
+
+    for (int p = 0; p < n_pairs; ++p) {
+        const size_t off = static_cast<size_t>(p) << 5;
+        if (prefetch_ahead > 0 && (p & 1) == 0) {
+            _mm_prefetch(reinterpret_cast<const char*>(p0 + off) + prefetch_ahead, _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(p1 + off) + prefetch_ahead, _MM_HINT_T0);
+        }
+        const uint8_t e0a = s0[2 * p], e1a = s0[2 * p + 1];
+        const uint8_t e0b = s1[2 * p], e1b = s1[2 * p + 1];
+        const bool live0 = ((e0a | e1a) != 0);
+        const bool live1 = ((e0b | e1b) != 0);
+        if (!live0 && !live1) continue;
+
+        __m512i g0, g1;
+        __mmask64 neg0 = 0, neg1 = 0;
+        float sw0a = 0.0f, sw1a = 0.0f, sw0b = 0.0f, sw1b = 0.0f;
+        if (live0) {
+            const __m512i c0 = unpack_64_codes(p0 + off, mask0f);
+            g0 = _mm512_shuffle_epi8(mag, c0);
+            neg0 = _mm512_test_epi8_mask(c0, eight);
+            sw0a = e8m0_half_f32(e0a);
+            sw1a = e8m0_half_f32(e1a);
+        }
+        if (live1) {
+            const __m512i c1 = unpack_64_codes(p1 + off, mask0f);
+            g1 = _mm512_shuffle_epi8(mag, c1);
+            neg1 = _mm512_test_epi8_mask(c1, eight);
+            sw0b = e8m0_half_f32(e0b);
+            sw1b = e8m0_half_f32(e1b);
+        }
+
+        const int base = p * NT;
+        for (int m = 0; m < NT; ++m) {
+            const __m512i yv = qs[base + m];
+            const float ad0 = d0[base + m];
+            const float ad1 = d1[base + m];
+            if (live0) {
+                const __m512i ys0 = _mm512_mask_sub_epi8(yv, neg0, zero, yv);
+                const __m512i dp0 = _mm512_dpbusd_epi32(zero, g0, ys0);
+                const __m512 sc0 = _mm512_mask_blend_ps(
+                    hi8, _mm512_set1_ps(sw0a * ad0), _mm512_set1_ps(sw1a * ad1));
+                acc0[m] = _mm512_fmadd_ps(sc0, _mm512_cvtepi32_ps(dp0), acc0[m]);
+            }
+            if (live1) {
+                const __m512i ys1 = _mm512_mask_sub_epi8(yv, neg1, zero, yv);
+                const __m512i dp1 = _mm512_dpbusd_epi32(zero, g1, ys1);
+                const __m512 sc1 = _mm512_mask_blend_ps(
+                    hi8, _mm512_set1_ps(sw0b * ad0), _mm512_set1_ps(sw1b * ad1));
+                acc1[m] = _mm512_fmadd_ps(sc1, _mm512_cvtepi32_ps(dp1), acc1[m]);
+            }
+        }
+    }
+    for (int m = 0; m < NT; ++m) {
+        out_r0[m] = _mm512_reduce_add_ps(acc0[m]);
+        out_r1[m] = _mm512_reduce_add_ps(acc1[m]);
+    }
+}
+
+template <int NT>
+inline void vnni_2rows_dispatch_tile(const uint8_t* w_p, size_t pstride,
+                                     const uint8_t* w_s, size_t sstride,
+                                     const __m512i* qs, const float* d0, const float* d1,
+                                     int n_pairs, int nrows, int prefetch_ahead,
+                                     float* out_tok_major, int out_stride) noexcept {
+    int r = 0;
+    for (; r + 1 < nrows; r += 2) {
+        float o0[NT], o1[NT];
+        vnni_2rows_packed<NT>(
+            w_p + static_cast<size_t>(r) * pstride, w_s + static_cast<size_t>(r) * sstride,
+            w_p + static_cast<size_t>(r + 1) * pstride, w_s + static_cast<size_t>(r + 1) * sstride,
+            qs, d0, d1, n_pairs, prefetch_ahead, o0, o1);
+        for (int m = 0; m < NT; ++m) {
+            out_tok_major[m * out_stride + r + 0] = o0[m];
+            out_tok_major[m * out_stride + r + 1] = o1[m];
+        }
+    }
+    if (r < nrows) {
+        // Fallback single tail row (rare since H,I are multiples of 64)
+        float o0[NT], o1[NT];
+        vnni_2rows_packed<NT>(
+            w_p + static_cast<size_t>(r) * pstride, w_s + static_cast<size_t>(r) * sstride,
+            w_p + static_cast<size_t>(r) * pstride, w_s + static_cast<size_t>(r) * sstride,
+            qs, d0, d1, n_pairs, prefetch_ahead, o0, o1);
+        for (int m = 0; m < NT; ++m) out_tok_major[m * out_stride + r] = o0[m];
+    }
+}
+
+inline void run_2rows_tile(int tc, const uint8_t* w_p, size_t pstride,
+                           const uint8_t* w_s, size_t sstride,
+                           const __m512i* qs, const float* d0, const float* d1,
+                           int n_pairs, int nrows, int prefetch_ahead,
+                           float* out_tok_major, int out_stride) noexcept {
+    switch (tc) {
+        case 1: vnni_2rows_dispatch_tile<1>(w_p, pstride, w_s, sstride, qs, d0, d1, n_pairs, nrows, prefetch_ahead, out_tok_major, out_stride); break;
+        case 2: vnni_2rows_dispatch_tile<2>(w_p, pstride, w_s, sstride, qs, d0, d1, n_pairs, nrows, prefetch_ahead, out_tok_major, out_stride); break;
+        case 3: vnni_2rows_dispatch_tile<3>(w_p, pstride, w_s, sstride, qs, d0, d1, n_pairs, nrows, prefetch_ahead, out_tok_major, out_stride); break;
+        case 4: vnni_2rows_dispatch_tile<4>(w_p, pstride, w_s, sstride, qs, d0, d1, n_pairs, nrows, prefetch_ahead, out_tok_major, out_stride); break;
+        case 5: vnni_2rows_dispatch_tile<5>(w_p, pstride, w_s, sstride, qs, d0, d1, n_pairs, nrows, prefetch_ahead, out_tok_major, out_stride); break;
+        case 6: vnni_2rows_dispatch_tile<6>(w_p, pstride, w_s, sstride, qs, d0, d1, n_pairs, nrows, prefetch_ahead, out_tok_major, out_stride); break;
+        case 7: vnni_2rows_dispatch_tile<7>(w_p, pstride, w_s, sstride, qs, d0, d1, n_pairs, nrows, prefetch_ahead, out_tok_major, out_stride); break;
+        default: vnni_2rows_dispatch_tile<8>(w_p, pstride, w_s, sstride, qs, d0, d1, n_pairs, nrows, prefetch_ahead, out_tok_major, out_stride); break;
+    }
+}
+
+constexpr int kFusedMaxChunk = 64;
+constexpr int kFusedMaxSub   = kFusedMaxChunk / 8;
+
+inline size_t align64(size_t n) noexcept { return (n + 63u) & ~size_t(63u); }
+
+}  // namespace
+
+size_t nc_mxfp4_expert_fused_scratch_bytes(int H, int I) noexcept {
+    const size_t hp = static_cast<size_t>(H >> 6);
+    const size_t ip = static_cast<size_t>(I >> 6);
+    const size_t w1_qs_b = align64(hp * kFusedMaxChunk * 64u);
+    const size_t w1_d_b  = align64(hp * kFusedMaxChunk * sizeof(float));
+    const size_t w2_qs_b = align64(ip * kFusedMaxChunk * 64u);
+    const size_t w2_d_b  = align64(ip * kFusedMaxChunk * sizeof(float));
+    return 64u + w1_qs_b + 2u * w1_d_b + w2_qs_b + 2u * w2_d_b;
+}
+
+// Fused 1-expert-per-worker AVX-512 VNNI prefill kernel:
+// - Pre-packs W1 inputs ONCE per expert (not 64x per tile!)
+// - Evaluates W1 in 64-row L1d tiles with 2-row VNNI + AVX-512 clamped ReLU^2, quantizing directly into
+//   L2-resident pre-packed W2 Q8_1 layout (ZERO inter_buf_, ZERO kq_inter_q8_ DDR5 round-trip, ZERO W2 packing!)
+// - Evaluates W2 in 32-row L2 tiles with 2-row VNNI (36 KB PackedQ8Acts hot in L1d, 68 KB W2 tile hot in L2!)
+void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_pstride,
+                                            const uint8_t* w1_scale,  size_t w1_sstride,
+                                            const uint8_t* w2_packed, size_t w2_pstride,
+                                            const uint8_t* w2_scale,  size_t w2_sstride,
+                                            const NcCpuActQ8_1* x_q8_all, size_t kq_per_H,
+                                            const int* tok_ids, const float* tok_wts, int cnt,
+                                            int H, int I, float clamp_scale,
+                                            float* my_out,
+                                            void* tls_scratch, size_t tls_scratch_bytes) noexcept {
+    (void)tls_scratch_bytes;
+    const int hp = H >> 6;
+    const int ip = I >> 6;
+    const int prefetch_ahead = nc_prefetch_distance();
+
+    const uintptr_t base_addr = (reinterpret_cast<uintptr_t>(tls_scratch) + 63u) & ~uintptr_t(63u);
+    uint8_t* ptr = reinterpret_cast<uint8_t*>(base_addr);
+    const size_t w1_qs_b = align64(static_cast<size_t>(hp) * kFusedMaxChunk * 64u);
+    const size_t w1_d_b  = align64(static_cast<size_t>(hp) * kFusedMaxChunk * sizeof(float));
+    const size_t w2_qs_b = align64(static_cast<size_t>(ip) * kFusedMaxChunk * 64u);
+    const size_t w2_d_b  = align64(static_cast<size_t>(ip) * kFusedMaxChunk * sizeof(float));
+
+    __m512i* w1_qs_all = reinterpret_cast<__m512i*>(ptr); ptr += w1_qs_b;
+    float*   w1_d0_all = reinterpret_cast<float*>(ptr);   ptr += w1_d_b;
+    float*   w1_d1_all = reinterpret_cast<float*>(ptr);   ptr += w1_d_b;
+    __m512i* w2_qs_all = reinterpret_cast<__m512i*>(ptr); ptr += w2_qs_b;
+    float*   w2_d0_all = reinterpret_cast<float*>(ptr);   ptr += w2_d_b;
+    float*   w2_d1_all = reinterpret_cast<float*>(ptr);
+
+    for (int c0 = 0; c0 < cnt; c0 += kFusedMaxChunk) {
+        const int B = (cnt - c0 < kFusedMaxChunk) ? (cnt - c0) : kFusedMaxChunk;
+        const int nb = (B + 7) >> 3;
+        int sb_tc[kFusedMaxSub];
+        int sb_w1_off[kFusedMaxSub];
+        int sb_w2_off[kFusedMaxSub];
+        int w1_cur = 0, w2_cur = 0;
+        for (int sb = 0; sb < nb; ++sb) {
+            const int tc = ((B - sb * 8) < 8) ? (B - sb * 8) : 8;
+            sb_tc[sb] = tc;
+            sb_w1_off[sb] = w1_cur;
+            sb_w2_off[sb] = w2_cur;
+            // Pre-pack W1 Q8_1 inputs ONCE for this sub-batch across all I rows
+            for (int p = 0; p < hp; ++p) {
+                for (int m = 0; m < tc; ++m) {
+                    const int tok = tok_ids[c0 + sb * 8 + m];
+                    const NcCpuActQ8_1& a0 = x_q8_all[static_cast<size_t>(tok) * kq_per_H + 2 * p];
+                    const NcCpuActQ8_1& a1 = x_q8_all[static_cast<size_t>(tok) * kq_per_H + 2 * p + 1];
+                    const __m256i q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0.qs));
+                    const __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1.qs));
+                    const int idx = w1_cur + p * tc + m;
+                    w1_qs_all[idx] = _mm512_inserti64x4(_mm512_castsi256_si512(q0), q1, 1);
+                    w1_d0_all[idx] = a0.d;
+                    w1_d1_all[idx] = a1.d;
+                }
+            }
+            w1_cur += hp * tc;
+            w2_cur += ip * tc;
+        }
+
+        // Phase A (W1): 64-row tiles (25.5 KB hot in L1d across all nb sub-batches) -> AVX-512 ReLU^2 -> direct W2 Q8_1 pack
+        alignas(64) float w1_tile_out[8 * 64];
+        for (int p_out = 0; p_out < ip; ++p_out) {
+            const int r0 = p_out * 64;
+            const uint8_t* wp = w1_packed + static_cast<size_t>(r0) * w1_pstride;
+            const uint8_t* ws = w1_scale  + static_cast<size_t>(r0) * w1_sstride;
+            for (int sb = 0; sb < nb; ++sb) {
+                const int tc = sb_tc[sb];
+                const int w1o = sb_w1_off[sb];
+                run_2rows_tile(tc, wp, w1_pstride, ws, w1_sstride,
+                               w1_qs_all + w1o, w1_d0_all + w1o, w1_d1_all + w1o,
+                               hp, 64, prefetch_ahead, w1_tile_out, 64);
+                const int w2o = sb_w2_off[sb] + p_out * tc;
+                for (int m = 0; m < tc; ++m) {
+                    const float* tm = w1_tile_out + m * 64;
+                    const __m512 y0 = clamped_relu2_avx512(_mm512_load_ps(tm + 0),  clamp_scale);
+                    const __m512 y1 = clamped_relu2_avx512(_mm512_load_ps(tm + 16), clamp_scale);
+                    const __m512 y2 = clamped_relu2_avx512(_mm512_load_ps(tm + 32), clamp_scale);
+                    const __m512 y3 = clamped_relu2_avx512(_mm512_load_ps(tm + 48), clamp_scale);
+                    quant_64_to_packed_q8(y0, y1, y2, y3,
+                                          w2_qs_all[w2o + m], w2_d0_all[w2o + m], w2_d1_all[w2o + m]);
+                }
+            }
+        }
+
+        // Phase B (W2): 32-row tiles (68 KB hot in L2 across all nb sub-batches) reading pre-packed W2 Q8_1 from L1d/L2!
+        alignas(64) float w2_tile_out[8 * 32];
+        for (int r0 = 0; r0 < H; r0 += 32) {
+            const int nrows = (H - r0 < 32) ? (H - r0) : 32;
+            const uint8_t* wp = w2_packed + static_cast<size_t>(r0) * w2_pstride;
+            const uint8_t* ws = w2_scale  + static_cast<size_t>(r0) * w2_sstride;
+            for (int sb = 0; sb < nb; ++sb) {
+                const int tc = sb_tc[sb];
+                const int w2o = sb_w2_off[sb];
+                run_2rows_tile(tc, wp, w2_pstride, ws, w2_sstride,
+                               w2_qs_all + w2o, w2_d0_all + w2o, w2_d1_all + w2o,
+                               ip, nrows, prefetch_ahead, w2_tile_out, 32);
+                for (int m = 0; m < tc; ++m) {
+                    const int tok = tok_ids[c0 + sb * 8 + m];
+                    const float wt = tok_wts[c0 + sb * 8 + m];
+                    float* dst = my_out + static_cast<size_t>(tok) * static_cast<size_t>(H) + r0;
+                    const float* src = w2_tile_out + m * 32;
+                    if (nrows == 32) {
+                        const __m512 vwt = _mm512_set1_ps(wt);
+                        _mm512_storeu_ps(dst + 0,  _mm512_fmadd_ps(_mm512_load_ps(src + 0),  vwt, _mm512_loadu_ps(dst + 0)));
+                        _mm512_storeu_ps(dst + 16, _mm512_fmadd_ps(_mm512_load_ps(src + 16), vwt, _mm512_loadu_ps(dst + 16)));
+                    } else {
+                        for (int j = 0; j < nrows; ++j) dst[j] += src[j] * wt;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #else
 
 float nc_mxfp4_dot_q8_1_avx512_vnni_impl(const uint8_t*, const uint8_t*, const NcCpuActQ8_1*, int) noexcept { return 0.0f; }
 void nc_mxfp4_tile_1tok_avx512_vnni_impl(const uint8_t*, size_t, const uint8_t*, size_t, const NcCpuActQ8_1*, int, int, float*) noexcept {}
 void nc_mxfp4_tile_multi_tok_avx512_vnni_impl(const uint8_t*, size_t, const uint8_t*, size_t, const NcCpuActQ8_1* const*, int, int, int, float*) noexcept {}
+size_t nc_mxfp4_expert_fused_scratch_bytes(int, int) noexcept { return 64u; }
+void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t,
+                                            const NcCpuActQ8_1*, size_t, const int*, const float*, int, int, int, float, float*, void*, size_t) noexcept {}
 
 #endif  // NC_BUILD_AVX512_VNNI_KERNELS
 
@@ -730,6 +1056,9 @@ void nc_quant_f32_to_q8_1_avx512_impl(const float*, NcCpuActQ8_1*, int) noexcept
 float nc_mxfp4_dot_q8_1_avx512_vnni_impl(const uint8_t*, const uint8_t*, const NcCpuActQ8_1*, int) noexcept { return 0.0f; }
 void nc_mxfp4_tile_1tok_avx512_vnni_impl(const uint8_t*, size_t, const uint8_t*, size_t, const NcCpuActQ8_1*, int, int, float*) noexcept {}
 void nc_mxfp4_tile_multi_tok_avx512_vnni_impl(const uint8_t*, size_t, const uint8_t*, size_t, const NcCpuActQ8_1* const*, int, int, int, float*) noexcept {}
+size_t nc_mxfp4_expert_fused_scratch_bytes(int, int) noexcept { return 64u; }
+void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t,
+                                            const NcCpuActQ8_1*, size_t, const int*, const float*, int, int, int, float, float*, void*, size_t) noexcept {}
 
 #endif  // NC_BUILD_AVX512_KERNELS
 

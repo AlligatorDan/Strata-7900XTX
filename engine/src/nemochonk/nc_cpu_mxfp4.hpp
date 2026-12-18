@@ -30,7 +30,7 @@ enum class Mxfp4IsaMode : uint8_t {
     AVX512_HYBRID = 4,  // Exact AVX-512 F32 for T=1 decode (cos=1.0), AVX-512 VNNI vpdpbusd for grouped cnt>=2 prefill
 };
 
-// A grouped CPU expert job: ONE expert evaluated across `count` (1..8) tokens in one pass over weight bytes!
+// A grouped CPU expert job: ONE expert evaluated across `count` (1..N) tokens in one DDR5 pass over weight bytes!
 struct CpuExpertGroup {
     ExpertFmt fmt = ExpertFmt::MXFP4;
     NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
@@ -39,9 +39,14 @@ struct CpuExpertGroup {
     const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for K-quant / S_K)
     const uint8_t* w2_packed = nullptr;  // MXFP4 w2, K-quant w2, or S_K w2 bytes
     const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for K-quant / S_K)
-    int count = 0;                       // 1..8 tokens hitting this expert
-    int token_idx[8] = {};
+    int count = 0;                       // 1..N tokens hitting this expert
+    int token_idx[8] = {};               // inline fast path for count <= 8
     float weight[8]  = {};
+    const int*   ext_token_idx = nullptr; // optional flat storage when count > 8
+    const float* ext_weight    = nullptr;
+
+    inline const int*   tokens()  const noexcept { return ext_token_idx ? ext_token_idx : token_idx; }
+    inline const float* weights() const noexcept { return ext_weight    ? ext_weight    : weight; }
 };
 
 // Backwards-compatible single-token task helper (used by unit tests)
@@ -113,6 +118,8 @@ private:
     void run_single_range(int tid);
 
     int num_threads_ = 1;
+    int phys_cpus_ = 1;
+    int active_threads_ = 1;
     bool use_avx2_ = false;
     Mxfp4IsaMode mxfp4_mode_ = Mxfp4IsaMode::Fallback;
     bool pin_enabled_ = false;
@@ -147,6 +154,9 @@ private:
     std::vector<int> grp_inter_off_;
     std::vector<float> inter_buf_;
     std::vector<float> tls_out_;
+    std::vector<uint8_t> tls_fused_scratch_;
+    size_t tls_fused_stride_ = 0;
+    bool use_fused_vnni_ = false;
     std::atomic<int> phase_{0};
     std::atomic<int> next_work_{0};
     bool profile_timing_ = false;
@@ -217,6 +227,16 @@ void nc_mxfp4_tile_multi_tok_avx512_vnni_impl(const uint8_t* packed_base, size_t
                                               const uint8_t* scale_base,  size_t scale_stride,
                                               const NcCpuActQ8_1* const* act_ptrs, int cnt,
                                               int K, int nrows, float* out_row_major) noexcept;
+size_t nc_mxfp4_expert_fused_scratch_bytes(int H, int I) noexcept;
+void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_pstride,
+                                            const uint8_t* w1_scale,  size_t w1_sstride,
+                                            const uint8_t* w2_packed, size_t w2_pstride,
+                                            const uint8_t* w2_scale,  size_t w2_sstride,
+                                            const NcCpuActQ8_1* x_q8_all, size_t kq_per_H,
+                                            const int* tok_ids, const float* tok_wts, int cnt,
+                                            int H, int I, float clamp_scale,
+                                            float* my_out,
+                                            void* tls_scratch, size_t tls_scratch_bytes) noexcept;
 #endif
 
 }  // namespace strata::nemochonk

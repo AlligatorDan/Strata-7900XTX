@@ -369,7 +369,79 @@ static bool test_grouped_cpu_mxfp4() {
     const double max_rel = (pool.isa_mode() == Mxfp4IsaMode::AVX512_HYBRID) ? 2e-3 : 1e-5;
     std::printf("[%s] Grouped 5-tok %s MXFP4 vs single-tok: rel=%.2e max_abs=%.6f\n",
                 rel < max_rel ? "PASS/CHECK" : "FAIL", active_mxfp4_cpu_isa(), rel, max_d);
-    return rel < max_rel;
+    if (rel >= max_rel) return false;
+
+    // Also verify uncapped count=37 (>8, non-multiple of 8) + parallel Phase 3 merge (37*768=28416 >= 4096)
+    const int T37 = 37;
+    std::vector<float> lat37(T37 * L);
+    for (auto& x : lat37) x = nd(rng);
+    std::vector<float> out_s37(T37 * L, 0.0f), out_g37(T37 * L, 0.0f);
+    std::vector<CpuExpertTask> tasks37(T37);
+    std::vector<int> ext_t(T37);
+    std::vector<float> ext_w(T37);
+    for (int t = 0; t < T37; ++t) {
+        float w = 0.05f * (float)((t % 11) + 1);
+        tasks37[t] = {w1p.data(), w1s.data(), w2p.data(), w2s.data(), lat37.data() + (size_t)t * L, w, t};
+        ext_t[t] = t;
+        ext_w[t] = w;
+    }
+    CpuExpertGroup grp37;
+    grp37.fmt = ExpertFmt::MXFP4;
+    grp37.w1_packed = w1p.data(); grp37.w1_scale = w1s.data();
+    grp37.w2_packed = w2p.data(); grp37.w2_scale = w2s.data();
+    grp37.count = T37;
+    grp37.ext_token_idx = ext_t.data();
+    grp37.ext_weight = ext_w.data();
+    pool.run_tasks(tasks37.data(), T37, out_s37.data(), T37, L, I, 16.0f);
+    pool.run_groups(&grp37, 1, lat37.data(), out_g37.data(), T37, L, I, 16.0f);
+    double max_d37 = 0, nrm37 = 0;
+    for (int i = 0; i < T37 * L; ++i) {
+        max_d37 = std::max(max_d37, (double)std::abs(out_s37[i] - out_g37[i]));
+        nrm37 += (double)out_s37[i] * out_s37[i];
+    }
+    double rel37 = max_d37 / (std::sqrt(nrm37) + 1e-12);
+    std::printf("[%s] Grouped 37-tok (uncapped+parMerge) %s MXFP4 vs single-tok: rel=%.2e max_abs=%.6f\n",
+                rel37 < max_rel ? "PASS/CHECK" : "FAIL", active_mxfp4_cpu_isa(), rel37, max_d37);
+    if (rel37 >= max_rel) return false;
+
+    // Also verify Fused Phase-4 path (n_groups = 16 >= 2*threads, mixed cnt=1..19) against exact single-tok ref!
+    const int NG = 16;
+    std::vector<CpuExpertGroup> fgrps(NG);
+    std::vector<int> f_toks;
+    std::vector<float> f_wts;
+    std::vector<int> f_offs(NG);
+    std::vector<CpuExpertTask> f_tasks;
+    for (int g = 0; g < NG; ++g) {
+        int c = 1 + (g * 5) % 19;  // tests cnt=1, 6, 11, 16, 2, 7, 12, 17, 3, ...
+        fgrps[g].fmt = ExpertFmt::MXFP4;
+        fgrps[g].w1_packed = w1p.data(); fgrps[g].w1_scale = w1s.data();
+        fgrps[g].w2_packed = w2p.data(); fgrps[g].w2_scale = w2s.data();
+        fgrps[g].count = c;
+        f_offs[g] = (int)f_toks.size();
+        for (int m = 0; m < c; ++m) {
+            int tk = (g * 3 + m) % T37;
+            float wt = 0.04f * (float)((m % 7) + 1);
+            f_toks.push_back(tk);
+            f_wts.push_back(wt);
+            f_tasks.push_back({w1p.data(), w1s.data(), w2p.data(), w2s.data(), lat37.data() + (size_t)tk * L, wt, tk});
+        }
+    }
+    for (int g = 0; g < NG; ++g) {
+        fgrps[g].ext_token_idx = f_toks.data() + f_offs[g];
+        fgrps[g].ext_weight    = f_wts.data() + f_offs[g];
+    }
+    std::vector<float> out_fref(T37 * L, 0.0f), out_ffused(T37 * L, 0.0f);
+    pool.run_tasks(f_tasks.data(), (int)f_tasks.size(), out_fref.data(), T37, L, I, 16.0f);
+    pool.run_groups(fgrps.data(), NG, lat37.data(), out_ffused.data(), T37, L, I, 16.0f);
+    double max_df = 0, nrmf = 0;
+    for (int i = 0; i < T37 * L; ++i) {
+        max_df = std::max(max_df, (double)std::abs(out_fref[i] - out_ffused[i]));
+        nrmf += (double)out_fref[i] * out_fref[i];
+    }
+    double relf = max_df / (std::sqrt(nrmf) + 1e-12);
+    std::printf("[%s] Fused Phase-4 (16 grps, cnt=1..19) %s MXFP4 vs ref: rel=%.2e max_abs=%.6f\n",
+                relf < max_rel ? "PASS/CHECK" : "FAIL", active_mxfp4_cpu_isa(), relf, max_df);
+    return relf < max_rel;
 }
 
 static bool test_grouped_gpu_vs_cpu_mxfp4() {

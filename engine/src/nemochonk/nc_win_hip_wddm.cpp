@@ -88,18 +88,29 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     IDXGIAdapter3* adapter = budget_adapter(device);
     DXGI_QUERY_VIDEO_MEMORY_INFO local{};
     if (adapter == nullptr || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
-        local.Budget == 0 || local.Budget >= *total_bytes) {
+        local.Budget == 0) {
         return e;
     }
-    const size_t withheld = *total_bytes - static_cast<size_t>(local.Budget);
+    // Keep physical GDDR6 headroom below WDDM's soft local budget so rocBLAS workspaces, HIP runtime
+    // page tables, and Windows DWM never trigger silent WDDM demotion of expert slabs to system RAM over PCIe.
+    static const size_t margin_b = [] {
+        const char* v = std::getenv("STRATA_WDDM_MARGIN_MB");
+        const long long mb = (v && v[0]) ? std::atoll(v) : 2048LL;
+        return (mb > 0) ? (static_cast<size_t>(mb) << 20) : size_t(0);
+    }();
+    const size_t safe_budget = (local.Budget > margin_b) ? (static_cast<size_t>(local.Budget) - margin_b) : 0;
+    const size_t dxgi_free = (safe_budget > static_cast<size_t>(local.CurrentUsage))
+                           ? (safe_budget - static_cast<size_t>(local.CurrentUsage)) : 0;
     static std::atomic<bool> said{false};
     if (!said.exchange(true)) {
-        std::fprintf(stderr, "strata-nemochonk: Windows budgets %llu of %llu MiB VRAM for this process "
-                             "(STRATA_WDDM_BUDGET=0: off)\n",
+        std::fprintf(stderr, "strata-nemochonk: Windows budgets %llu of %llu MiB VRAM (safe cap %llu MiB, "
+                             "margin %llu MiB; STRATA_WDDM_BUDGET=0: off, STRATA_WDDM_MARGIN_MB=N)\n",
                      static_cast<unsigned long long>(local.Budget >> 20),
-                     static_cast<unsigned long long>(*total_bytes >> 20));
+                     static_cast<unsigned long long>(*total_bytes >> 20),
+                     static_cast<unsigned long long>(safe_budget >> 20),
+                     static_cast<unsigned long long>(margin_b >> 20));
     }
-    *free_bytes = *free_bytes > withheld ? *free_bytes - withheld : 0;
+    if (*free_bytes > dxgi_free) *free_bytes = dxgi_free;
     return e;
 }
 

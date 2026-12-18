@@ -273,6 +273,16 @@ static bool nc_hip_wmma_enabled() {
 #endif
 }
 
+static int nc_cpu_max_group() {
+    static const int v = []() {
+        const char* s = std::getenv("STRATA_NC_CPU_MAX_GROUP");
+        if (!s || !s[0]) return 0; // 0 = uncapped (1 DDR5 pass per cold expert!)
+        int x = std::atoi(s);
+        return x > 0 ? x : 0;
+    }();
+    return v;
+}
+
 static bool nc_zerocopy_t6_enabled() {
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     static const bool on = []() {
@@ -2349,6 +2359,9 @@ struct NcEngine::Impl {
         bool use_zc_pkt = false;
         bool cpu_async_started = false;
         std::vector<CpuExpertGroup> cpu_groups;
+        std::vector<int> cpu_tok_idx;
+        std::vector<float> cpu_tok_wt;
+        std::vector<int> cpu_grp_ext_off;
         std::vector<int> promote_candidates;
     uint64_t pre_chunk_lru = 0;
     };
@@ -2440,6 +2453,9 @@ struct NcEngine::Impl {
         }
 
         plan.cpu_groups.clear();
+        plan.cpu_tok_idx.clear();
+        plan.cpu_tok_wt.clear();
+        plan.cpu_grp_ext_off.clear();
         plan.promote_candidates.clear();
         plan.pre_chunk_lru = m.lru_clock;
         plan.n_gpu_tasks = 0;
@@ -2751,8 +2767,10 @@ struct NcEngine::Impl {
                 }
                 const auto& cb = cpu_buckets[(size_t)e];
                 if (!cb.empty()) {
-                    for (size_t i = 0; i < cb.size(); i += 8) {
-                        int c = (int)std::min<size_t>(8, cb.size() - i);
+                    const int cap = nc_cpu_max_group();
+                    const size_t step = (cap > 0) ? (size_t)cap : cb.size();
+                    for (size_t i = 0; i < cb.size(); i += step) {
+                        int c = (int)std::min<size_t>(step, cb.size() - i);
                         CpuExpertGroup cg;
                         cg.fmt       = m.slices[(size_t)e].fmt;
                         cg.w1_qtype  = m.w1_qtype;
@@ -2762,12 +2780,29 @@ struct NcEngine::Impl {
                         cg.w2_packed = m.host_w2_p(e);
                         cg.w2_scale  = m.host_w2_s(e);
                         cg.count     = c;
-                        for (int j = 0; j < c; ++j) {
-                            cg.token_idx[j] = cb[i + j].first;
-                            cg.weight[j]    = cb[i + j].second;
+                        if (c <= 8) {
+                            for (int j = 0; j < c; ++j) {
+                                cg.token_idx[j] = cb[i + j].first;
+                                cg.weight[j]    = cb[i + j].second;
+                            }
+                            plan.cpu_grp_ext_off.push_back(-1);
+                        } else {
+                            const int off = (int)plan.cpu_tok_idx.size();
+                            for (int j = 0; j < c; ++j) {
+                                plan.cpu_tok_idx.push_back(cb[i + j].first);
+                                plan.cpu_tok_wt.push_back(cb[i + j].second);
+                            }
+                            plan.cpu_grp_ext_off.push_back(off);
                         }
                         plan.cpu_groups.push_back(cg);
                     }
+                }
+            }
+            for (size_t gi = 0; gi < plan.cpu_groups.size(); ++gi) {
+                const int off = plan.cpu_grp_ext_off[gi];
+                if (off >= 0) {
+                    plan.cpu_groups[gi].ext_token_idx = plan.cpu_tok_idx.data() + off;
+                    plan.cpu_groups[gi].ext_weight    = plan.cpu_tok_wt.data() + off;
                 }
             }
             plan.n_gpu_tasks = tok_off;
@@ -4074,9 +4109,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
 
-    // Opportunistic BF16 dense prefill cache in leftover VRAM (never steals expert/KV headroom).
+    // Opportunistic BF16 dense prefill cache in leftover VRAM (never steals expert/KV headroom or overrides an explicit cap).
     // Eliminates repeated per-chunk dequantization of quantized dense weights during long prefill.
-    for (int gi = 0; gi < n_gpus; ++gi) {
+    const char* env_bf16_cache = std::getenv("STRATA_NC_DENSE_BF16_CACHE");
+    const bool allow_bf16_cache = (opts.vram_experts_cap_gib < 0.0) &&
+                                  (!env_bf16_cache || env_bf16_cache[0] != '0');
+    for (int gi = 0; allow_bf16_cache && gi < n_gpus; ++gi) {
         auto& g = impl_->gpus[(size_t)gi];
         if (!g.has_bf16_tc) continue;
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
