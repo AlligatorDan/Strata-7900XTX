@@ -253,13 +253,26 @@ public:
     int  slot_pos(int slot) const;
     int  num_slots() const { return opts_.parallel_slots; }
 
-    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
+    // Snapshot current KV+GDP state at slot_pos(slot) into that slot's prefix checkpoint ring (up to 4).
     bool save_prefix_checkpoint();
+    bool save_prefix_checkpoint_slot(int slot);
 
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
     int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
+    int reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, std::string& err);
+
+    // Find another slot (or its saved checkpoints) matching the longest prefix of token_ids[0..prompt_len-1).
+    // Returns matched length (>0) and sets out_src_slot, or 0 and out_src_slot=-1 if none.
+    int find_best_slot_prefix_match(const int* token_ids, int prompt_len, int exclude_slot, int& out_src_slot) const;
+
+    // Clone live or checkpointed GDP+DSA prefix [0..prefix_len) from src_slot into dst_slot via GPU D2D copy.
+    bool clone_slot_prefix(int dst_slot, int src_slot, int prefix_len, std::string& err);
+
+    // Binary KV+GDP state snapshot save/restore (for instant 512K session resumption across runs).
+    bool save_state_snapshot(int slot, const std::string& path, std::string& err);
+    bool load_state_snapshot(int slot, const std::string& path, std::string& err);
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
@@ -282,10 +295,23 @@ public:
     bool forward_batch_slots(const int* slot_ids, const int* token_ids, int B,
                              int* out_greedy_ids, std::string& err);
 
+    // Multi-slot batched decode with per-slot sampling parameters (temp/top_p/min_p/top_k + per-slot RNG seed).
+    bool forward_batch_slots_sample(const int* slot_ids, const int* token_ids, int B,
+                                    const NcSamplingParams* params, const uint64_t* seeds,
+                                    int* out_ids, std::string& err);
+
+    // Multi-slot batched decode returning full FP32 logits per slot (for parity tests and custom samplers).
+    bool forward_batch_slots_logits(const int* slot_ids, const int* token_ids, int B,
+                                    std::vector<std::vector<float>>* out_logits,
+                                    int* out_greedy_ids, std::string& err);
+
     // GPU-side sampling path (eliminates 1 MiB/token D2H logits copy when temp > 0).
     bool forward_and_sample(const int* token_ids, int T,
                             float temp, float top_p, float min_p, int top_k,
                             uint64_t rng_seed, int* out_id, std::string& err);
+    bool forward_and_sample_slot(int slot, const int* token_ids, int T,
+                                 float temp, float top_p, float min_p, int top_k,
+                                 uint64_t rng_seed, int* out_id, std::string& err);
 
     // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
     // an external vision projector) without touching the token embedding table.
@@ -333,6 +359,10 @@ private:
                             std::string& err,
                             bool sync_on_no_out = true,
                             int active_slot = 0);
+    bool forward_batch_slots_impl(const int* slot_ids, const int* token_ids, int B,
+                                  const NcSamplingParams* params, const uint64_t* seeds,
+                                  std::vector<std::vector<float>>* out_logits,
+                                  int* out_ids, std::string& err);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -342,7 +372,7 @@ private:
     NcStats stats_;
     int cur_pos_ = 0;
     std::vector<int> slot_pos_;
-    std::vector<int> active_tokens_;
+    std::vector<std::vector<int>> slot_active_tokens_;
 };
 
 

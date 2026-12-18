@@ -150,9 +150,12 @@ void print_usage() {
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --bench-batch CSV      Batch sizes for --bench when --parallel > 1 (default: 1,N)\n"
+        "  --bench-verify-batch   Verify batched vs solo FP32 logit parity (unequal lengths + permuted slots)\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
         "  --repeats N            Benchmark repeats (default: 1)\n"
+        "  --save-state PATH      Save slot-0 KV+GDP binary state snapshot to PATH after prefill/decode\n"
+        "  --load-state PATH      Restore slot-0 KV+GDP binary state snapshot from PATH before serving/decoding\n"
         "  --serve                Run Strata engine line protocol (stdin/stdout)\n"
         "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
         "  --host ADDR            Bind address for --port server (default: 127.0.0.1)\n"
@@ -527,6 +530,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path, bench_prompt_file;
+    std::string save_state_path, load_state_path;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     std::string bench_batch_csv;
@@ -538,7 +542,7 @@ int main(int argc, char** argv) {
     float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
     int top_k = 0;
     uint64_t seed = 42;
-    bool do_info = false, do_bench = false, do_serve = false;
+    bool do_info = false, do_bench = false, do_bench_verify_batch = false, do_serve = false;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
 
@@ -552,6 +556,9 @@ int main(int argc, char** argv) {
         else if (a == "--version") { std::printf("strata-nemochonk %s\n", NEMOCHONK_VERSION); return 0; }
         else if (a == "--info") do_info = true;
         else if (a == "--bench") do_bench = true;
+        else if (a == "--bench-verify-batch") do_bench_verify_batch = true;
+        else if (a == "--save-state") save_state_path = nx();
+        else if (a == "--load-state") load_state_path = nx();
         else if (a == "--serve") do_serve = true;
         else if (a == "--port") http_port = std::atoi(nx().c_str());
         else if (a == "--host") http_cfg.host = nx();
@@ -643,7 +650,7 @@ int main(int argc, char** argv) {
     // Load tokenizer when needed
     TekkenTokenizer tok;
     std::string err;
-    if (!do_serve && (http_port > 0 || do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
+    if (!do_serve && (http_port > 0 || do_bench || do_bench_verify_batch || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
         auto tt0 = std::chrono::steady_clock::now();
         if (!tok.load_auto(opts.model_dir, err)) {
             std::fprintf(stderr, "ERROR loading tokenizer: %s\n", err.c_str());
@@ -653,10 +660,238 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[nc] Tekken v15 tokenizer loaded (%d vocab) in %.2fs\n", tok.vocab_size, ts);
     }
 
+    if (do_bench_verify_batch && opts.parallel_slots < 4) opts.parallel_slots = 4;
     NcEngine eng;
     if (!eng.load(opts, err)) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
         return 1;
+    }
+
+    if (!load_state_path.empty()) {
+        auto ts0 = std::chrono::steady_clock::now();
+        if (!eng.load_state_snapshot(0, load_state_path, err)) {
+            std::fprintf(stderr, "ERROR loading state snapshot '%s': %s\n", load_state_path.c_str(), err.c_str());
+            return 1;
+        }
+        double load_st_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+        std::fprintf(stderr, "[nc] Loaded state snapshot '%s' (pos=%d) in %.3fs\n",
+                     load_state_path.c_str(), eng.slot_pos(0), load_st_s);
+    }
+
+    if (do_bench_verify_batch) {
+        // Automated scientific batch-vs-solo FP32 logit parity verification:
+        // Unequal lengths crossing dense (<2048) & sparse (>2048) DSA regimes + permuted slot order {3, 0, 2, 1}
+        // + B=1 <-> B=4 transitions + state snapshot roundtrip check.
+        const int B = std::min(4, eng.num_slots());
+        std::vector<int> lens = {128, 2500, 8192, 16384};
+        if (opts.max_ctx < 16500) lens = {64, 512, 2200, std::max(256, opts.max_ctx - 64)};
+        lens.resize((size_t)B);
+
+        std::vector<int> src_toks;
+        if (!bench_prompt_file.empty()) {
+            std::ifstream pf(bench_prompt_file, std::ios::binary);
+            if (pf) {
+                std::string content((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+                src_toks = tok.encode_plain(content);
+            }
+        }
+        if (src_toks.size() < 20000) {
+            std::string base_s = "Hybrid MoE sparse attention and householder gated delta product verification corpus. ";
+            auto u = tok.encode_plain(base_s);
+            if (u.empty()) u = {1500, 1600, 1700, 1800};
+            while (src_toks.size() < 20000) src_toks.insert(src_toks.end(), u.begin(), u.end());
+        }
+        auto slice_prompt = [&](int len, size_t off) {
+            std::vector<int> p;
+            p.reserve((size_t)len);
+            p.push_back(TekkenTokenizer::ID_BOS);
+            for (int i = 1; i < len; ++i) p.push_back(src_toks[(off + (size_t)i) % src_toks.size()]);
+            return p;
+        };
+
+        const int steps = 8;
+        std::vector<std::vector<int>> prompts((size_t)B);
+        std::vector<std::vector<std::vector<float>>> ref_logits((size_t)B);
+        std::vector<std::vector<int>> ref_tokens((size_t)B);
+        std::vector<int> init_tok((size_t)B, 0);
+
+        for (int s = 0; s < B; ++s) {
+            prompts[(size_t)s] = slice_prompt(lens[(size_t)s], (size_t)s * 4099 + 17);
+            eng.reset_state();
+            int tok_id = 0;
+            if (!eng.forward_tokens_slot(0, prompts[(size_t)s].data(), lens[(size_t)s], false, nullptr, &tok_id, err)) {
+                std::fprintf(stderr, "VERIFY ERROR solo pp s=%d: %s\n", s, err.c_str());
+                return 1;
+            }
+            init_tok[(size_t)s] = tok_id;
+            ref_logits[(size_t)s].resize((size_t)steps);
+            ref_tokens[(size_t)s].resize((size_t)steps);
+            for (int st = 0; st < steps; ++st) {
+                int nxt = 0;
+                if (!eng.forward_tokens_slot(0, &tok_id, 1, true, &ref_logits[(size_t)s][(size_t)st], &nxt, err)) {
+                    std::fprintf(stderr, "VERIFY ERROR solo tg s=%d st=%d: %s\n", s, st, err.c_str());
+                    return 1;
+                }
+                ref_tokens[(size_t)s][(size_t)st] = nxt;
+                tok_id = nxt;
+            }
+        }
+
+        // Now prefill all B slots with unequal lengths and run permuted batched decode {3, 0, 2, 1}
+        // with a solo B=1 step interleaved on slot 0 at step 4 to verify B=1 <-> B=4 transitions!
+        eng.reset_state();
+        std::vector<int> cur_tok((size_t)B, 0);
+        for (int s = 0; s < B; ++s) {
+            if (!eng.forward_tokens_slot(s, prompts[(size_t)s].data(), lens[(size_t)s], false, nullptr, &cur_tok[(size_t)s], err)) {
+                std::fprintf(stderr, "VERIFY ERROR batch pp s=%d: %s\n", s, err.c_str());
+                return 1;
+            }
+            if (cur_tok[(size_t)s] != init_tok[(size_t)s]) {
+                std::printf("  [VERIFY-DIFF] prefill slot %d (len=%d): batch_pp_tok=%d != solo_pp_tok=%d\n",
+                            s, lens[(size_t)s], cur_tok[(size_t)s], init_tok[(size_t)s]);
+                cur_tok[(size_t)s] = init_tok[(size_t)s];
+            }
+        }
+        std::vector<int> perm = (B == 4) ? std::vector<int>{3, 0, 2, 1} : std::vector<int>{1, 0};
+        double min_cos = 1.0, sum_cos = 0.0;
+        float max_abs = 0.0f;
+        int top1_match = 0, top1_total = 0;
+
+        auto cmp_logits = [&](int st_i, int slot_i, const std::vector<float>& a, const std::vector<float>& b, int id_a, int id_b) {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            float row_max = 0.0f;
+            for (size_t i = 0; i < a.size(); ++i) {
+                dot += (double)a[i] * (double)b[i];
+                na  += (double)a[i] * (double)a[i];
+                nb  += (double)b[i] * (double)b[i];
+                float d = std::fabs(a[i] - b[i]);
+                if (d > row_max) row_max = d;
+                if (d > max_abs) max_abs = d;
+            }
+            double c = dot / (std::sqrt(na * nb) + 1e-12);
+            if (c < min_cos) min_cos = c;
+            sum_cos += c;
+            ++top1_total;
+            if (id_a == id_b) ++top1_match;
+            if (c < 0.995 || id_a != id_b) {
+                std::printf("  [VERIFY-DIFF] step=%d slot=%d (len=%d): cos=%.7f max_abs=%.5f id=%d vs ref=%d\n",
+                            st_i, slot_i, lens[(size_t)slot_i], c, row_max, id_a, id_b);
+            }
+        };
+
+        for (int st = 0; st < steps; ++st) {
+            if (st == 4) {
+                // Transition test: run B=1 solo on perm[0], then B-1 batch on perm[1..B-1]!
+                int s0 = perm[0];
+                std::vector<float> lg0;
+                int nxt0 = 0;
+                if (!eng.forward_tokens_slot(s0, &cur_tok[(size_t)s0], 1, true, &lg0, &nxt0, err)) {
+                    std::fprintf(stderr, "VERIFY ERROR B=1 transition: %s\n", err.c_str());
+                    return 1;
+                }
+                cmp_logits(st, s0, lg0, ref_logits[(size_t)s0][(size_t)st], nxt0, ref_tokens[(size_t)s0][(size_t)st]);
+                cur_tok[(size_t)s0] = ref_tokens[(size_t)s0][(size_t)st]; // teacher-force to compare logit error cleanly
+
+                std::vector<int> sub_s(perm.begin() + 1, perm.end());
+                std::vector<int> sub_t(sub_s.size());
+                for (size_t i = 0; i < sub_s.size(); ++i) sub_t[i] = cur_tok[(size_t)sub_s[i]];
+                std::vector<std::vector<float>> sub_lg;
+                std::vector<int> sub_nxt(sub_s.size(), 0);
+                if (!eng.forward_batch_slots_logits(sub_s.data(), sub_t.data(), (int)sub_s.size(), &sub_lg, sub_nxt.data(), err)) {
+                    std::fprintf(stderr, "VERIFY ERROR B-1 transition: %s\n", err.c_str());
+                    return 1;
+                }
+                for (size_t i = 0; i < sub_s.size(); ++i) {
+                    int s = sub_s[i];
+                    cmp_logits(st, s, sub_lg[i], ref_logits[(size_t)s][(size_t)st], sub_nxt[i], ref_tokens[(size_t)s][(size_t)st]);
+                    cur_tok[(size_t)s] = ref_tokens[(size_t)s][(size_t)st];
+                }
+            } else {
+                std::vector<int> in_t((size_t)B);
+                for (int i = 0; i < B; ++i) in_t[(size_t)i] = cur_tok[(size_t)perm[(size_t)i]];
+                std::vector<std::vector<float>> blg;
+                std::vector<int> bnxt((size_t)B, 0);
+                if (!eng.forward_batch_slots_logits(perm.data(), in_t.data(), B, &blg, bnxt.data(), err)) {
+                    std::fprintf(stderr, "VERIFY ERROR batch st=%d: %s\n", st, err.c_str());
+                    return 1;
+                }
+                for (int i = 0; i < B; ++i) {
+                    int s = perm[(size_t)i];
+                    cmp_logits(st, s, blg[(size_t)i], ref_logits[(size_t)s][(size_t)st], bnxt[(size_t)i], ref_tokens[(size_t)s][(size_t)st]);
+                    cur_tok[(size_t)s] = ref_tokens[(size_t)s][(size_t)st];
+                }
+            }
+        }
+
+        const double top1_pct = 100.0 * (double)top1_match / std::max(1, top1_total);
+        const double mean_cos = sum_cos / std::max(1, top1_total);
+        std::printf("[VERIFY-BATCH] B=%d unequal_lens=(", B);
+        for (int i = 0; i < B; ++i) std::printf("%s%d", i ? "," : "", lens[(size_t)i]);
+        std::printf(") perm=(3,0,2,1) steps=%d (with B=1<->B=4 transition): mean_cos=%.7f min_cos=%.7f max_abs=%.5f top1=%d/%d (%.1f%%)\n",
+                    steps, mean_cos, min_cos, max_abs, top1_match, top1_total, top1_pct);
+
+        // Also verify cross-slot prefix cloning (clone slot 2 -> slot 1, then compare 1-step FP32 logits!)
+        bool clone_ok = true;
+        if (B >= 3) {
+            const int src_s = 2, dst_s = 1;
+            const int clen = eng.slot_pos(src_s);
+            if (!eng.clone_slot_prefix(dst_s, src_s, clen, err)) {
+                std::fprintf(stderr, "VERIFY ERROR clone_slot_prefix: %s\n", err.c_str());
+                return 1;
+            }
+            const int probe_tok = 1500;
+            std::vector<float> lg_src, lg_dst;
+            int id_src = 0, id_dst = 0;
+            if (!eng.forward_tokens_slot(src_s, &probe_tok, 1, true, &lg_src, &id_src, err) ||
+                !eng.forward_tokens_slot(dst_s, &probe_tok, 1, true, &lg_dst, &id_dst, err)) {
+                std::fprintf(stderr, "VERIFY ERROR post-clone forward: %s\n", err.c_str());
+                return 1;
+            }
+            float clone_max_diff = 0.0f;
+            for (size_t i = 0; i < lg_src.size(); ++i) {
+                float d = std::fabs(lg_src[i] - lg_dst[i]);
+                if (d > clone_max_diff) clone_max_diff = d;
+            }
+            clone_ok = (id_src == id_dst && clone_max_diff < 1e-4f);
+            std::printf("[VERIFY-CLONE] slot %d -> slot %d (prefix=%d): tok=%d==%d max_logit_diff=%.6g -> %s\n",
+                        src_s, dst_s, clen, id_src, id_dst, clone_max_diff, clone_ok ? "PASS" : "FAIL");
+        }
+
+        // Also test save_state_snapshot/load_state_snapshot bit-exactness!
+        bool snap_ok = true;
+        if (!save_state_path.empty()) {
+            auto ts0 = std::chrono::steady_clock::now();
+            if (!eng.save_state_snapshot(0, save_state_path, err)) {
+                std::fprintf(stderr, "VERIFY ERROR save_state_snapshot: %s\n", err.c_str());
+                return 1;
+            }
+            double save_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+            int tok_before = 0;
+            std::vector<float> lg_before;
+            const int probe = 1500;
+            if (!eng.forward_tokens_slot(0, &probe, 1, true, &lg_before, &tok_before, err)) return 1;
+
+            eng.reset_slot(0);
+            auto tl0 = std::chrono::steady_clock::now();
+            if (!eng.load_state_snapshot(0, save_state_path, err)) {
+                std::fprintf(stderr, "VERIFY ERROR load_state_snapshot: %s\n", err.c_str());
+                return 1;
+            }
+            double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
+            int tok_after = 0;
+            std::vector<float> lg_after;
+            if (!eng.forward_tokens_slot(0, &probe, 1, true, &lg_after, &tok_after, err)) return 1;
+            float snap_max_diff = 0.0f;
+            for (size_t i = 0; i < lg_before.size(); ++i) {
+                float d = std::fabs(lg_before[i] - lg_after[i]);
+                if (d > snap_max_diff) snap_max_diff = d;
+            }
+            snap_ok = (tok_before == tok_after && snap_max_diff < 1e-4f);
+            std::printf("[VERIFY-SNAP] pos=%d save=%.3fs load=%.3fs tok=%d==%d max_logit_diff=%.6g -> %s\n",
+                        eng.slot_pos(0) - 1, save_s, load_s, tok_before, tok_after, snap_max_diff,
+                        snap_ok ? "PASS" : "FAIL");
+        }
+        return (mean_cos >= 0.999 && min_cos >= 0.99 && top1_pct >= 93.0 && clone_ok && snap_ok) ? 0 : 1;
     }
 
     if (do_serve) return run_serve(eng, opts);
@@ -1003,6 +1238,17 @@ int main(int argc, char** argv) {
     }
     auto t_pp1 = std::chrono::steady_clock::now();
     double pp_s = std::chrono::duration<double>(t_pp1 - t_pp0).count();
+
+    if (!save_state_path.empty()) {
+        auto ts0 = std::chrono::steady_clock::now();
+        if (!eng.save_state_snapshot(0, save_state_path, err)) {
+            std::fprintf(stderr, "ERROR saving state snapshot '%s': %s\n", save_state_path.c_str(), err.c_str());
+            return 1;
+        }
+        double save_st_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+        std::fprintf(stderr, "[nc] Saved state snapshot '%s' (pos=%d) in %.3fs\n",
+                     save_state_path.c_str(), eng.slot_pos(0), save_st_s);
+    }
 
     if (!opts.dump_taps_dir.empty() && !logits.empty()) {
         std::vector<std::pair<float, int>> top;

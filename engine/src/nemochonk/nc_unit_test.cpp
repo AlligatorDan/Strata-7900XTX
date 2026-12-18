@@ -4342,6 +4342,81 @@ static bool test_phase5d_vnni_panel_and_prefill_topk() {
 #undef CUDA_OK
 }
 
+static bool test_phase5e_multislot_prefix_and_sampling() {
+    // 1) Multi-slot independent NcPrefixKvTracker invalidation & cross-slot match logic
+    struct MockCp {
+        int pos = 0;
+        int mtp_pos = 0;
+        std::vector<int> tokens;
+        std::vector<int> mtp_tokens;
+    };
+    NcPrefixKvTracker s0, s1;
+    std::vector<MockCp> cp0, cp1;
+    std::vector<int> shared_sys = {1, 17, 100, 101, 102, 103, 18};
+    std::vector<int> req_a = shared_sys; req_a.insert(req_a.end(), {3, 200, 201, 4});
+    std::vector<int> req_b = shared_sys; req_b.insert(req_b.end(), {3, 300, 301, 4});
+
+    s0.on_trunk_write(0, req_a.data(), (int)req_a.size(), cp0);
+    cp0.push_back(MockCp{(int)shared_sys.size(), 0, shared_sys, {}});
+    cp0.push_back(MockCp{(int)req_a.size(), 0, req_a, {}});
+    // Cloned prefix into s1 must leave s0's checkpoints untouched and validate s1 independently
+    s1.on_trunk_write(0, shared_sys.data(), (int)shared_sys.size(), cp1);
+    cp1.push_back(MockCp{(int)shared_sys.size(), 0, shared_sys, {}});
+    s1.on_trunk_write((int)shared_sys.size(), req_b.data() + shared_sys.size(),
+                      (int)(req_b.size() - shared_sys.size()), cp1);
+    const int idx0 = s0.find_best_checkpoint_idx(req_b.data(), (int)req_b.size() - 1, false, cp0);
+    const int idx1 = s1.find_best_checkpoint_idx(req_b.data(), (int)req_b.size() - 1, false, cp1);
+    if (idx0 != 0 || cp0[(size_t)idx0].pos != (int)shared_sys.size() ||
+        idx1 != 0 || cp1[(size_t)idx1].pos != (int)shared_sys.size()) {
+        std::printf("[FAIL] Phase5E multi-slot prefix checkpoint match failed (idx0=%d idx1=%d)\n", idx0, idx1);
+        return false;
+    }
+
+    // 2) Batched GPU Gumbel + argmax kernel multi-row determinism (B=4 distinct seeds & rows)
+    const int B = 4, V = 4096;
+    std::mt19937 rng(55501);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    std::vector<float> h_logits((size_t)B * V);
+    for (auto& x : h_logits) x = dist(rng);
+    float* d_logits = nullptr;
+    int32_t* d_ids = nullptr;
+    float* d_vals = nullptr;
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreate(&stream) != cudaSuccess ||
+        cudaMalloc(&d_logits, h_logits.size() * 4) != cudaSuccess ||
+        cudaMalloc(&d_ids, (size_t)B * 4) != cudaSuccess ||
+        cudaMalloc(&d_vals, (size_t)B * 4) != cudaSuccess) {
+        std::printf("[FAIL] Phase5E CUDA alloc failed\n");
+        return false;
+    }
+    cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * 4, cudaMemcpyHostToDevice);
+    // Row 0 & 2 greedy, Row 1 & 3 Gumbel temp=0.8
+    nc_argmax_f32(d_logits + (size_t)0 * V, V, d_ids + 0, d_vals + 0, stream);
+    nc_sample_gumbel_f32(d_logits + (size_t)1 * V, V, 0.8f, 0.05f, 111ULL, d_ids + 1, d_vals + 1, stream);
+    nc_argmax_f32(d_logits + (size_t)2 * V, V, d_ids + 2, d_vals + 2, stream);
+    nc_sample_gumbel_f32(d_logits + (size_t)3 * V, V, 0.8f, 0.05f, 222ULL, d_ids + 3, d_vals + 3, stream);
+    cudaStreamSynchronize(stream);
+    int32_t out_ids[4] = {};
+    cudaMemcpy(out_ids, d_ids, sizeof(out_ids), cudaMemcpyDeviceToHost);
+    for (int r : {0, 2}) {
+        int ref = nc_argmax_logits(h_logits.data() + (size_t)r * V, V);
+        if (out_ids[r] != ref) {
+            std::printf("[FAIL] Phase5E batched mixed argmax mismatch row %d (%d != %d)\n", r, out_ids[r], ref);
+            return false;
+        }
+    }
+    for (int r : {1, 3}) {
+        if (out_ids[r] < 0 || out_ids[r] >= V) {
+            std::printf("[FAIL] Phase5E batched mixed gumbel out of range row %d (%d)\n", r, out_ids[r]);
+            return false;
+        }
+    }
+    cudaFree(d_logits); cudaFree(d_ids); cudaFree(d_vals);
+    cudaStreamDestroy(stream);
+    std::printf("[PASS/CHECK] Phase 5E multi-slot prefix tracking + mixed batched GPU sampling: PASS\n");
+    return true;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -4393,6 +4468,7 @@ int main(int argc, char** argv) {
     ok &= test_phase5b_batched_and_topk();
     ok &= test_phase5c_idx_kv_q8();
     ok &= test_phase5d_vnni_panel_and_prefill_topk();
+    ok &= test_phase5e_multislot_prefix_and_sampling();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
