@@ -250,11 +250,55 @@ struct alignas(16) GpuTaskPacket {
     float          weights[MAX_K];
 };
 
+// Compact grouped dispatch packet for T=2..6 (MTP verify): eliminates 3x H2D copies + ev_h2d_groups sync per layer!
+struct alignas(16) GpuGroupPacket {
+    static constexpr int MAX_GROUPS = 96;
+    static constexpr int MAX_TASKS  = 96;
+    GpuExpertGroup groups[MAX_GROUPS];
+    int32_t        tok_idx[MAX_TASKS];
+    float          weights[MAX_TASKS];
+};
+
+// Cached runtime switches (zero per-layer std::getenv CRT locks on Windows)
+static bool nc_hip_wmma_enabled() {
+#if defined(STRATA_USE_HIP)
+    static const bool on = []() {
+        const char* v = std::getenv("STRATA_NC_HIP_WMMA");
+        if (!v || !v[0]) return true; // default ON on gfx1100 once verified
+        return v[0] != '0';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+static bool nc_zerocopy_t6_enabled() {
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    static const bool on = []() {
+        const char* v = std::getenv("STRATA_NC_ZEROCOPY_T6");
+        if (!v || !v[0]) return true; // default ON on Windows HIP WDDM (avoids tiny SDMA engine switches)
+        return v[0] != '0';
+    }();
+    return on;
+#else
+    static const bool on = []() {
+        const char* v = std::getenv("STRATA_NC_ZEROCOPY_T6");
+        return v && v[0] == '1';
+    }();
+    return on;
+#endif
+}
+
 struct GpuCtx {
     static constexpr int PROMO_RING    = 8;
-    static constexpr int TASK_PKT_RING = 32;
+    static constexpr int TASK_PKT_RING = 64;
     static constexpr int CPU_OUT_RING  = 4;
     static constexpr int IDX_TILE      = 32;
+    static constexpr int ZC_MAX_T      = 6;
+    static constexpr size_t ROUTER_IDS_OFF = 0;
+    static constexpr size_t ROUTER_WTS_OFF = 512;
+    static constexpr size_t ROUTER_LAT_OFF = 1024;
     int dev_id = 0;
     int sm_version = 80;
     bool has_bf16_tc = true;
@@ -352,19 +396,26 @@ struct GpuCtx {
     float*   h_task_wt = nullptr;
     GpuExpertGroup* h_groups = nullptr;
 
-    // Event-pipelined MoE dispatch (zero GPU-idle stream syncs + single D2H router & 640B H2D task packet!)
-    uint8_t*       d_router_d2h = nullptr;
-    uint8_t*       h_router_d2h = nullptr;
-    GpuTaskPacket* d_task_pkt = nullptr;
-    GpuTaskPacket* h_task_pkt = nullptr;
-    int            task_pkt_cur = 0;
-    cudaEvent_t    ev_router = nullptr;
-    cudaEvent_t    ev_h2d_groups = nullptr;
-    bool           h2d_groups_pending = false;
-    float*         h_latent_cpu_ring[CPU_OUT_RING] = {};
-    cudaEvent_t    cpu_ring_ev[CPU_OUT_RING] = {};
-    bool           cpu_ring_busy[CPU_OUT_RING] = {};
-    int            cpu_ring_cur = 0;
+    // Event-pipelined MoE dispatch (zero GPU-idle stream syncs + zero-copy coherent host packets for T<=6!)
+    uint8_t*        d_router_d2h = nullptr;
+    uint8_t*        h_router_d2h = nullptr;
+    uint8_t*        d_router_d2h_mapped = nullptr;
+    GpuTaskPacket*  d_task_pkt = nullptr;
+    GpuTaskPacket*  h_task_pkt = nullptr;
+    GpuTaskPacket*  d_task_pkt_mapped = nullptr;
+    GpuGroupPacket* d_grp_pkt = nullptr;
+    GpuGroupPacket* h_grp_pkt = nullptr;
+    GpuGroupPacket* d_grp_pkt_mapped = nullptr;
+    int             task_pkt_cur = 0;
+    int             grp_pkt_cur = 0;
+    cudaEvent_t     ev_router = nullptr;
+    cudaEvent_t     ev_h2d_groups = nullptr;
+    bool            h2d_groups_pending = false;
+    float*          h_latent_cpu_ring[CPU_OUT_RING] = {};
+    float*          d_latent_cpu_mapped[CPU_OUT_RING] = {};
+    cudaEvent_t     cpu_ring_ev[CPU_OUT_RING] = {};
+    bool            cpu_ring_busy[CPU_OUT_RING] = {};
+    int             cpu_ring_cur = 0;
 
     float*         d_readout_logit = nullptr;
     __nv_bfloat16* d_final_norm_w = nullptr;
@@ -426,10 +477,15 @@ struct GpuCtx {
         free_host(h_task_tok); free_host(h_task_wt);
         free_host(h_groups);
         free_host(h_task_pkt);
+        free_host(h_grp_pkt);
         free_host(h_router_d2h);
+        d_router_d2h_mapped = nullptr;
+        d_task_pkt_mapped = nullptr;
+        d_grp_pkt_mapped = nullptr;
         for (int i = 0; i < CPU_OUT_RING; ++i) {
             if (cpu_ring_ev[i]) { cudaEventDestroy(cpu_ring_ev[i]); cpu_ring_ev[i] = nullptr; }
             if (h_latent_cpu_ring[i]) { cudaFreeHost(h_latent_cpu_ring[i]); h_latent_cpu_ring[i] = nullptr; }
+            d_latent_cpu_mapped[i] = nullptr;
             cpu_ring_busy[i] = false;
         }
         if (ev_router) { cudaEventDestroy(ev_router); ev_router = nullptr; }
@@ -2167,7 +2223,7 @@ struct NcEngine::Impl {
 #if !defined(STRATA_USE_HIP)
                                     g.sm_version >= 80);
 #else
-                                    (nc_hip_has_gfx11_wmma(g.dev_id) && std::getenv("STRATA_NC_HIP_WMMA") && std::getenv("STRATA_NC_HIP_WMMA")[0] == '1'));
+                                    (nc_hip_has_gfx11_wmma(g.dev_id) && nc_hip_wmma_enabled()));
 #endif
             }
             sparse_ptr = g.d_idx_topk;
@@ -2282,12 +2338,15 @@ struct NcEngine::Impl {
         int  n_peer_tasks = 0;
         int  n_peer_groups = 0;
         int  pkt_slot = -1;
+        int  grp_pkt_slot = -1;
         int  peer_pkt_slot = -1;
         int  peer_out_slot = -1;
         int  cpu_slot = -1;
         uint32_t peer_wait_seq = 0;
         bool use_grouped_gpu = false;
         bool use_task_pkt = false;
+        bool use_grp_pkt = false;
+        bool use_zc_pkt = false;
         bool cpu_async_started = false;
         std::vector<CpuExpertGroup> cpu_groups;
         std::vector<int> promote_candidates;
@@ -2315,10 +2374,15 @@ struct NcEngine::Impl {
             m.promo_count = 0;
         }
 
-        const bool single_d2h = (T == 1 && K <= GpuTaskPacket::MAX_K && g.d_router_d2h != nullptr);
-        int32_t* d_tids = single_d2h ? reinterpret_cast<int32_t*>(g.d_router_d2h) : g.d_topk_ids;
-        float*   d_twts = single_d2h ? reinterpret_cast<float*>(g.d_router_d2h + 64) : g.d_topk_wts;
-        float*   d_latf = single_d2h ? reinterpret_cast<float*>(g.d_router_d2h + 128) : g.d_latent_in_f32;
+        const bool use_zc = (T <= GpuCtx::ZC_MAX_T && K <= GpuTaskPacket::MAX_K &&
+                             nc_zerocopy_t6_enabled() && g.d_router_d2h_mapped != nullptr);
+        const bool single_d2h = (!use_zc && T == 1 && K <= GpuTaskPacket::MAX_K && g.d_router_d2h != nullptr);
+        int32_t* d_tids = use_zc     ? reinterpret_cast<int32_t*>(g.d_router_d2h_mapped + GpuCtx::ROUTER_IDS_OFF)
+                        : single_d2h ? reinterpret_cast<int32_t*>(g.d_router_d2h) : g.d_topk_ids;
+        float*   d_twts = use_zc     ? reinterpret_cast<float*>(g.d_router_d2h_mapped + GpuCtx::ROUTER_WTS_OFF)
+                        : single_d2h ? reinterpret_cast<float*>(g.d_router_d2h + 64) : g.d_topk_wts;
+        float*   d_latf = use_zc     ? reinterpret_cast<float*>(g.d_router_d2h_mapped + GpuCtx::ROUTER_LAT_OFF)
+                        : single_d2h ? reinterpret_cast<float*>(g.d_router_d2h + 128) : g.d_latent_in_f32;
 
         const int sp_router = prof.begin_gpu(ProfStage::MoeRouter, g.dev_id, g.stream);
         nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
@@ -2328,17 +2392,23 @@ struct NcEngine::Impl {
         uint8_t* lat_q8_out = (T == 1 && m.is_kquant) ? g.d_moe_lat_q8 : nullptr;
         nc_bf16_to_f32(g.d_latent_in, d_latf, (int64_t)T * L, g.stream, lat_q8_out);
 
-        if (single_d2h) {
-            cudaMemcpyAsync(g.h_router_d2h, g.d_router_d2h, 128u + (size_t)L * sizeof(float),
-                            cudaMemcpyDeviceToHost, g.stream);
-        } else {
-            cudaMemcpyAsync(g.h_topk_ids, g.d_topk_ids, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, g.stream);
-            cudaMemcpyAsync(g.h_topk_wts, g.d_topk_wts, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
-            cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
+        if (!use_zc) {
+            if (single_d2h) {
+                cudaMemcpyAsync(g.h_router_d2h, g.d_router_d2h, 128u + (size_t)L * sizeof(float),
+                                cudaMemcpyDeviceToHost, g.stream);
+            } else {
+                cudaMemcpyAsync(g.h_topk_ids, g.d_topk_ids, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, g.stream);
+                cudaMemcpyAsync(g.h_topk_wts, g.d_topk_wts, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
+                cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
+            }
         }
         cudaEventRecord(g.ev_router, g.stream);
         cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
         prof.end_gpu(sp_router, g.stream);
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        // Kick WDDM queue immediately so GPU executes router + mixer + shared in parallel!
+        (void)cudaStreamQuery(g.stream);
+#endif
     }
 
     // Queue shared FFN (independent of router output; runs on GPU while CPU syncs ev_router!)
@@ -2378,17 +2448,27 @@ struct NcEngine::Impl {
         plan.n_peer_tasks = 0;
         plan.n_peer_groups = 0;
         plan.pkt_slot = -1;
+        plan.grp_pkt_slot = -1;
         plan.peer_pkt_slot = -1;
         plan.peer_out_slot = -1;
         plan.cpu_slot = -1;
         plan.peer_wait_seq = 0;
         plan.use_grouped_gpu = (T > 1);
         plan.use_task_pkt = (!plan.use_grouped_gpu && K <= GpuTaskPacket::MAX_K);
+        const bool use_zc = (T <= GpuCtx::ZC_MAX_T && K <= GpuTaskPacket::MAX_K &&
+                             nc_zerocopy_t6_enabled() && g.d_router_d2h_mapped != nullptr);
+        plan.use_grp_pkt = (plan.use_grouped_gpu && T <= GpuCtx::ZC_MAX_T &&
+                            T * K <= GpuGroupPacket::MAX_TASKS && g.h_grp_pkt != nullptr);
+        plan.use_zc_pkt = use_zc && ((plan.use_task_pkt && g.d_task_pkt_mapped != nullptr) ||
+                                     (plan.use_grp_pkt && g.d_grp_pkt_mapped != nullptr));
 
-        const bool single_d2h = (T == 1 && K <= GpuTaskPacket::MAX_K && g.h_router_d2h != nullptr);
-        const int32_t* h_tids = single_d2h ? reinterpret_cast<const int32_t*>(g.h_router_d2h) : g.h_topk_ids;
-        const float*   h_twts = single_d2h ? reinterpret_cast<const float*>(g.h_router_d2h + 64) : g.h_topk_wts;
-        const float*   h_latf = single_d2h ? reinterpret_cast<const float*>(g.h_router_d2h + 128) : g.h_latent_in;
+        const bool single_d2h = (!use_zc && T == 1 && K <= GpuTaskPacket::MAX_K && g.h_router_d2h != nullptr);
+        const int32_t* h_tids = use_zc     ? reinterpret_cast<const int32_t*>(g.h_router_d2h + GpuCtx::ROUTER_IDS_OFF)
+                              : single_d2h ? reinterpret_cast<const int32_t*>(g.h_router_d2h) : g.h_topk_ids;
+        const float*   h_twts = use_zc     ? reinterpret_cast<const float*>(g.h_router_d2h + GpuCtx::ROUTER_WTS_OFF)
+                              : single_d2h ? reinterpret_cast<const float*>(g.h_router_d2h + 64) : g.h_topk_wts;
+        const float*   h_latf = use_zc     ? reinterpret_cast<const float*>(g.h_router_d2h + GpuCtx::ROUTER_LAT_OFF)
+                              : single_d2h ? reinterpret_cast<const float*>(g.h_router_d2h + 128) : g.h_latent_in;
 
         if (!plan.use_grouped_gpu) {
             int gcnt = 0;
@@ -2478,8 +2558,14 @@ struct NcEngine::Impl {
             plan.n_peer_tasks = pcnt;
             if (gcnt > 0) {
                 if (hp) {
-                    cudaMemcpyAsync(g.d_task_pkt + pkt_slot, hp, sizeof(GpuTaskPacket),
-                                    cudaMemcpyHostToDevice, g.stream);
+                    if (!plan.use_zc_pkt) {
+                        cudaMemcpyAsync(g.d_task_pkt + pkt_slot, hp, sizeof(GpuTaskPacket),
+                                        cudaMemcpyHostToDevice, g.stream);
+                    } else if (m.is_kquant) {
+                        // Compute-queue copy avoids both WDDM SDMA switch and uncached PCIe fan-out
+                        nc_copy_u4(g.d_task_pkt + pkt_slot, g.d_task_pkt_mapped + pkt_slot,
+                                   (int)(sizeof(GpuTaskPacket) / 16u), g.stream);
+                    }
                 } else {
                     cudaMemcpyAsync(g.d_w1_ptrs, g.h_w1_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
                     cudaMemcpyAsync(g.d_s1_ptrs, g.h_s1_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
@@ -2490,7 +2576,7 @@ struct NcEngine::Impl {
                 }
             }
         } else {
-            if (g.h2d_groups_pending) {
+            if (!plan.use_grp_pkt && g.h2d_groups_pending) {
                 cudaEventSynchronize(g.ev_h2d_groups);
                 g.h2d_groups_pending = false;
             }
@@ -2507,9 +2593,9 @@ struct NcEngine::Impl {
             }
             for (int t = 0; t < T; ++t) {
                 for (int k = 0; k < K; ++k) {
-                    int e = g.h_topk_ids[t * K + k];
+                    int e = h_tids[t * K + k];
                     if (e < 0 || e >= E) continue;
-                    float wt = g.h_topk_wts[t * K + k];
+                    float wt = h_twts[t * K + k];
                     stats.total_expert_lookups++;
                     if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
                     int slot = m.expert_to_slot[(size_t)e];
@@ -2559,8 +2645,7 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
 #else
-            const char* hip_wmma_env = std::getenv("STRATA_NC_HIP_WMMA");
-            const bool hip_wmma_on = hip_wmma_env && hip_wmma_env[0] == '1';
+            const bool hip_wmma_on = nc_hip_wmma_enabled();
             const bool mxfp4_tc_shape = (hip_wmma_on && nc_hip_has_gfx11_wmma(g.dev_id) &&
                                          !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
@@ -2580,6 +2665,17 @@ struct NcEngine::Impl {
 #endif
             int tok_off = 0, grp_cnt = 0;
             int p_tok_off = 0, p_grp_cnt = 0;
+            GpuExpertGroup* dst_grps = g.h_groups;
+            int32_t* dst_toks = g.h_task_tok;
+            float* dst_wts = g.h_task_wt;
+            if (plan.use_grp_pkt) {
+                const int gslot = g.grp_pkt_cur;
+                g.grp_pkt_cur = (gslot + 1) % GpuCtx::TASK_PKT_RING;
+                plan.grp_pkt_slot = gslot;
+                dst_grps = g.h_grp_pkt[gslot].groups;
+                dst_toks = g.h_grp_pkt[gslot].tok_idx;
+                dst_wts  = g.h_grp_pkt[gslot].weights;
+            }
             if (hip_hybrid_tc) {
                 for (int e = 0; e < E; ++e) {
                     const auto& gb = gpu_buckets[(size_t)e];
@@ -2594,10 +2690,10 @@ struct NcEngine::Impl {
                         grp.w2_scale   = m.gpu_w2_s(slot, m.eb);
                         grp.tok_offset = tok_off;
                         grp.count      = c;
-                        g.h_groups[grp_cnt++] = grp;
+                        dst_grps[grp_cnt++] = grp;
                         for (int j = 0; j < c; ++j) {
-                            g.h_task_tok[tok_off + j] = gb[i + j].first;
-                            g.h_task_wt[tok_off + j]  = gb[i + j].second;
+                            dst_toks[tok_off + j] = gb[i + j].first;
+                            dst_wts[tok_off + j]  = gb[i + j].second;
                         }
                         tok_off += c;
                         i += (size_t)c;
@@ -2623,10 +2719,10 @@ struct NcEngine::Impl {
                         grp.w2_scale   = m.gpu_w2_s(slot, m.eb);
                         grp.tok_offset = tok_off;
                         grp.count      = c;
-                        g.h_groups[grp_cnt++] = grp;
+                        dst_grps[grp_cnt++] = grp;
                         for (int j = 0; j < c; ++j) {
-                            g.h_task_tok[tok_off + j] = gb[i + j].first;
-                            g.h_task_wt[tok_off + j]  = gb[i + j].second;
+                            dst_toks[tok_off + j] = gb[i + j].first;
+                            dst_wts[tok_off + j]  = gb[i + j].second;
                         }
                         tok_off += c;
                     }
@@ -2679,11 +2775,22 @@ struct NcEngine::Impl {
             plan.n_peer_tasks = p_tok_off;
             plan.n_peer_groups = p_grp_cnt;
             if (grp_cnt > 0) {
-                cudaMemcpyAsync(g.d_groups, g.h_groups, (size_t)grp_cnt * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.stream);
-                cudaMemcpyAsync(g.d_task_tok, g.h_task_tok, (size_t)tok_off * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
-                cudaMemcpyAsync(g.d_task_wt, g.h_task_wt, (size_t)tok_off * sizeof(float), cudaMemcpyHostToDevice, g.stream);
-                cudaEventRecord(g.ev_h2d_groups, g.stream);
-                g.h2d_groups_pending = true;
+                if (plan.use_grp_pkt) {
+                    if (!plan.use_zc_pkt) {
+                        cudaMemcpyAsync(g.d_grp_pkt + plan.grp_pkt_slot, g.h_grp_pkt + plan.grp_pkt_slot,
+                                        sizeof(GpuGroupPacket), cudaMemcpyHostToDevice, g.stream);
+                    } else {
+                        // Stage mapped host packet into L2-cached VRAM via 1-block compute copy (0 SDMA switch, 0 PCIe fan-out!)
+                        nc_copy_u4(g.d_grp_pkt + plan.grp_pkt_slot, g.d_grp_pkt_mapped + plan.grp_pkt_slot,
+                                   (int)(sizeof(GpuGroupPacket) / 16u), g.stream);
+                    }
+                } else {
+                    cudaMemcpyAsync(g.d_groups, g.h_groups, (size_t)grp_cnt * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.stream);
+                    cudaMemcpyAsync(g.d_task_tok, g.h_task_tok, (size_t)tok_off * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
+                    cudaMemcpyAsync(g.d_task_wt, g.h_task_wt, (size_t)tok_off * sizeof(float), cudaMemcpyHostToDevice, g.stream);
+                    cudaEventRecord(g.ev_h2d_groups, g.stream);
+                    g.h2d_groups_pending = true;
+                }
             }
         }
 
@@ -2774,8 +2881,7 @@ struct NcEngine::Impl {
 #if !defined(STRATA_USE_HIP)
                         (T >= 32 && peer.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
 #else
-                        (T >= 32 && nc_hip_has_gfx11_wmma(peer.dev_id) &&
-                         std::getenv("STRATA_NC_HIP_WMMA") && std::getenv("STRATA_NC_HIP_WMMA")[0] == '1' &&
+                        (T >= 32 && nc_hip_has_gfx11_wmma(peer.dev_id) && nc_hip_wmma_enabled() &&
                          !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
 #endif
                 }
@@ -2821,8 +2927,9 @@ struct NcEngine::Impl {
             prof.hits[bkt] += gpu_t;
             prof.lookups[bkt] += gpu_t + cpu_t;
             if (plan.use_grouped_gpu) {
+                const GpuExpertGroup* prof_grps = plan.use_grp_pkt ? g.h_grp_pkt[plan.grp_pkt_slot].groups : g.h_groups;
                 for (int gi = 0; gi < plan.n_gpu_groups; ++gi) {
-                    const int c = g.h_groups[gi].count;
+                    const int c = prof_grps[gi].count;
                     const int hb = (c <= 7) ? 0 : (c <= 16) ? 1 : (c <= 32) ? 2 : (c <= 64) ? 3 : 4;
                     prof.gpu_grp_hist[hb]++;
                 }
@@ -2851,12 +2958,18 @@ struct NcEngine::Impl {
 
         const int sp_gpu_exp = (plan.n_gpu_tasks > 0) ? prof.begin_gpu(ProfStage::MoeGpuExp, g.dev_id, g.stream) : -1;
         if (plan.n_gpu_tasks > 0) {
-            const uint8_t* const* dp_w1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].w1_ptrs : g.d_w1_ptrs;
-            const uint8_t* const* dp_s1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].s1_ptrs : g.d_s1_ptrs;
-            const uint8_t* const* dp_w2 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].w2_ptrs : g.d_w2_ptrs;
-            const uint8_t* const* dp_s2 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].s2_ptrs : g.d_s2_ptrs;
-            const int32_t*        dp_tk = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].tok_idx : g.d_task_tok;
-            const float*          dp_wt = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].weights : g.d_task_wt;
+            const GpuTaskPacket* d_tpkt = g.d_task_pkt;
+            const uint8_t* const* dp_w1 = plan.use_task_pkt ? d_tpkt[plan.pkt_slot].w1_ptrs : g.d_w1_ptrs;
+            const uint8_t* const* dp_s1 = plan.use_task_pkt ? d_tpkt[plan.pkt_slot].s1_ptrs : g.d_s1_ptrs;
+            const uint8_t* const* dp_w2 = plan.use_task_pkt ? d_tpkt[plan.pkt_slot].w2_ptrs : g.d_w2_ptrs;
+            const uint8_t* const* dp_s2 = plan.use_task_pkt ? d_tpkt[plan.pkt_slot].s2_ptrs : g.d_s2_ptrs;
+            const int32_t*        dp_tk = plan.use_task_pkt ? d_tpkt[plan.pkt_slot].tok_idx : g.d_task_tok;
+            const float*          dp_wt = plan.use_task_pkt ? d_tpkt[plan.pkt_slot].weights : g.d_task_wt;
+
+            const GpuGroupPacket* d_gpkt = g.d_grp_pkt;
+            const GpuExpertGroup* dp_grps   = plan.use_grp_pkt ? d_gpkt[plan.grp_pkt_slot].groups  : g.d_groups;
+            const int32_t*        dp_gtk    = plan.use_grp_pkt ? d_gpkt[plan.grp_pkt_slot].tok_idx : g.d_task_tok;
+            const float*          dp_gwt    = plan.use_grp_pkt ? d_gpkt[plan.grp_pkt_slot].weights : g.d_task_wt;
 
             if (m.is_kquant) {
                 if (!plan.use_grouped_gpu) {
@@ -2869,35 +2982,51 @@ struct NcEngine::Impl {
                 } else {
                     nc_kquant_experts_gpu_grouped(
                         m.w1_qtype, m.w2_qtype, g.d_latent_in, T,
-                        g.d_groups, plan.n_gpu_groups, plan.n_gpu_tasks,
-                        g.d_task_tok, g.d_task_wt, g.d_moe_inter,
+                        dp_grps, plan.n_gpu_groups, plan.n_gpu_tasks,
+                        dp_gtk, dp_gwt, g.d_moe_inter,
                         g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
                         L, I, cfg.clamp_scale, g.stream);
                 }
             } else if (!plan.use_grouped_gpu) {
-                nc_mxfp4_experts_gpu_batched(
-                    g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
-                    dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
-                    plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
+                if (plan.use_zc_pkt && plan.use_task_pkt && plan.n_gpu_tasks <= NcMxfp4BatchedArgs::MAX_TASKS) {
+                    const GpuTaskPacket& hp = g.h_task_pkt[plan.pkt_slot];
+                    NcMxfp4BatchedArgs args{};
+                    for (int i = 0; i < plan.n_gpu_tasks; ++i) {
+                        args.w1_ptrs[i] = hp.w1_ptrs[i];
+                        args.s1_ptrs[i] = hp.s1_ptrs[i];
+                        args.w2_ptrs[i] = hp.w2_ptrs[i];
+                        args.s2_ptrs[i] = hp.s2_ptrs[i];
+                        args.tok_idx[i] = hp.tok_idx[i];
+                        args.weights[i] = hp.weights[i];
+                    }
+                    nc_mxfp4_experts_gpu_batched_val(
+                        g.d_latent_in, args, g.d_moe_inter, g.d_latent_accum,
+                        plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
+                } else {
+                    nc_mxfp4_experts_gpu_batched(
+                        g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
+                        dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
+                        plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
+                }
             } else {
 #if !defined(STRATA_USE_HIP)
                 nc_mxfp4_experts_gpu_grouped(
-                    g.d_latent_in, g.d_groups, plan.n_gpu_groups,
-                    g.d_task_tok, g.d_task_wt, g.d_moe_inter, g.d_latent_accum,
+                    g.d_latent_in, dp_grps, plan.n_gpu_groups,
+                    dp_gtk, dp_gwt, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
                     (T >= 32 && g.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
 #else
                 if (plan.n_gpu_tc_groups > 0) {
                     nc_mxfp4_experts_gpu_grouped(
-                        g.d_latent_in, g.d_groups, plan.n_gpu_tc_groups,
-                        g.d_task_tok, g.d_task_wt, g.d_moe_inter, g.d_latent_accum,
+                        g.d_latent_in, dp_grps, plan.n_gpu_tc_groups,
+                        dp_gtk, dp_gwt, g.d_moe_inter, g.d_latent_accum,
                         L, I, cfg.clamp_scale, g.stream, true);
                 }
                 const int n_rem = plan.n_gpu_groups - plan.n_gpu_tc_groups;
                 if (n_rem > 0) {
                     nc_mxfp4_experts_gpu_grouped(
-                        g.d_latent_in, g.d_groups + plan.n_gpu_tc_groups, n_rem,
-                        g.d_task_tok, g.d_task_wt, g.d_moe_inter, g.d_latent_accum,
+                        g.d_latent_in, dp_grps + plan.n_gpu_tc_groups, n_rem,
+                        dp_gtk, dp_gwt, g.d_moe_inter, g.d_latent_accum,
                         L, I, cfg.clamp_scale, g.stream, false);
                 }
 #endif
@@ -2929,8 +3058,12 @@ struct NcEngine::Impl {
                 cpu_pool->wait_groups_async();
                 plan.cpu_async_started = false;
             } else {
-                const float* h_lat_sync = (T == 1 && cfg.num_experts_per_tok <= GpuTaskPacket::MAX_K && g.h_router_d2h != nullptr)
-                                        ? reinterpret_cast<const float*>(g.h_router_d2h + 128) : g.h_latent_in;
+                const bool use_zc_sync = (T <= GpuCtx::ZC_MAX_T && cfg.num_experts_per_tok <= GpuTaskPacket::MAX_K &&
+                                          nc_zerocopy_t6_enabled() && g.d_router_d2h_mapped != nullptr);
+                const float* h_lat_sync = use_zc_sync
+                                        ? reinterpret_cast<const float*>(g.h_router_d2h + GpuCtx::ROUTER_LAT_OFF)
+                                        : ((T == 1 && cfg.num_experts_per_tok <= GpuTaskPacket::MAX_K && g.h_router_d2h != nullptr)
+                                           ? reinterpret_cast<const float*>(g.h_router_d2h + 128) : g.h_latent_in);
                 cpu_pool->run_groups(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
                                      h_lat_sync, h_cpu, T, L, I, cfg.clamp_scale);
             }
@@ -2941,11 +3074,17 @@ struct NcEngine::Impl {
                 prof.cpu_worker_merge_ms += cpu_pool->last_merge_ms();
             }
             const int sp_lat0 = prof.begin_gpu(ProfStage::MoeLatentOut, g.dev_id, g.stream);
-            cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
-                            cudaMemcpyHostToDevice, g.stream);
+            const bool use_zc_cpu = (T <= GpuCtx::ZC_MAX_T && nc_zerocopy_t6_enabled() &&
+                                     g.d_latent_cpu_mapped[plan.cpu_slot] != nullptr);
+            if (use_zc_cpu) {
+                nc_add_f32(g.d_latent_accum, g.d_latent_cpu_mapped[plan.cpu_slot], (int64_t)T * L, g.stream);
+            } else {
+                cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
+                                cudaMemcpyHostToDevice, g.stream);
+                nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)T * L, g.stream);
+            }
             cudaEventRecord(g.cpu_ring_ev[plan.cpu_slot], g.stream);
             g.cpu_ring_busy[plan.cpu_slot] = true;
-            nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)T * L, g.stream);
             prof.end_gpu(sp_lat0, g.stream);
         }
 
@@ -3494,14 +3633,36 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaMallocHost(&g.h_task_tok, (size_t)Tmax * K * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_task_wt, (size_t)Tmax * K * sizeof(float)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_groups, (size_t)Tmax * K * sizeof(GpuExpertGroup)));
-        if (!(g.d_router_d2h = g.dev_alloc<uint8_t>(128u + (size_t)L * sizeof(float), err))) return false;
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_router_d2h, 128u + (size_t)L * sizeof(float)));
+        const size_t router_d2h_bytes = GpuCtx::ROUTER_LAT_OFF + (size_t)GpuCtx::ZC_MAX_T * (size_t)L * sizeof(float);
+        if (!(g.d_router_d2h = g.dev_alloc<uint8_t>(router_d2h_bytes, err))) return false;
+        NC_CUDA_CHECK(cudaHostAlloc((void**)&g.h_router_d2h, router_d2h_bytes, cudaHostAllocPortable | cudaHostAllocMapped));
+        if (cudaHostGetDevicePointer((void**)&g.d_router_d2h_mapped, g.h_router_d2h, 0) != cudaSuccess) {
+            cudaGetLastError();
+            g.d_router_d2h_mapped = nullptr;
+        }
         if (!(g.d_task_pkt = g.dev_alloc<GpuTaskPacket>(GpuCtx::TASK_PKT_RING, err))) return false;
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_task_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(GpuTaskPacket)));
+        NC_CUDA_CHECK(cudaHostAlloc((void**)&g.h_task_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(GpuTaskPacket),
+                                    cudaHostAllocPortable | cudaHostAllocMapped));
+        if (cudaHostGetDevicePointer((void**)&g.d_task_pkt_mapped, g.h_task_pkt, 0) != cudaSuccess) {
+            cudaGetLastError();
+            g.d_task_pkt_mapped = nullptr;
+        }
+        if (!(g.d_grp_pkt = g.dev_alloc<GpuGroupPacket>(GpuCtx::TASK_PKT_RING, err))) return false;
+        NC_CUDA_CHECK(cudaHostAlloc((void**)&g.h_grp_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(GpuGroupPacket),
+                                    cudaHostAllocPortable | cudaHostAllocMapped));
+        if (cudaHostGetDevicePointer((void**)&g.d_grp_pkt_mapped, g.h_grp_pkt, 0) != cudaSuccess) {
+            cudaGetLastError();
+            g.d_grp_pkt_mapped = nullptr;
+        }
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_groups, cudaEventDisableTiming));
         for (int ri = 0; ri < GpuCtx::CPU_OUT_RING; ++ri) {
-            NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float)));
+            NC_CUDA_CHECK(cudaHostAlloc((void**)&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float),
+                                        cudaHostAllocPortable | cudaHostAllocMapped));
+            if (cudaHostGetDevicePointer((void**)&g.d_latent_cpu_mapped[ri], g.h_latent_cpu_ring[ri], 0) != cudaSuccess) {
+                cudaGetLastError();
+                g.d_latent_cpu_mapped[ri] = nullptr;
+            }
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.cpu_ring_ev[ri], cudaEventDisableTiming));
             g.cpu_ring_busy[ri] = false;
         }
@@ -4320,7 +4481,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                   bool need_full_logits,
                                   std::vector<float>* out_last_logits,
                                   int* out_greedy_id,
-                                  std::string& err) {
+                                  std::string& err,
+                                  bool sync_on_no_out) {
     if (T <= 0) return true;
     if (!token_ids && !emb_bf16) {
         err = "forward_input_impl: both token_ids and emb_bf16 are null";
@@ -4554,13 +4716,13 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             } else if (out_greedy_id) {
                 NC_CUDA_CHECK(cudaMemcpyAsync(out_greedy_id, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-            } else {
+            } else if (sync_on_no_out) {
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
             }
             if (impl_->prof.enabled) {
                 const auto fs1 = std::chrono::steady_clock::now();
                 impl_->prof.cpu_final_sync_ms += std::chrono::duration<double, std::milli>(fs1 - fs0).count();
-                impl_->prof.drain_gpu();
+                if (sync_on_no_out || need_full_logits || out_greedy_id) impl_->prof.drain_gpu();
             }
         } else if (impl_->prof.enabled) {
             NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
@@ -4696,8 +4858,8 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     for (int d : draft_ids) verify_in.push_back(d);
     const int Vlen = (int)verify_in.size();
 
-    // Pass out_greedy_id=nullptr to skip redundant lm_head read inside forward_tokens!
-    bool ok = forward_tokens(verify_in.data(), Vlen, false, nullptr, nullptr, err);
+    // Pass out_greedy_id=nullptr & sync_on_no_out=false to skip redundant lm_head & verify stream sync!
+    bool ok = forward_input_impl(verify_in.data(), nullptr, Vlen, false, nullptr, nullptr, err, false);
     impl_->record_gdp_hist = false;
     m.loaded = old_mtp_flag;
     if (!ok) return false;

@@ -2631,6 +2631,11 @@ static void bench_gpu_mxfp4_cold_vram() {
 
 __global__ void k_wddm_noop() {}
 
+__global__ void k_wddm_write_3200b(uint32_t* dst, uint32_t val) {
+    int i = threadIdx.x;
+    for (; i < 800; i += blockDim.x) dst[i] = val + (uint32_t)i;
+}
+
 __global__ void k_wddm_write_flag(uint32_t* d_flag, uint32_t seq) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         __threadfence_system();
@@ -2748,6 +2753,138 @@ static void bench_wddm_and_dense_q8() {
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / IT;
         std::printf("5) 900 launches + 28x D2H + doorbell+QueryKick:    %7.3f ms (timeouts=%d)\n", ms, timeouts);
+    }
+    {
+        uint32_t* h_zc = nullptr;
+        uint32_t* d_zc = nullptr;
+        cudaHostAlloc((void**)&h_zc, 4096, cudaHostAllocPortable | cudaHostAllocMapped);
+        cudaHostGetDevicePointer(&d_zc, h_zc, 0);
+        int bad_zc = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < IT; ++it) {
+            for (int s = 0; s < N_SYNC; ++s) {
+                for (int i = 0; i < PER_SYNC / 2; ++i) k_wddm_noop<<<1, 32, 0, stream>>>();
+                uint32_t tag = (uint32_t)(it * 64 + s + 1);
+                k_wddm_write_3200b<<<1, 256, 0, stream>>>(d_zc, tag);
+                cudaEventRecord(ev, stream);
+                (void)cudaStreamQuery(stream);
+                for (int i = 0; i < PER_SYNC / 2; ++i) k_wddm_noop<<<1, 32, 0, stream>>>();
+                cudaEventSynchronize(ev);
+                if (h_zc[0] != tag || h_zc[799] != tag + 799u) bad_zc++;
+            }
+            cudaStreamSynchronize(stream);
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / IT;
+        std::printf("5b) 900 launches + 28x ZC-mapped 3.2KB + evSync:   %7.3f ms (bad=%d)\n", ms, bad_zc);
+        cudaFreeHost(h_zc);
+    }
+    {
+        // Cold-VRAM T=1 batched MXFP4 decode probe (224 distinct experts = 748 MiB, 8 experts x 28 layers)
+        const int L = 768, I = 4096, LAYERS = 28, EXP_L = 8, TOTAL_E = LAYERS * EXP_L;
+        const size_t w1p_sz = (size_t)I * (L / 2), w1s_sz = (size_t)I * (L / 32);
+        const size_t w2p_sz = (size_t)L * (I / 2), w2s_sz = (size_t)L * (I / 32);
+        const size_t exp_sz = w1p_sz + w1s_sz + w2p_sz + w2s_sz;
+        uint8_t* d_bank = nullptr;
+        if (cudaMalloc(&d_bank, exp_sz * TOTAL_E) == cudaSuccess) {
+            cudaMemset(d_bank, 0x35, exp_sz * TOTAL_E);
+            __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr;
+            float* d_accum = nullptr;
+            struct alignas(16) TestTaskPkt {
+                const uint8_t* w1_ptrs[16]; const uint8_t* s1_ptrs[16];
+                const uint8_t* w2_ptrs[16]; const uint8_t* s2_ptrs[16];
+                int32_t tok_idx[16]; float weights[16];
+            };
+            TestTaskPkt *h_pkts = nullptr, *d_pkts_m = nullptr;
+            cudaMalloc(&d_lat, L * 2);
+            cudaMalloc(&d_inter, (size_t)EXP_L * I * 2);
+            cudaMalloc(&d_accum, L * 4);
+            cudaHostAlloc((void**)&h_pkts, (size_t)LAYERS * sizeof(TestTaskPkt), cudaHostAllocPortable | cudaHostAllocMapped);
+            cudaHostGetDevicePointer(&d_pkts_m, h_pkts, 0);
+            cudaMemset(d_lat, 0x3C, L * 2);
+            for (int l = 0; l < LAYERS; ++l) {
+                for (int k = 0; k < EXP_L; ++k) {
+                    const uint8_t* b = d_bank + (size_t)(l * EXP_L + k) * exp_sz;
+                    h_pkts[l].w1_ptrs[k] = b;
+                    h_pkts[l].s1_ptrs[k] = b + w1p_sz;
+                    h_pkts[l].w2_ptrs[k] = b + w1p_sz + w1s_sz;
+                    h_pkts[l].s2_ptrs[k] = b + w1p_sz + w1s_sz + w2p_sz;
+                    h_pkts[l].tok_idx[k] = 0;
+                    h_pkts[l].weights[k] = 0.25f;
+                }
+            }
+            for (int l = 0; l < LAYERS; ++l) {
+                nc_mxfp4_experts_gpu_batched(d_lat, d_pkts_m[l].w1_ptrs, d_pkts_m[l].s1_ptrs,
+                    d_pkts_m[l].w2_ptrs, d_pkts_m[l].s2_ptrs, d_pkts_m[l].tok_idx, d_pkts_m[l].weights,
+                    d_inter, d_accum, EXP_L, L, I, 16.0f, stream);
+            }
+            cudaStreamSynchronize(stream);
+            cudaEvent_t ea = nullptr, eb = nullptr;
+            cudaEventCreate(&ea); cudaEventCreate(&eb);
+            const int B_IT = 5;
+            cudaEventRecord(ea, stream);
+            for (int it = 0; it < B_IT; ++it) {
+                for (int l = 0; l < LAYERS; ++l) {
+                    nc_mxfp4_experts_gpu_batched(d_lat, d_pkts_m[l].w1_ptrs, d_pkts_m[l].s1_ptrs,
+                        d_pkts_m[l].w2_ptrs, d_pkts_m[l].s2_ptrs, d_pkts_m[l].tok_idx, d_pkts_m[l].weights,
+                        d_inter, d_accum, EXP_L, L, I, 16.0f, stream);
+                }
+            }
+            cudaEventRecord(eb, stream);
+            cudaEventSynchronize(eb);
+            float ms_b = 0.0f;
+            cudaEventElapsedTime(&ms_b, ea, eb);
+            ms_b /= (float)B_IT;
+            double gbps = ((double)TOTAL_E * exp_sz / 1e9) / (ms_b / 1e3);
+            std::printf("5c) Cold-VRAM T=1 Batched MXFP4 (mapped pkt):      %7.3f ms (%.1f GB/s)\n", ms_b, gbps);
+
+            TestTaskPkt* d_pkts_vram = nullptr;
+            cudaMalloc(&d_pkts_vram, (size_t)LAYERS * sizeof(TestTaskPkt));
+            cudaMemcpy(d_pkts_vram, h_pkts, (size_t)LAYERS * sizeof(TestTaskPkt), cudaMemcpyHostToDevice);
+            cudaEventRecord(ea, stream);
+            for (int it = 0; it < B_IT; ++it) {
+                for (int l = 0; l < LAYERS; ++l) {
+                    nc_mxfp4_experts_gpu_batched(d_lat, d_pkts_vram[l].w1_ptrs, d_pkts_vram[l].s1_ptrs,
+                        d_pkts_vram[l].w2_ptrs, d_pkts_vram[l].s2_ptrs, d_pkts_vram[l].tok_idx, d_pkts_vram[l].weights,
+                        d_inter, d_accum, EXP_L, L, I, 16.0f, stream);
+                }
+            }
+            cudaEventRecord(eb, stream);
+            cudaEventSynchronize(eb);
+            float ms_v = 0.0f;
+            cudaEventElapsedTime(&ms_v, ea, eb);
+            ms_v /= (float)B_IT;
+            double gbps_v = ((double)TOTAL_E * exp_sz / 1e9) / (ms_v / 1e3);
+            std::printf("5d) Cold-VRAM T=1 Batched MXFP4 (VRAM pkt):        %7.3f ms (%.1f GB/s)\n", ms_v, gbps_v);
+
+            std::vector<NcMxfp4BatchedArgs> val_args(LAYERS);
+            for (int l = 0; l < LAYERS; ++l) {
+                for (int k = 0; k < EXP_L; ++k) {
+                    val_args[l].w1_ptrs[k] = h_pkts[l].w1_ptrs[k];
+                    val_args[l].s1_ptrs[k] = h_pkts[l].s1_ptrs[k];
+                    val_args[l].w2_ptrs[k] = h_pkts[l].w2_ptrs[k];
+                    val_args[l].s2_ptrs[k] = h_pkts[l].s2_ptrs[k];
+                    val_args[l].tok_idx[k] = h_pkts[l].tok_idx[k];
+                    val_args[l].weights[k] = h_pkts[l].weights[k];
+                }
+            }
+            cudaEventRecord(ea, stream);
+            for (int it = 0; it < B_IT; ++it) {
+                for (int l = 0; l < LAYERS; ++l) {
+                    nc_mxfp4_experts_gpu_batched_val(d_lat, val_args[l], d_inter, d_accum, EXP_L, L, I, 16.0f, stream);
+                }
+            }
+            cudaEventRecord(eb, stream);
+            cudaEventSynchronize(eb);
+            float ms_val = 0.0f;
+            cudaEventElapsedTime(&ms_val, ea, eb);
+            ms_val /= (float)B_IT;
+            double gbps_val = ((double)TOTAL_E * exp_sz / 1e9) / (ms_val / 1e3);
+            std::printf("5e) Cold-VRAM T=1 Batched MXFP4 (by-val kernarg):  %7.3f ms (%.1f GB/s)\n", ms_val, gbps_val);
+
+            cudaFree(d_pkts_vram);
+            cudaEventDestroy(ea); cudaEventDestroy(eb);
+            cudaFreeHost(h_pkts); cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_accum); cudaFree(d_bank);
+        }
     }
 
     // 6) Windows HIP / CUDA Graph Capture Probe

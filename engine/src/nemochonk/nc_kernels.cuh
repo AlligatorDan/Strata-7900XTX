@@ -273,6 +273,18 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int T, int E, int K, float routed_scale,
                         bool bias_in_score_space, cudaStream_t stream);
 
+struct NcMxfp4BatchedArgs {
+    static constexpr int MAX_TASKS = 16;
+    const uint8_t* w1_ptrs[MAX_TASKS];
+    const uint8_t* s1_ptrs[MAX_TASKS];
+    const uint8_t* w2_ptrs[MAX_TASKS];
+    const uint8_t* s2_ptrs[MAX_TASKS];
+    int32_t        tok_idx[MAX_TASKS];
+    float          weights[MAX_TASKS];
+};
+
+void nc_copy_u4(void* dst, const void* src, int n_u4, cudaStream_t stream);
+
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,
     const uint8_t* const* d_w1_ptrs,
@@ -281,6 +293,14 @@ void nc_mxfp4_experts_gpu_batched(
     const uint8_t* const* d_s2_ptrs,
     const int32_t* d_tok_idx,
     const float* d_weights,
+    __nv_bfloat16* inter_scratch,
+    float* latent_accum,
+    int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
+    cudaStream_t stream);
+
+void nc_mxfp4_experts_gpu_batched_val(
+    const __nv_bfloat16* latent_in,
+    const NcMxfp4BatchedArgs& args,
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,

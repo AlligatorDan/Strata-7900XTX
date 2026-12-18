@@ -312,7 +312,8 @@ private:
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
-                            std::string& err);
+                            std::string& err,
+                            bool sync_on_no_out = true);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
