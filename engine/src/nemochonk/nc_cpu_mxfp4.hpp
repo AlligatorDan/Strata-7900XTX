@@ -119,6 +119,7 @@ private:
 
     int num_threads_ = 1;
     int phys_cpus_ = 1;
+    int decode_workers_ = 1;
     int active_threads_ = 1;
     bool use_avx2_ = false;
     Mxfp4IsaMode mxfp4_mode_ = Mxfp4IsaMode::Fallback;
@@ -127,10 +128,14 @@ private:
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
+    std::atomic<uint64_t> smt_epoch_{0};
     std::atomic<int> done_count_{0};
     std::atomic<int> sleeping_workers_{0};
+    std::atomic<int> smt_sleeping_{0};
     std::mutex worker_mu_;
     std::condition_variable worker_cv_;
+    std::mutex smt_mu_;
+    std::condition_variable smt_cv_;
 
     const CpuExpertGroup* cur_groups_ = nullptr;
     int cur_n_groups_ = 0;

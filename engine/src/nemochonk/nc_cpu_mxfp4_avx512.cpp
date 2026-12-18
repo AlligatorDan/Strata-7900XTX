@@ -678,7 +678,9 @@ void nc_mxfp4_tile_multi_tok_avx512_vnni_impl(const uint8_t* packed_base, size_t
     const int tail_b = n_pairs * 2;
     const int prefetch_ahead = nc_prefetch_distance();
 
-    if (n_pairs <= kMaxStackPairs && cnt >= 1 && cnt <= 8) {
+    // For small multi-token decode tiles (cnt <= 4, nrows <= 64, e.g. B=2..4 W2 K=4096 tiles),
+    // skip the 36 KB stack PackedQ8Acts copy and stream directly from L1-resident act_ptrs.
+    if (n_pairs <= kMaxStackPairs && cnt >= 1 && cnt <= 8 && !(cnt <= 4 && nrows <= 64 && n_pairs > 24)) {
         PackedQ8Acts acts;
         acts.init(act_ptrs, cnt, n_pairs);
         for (int r = 0; r < nrows; ++r) {

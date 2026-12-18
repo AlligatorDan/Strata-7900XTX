@@ -320,6 +320,7 @@ public:
     void print_stage_profile(const char* label) const;
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
+    int max_chunk() const { return opts_.max_chunk; }
 
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,

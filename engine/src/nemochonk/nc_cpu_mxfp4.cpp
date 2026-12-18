@@ -1157,17 +1157,21 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
         num_threads_ = std::max(1, num_threads);
     }
     active_threads_ = num_threads_;
+    decode_workers_ = (num_threads_ > phys_cpus_ && phys_cpus_ > 2) ? (phys_cpus_ - 1) : num_threads_;
 #if defined(_WIN32)
     const char* pin_env = std::getenv("STRATA_NC_CPU_PIN");
     const char* one_l3_env = std::getenv("STRATA_NC_CPU_ONE_L3");
     const bool one_l3 = one_l3_env && one_l3_env[0] == '1';
-    if ((pin_env && pin_env[0] == '1') || one_l3) {
+    // Default ON on Windows so decode workers 0..phys-2 stay on distinct physical cores (core 0 free for GPU/WDDM)
+    const bool pin_on = one_l3 || (!pin_env || !pin_env[0] || pin_env[0] != '0');
+    if (pin_on) {
         int phys = 0, usable = 0;
         pin_cpus_ = win_discover_cpu_order(one_l3, &phys, &usable);
         if (!pin_cpus_.empty()) {
             pin_enabled_ = true;
             if (one_l3 && num_threads <= 0 && phys > 0 && num_threads_ > phys) {
                 num_threads_ = phys;
+                decode_workers_ = num_threads_;
             }
         }
     }
@@ -1187,6 +1191,11 @@ CpuMxfp4Pool::~CpuMxfp4Pool() {
         epoch_.fetch_add(1, std::memory_order_release);
     }
     worker_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(smt_mu_);
+        smt_epoch_.fetch_add(1, std::memory_order_release);
+    }
+    smt_cv_.notify_all();
     {
         std::lock_guard<std::mutex> lk(async_mu_);
         async_epoch_.fetch_add(1, std::memory_order_release);
@@ -1285,39 +1294,46 @@ void CpuMxfp4Pool::worker_loop(int tid) {
         win_pin_current_thread(pin_cpus_[static_cast<size_t>(tid) % pin_cpus_.size()]);
     }
 #endif
+    const bool is_smt = (tid >= decode_workers_);
+    auto& my_epoch    = is_smt ? smt_epoch_    : epoch_;
+    auto& my_sleeping = is_smt ? smt_sleeping_ : sleeping_workers_;
+    auto& my_mu       = is_smt ? smt_mu_       : worker_mu_;
+    auto& my_cv       = is_smt ? smt_cv_       : worker_cv_;
     uint64_t seen = 0;
     while (true) {
-        uint64_t cur = epoch_.load(std::memory_order_acquire);
+        uint64_t cur = my_epoch.load(std::memory_order_acquire);
         if (cur == seen) {
             bool woke = false;
-            for (int spin = 0; spin < 2000; ++spin) {
-                cur = epoch_.load(std::memory_order_acquire);
+            const int spin_iters = is_smt ? 200 : 2000;
+            for (int spin = 0; spin < spin_iters; ++spin) {
+                cur = my_epoch.load(std::memory_order_acquire);
                 if (cur != seen) { woke = true; break; }
                 cpu_relax();
             }
             if (!woke && !stop_.load(std::memory_order_acquire)) {
                 const auto yield_start = std::chrono::steady_clock::now();
+                const auto max_yield = is_smt ? std::chrono::milliseconds(1) : std::chrono::milliseconds(5);
                 for (int y = 0; ; ++y) {
                     std::this_thread::yield();
-                    cur = epoch_.load(std::memory_order_acquire);
+                    cur = my_epoch.load(std::memory_order_acquire);
                     if (cur != seen) { woke = true; break; }
                     if (stop_.load(std::memory_order_acquire)) break;
                     if ((y & 63) == 63 &&
-                        std::chrono::steady_clock::now() - yield_start >= std::chrono::milliseconds(5)) {
+                        std::chrono::steady_clock::now() - yield_start >= max_yield) {
                         break;
                     }
                 }
             }
             if (!woke) {
                 if (stop_.load(std::memory_order_acquire)) break;
-                std::unique_lock<std::mutex> lk(worker_mu_);
-                sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
-                worker_cv_.wait(lk, [&]() {
-                    return epoch_.load(std::memory_order_seq_cst) != seen ||
+                std::unique_lock<std::mutex> lk(my_mu);
+                my_sleeping.fetch_add(1, std::memory_order_seq_cst);
+                my_cv.wait(lk, [&]() {
+                    return my_epoch.load(std::memory_order_seq_cst) != seen ||
                            stop_.load(std::memory_order_seq_cst);
                 });
-                sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
-                cur = epoch_.load(std::memory_order_acquire);
+                my_sleeping.fetch_sub(1, std::memory_order_relaxed);
+                cur = my_epoch.load(std::memory_order_acquire);
                 if (cur == seen && stop_.load(std::memory_order_acquire)) break;
             }
         }
@@ -1756,8 +1772,8 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     cur_clamp_ = clamp_scale;
     // Decode/verify (T<=6) is DDR5-bandwidth-bound -> cap to physical cores-1 to avoid SMT contention;
     // Prefill (T>6) is AVX-512 VNNI compute-bound -> unleash all SMT workers (+30% measured on Zen 5!).
-    if (n_tokens <= 6 && num_threads_ > phys_cpus_ && phys_cpus_ > 2) {
-        active_threads_ = phys_cpus_ - 1;
+    if (n_tokens <= 6 && decode_workers_ < num_threads_) {
+        active_threads_ = decode_workers_;
     } else {
         active_threads_ = num_threads_;
     }
@@ -1850,18 +1866,27 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     if (tls_out_.size() < need_tls) tls_out_.resize(need_tls);
 
     auto run_phase = [&](int ph) {
+        const int need_workers = active_threads_ - 1;
+        const bool wake_smt = (active_threads_ > decode_workers_) && (num_threads_ > decode_workers_);
         phase_.store(ph, std::memory_order_relaxed);
         next_work_.store(0, std::memory_order_relaxed);
         done_count_.store(0, std::memory_order_release);
-        if (num_threads_ > 1) {
+        if (decode_workers_ > 1 && need_workers > 0) {
             epoch_.fetch_add(1, std::memory_order_seq_cst);
             if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
                 std::lock_guard<std::mutex> lk(worker_mu_);
                 worker_cv_.notify_all();
             }
         }
+        if (wake_smt) {
+            smt_epoch_.fetch_add(1, std::memory_order_seq_cst);
+            if (smt_sleeping_.load(std::memory_order_seq_cst) > 0) {
+                std::lock_guard<std::mutex> lk(smt_mu_);
+                smt_cv_.notify_all();
+            }
+        }
         run_single_range(0);
-        while (done_count_.load(std::memory_order_acquire) < num_threads_ - 1) {
+        while (done_count_.load(std::memory_order_acquire) < need_workers) {
             cpu_relax();
         }
     };

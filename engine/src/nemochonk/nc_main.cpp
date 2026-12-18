@@ -371,7 +371,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             std::vector<float> logits;
             int next_id = 0;
             const int delta = (int)ids.size() - reused;
-            const int step_chunk = std::max(1, opts.max_chunk);
+            const int step_chunk = std::max(1, eng.max_chunk());
             bool prefill_err = false;
             bool stopped_prefill = false;
 
