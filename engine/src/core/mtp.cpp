@@ -912,18 +912,24 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (sparse_kv_env) {
             void *hqf = nullptr, *mqf = nullptr;
             if (cudaMalloc((void**) &d_qsa_sel_, 2064 * sizeof(int32_t)) == cudaSuccess &&
-                mapped(sizeof(int32_t), &hqf, &mqf)) {
+                mapped(2 * sizeof(int32_t), &hqf, &mqf)) {
                 h_qsa_floor_ = (int32_t*) hqf;
                 m_qsa_floor_ = (int32_t*) mqf;
-                *h_qsa_floor_ = 0;
+                h_qsa_floor_[0] = 0;
+                h_qsa_floor_[1] = 0;   // 0 = no handed-off QSA selection -> dense fallback
                 (void) cudaMemset(d_qsa_sel_, 0, 2064 * sizeof(int32_t));
                 mtp_sparse_kv_on_ = true;
                 if (const char* e = std::getenv("STRATA_MTP_SPARSE_K"); e && e[0])
                     mtp_sparse_k_ = std::clamp(std::atoi(e), 32, 1024);
                 if (const char* e = std::getenv("STRATA_MTP_LOCAL_WIN"); e && e[0])
                     mtp_local_win_ = std::clamp(std::atoi(e), 64, 2048);
-                std::fprintf(stderr, "strata mtp: QSA-sparse attention active (STRATA_MTP_SPARSE_KV=1: sparse<=%d + local=%d cells)\n",
-                             mtp_sparse_k_, mtp_local_win_);
+                // Guard against overflowing ident_ row capacity (cap_) when STRATA_MTP_WINDOW is small.
+                if (cap_ > 0 && mtp_sparse_k_ + mtp_local_win_ > (int) cap_) {
+                    mtp_local_win_ = std::min(mtp_local_win_, std::max(64, (int) cap_ / 2));
+                    mtp_sparse_k_ = std::max(0, std::min(mtp_sparse_k_, (int) cap_ - mtp_local_win_));
+                }
+                std::fprintf(stderr, "strata mtp: QSA-sparse attention active (STRATA_MTP_SPARSE_KV=1: sparse<=%d + local=%d cells, cap=%lld)\n",
+                             mtp_sparse_k_, mtp_local_win_, (long long) cap_);
             } else {
                 (void) cudaGetLastError();
             }
@@ -2485,14 +2491,17 @@ void MtpDrafter::stage_qsa_sel(int64_t p_now) {
     int64_t fl = first_needed();
     if (floor_on_ && h_floor_ != nullptr && *h_floor_ > fl) fl = *h_floor_;
     if (window_ > 0 && p_now > window_ && p_now - window_ > fl) fl = p_now - window_;
-    *h_qsa_floor_ = (int32_t) fl;
+    h_qsa_floor_[0] = (int32_t) fl;
     if (qsa_sel_row_ != nullptr && qsa_sel_cap_ > 0) {
+        h_qsa_floor_[1] = 1;
         const int cp_n = std::min(qsa_sel_cap_, 2064);
         (void) cudaMemcpyAsync(d_qsa_sel_, qsa_sel_row_, (size_t) cp_n * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_);
         if (cp_n < 2064)
             (void) cudaMemsetAsync(d_qsa_sel_ + cp_n, 0, (size_t) (2064 - cp_n) * sizeof(int32_t), cs_);
     } else {
-        (void) cudaMemsetAsync(d_qsa_sel_, 0, 2064 * sizeof(int32_t), cs_);
+        // No verifier selection was handed off (e.g. batch per-slot fallback or CLI first round):
+        // signal dense fallback in mtp_qsa_sparse_ids_kernel instead of dropping the middle context.
+        h_qsa_floor_[1] = 0;
     }
 }
 
@@ -2632,7 +2641,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             n = max_steps;
             if (greedy_burst && chain_rule_) (void) chain_rule_(last, plast);
         }
-    } else if (mtp_pipe_minp_env() && min_p > 0.0f && !chain_rule_ && max_steps >= 2 && !g_dt.on && !g_mp.on) {
+    } else if (mtp_pipe_minp_env() && !early_stop_env && min_p > 0.0f && !chain_rule_ && max_steps >= 2 && !g_dt.on && !g_mp.on) {
         // 1-step lookahead pipeline: always keep 1 next step queued on the GPU while host checks min_p -> 0 inter-step gaps!
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess ||
             cudaGraphLaunch(cp ? step_exec_c_[1] : step_exec_[1], cs_) != cudaSuccess) {

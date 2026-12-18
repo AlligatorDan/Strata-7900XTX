@@ -2473,12 +2473,18 @@ __global__ void __launch_bounds__(256) mtp_qsa_sparse_ids_kernel(
     const int tid = (int) threadIdx.x;
     int32_t* st = steps + q * 4;
     const int n_kv = st[1];
-    int fl = (floor_cell != nullptr) ? (int) (*floor_cell) : 0;
+    int fl = (floor_cell != nullptr) ? (int) (floor_cell[0]) : 0;
+    const bool sel_valid = (floor_cell == nullptr) || (floor_cell[1] != 0);
     if (fl < 0) fl = 0;
     if (fl > n_kv) fl = n_kv;
-    const int avail = n_kv - fl;
+    int avail = n_kv - fl;
+    if (avail > (int) ids_stride) {
+        fl = n_kv - (int) ids_stride;
+        avail = (int) ids_stride;
+    }
     int32_t* out = ids + (size_t) q * (size_t) ids_stride;
-    if (avail <= local_win + max_sparse || qsa_sel_row == nullptr || sel_cap <= 0 || max_sparse <= 0) {
+    if (!sel_valid || avail <= local_win + max_sparse || qsa_sel_row == nullptr || sel_cap <= 0 || max_sparse <= 0 ||
+        local_win + max_sparse > (int) ids_stride) {
         for (int j = tid; j < avail; j += 256) out[j] = fl + j;
         __syncthreads();
         if (tid == 0) st[3] = avail;
@@ -7581,7 +7587,8 @@ bool gdn_mixer_coop_hip(float* state, const float* conv_hist, const float* qkv, 
     const int mode = gdn_coop_hip_mode();
     if (mode <= 0) return false;
     if (conv_channels != 8192 || h_k != 16 || h_v != 32 || n_tok < 2 || n_tok > 32) return false;
-    if ((((uintptr_t) h_out & 15u) != 0) || (((uintptr_t) qkv & 15u) != 0)) return false;
+    if ((((uintptr_t) h_out & 15u) != 0) || (((uintptr_t) qkv & 15u) != 0) ||
+        (((uintptr_t) xm & 15u) != 0) || (((uintptr_t) wa & 15u) != 0) || (((uintptr_t) wb & 15u) != 0)) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     cudaStream_t st = (cudaStream_t) stream;

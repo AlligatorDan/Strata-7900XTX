@@ -1725,20 +1725,26 @@ void SuffixDrafter::set_sam_mode(bool on) {
             table_.assign(cap, Slot{});
             if (v2_) table6_.assign(cap, Slot{});
             mask_ = cap - 1;
-            for (size_t end = 0; end < hist_.size(); ++end) {
-                if (end >= 2) {
-                    if (Slot* s = find_slot(table_, key3_at(end), true)) {
-                        for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
-                        s->pos[0] = (uint32_t) end;
-                        if (s->n < ways_) ++s->n;
-                    }
+        } else {
+            std::fill(table_.begin(), table_.end(), Slot{});
+            if (v2_) {
+                if (table6_.size() != table_.size()) table6_.assign(table_.size(), Slot{});
+                else std::fill(table6_.begin(), table6_.end(), Slot{});
+            }
+        }
+        for (size_t end = 0; end < hist_.size(); ++end) {
+            if (end >= 2) {
+                if (Slot* s = find_slot(table_, key3_at(end), true)) {
+                    for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
+                    s->pos[0] = (uint32_t) end;
+                    if (s->n < ways_) ++s->n;
                 }
-                if (v2_ && end >= 5) {
-                    if (Slot* s6 = find_slot(table6_, key6_at(end), true)) {
-                        for (int w = WAYS - 1; w > 0; --w) s6->pos[w] = s6->pos[w - 1];
-                        s6->pos[0] = (uint32_t) end;
-                        if (s6->n < WAYS) ++s6->n;
-                    }
+            }
+            if (v2_ && end >= 5) {
+                if (Slot* s6 = find_slot(table6_, key6_at(end), true)) {
+                    for (int w = WAYS - 1; w > 0; --w) s6->pos[w] = s6->pos[w - 1];
+                    s6->pos[0] = (uint32_t) end;
+                    if (s6->n < WAYS) ++s6->n;
                 }
             }
         }
@@ -2352,6 +2358,18 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
                     shadow_->ensure_diff_chunk_built(hist_, c, v3_);
                 }
                 consider(shadow_->chunks[c].diff_sam, 4);
+            }
+        }
+        const bool want_line = v3_;
+        const bool line_sil = want_line && (tick_silence ? shadow_->line_silence.check_and_tick() : shadow_->line_silence.is_silenced());
+        if (want_line && !line_sil) {
+            for (size_t c = 0; c < n_chunks; ++c) {
+                if (!shadow_->ensure_chunk_line_checked(hist_, c)) continue;
+                if (!shadow_->chunks[c].line_built) {
+                    if (c > 0 && best_src == 5 && best_m.len >= min_match_) break;
+                    shadow_->ensure_line_chunk_built(hist_, c);
+                }
+                consider(shadow_->chunks[c].line_sam, 5);
             }
         }
         if (best_src != 0 && best_sam != nullptr && (!ok || best_m.len > out.match_len)) {
