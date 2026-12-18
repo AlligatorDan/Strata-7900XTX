@@ -28,6 +28,7 @@ struct NcEngineOpts {
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
     int max_ctx = 8192;                 // max KV context length
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
+    int parallel_slots = 1;             // --parallel N: concurrent sequence slots 1..6 (default: 1)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
@@ -247,6 +248,9 @@ public:
 
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
+    void reset_slot(int slot);
+    int  slot_pos(int slot) const;
+    int  num_slots() const { return opts_.parallel_slots; }
 
     // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
     bool save_prefix_checkpoint();
@@ -264,6 +268,18 @@ public:
                         std::vector<float>* out_last_logits,
                         int* out_greedy_id,
                         std::string& err);
+
+    // Prefill or solo decode on a specific sequence slot in [0, num_slots()).
+    bool forward_tokens_slot(int slot, const int* token_ids, int T,
+                             bool need_full_logits,
+                             std::vector<float>* out_last_logits,
+                             int* out_greedy_id,
+                             std::string& err);
+
+    // Multi-slot batched decode step across B concurrent active slots (1 <= B <= 6).
+    // Shares all dense linears, wide-residual ops, MoE weights/groups, and lm_head in one batched pass.
+    bool forward_batch_slots(const int* slot_ids, const int* token_ids, int B,
+                             int* out_greedy_ids, std::string& err);
 
     // GPU-side sampling path (eliminates 1 MiB/token D2H logits copy when temp > 0).
     bool forward_and_sample(const int* token_ids, int T,
@@ -313,7 +329,8 @@ private:
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
                             std::string& err,
-                            bool sync_on_no_out = true);
+                            bool sync_on_no_out = true,
+                            int active_slot = 0);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -322,6 +339,7 @@ private:
     NcPlacementSummary placement_;
     NcStats stats_;
     int cur_pos_ = 0;
+    std::vector<int> slot_pos_;
     std::vector<int> active_tokens_;
 };
 

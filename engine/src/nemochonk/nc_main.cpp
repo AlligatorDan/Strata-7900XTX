@@ -117,6 +117,7 @@ void print_usage() {
         "  --peer-direct 0|1      Direct hardware PCIe flag signaling for --peer-device (or STRATA_PEER_DIRECT_SIGNAL=1)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
+        "  --parallel N           Concurrent sequence slots 1..6 (default: 1)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
@@ -147,6 +148,7 @@ void print_usage() {
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
+        "  --bench-batch CSV      Batch sizes for --bench when --parallel > 1 (default: 1,N)\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
         "  --repeats N            Benchmark repeats (default: 1)\n"
@@ -526,6 +528,7 @@ int main(int argc, char** argv) {
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path, bench_prompt_file;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
+    std::string bench_batch_csv;
     int gen_n = 128;
     int bench_tg = 128;
     int bench_repeats = 1;
@@ -565,6 +568,7 @@ int main(int argc, char** argv) {
         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
+        else if (a == "--parallel") opts.parallel_slots = std::max(1, std::min(6, std::atoi(nx().c_str())));
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
@@ -607,6 +611,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
+        else if (a == "--bench-batch") bench_batch_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "Unknown argument: %s\n", a.c_str()); print_usage(); return 2; }
@@ -658,6 +663,16 @@ int main(int argc, char** argv) {
 
     if (do_bench) {
         auto pp_lens = parse_csv_ints(pp_csv);
+        std::vector<int> bench_batches;
+        if (!bench_batch_csv.empty()) {
+            bench_batches = parse_csv_ints(bench_batch_csv);
+        } else if (opts.parallel_slots > 1) {
+            bench_batches = {1, opts.parallel_slots};
+        } else {
+            bench_batches = {1};
+        }
+        for (int& bn : bench_batches) bn = std::max(1, std::min(opts.parallel_slots, bn));
+
         std::printf("\n| Mode | GPUs | Prompt (tok) | Gen (tok) | pp (tok/s) | tg (tok/s) | VRAM Hit%% | Promotes |\n");
         std::printf("|---|---:|---:|---:|---:|---:|---:|---:|\n");
 
@@ -688,20 +703,26 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[bench] loaded held-out prompt file '%s' (%zu bytes -> %zu tokens)\n",
                          bench_prompt_file.c_str(), content.size(), file_tokens.size());
         }
-        auto make_prompt = [&](int pp_n) {
+        auto make_prompt = [&](int pp_n, size_t start_off = 0) {
             std::vector<int> pr;
             pr.reserve((size_t)pp_n + 64);
             pr.push_back(TekkenTokenizer::ID_BOS);
             pr.push_back(TekkenTokenizer::ID_INST);
             if (!file_tokens.empty()) {
                 size_t need = (size_t)std::max(0, pp_n - (int)tail.size() - 3);
+                size_t pos = start_off % file_tokens.size();
                 while (pr.size() < 2 + need) {
-                    size_t take = std::min(file_tokens.size(), 2 + need - pr.size());
-                    pr.insert(pr.end(), file_tokens.begin(), file_tokens.begin() + (std::ptrdiff_t)take);
+                    size_t avail = file_tokens.size() - pos;
+                    size_t take = std::min(avail, 2 + need - pr.size());
+                    pr.insert(pr.end(), file_tokens.begin() + (std::ptrdiff_t)pos,
+                              file_tokens.begin() + (std::ptrdiff_t)(pos + take));
+                    pos = (pos + take) % file_tokens.size();
                 }
             } else {
+                size_t pos = start_off % unit.size();
                 while ((int)pr.size() + (int)tail.size() + 1 < pp_n) {
-                    pr.insert(pr.end(), unit.begin(), unit.end());
+                    pr.insert(pr.end(), unit.begin() + (std::ptrdiff_t)pos, unit.end());
+                    pos = 0;
                 }
             }
             pr.resize((size_t)std::max(2, pp_n - (int)tail.size() - 1));
@@ -716,93 +737,189 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[bench] skipping pp=%d + tg=%d > ctx=%d\n", pp_n, bench_tg, opts.max_ctx);
                 continue;
             }
-            auto cur_prompt = make_prompt(pp_n);
-            for (int rep = 0; rep < bench_repeats; ++rep) {
-                eng.reset_state();
-                eng.reset_stats();
-                if (opts.profile_stages) eng.reset_stage_profile();
-                int next_id = 0;
-                auto t0 = std::chrono::steady_clock::now();
-                if (!eng.forward_tokens(cur_prompt.data(), pp_n, false, nullptr, &next_id, err)) {
-                    std::fprintf(stderr, "BENCH ERROR (pp): %s\n", err.c_str());
-                    return 1;
-                }
-                auto t1 = std::chrono::steady_clock::now();
-                double pp_s = std::chrono::duration<double>(t1 - t0).count();
-                double pp_tps = (double)pp_n / pp_s;
-                if (opts.profile_stages && rep + 1 == bench_repeats) {
-                    char plbl[64];
-                    std::snprintf(plbl, sizeof(plbl), "PP%d", pp_n);
-                    eng.print_stage_profile(plbl);
-                }
+            for (int batch_n : bench_batches) {
+                for (int rep = 0; rep < bench_repeats; ++rep) {
+                    if (batch_n == 1) {
+                        auto cur_prompt = make_prompt(pp_n, 0);
+                        eng.reset_state();
+                        eng.reset_stats();
+                        if (opts.profile_stages) eng.reset_stage_profile();
+                        int next_id = 0;
+                        auto t0 = std::chrono::steady_clock::now();
+                        if (!eng.forward_tokens(cur_prompt.data(), pp_n, false, nullptr, &next_id, err)) {
+                            std::fprintf(stderr, "BENCH ERROR (pp): %s\n", err.c_str());
+                            return 1;
+                        }
+                        auto t1 = std::chrono::steady_clock::now();
+                        double pp_s = std::chrono::duration<double>(t1 - t0).count();
+                        double pp_tps = (double)pp_n / pp_s;
+                        if (opts.profile_stages && rep + 1 == bench_repeats) {
+                            char plbl[64];
+                            std::snprintf(plbl, sizeof(plbl), "PP%d", pp_n);
+                            eng.print_stage_profile(plbl);
+                        }
 
-                eng.reset_stats();
-                if (opts.profile_stages) eng.reset_stage_profile();
-                auto tg0 = std::chrono::steady_clock::now();
-                int generated = 0;
-                uint64_t tok_hash = 14695981039346656037ULL;
-                auto hash_tok = [&](int tid) {
-                    tok_hash ^= (uint64_t)(uint32_t)tid;
-                    tok_hash *= 1099511628211ULL;
-                };
-                hash_tok(next_id);
-                while (generated < bench_tg) {
-                    if (next_id == TekkenTokenizer::ID_EOS) next_id = 1500 + (generated % 5000);
-                    if (opts.load_mtp || opts.lookup_min_match > 0) {
-                        std::vector<int> step_toks;
-                        if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
-                            std::fprintf(stderr, "BENCH ERROR (mtp): %s\n", err.c_str());
-                            return 1;
-                        }
-                        for (int st_id : step_toks) hash_tok(st_id);
-                        generated += (int)step_toks.size();
-                        next_id = step_toks.back();
-                    } else {
-                        if (!eng.forward_tokens(&next_id, 1, false, nullptr, &next_id, err)) {
-                            std::fprintf(stderr, "BENCH ERROR (tg): %s\n", err.c_str());
-                            return 1;
-                        }
+                        eng.reset_stats();
+                        if (opts.profile_stages) eng.reset_stage_profile();
+                        auto tg0 = std::chrono::steady_clock::now();
+                        int generated = 0;
+                        uint64_t tok_hash = 14695981039346656037ULL;
+                        auto hash_tok = [&](int tid) {
+                            tok_hash ^= (uint64_t)(uint32_t)tid;
+                            tok_hash *= 1099511628211ULL;
+                        };
                         hash_tok(next_id);
-                        generated++;
+                        while (generated < bench_tg) {
+                            if (next_id == TekkenTokenizer::ID_EOS) next_id = 1500 + (generated % 5000);
+                            if (opts.load_mtp || opts.lookup_min_match > 0) {
+                                std::vector<int> step_toks;
+                                if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
+                                    std::fprintf(stderr, "BENCH ERROR (mtp): %s\n", err.c_str());
+                                    return 1;
+                                }
+                                for (int st_id : step_toks) hash_tok(st_id);
+                                generated += (int)step_toks.size();
+                                next_id = step_toks.back();
+                            } else {
+                                if (!eng.forward_tokens(&next_id, 1, false, nullptr, &next_id, err)) {
+                                    std::fprintf(stderr, "BENCH ERROR (tg): %s\n", err.c_str());
+                                    return 1;
+                                }
+                                hash_tok(next_id);
+                                generated++;
+                            }
+                        }
+                        auto tg1 = std::chrono::steady_clock::now();
+                        double tg_s = std::chrono::duration<double>(tg1 - tg0).count();
+                        double tg_tps = (double)generated / tg_s;
+                        if (opts.profile_stages && rep + 1 == bench_repeats) {
+                            char tlbl[64];
+                            std::snprintf(tlbl, sizeof(tlbl), "TG%d@PP%d", generated, pp_n);
+                            eng.print_stage_profile(tlbl);
+                        }
+
+                        const auto& st = eng.stats();
+                        double hit_pct = st.total_expert_lookups > 0
+                            ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
+                        const char* base_lbl = (opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
+                                             : (opts.load_mtp ? "MTP" : (opts.lookup_min_match > 0 ? "Lookup" : "Base"));
+                        char mode_buf[48];
+                        if (opts.parallel_slots > 1) {
+                            std::snprintf(mode_buf, sizeof(mode_buf), "%s(1/%d)", base_lbl, opts.parallel_slots);
+                        } else {
+                            std::snprintf(mode_buf, sizeof(mode_buf), "%s", base_lbl);
+                        }
+                        std::printf("| %s | %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
+                                    mode_buf,
+                                    eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
+                                    (unsigned long long)st.lru_promotions);
+                        std::fprintf(stderr, "[nc] parity_hash=0x%016llx (pp=%d tg=%d slots=1/%d)\n",
+                                     (unsigned long long)tok_hash, pp_n, generated, opts.parallel_slots);
+                        if (st.mtp_steps > 0) {
+                            std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                                         (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
+                                         100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
+                                         (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
+                        }
+                        if (st.lookup_steps > 0) {
+                            std::fprintf(stderr, "[nc] Lookup: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                                         (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
+                                         100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
+                                         (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
+                        }
+                        if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
+                            std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
+                                         (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
+                        }
+                        std::fflush(stdout);
+                    } else {
+                        // Multi-slot concurrent lockstep batched decode (B = 2..6 distinct prompts)
+                        // Slot 0 uses offset 0 (identical prompt to B=1 solo) for exact token-for-token parity check!
+                        std::vector<std::vector<int>> prompts((size_t)batch_n);
+                        const size_t src_len = !file_tokens.empty() ? file_tokens.size() : unit.size();
+                        const size_t stride = std::max<size_t>(1, src_len / (size_t)batch_n);
+                        for (int s = 0; s < batch_n; ++s) {
+                            prompts[(size_t)s] = make_prompt(pp_n, (size_t)s * stride);
+                        }
+                        eng.reset_state();
+                        eng.reset_stats();
+                        if (opts.profile_stages) eng.reset_stage_profile();
+                        std::vector<int> slot_ids((size_t)batch_n);
+                        std::vector<int> cur_tok((size_t)batch_n, 0);
+                        std::vector<int> next_tok((size_t)batch_n, 0);
+                        for (int s = 0; s < batch_n; ++s) slot_ids[(size_t)s] = s;
+
+                        auto t0 = std::chrono::steady_clock::now();
+                        for (int s = 0; s < batch_n; ++s) {
+                            if (!eng.forward_tokens_slot(s, prompts[(size_t)s].data(), pp_n, false, nullptr, &cur_tok[(size_t)s], err)) {
+                                std::fprintf(stderr, "BENCH ERROR (pp slot %d): %s\n", s, err.c_str());
+                                return 1;
+                            }
+                        }
+                        auto t1 = std::chrono::steady_clock::now();
+                        double pp_s = std::chrono::duration<double>(t1 - t0).count();
+                        double pp_tps = (double)((int64_t)pp_n * batch_n) / pp_s;
+                        if (opts.profile_stages && rep + 1 == bench_repeats) {
+                            char plbl[64];
+                            std::snprintf(plbl, sizeof(plbl), "PP%dx%d", pp_n, batch_n);
+                            eng.print_stage_profile(plbl);
+                        }
+
+                        eng.reset_stats();
+                        if (opts.profile_stages) eng.reset_stage_profile();
+                        std::vector<uint64_t> slot_hash((size_t)batch_n, 14695981039346656037ULL);
+                        auto hash_slot = [&](int s, int tid) {
+                            slot_hash[(size_t)s] ^= (uint64_t)(uint32_t)tid;
+                            slot_hash[(size_t)s] *= 1099511628211ULL;
+                        };
+                        for (int s = 0; s < batch_n; ++s) hash_slot(s, cur_tok[(size_t)s]);
+
+                        auto tg0 = std::chrono::steady_clock::now();
+                        for (int step = 0; step < bench_tg; ++step) {
+                            for (int s = 0; s < batch_n; ++s) {
+                                if (cur_tok[(size_t)s] == TekkenTokenizer::ID_EOS) {
+                                    cur_tok[(size_t)s] = 1500 + (step % 5000);
+                                }
+                            }
+                            if (!eng.forward_batch_slots(slot_ids.data(), cur_tok.data(), batch_n, next_tok.data(), err)) {
+                                std::fprintf(stderr, "BENCH ERROR (batch tg): %s\n", err.c_str());
+                                return 1;
+                            }
+                            for (int s = 0; s < batch_n; ++s) {
+                                cur_tok[(size_t)s] = next_tok[(size_t)s];
+                                hash_slot(s, cur_tok[(size_t)s]);
+                            }
+                        }
+                        auto tg1 = std::chrono::steady_clock::now();
+                        double tg_s = std::chrono::duration<double>(tg1 - tg0).count();
+                        const int total_gen = bench_tg * batch_n;
+                        double tg_tps = (double)total_gen / tg_s;
+                        double per_stream_tps = (double)bench_tg / tg_s;
+                        if (opts.profile_stages && rep + 1 == bench_repeats) {
+                            char tlbl[64];
+                            std::snprintf(tlbl, sizeof(tlbl), "TG%dx%d@PP%d", bench_tg, batch_n, pp_n);
+                            eng.print_stage_profile(tlbl);
+                        }
+
+                        const auto& st = eng.stats();
+                        double hit_pct = st.total_expert_lookups > 0
+                            ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
+                        char mode_buf[48];
+                        std::snprintf(mode_buf, sizeof(mode_buf), "Batch(%d/%d)", batch_n, opts.parallel_slots);
+                        std::printf("| %s | %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
+                                    mode_buf,
+                                    eng.placement().num_gpus, pp_n, total_gen, pp_tps, tg_tps, hit_pct,
+                                    (unsigned long long)st.lru_promotions);
+                        std::fprintf(stderr, "[nc] batch=%d/%d per_stream_tg=%.2f tok/s (agg=%.2f tok/s) slot0_hash=0x%016llx",
+                                     batch_n, opts.parallel_slots, per_stream_tps, tg_tps,
+                                     (unsigned long long)slot_hash[0]);
+                        for (int s = 1; s < batch_n; ++s) {
+                            std::fprintf(stderr, " s%d=0x%016llx", s, (unsigned long long)slot_hash[(size_t)s]);
+                        }
+                        std::fprintf(stderr, "\n");
+                        std::fflush(stdout);
                     }
                 }
-                auto tg1 = std::chrono::steady_clock::now();
-                double tg_s = std::chrono::duration<double>(tg1 - tg0).count();
-                double tg_tps = (double)generated / tg_s;
-                if (opts.profile_stages && rep + 1 == bench_repeats) {
-                    char tlbl[64];
-                    std::snprintf(tlbl, sizeof(tlbl), "TG%d@PP%d", generated, pp_n);
-                    eng.print_stage_profile(tlbl);
-                }
-
-                const auto& st = eng.stats();
-                double hit_pct = st.total_expert_lookups > 0
-                    ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
-                const char* mode_lbl = (opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
-                                     : (opts.load_mtp ? "MTP" : (opts.lookup_min_match > 0 ? "Lookup" : "Base"));
-                std::printf("| %s | %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
-                            mode_lbl,
-                            eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
-                            (unsigned long long)st.lru_promotions);
-                std::fprintf(stderr, "[nc] parity_hash=0x%016llx (pp=%d tg=%d)\n",
-                             (unsigned long long)tok_hash, pp_n, generated);
-    if (st.mtp_steps > 0) {
-        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
-                     (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
-                     100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
-                     (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
-    }
-    if (st.lookup_steps > 0) {
-        std::fprintf(stderr, "[nc] Lookup: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
-                     (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
-                     100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
-                     (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
-    }
-    if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
-        std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
-                     (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
-    }
-                std::fflush(stdout);
             }
         }
         return 0;

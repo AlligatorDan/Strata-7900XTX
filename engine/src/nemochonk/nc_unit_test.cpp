@@ -1158,6 +1158,52 @@ static bool test_mqa16_and_256k_dsa_topk() {
     std::printf("[PASS/CHECK] 256K DSA 11-bit parallel radix Top-2048 over 65536 tokens: bad=%d\n", bad);
     if (bad != 0) ok = false;
     cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtop); cudaFree(dscr);
+
+    // 3) Multi-block 11-bit parallel radix Top-2048 for T=4 (MTP verify / batched long-ctx path) over 16,384 tokens
+    {
+        const int T4 = 4, KV4 = 16384;
+        std::vector<uint16_t> hq4((size_t)T4 * IH * ID), hw4((size_t)T4 * IH), hk4((size_t)KV4 * ID);
+        for (auto& x : hq4) x = f32_to_bf16(dist(rng));
+        for (auto& x : hw4) x = f32_to_bf16(0.2f + std::abs(dist(rng)));
+        for (auto& x : hk4) x = f32_to_bf16(dist(rng));
+
+        __nv_bfloat16 *dq4 = nullptr, *dw4 = nullptr, *dk4 = nullptr;
+        float *dsc4 = nullptr;
+        int32_t *dtop4 = nullptr;
+        uint32_t *dscr4 = nullptr;
+        cudaMalloc(&dq4, hq4.size() * 2); cudaMalloc(&dw4, hw4.size() * 2); cudaMalloc(&dk4, hk4.size() * 2);
+        cudaMalloc(&dsc4, (size_t)T4 * KV4 * 4); cudaMalloc(&dtop4, (size_t)T4 * TOPK * 4);
+        cudaMalloc(&dscr4, ((size_t)2052 + KV4) * 4);
+        cudaMemcpy(dq4, hq4.data(), hq4.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw4, hw4.data(), hw4.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dk4, hk4.data(), hk4.size() * 2, cudaMemcpyHostToDevice);
+
+        nc_dsa_indexer_topk(dq4, dw4, dk4, dsc4, dtop4, KV4 - T4, T4, IH, ID, TOPK, nullptr, dscr4);
+        cudaDeviceSynchronize();
+
+        std::vector<float> sc4((size_t)T4 * KV4);
+        std::vector<int32_t> gt4((size_t)T4 * TOPK);
+        cudaMemcpy(sc4.data(), dsc4, sc4.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(gt4.data(), dtop4, gt4.size() * 4, cudaMemcpyDeviceToHost);
+
+        int bad4 = 0;
+        for (int t = 0; t < T4; ++t) {
+            const int n_valid = (KV4 - T4) + t + 1;
+            std::vector<float> row(sc4.begin() + (std::ptrdiff_t)t * KV4,
+                                   sc4.begin() + (std::ptrdiff_t)t * KV4 + n_valid);
+            std::nth_element(row.begin(), row.begin() + (TOPK - 1), row.end(), std::greater<float>());
+            float kth4 = row[TOPK - 1];
+            std::vector<uint8_t> seen4((size_t)n_valid, 0);
+            for (int i = 0; i < TOPK; ++i) {
+                int j = gt4[(size_t)t * TOPK + i];
+                if (j < 0 || j >= n_valid || seen4[(size_t)j] || sc4[(size_t)t * KV4 + j] < kth4) bad4++;
+                else seen4[(size_t)j] = 1;
+            }
+        }
+        std::printf("[PASS/CHECK] 256K DSA 11-bit parallel radix Top-2048 (T=4, kv=16384): bad=%d\n", bad4);
+        if (bad4 != 0) ok = false;
+        cudaFree(dq4); cudaFree(dw4); cudaFree(dk4); cudaFree(dsc4); cudaFree(dtop4); cudaFree(dscr4);
+    }
     return ok;
 }
 

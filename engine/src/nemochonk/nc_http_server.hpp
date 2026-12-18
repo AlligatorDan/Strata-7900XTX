@@ -723,7 +723,7 @@ inline int run_openai_http_server(NcEngine& eng,
         if (req.method == "GET" && req.path == "/props") {
             std::ostringstream oss;
             oss << "{\"default_generation_settings\":{\"n_ctx\":" << opts.max_ctx
-                << "},\"total_slots\":1,\"arch\":\"nemochonk\",\"model_path\":\""
+                << "},\"total_slots\":" << opts.parallel_slots << ",\"arch\":\"nemochonk\",\"model_path\":\""
                 << json_escape(model_id) << "\"}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);

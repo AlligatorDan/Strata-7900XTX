@@ -2670,17 +2670,26 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
     }
 
-    if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
+    if (T <= 6 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
         uint32_t* g_hist = topk_scratch;
         uint32_t* g_meta = topk_scratch + 2048;
         uint32_t* g_cand = topk_scratch + 2052;
-        cudaMemsetAsync(g_hist, 0, 2048 * sizeof(uint32_t), stream);
-        int nb = (max_kv + 4095) / 4096;
-        if (nb > 82) nb = 82;
-        k_dsa_hist11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, g_hist);
-        k_dsa_find_bin11<<<1, 256, 0, stream>>>(g_hist, g_meta, topk);
-        k_dsa_emit11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, topk, g_meta, topk_out, g_cand);
-        k_dsa_finish11<<<1, 256, 0, stream>>>(score_scratch, topk, g_meta, topk_out, g_cand);
+        for (int t = 0; t < T; ++t) {
+            const int kv_t = pos_start + t + 1;
+            const float* sc_t = score_scratch + (int64_t)t * max_kv;
+            int32_t* out_t = topk_out + (int64_t)t * topk;
+            if (kv_t <= topk) {
+                k_dsa_radix_topk<<<1, 256, 0, stream>>>(sc_t, max_kv, out_t, pos_start + t, topk);
+                continue;
+            }
+            cudaMemsetAsync(g_hist, 0, 2048 * sizeof(uint32_t), stream);
+            int nb = (kv_t + 4095) / 4096;
+            if (nb > 82) nb = 82;
+            k_dsa_hist11<<<nb, 256, 0, stream>>>(sc_t, kv_t, g_hist);
+            k_dsa_find_bin11<<<1, 256, 0, stream>>>(g_hist, g_meta, topk);
+            k_dsa_emit11<<<nb, 256, 0, stream>>>(sc_t, kv_t, topk, g_meta, out_t, g_cand);
+            k_dsa_finish11<<<1, 256, 0, stream>>>(sc_t, topk, g_meta, out_t, g_cand);
+        }
     } else {
         k_dsa_radix_topk<<<T, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, pos_start, topk);
