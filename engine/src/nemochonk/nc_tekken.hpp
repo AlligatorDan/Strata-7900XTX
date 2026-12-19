@@ -32,6 +32,9 @@ struct TekkenTokenizer {
     static constexpr int ID_TOOL_RESULTS = 7;  // [TOOL_RESULTS]
     static constexpr int ID_TOOL_RESULTS_END = 8; // [/TOOL_RESULTS]
     static constexpr int ID_TOOL_CALLS = 9;    // [TOOL_CALLS]
+    static constexpr int ID_IMG = 10;          // [IMG]
+    static constexpr int ID_IMG_BREAK = 12;    // [IMG_BREAK]
+    static constexpr int ID_IMG_END = 13;      // [IMG_END]
     static constexpr int ID_SYS = 17;          // [SYSTEM_PROMPT]
     static constexpr int ID_SYS_END = 18;      // [/SYSTEM_PROMPT]
     static constexpr int ID_ARGS = 32;         // [ARGS]
@@ -554,16 +557,47 @@ struct TekkenTokenizer {
         std::string arguments;
     };
 
+    struct ContentPart {
+        bool is_image = false;
+        std::string text;
+        std::string image_url;
+    };
+
     struct ChatMessage {
         std::string role;
         std::string content;
         std::string reasoning_content;
         std::vector<ToolCall> tool_calls;
+        std::vector<ContentPart> parts; // optional ordered text/image parts; when non-empty, supersedes content
     };
 
     static std::vector<ChatMessage> normalize_v15_messages(const std::vector<ChatMessage>& messages) {
         std::vector<ChatMessage> norm;
         norm.reserve(messages.size());
+        auto append_parts = [](ChatMessage& dst, const ChatMessage& src) {
+            const bool dst_has_parts = !dst.parts.empty();
+            const bool src_has_parts = !src.parts.empty();
+            if (!dst_has_parts && !src_has_parts) {
+                if (!src.content.empty()) {
+                    if (!dst.content.empty()) dst.content += "\n\n";
+                    dst.content += src.content;
+                }
+                return;
+            }
+            if (!dst_has_parts && !dst.content.empty()) {
+                dst.parts.push_back(ContentPart{false, std::move(dst.content), {}});
+                dst.content.clear();
+            }
+            const bool src_nonempty = src_has_parts || !src.content.empty();
+            if (!dst.parts.empty() && src_nonempty) {
+                dst.parts.push_back(ContentPart{false, "\n\n", {}});
+            }
+            if (src_has_parts) {
+                dst.parts.insert(dst.parts.end(), src.parts.begin(), src.parts.end());
+            } else if (!src.content.empty()) {
+                dst.parts.push_back(ContentPart{false, src.content, {}});
+            }
+        };
         for (const auto& m : messages) {
             if (m.role == "system" || m.role == "developer") continue;
             const std::string eff_role =
@@ -571,10 +605,7 @@ struct TekkenTokenizer {
             if (!norm.empty() && norm.back().role == eff_role &&
                 (eff_role == "user" || eff_role == "assistant")) {
                 auto& prev = norm.back();
-                if (!m.content.empty()) {
-                    if (!prev.content.empty()) prev.content += "\n\n";
-                    prev.content += m.content;
-                }
+                append_parts(prev, m);
                 if (eff_role == "assistant") {
                     if (!m.reasoning_content.empty()) {
                         if (!prev.reasoning_content.empty()) prev.reasoning_content += "\n\n";
@@ -593,14 +624,27 @@ struct TekkenTokenizer {
 
     std::vector<int> encode_chat_v15_messages(const std::vector<ChatMessage>& messages,
                                               const std::string& reasoning_effort = "low",
-                                              const std::string& tools_json = "") const {
+                                              const std::string& tools_json = "",
+                                              std::vector<std::string>* out_image_urls = nullptr) const {
+        if (out_image_urls) out_image_urls->clear();
         std::vector<int> ids;
         ids.push_back(ID_BOS);
         std::string sys_combined;
         for (const auto& m : messages) {
             if (m.role == "system" || m.role == "developer") {
-                if (!sys_combined.empty()) sys_combined += "\n\n";
-                sys_combined += m.content;
+                std::string sys_text = m.content;
+                if (sys_text.empty() && !m.parts.empty()) {
+                    for (const auto& p : m.parts) {
+                        if (!p.is_image && !p.text.empty()) {
+                            if (!sys_text.empty()) sys_text.push_back('\n');
+                            sys_text += p.text;
+                        }
+                    }
+                }
+                if (!sys_text.empty()) {
+                    if (!sys_combined.empty()) sys_combined += "\n\n";
+                    sys_combined += sys_text;
+                }
             }
         }
         if (!tools_json.empty() || !sys_combined.empty()) {
@@ -629,6 +673,26 @@ struct TekkenTokenizer {
             ids.insert(ids.end(), jids.begin(), jids.end());
             ids.push_back(ID_SETTINGS_END);
         }
+        auto emit_body = [&](const ChatMessage& m) {
+            if (m.parts.empty()) {
+                if (!m.content.empty()) {
+                    auto tids = encode_plain(m.content);
+                    ids.insert(ids.end(), tids.begin(), tids.end());
+                }
+                return;
+            }
+            for (const auto& p : m.parts) {
+                if (p.is_image) {
+                    if (out_image_urls && !p.image_url.empty()) {
+                        ids.push_back(ID_IMG);
+                        out_image_urls->push_back(p.image_url);
+                    }
+                } else if (!p.text.empty()) {
+                    auto tids = encode_plain(p.text);
+                    ids.insert(ids.end(), tids.begin(), tids.end());
+                }
+            }
+        };
         const auto norm_msgs = normalize_v15_messages(messages);
         for (const auto& m : norm_msgs) {
             if (m.role == "assistant") {
@@ -638,10 +702,7 @@ struct TekkenTokenizer {
                     ids.insert(ids.end(), rids.begin(), rids.end());
                     ids.push_back(ID_THINK_END);
                 }
-                if (!m.content.empty()) {
-                    auto aids = encode_plain(m.content);
-                    ids.insert(ids.end(), aids.begin(), aids.end());
-                }
+                emit_body(m);
                 for (const auto& tc : m.tool_calls) {
                     ids.push_back(ID_TOOL_CALLS);
                     auto nids = encode_plain(tc.name);
@@ -653,13 +714,11 @@ struct TekkenTokenizer {
                 ids.push_back(ID_EOS);
             } else if (m.role == "tool") {
                 ids.push_back(ID_TOOL_RESULTS);
-                auto trids = encode_plain(m.content);
-                ids.insert(ids.end(), trids.begin(), trids.end());
+                emit_body(m);
                 ids.push_back(ID_TOOL_RESULTS_END);
             } else {
                 ids.push_back(ID_INST);
-                auto uids = encode_plain(m.content);
-                ids.insert(ids.end(), uids.begin(), uids.end());
+                emit_body(m);
                 ids.push_back(ID_INST_END);
             }
         }

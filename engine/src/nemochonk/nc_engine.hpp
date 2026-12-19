@@ -67,12 +67,17 @@ struct NcStats {
     uint64_t lookup_steps = 0;
     uint64_t elastic_borrows = 0;
     uint64_t elastic_returns = 0;
+    uint64_t sample_filter_calls = 0;
+    uint64_t sample_filter_overflows = 0;
+    uint64_t sample_full_vocab_fallbacks = 0;
+    uint64_t sample_filter_cands_sum = 0;
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
+        sample_filter_calls = sample_filter_overflows = sample_full_vocab_fallbacks = sample_filter_cands_sum = 0;
     }
 };
 
@@ -247,9 +252,12 @@ public:
     bool load(const NcEngineOpts& opts, std::string& err);
     void unload();
 
-    // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
+    // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0).
+    // Note: reset_slot preserves physical KV tracker & checkpoints for prefix reuse;
+    // call invalidate_slot() after any failed physical-state mutation to prevent stale checkpoint reuse!
     void reset_state();
     void reset_slot(int slot);
+    void invalidate_slot(int slot);
     int  slot_pos(int slot) const;
     int  num_slots() const { return opts_.parallel_slots; }
 
@@ -267,9 +275,11 @@ public:
     // Returns matched length (>0) and sets out_src_slot, or 0 and out_src_slot=-1 if none.
     int find_best_slot_prefix_match(const int* token_ids, int prompt_len, int exclude_slot, int& out_src_slot) const;
 
-    // Find the best FREE slot (slot_busy[s] == false) matching the longest reusable prefix of token_ids[0..prompt_len-1),
-    // enforcing slot-0 MTP consistency when MTP is loaded. Returns matched length (>0) and sets out_slot, or 0 / -1.
-    int find_best_free_slot_prefix_match(const int* token_ids, int prompt_len, const bool* slot_busy, int& out_slot) const;
+    // Find the best FREE slot (slot_busy[s] == false) matching the longest reusable prefix of token_ids[0..prompt_len-1).
+    // Sets *out_exact_live = true if the best match equals the slot's current live pos (non-destructive continuation),
+    // or false if it is a shorter prefix checkpoint (so callers can clone into an empty slot without clobbering an idle chat).
+    int find_best_free_slot_prefix_match(const int* token_ids, int prompt_len, const bool* slot_busy,
+                                         int& out_slot, bool* out_exact_live = nullptr) const;
 
     // True iff MTP head is loaded and slot-0 MTP KV cache is currently synchronized (mtp.pos >= 0).
     bool mtp_valid_for_slot0() const;
@@ -322,11 +332,19 @@ public:
 
     // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
     // an external vision projector) without touching the token embedding table.
+    // Optional cache_keys (length T, strictly disjoint from [0, vocab_size), e.g. >= 0x40000000)
+    // tag the written KV positions so multi-turn multimodal requests reuse cached image prefixes.
     bool forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                  bool need_full_logits,
                                  std::vector<float>* out_last_logits,
                                  int* out_greedy_id,
                                  std::string& err);
+    bool forward_embeddings_bf16_slot(int slot, const uint16_t* emb_bf16, int T,
+                                      const int* cache_keys,
+                                      bool need_full_logits,
+                                      std::vector<float>* out_last_logits,
+                                      int* out_greedy_id,
+                                      std::string& err);
 
     bool has_mmproj() const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,

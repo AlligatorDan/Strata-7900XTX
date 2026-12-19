@@ -93,6 +93,8 @@ public:
     Mxfp4IsaMode isa_mode() const { return mxfp4_mode_; }
     bool pinned() const { return pin_enabled_; }
     void set_profile_timing(bool on) { profile_timing_ = on; }
+    void set_dirty_merge_override(int mode) { dirty_merge_override_ = mode; } // -1=env/auto, 0=off, 1=on
+    bool last_used_dirty_merge() const { return use_dirty_tls_; }
     double last_compute_ms() const { return last_compute_ms_; }
     double last_merge_ms() const { return last_merge_ms_; }
 
@@ -152,6 +154,7 @@ private:
     bool has_mxfp4_groups_ = false;
     bool use_vnni_mxfp4_1tok_ = false;
     bool use_vnni_mxfp4_multi_ = false;
+    int  dirty_merge_override_ = -1;
     int  cur_total_group_toks_ = 0;
     std::vector<strata::quant::sk::BlockQ8_1_G64> sk_x_q8_;
     std::vector<NcCpuActQ8_1> kq_x_q8_;

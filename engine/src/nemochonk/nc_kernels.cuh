@@ -378,10 +378,12 @@ void nc_dsa_kv_idx_append_batch(const __nv_bfloat16* k, const __nv_bfloat16* v,
                                 NcKvType kv_type = NcKvType::BF16,
                                 NcIdxKvType idx_kv_type = NcIdxKvType::BF16);
 
+// force_mode: 0 = auto, 1 = force 1-block/row k_dsa_radix_topk, 2 = force 96-CU 12-bit mini-batch (bench/test)
 void nc_dsa_topk_from_scores(const float* scores, int score_stride,
                              int32_t* topk_out, int pos_start, int T, int topk,
                              cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                             size_t topk_scratch_stride = 0, int topk_scratch_slots = 0);
+                             size_t topk_scratch_stride = 0, int topk_scratch_slots = 0,
+                             int force_mode = 0);
 
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const void* idx_k_cache,
@@ -529,6 +531,15 @@ void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
                     int nrows, int ncols, cudaStream_t stream);
 
 // Fast GPU argmax for greedy decoding
+// Provably open-interval (0, 1) float32 uniform from 23 random bits:
+// maps [0, 2^23 - 1] -> odd integers [1, 2^24 - 1] * 2^-24, exact in binary32 (never 0.0f or 1.0f).
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline float nc_u23_to_open_u01(uint32_t bits23) noexcept {
+    return static_cast<float>(((bits23 & 0x7FFFFFu) << 1) | 1u) * (1.0f / 16777216.0f);
+}
+
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,
                           int32_t* d_out_id, float* d_out_val, cudaStream_t stream);

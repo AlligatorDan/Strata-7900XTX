@@ -12,6 +12,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -796,6 +798,12 @@ public:
         for (int fd : fds_) {
             if (fd >= 0) ::close(fd);
         }
+#else
+        for (std::FILE* fp : win_files_) {
+            if (fp) std::fclose(fp);
+        }
+        win_files_.clear();
+        win_file_mus_.clear();
 #endif
         fds_.clear();
         shard_paths_.clear();
@@ -892,6 +900,14 @@ public:
         shard_paths_ = std::move(shards);
         shard_sizes_.assign(shard_paths_.size(), 0);
         fds_.assign(shard_paths_.size(), -1);
+#ifdef _WIN32
+        win_files_.assign(shard_paths_.size(), nullptr);
+        win_file_mus_.clear();
+        win_file_mus_.reserve(shard_paths_.size());
+        for (size_t si = 0; si < shard_paths_.size(); ++si) {
+            win_file_mus_.push_back(std::make_unique<std::mutex>());
+        }
+#endif
         for (size_t si = 0; si < shard_paths_.size(); ++si) {
             if (!parse_shard((int)si, shard_paths_[si], err)) {
                 close();
@@ -905,6 +921,15 @@ public:
                 return false;
             }
             fds_[si] = fd;
+#else
+            std::FILE* fp = std::fopen(shard_paths_[si].c_str(), "rb");
+            if (!fp) {
+                err = "failed to open GGUF shard: " + shard_paths_[si];
+                close();
+                return false;
+            }
+            std::setvbuf(fp, nullptr, _IONBF, 0);
+            win_files_[si] = fp;
 #endif
         }
         return true;
@@ -995,6 +1020,10 @@ private:
     std::vector<std::string> shard_paths_;
     std::vector<uint64_t> shard_sizes_;
     std::vector<int> fds_;
+#ifdef _WIN32
+    std::vector<std::FILE*> win_files_;
+    std::vector<std::unique_ptr<std::mutex>> win_file_mus_;
+#endif
     std::unordered_map<std::string, GgufMetaVal> meta_;
     std::unordered_map<std::string, GgufTensorInfo> tensors_;
 
@@ -1022,11 +1051,24 @@ private:
         }
         return true;
 #else
-        std::ifstream ifs(shard_paths_[(size_t)shard_idx], std::ios::binary);
-        if (!ifs) { err = "open failed: " + shard_paths_[(size_t)shard_idx]; return false; }
-        ifs.seekg((std::streamoff)offset);
-        ifs.read(static_cast<char*>(dst), (std::streamsize)nbytes);
-        if (!ifs) { err = "read failed: " + shard_paths_[(size_t)shard_idx]; return false; }
+        std::FILE* fp = win_files_[(size_t)shard_idx];
+        if (!fp) { err = "GGUF shard handle not open: " + shard_paths_[(size_t)shard_idx]; return false; }
+        std::lock_guard<std::mutex> lk(*win_file_mus_[(size_t)shard_idx]);
+        if (_fseeki64(fp, (long long)offset, SEEK_SET) != 0) {
+            err = "seek failed on GGUF shard: " + shard_paths_[(size_t)shard_idx];
+            return false;
+        }
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < nbytes) {
+            const size_t want = std::min<size_t>(nbytes - done, 1u << 28);
+            const size_t got = std::fread(p + done, 1, want, fp);
+            if (got == 0) {
+                err = "read failed on GGUF shard: " + shard_paths_[(size_t)shard_idx];
+                return false;
+            }
+            done += got;
+        }
         return true;
 #endif
     }

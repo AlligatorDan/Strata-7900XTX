@@ -705,6 +705,9 @@ struct NcEngine::Impl {
     int max_ctx = 0;
     uint64_t model_fingerprint = 0;
     int decode_promos_this_step = 0;
+    int promo_layer_cursor = 0;
+    int promo_layer_seen = 0;
+    bool in_spec_step = false;
     ExpertBytes eb;
     size_t max_eb_total = 0;
     std::vector<GpuCtx> gpus;
@@ -1209,17 +1212,17 @@ struct NcEngine::Impl {
     int mtp_eff_depth = 3;
     int mtp_cooldown = 0;
 
-    void sync_suffix_and_append(const std::vector<int>& committed, int pending_token) {
+    void sync_suffix_and_append(const std::vector<int>& committed, int pending_token, int vocab_size) {
         if (!suffix_drafter) return;
         if (committed.size() < suffix_synced_len) {
             suffix_drafter->reset();
             suffix_synced_len = 0;
         }
         for (size_t i = suffix_synced_len; i < committed.size(); ++i) {
-            if (committed[i] >= 0) suffix_drafter->append((int32_t)committed[i]);
+            if (committed[i] >= 0 && committed[i] < vocab_size) suffix_drafter->append((int32_t)committed[i]);
         }
         suffix_synced_len = committed.size();
-        if (pending_token >= 0) {
+        if (pending_token >= 0 && pending_token < vocab_size) {
             suffix_drafter->append((int32_t)pending_token);
             suffix_synced_len += 1;
         }
@@ -3742,8 +3745,12 @@ struct NcEngine::Impl {
         prof.end_gpu(sp_lat1, g.stream);
 
         // Async non-blocking LRU promotion batch over pinned ring + g.copy_stream (zero g.stream compute stall!)
-        // Pace decode promotions (T<=6) to at most 1 expert per forward step to avoid multi-layer main-thread memcpy bursts.
-        const bool decode_promo_paced = (T <= 6 && decode_promos_this_step >= 1);
+        // Pace decode promotions (T<=6) to at most 1 expert per step, rotating the starting MoE layer
+        // across steps so early layers do not starve later layers, and require the candidate to be hotter
+        // than its victim unless the victim has been cold for > 128 clocks.
+        const int cur_moe_idx = promo_layer_seen++;
+        const bool layer_turn_ok = (T >= 32) || (cur_moe_idx >= promo_layer_cursor);
+        const bool decode_promo_paced = (T <= 6 && (decode_promos_this_step >= 1 || !layer_turn_ok));
         if (!decode_promo_paced && !plan.promote_candidates.empty() && m.vram_slots > 0 && !m.promo_in_flight && m.promo_ev != nullptr) {
             const int max_b = (T >= 32) ? std::min<int>((int)plan.promote_candidates.size(), MoeLayerWeights::MAX_PROMO_BATCH) : 1;
             const uint64_t safe_ts_cap = (T >= 32) ? plan.pre_chunk_lru
@@ -3764,9 +3771,19 @@ struct NcEngine::Impl {
                         }
                         if (!already_claimed) { victim_slot = sl; break; }
                     }
-                    if (m.slot_to_expert[(size_t)sl] >= 0 &&
+                    const int ve = m.slot_to_expert[(size_t)sl];
+                    if (ve >= 0 &&
                         m.slot_last_use[(size_t)sl] <= safe_ts_cap &&
                         m.slot_last_use[(size_t)sl] < best_ts) {
+                        // Protect historically hotter .eprof experts from being evicted by transient prefill
+                        // chunks or short decode bursts unless the victim has been cold for > 128 clocks.
+                        const bool protect_hot_victim =
+                            (T >= 32 && m.profile_hits[(size_t)ve] > m.profile_hits[(size_t)cand] + (uint64_t)m.expert_hits[(size_t)cand]) ||
+                            (T <= 6 && m.lru_clock <= m.slot_last_use[(size_t)sl] + 128u &&
+                             m.profile_hits[(size_t)ve] > m.profile_hits[(size_t)cand] + (uint64_t)m.expert_hits[(size_t)cand]);
+                        if (protect_hot_victim) {
+                            continue;
+                        }
                         best_ts = m.slot_last_use[(size_t)sl];
                         victim_slot = sl;
                     }
@@ -4235,67 +4252,24 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     opts_.max_chunk = Tmax;
     impl_->max_ctx = opts_.max_ctx;
     if (opts_.parallel_slots > 1) {
-        if (cfg_.num_gdp_layers > 0 && (cfg_.gdp_qk_head_dim != 128 || cfg_.gdp_v_head_dim != 64)) {
-            err = "Batched --parallel > 1 requires GDP state dims qk=128, v=64 (got qk=" +
-                  std::to_string(cfg_.gdp_qk_head_dim) + ", v=" + std::to_string(cfg_.gdp_v_head_dim) + ")";
+        if (cfg_.num_gdp_layers > 0 &&
+            (cfg_.gdp_qk_head_dim != 128 || cfg_.gdp_v_head_dim != 64 ||
+             cfg_.gdp_n_qk_heads != cfg_.gdp_n_v_heads || cfg_.gdp_n_v_heads <= 0)) {
+            err = "Batched --parallel > 1 requires GDP qk=128, v=64, n_qk_heads==n_v_heads>0 (got qk=" +
+                  std::to_string(cfg_.gdp_qk_head_dim) + ", v=" + std::to_string(cfg_.gdp_v_head_dim) +
+                  ", n_qk=" + std::to_string(cfg_.gdp_n_qk_heads) + ", n_v=" + std::to_string(cfg_.gdp_n_v_heads) + ")";
             return false;
         }
-        if (cfg_.num_dsa_layers > 0 && (cfg_.dsa_head_dim != 128 || cfg_.dsa_n_heads > 8)) {
-            err = "Batched --parallel > 1 requires DSA idx_dim=128 and idx_heads<=8 (got " +
-                  std::to_string(cfg_.dsa_head_dim) + ", " + std::to_string(cfg_.dsa_n_heads) + ")";
+        if (cfg_.num_dsa_layers > 0 &&
+            (cfg_.dsa_head_dim != 128 || cfg_.dsa_n_heads <= 0 || cfg_.dsa_n_heads > 8 ||
+             cfg_.n_kv_heads != 1 || cfg_.dsa_topk <= 0 || cfg_.dsa_topk > 2048)) {
+            err = "Batched --parallel > 1 requires DSA idx_dim=128, 1<=idx_heads<=8, n_kv_heads=1, 1<=topk<=2048 (got " +
+                  std::to_string(cfg_.dsa_head_dim) + ", " + std::to_string(cfg_.dsa_n_heads) +
+                  ", kv_heads=" + std::to_string(cfg_.n_kv_heads) + ", topk=" + std::to_string(cfg_.dsa_topk) + ")";
             return false;
         }
     }
-    // Compute 64-bit model+weights fingerprint for NCSNAP02 snapshot identity verification.
-    {
-        uint64_t fp = 14695981039346656037ULL;
-        auto mix_bytes = [&](const void* p, size_t n) {
-            const uint8_t* b = static_cast<const uint8_t*>(p);
-            for (size_t i = 0; i < n; ++i) { fp ^= (uint64_t)b[i]; fp *= 1099511628211ULL; }
-        };
-        auto mix_u64 = [&](uint64_t v) { mix_bytes(&v, sizeof(v)); };
-        mix_u64((uint64_t)cfg_.vocab_size);
-        mix_u64((uint64_t)cfg_.dim);
-        mix_u64((uint64_t)cfg_.hidden_dim);
-        mix_u64((uint64_t)cfg_.num_experts);
-        mix_u64((uint64_t)cfg_.num_experts_per_tok);
-        mix_u64((uint64_t)cfg_.expert_latent_dim);
-        mix_u64((uint64_t)cfg_.expert_hidden_dim);
-        mix_u64((uint64_t)cfg_.num_gdp_layers);
-        mix_u64((uint64_t)cfg_.num_dsa_layers);
-        mix_u64((uint64_t)cfg_.head_dim);
-        mix_u64((uint64_t)cfg_.dsa_head_dim);
-        mix_u64((uint64_t)cfg_.dsa_n_heads);
-        mix_u64((uint64_t)cfg_.n_heads);
-        mix_u64((uint64_t)cfg_.n_kv_heads);
-        if (impl_->is_gguf) {
-            std::vector<std::string> names;
-            names.reserve(impl_->gguf.tensors().size());
-            for (const auto& kv : impl_->gguf.tensors()) names.push_back(kv.first);
-            std::sort(names.begin(), names.end());
-            for (const auto& nm : names) {
-                const auto& t = impl_->gguf.tensors().at(nm);
-                mix_bytes(nm.data(), nm.size());
-                mix_u64((uint64_t)t.nbytes);
-                mix_u64((uint64_t)t.qtype);
-            }
-        } else {
-            std::vector<std::string> names;
-            names.reserve(impl_->st.tensors.size());
-            for (const auto& kv : impl_->st.tensors) names.push_back(kv.first);
-            std::sort(names.begin(), names.end());
-            for (const auto& nm : names) {
-                const auto& t = impl_->st.tensors.at(nm);
-                mix_bytes(nm.data(), nm.size());
-                mix_u64((uint64_t)t.nbytes);
-                mix_bytes(t.dtype.data(), t.dtype.size());
-            }
-        }
-        if (impl_->tok_emb_raw && impl_->tok_emb_row_bytes > 0) {
-            mix_bytes(impl_->tok_emb_raw.get(), std::min<size_t>(4096u, impl_->tok_emb_row_bytes * (size_t)std::min(4, cfg_.vocab_size)));
-        }
-        impl_->model_fingerprint = fp;
-    }
+    // Note: full weight-sampled 64-bit model_fingerprint is computed after MTP weights load below.
     // Scratch/staging buffers must hold at least max(6, parallel_slots) rows even when --chunk 1 is requested
     // (required for MTP verify T<=6 and forward_batch_slots B<=6).
     const int Tmax_alloc = std::max(Tmax, std::max(6, opts_.parallel_slots));
@@ -4674,6 +4648,126 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             impl_->max_eb_total = std::max(impl_->max_eb_total, m.moe.eb.total());
             m.loaded = true;
             placement_.mtp_loaded = true;
+        }
+
+        // Compute content-bound 64-bit model+weights fingerprint (sampling start/mid/end of EVERY tensor
+        // across main model + optional external MTP file + all state-affecting config hyperparameters).
+        {
+            uint64_t fp = 0x243F6A8885A308D3ULL;
+            auto mix_u64 = [&](uint64_t v) {
+                fp ^= v + 0x9E3779B97F4A7C15ULL + (fp << 6) + (fp >> 2);
+                fp = (fp ^ (fp >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            };
+            auto mix_bytes = [&](const void* p, size_t n) {
+                const uint8_t* b = static_cast<const uint8_t*>(p);
+                size_t i = 0;
+                for (; i + 8 <= n; i += 8) {
+                    uint64_t w = 0;
+                    std::memcpy(&w, b + i, 8);
+                    mix_u64(w);
+                }
+                if (i < n) {
+                    uint64_t tail = 0;
+                    std::memcpy(&tail, b + i, n - i);
+                    mix_u64(tail ^ ((uint64_t)(n - i) << 56));
+                }
+            };
+            auto mix_f32 = [&](float f) { uint32_t u = 0; std::memcpy(&u, &f, 4); mix_u64((uint64_t)u); };
+            mix_u64((uint64_t)cfg_.vocab_size);
+            mix_u64((uint64_t)cfg_.dim);
+            mix_u64((uint64_t)cfg_.hidden_dim);
+            mix_u64((uint64_t)cfg_.num_experts);
+            mix_u64((uint64_t)cfg_.num_experts_per_tok);
+            mix_u64((uint64_t)cfg_.expert_latent_dim);
+            mix_u64((uint64_t)cfg_.expert_hidden_dim);
+            mix_u64((uint64_t)cfg_.num_gdp_layers);
+            mix_u64((uint64_t)cfg_.num_dsa_layers);
+            mix_u64((uint64_t)cfg_.head_dim);
+            mix_u64((uint64_t)cfg_.dsa_head_dim);
+            mix_u64((uint64_t)cfg_.dsa_n_heads);
+            mix_u64((uint64_t)cfg_.dsa_topk);
+            mix_u64((uint64_t)cfg_.n_heads);
+            mix_u64((uint64_t)cfg_.n_kv_heads);
+            mix_u64((uint64_t)cfg_.gdp_n_v_heads);
+            mix_u64((uint64_t)cfg_.gdp_n_qk_heads);
+            mix_u64((uint64_t)cfg_.gdp_qk_head_dim);
+            mix_u64((uint64_t)cfg_.gdp_v_head_dim);
+            mix_u64((uint64_t)cfg_.gdp_num_householder);
+            mix_f32(cfg_.norm_eps);
+            mix_f32(cfg_.dsa_norm_eps);
+            mix_f32(cfg_.routed_scale);
+            mix_f32(cfg_.gdp_decay_lower_bound);
+            mix_f32(cfg_.wide_max_forget);
+            mix_f32(cfg_.clamp_scale);
+            mix_u64(impl_->mtp.loaded ? 1ULL : 0ULL);
+
+            uint8_t sample_buf[256];
+            auto mix_gguf_dir = [&](const NcGgufDir& gdir) {
+                std::vector<std::string> names;
+                names.reserve(gdir.tensors().size());
+                for (const auto& kv : gdir.tensors()) names.push_back(kv.first);
+                std::sort(names.begin(), names.end());
+                std::string serr;
+                for (const auto& nm : names) {
+                    const auto& t = gdir.tensors().at(nm);
+                    mix_bytes(nm.data(), nm.size());
+                    mix_u64((uint64_t)t.nbytes);
+                    mix_u64((uint64_t)t.qtype);
+                    for (int64_t d : t.dims) mix_u64((uint64_t)d);
+                    if (t.nbytes > 0) {
+                        const uint64_t offs[3] = {
+                            0ULL,
+                            (t.nbytes > 256ULL) ? ((t.nbytes / 2ULL) & ~7ULL) : 0ULL,
+                            (t.nbytes > 256ULL) ? (t.nbytes - 256ULL) : 0ULL
+                        };
+                        const int n_pts = (t.nbytes <= 256ULL) ? 1 : 3;
+                        for (int pi = 0; pi < n_pts; ++pi) {
+                            const size_t take = (size_t)std::min<uint64_t>(256ULL, t.nbytes - offs[pi]);
+                            if (gdir.read_slice(nm, offs[pi], sample_buf, take, serr)) {
+                                mix_bytes(sample_buf, take);
+                            }
+                        }
+                    }
+                }
+            };
+            if (impl_->is_gguf) {
+                mix_gguf_dir(impl_->gguf);
+                if (impl_->has_mtp_gguf && impl_->mtp.loaded) {
+                    mix_u64(0x4D54504747554631ULL); // "MTPGGUF1"
+                    mix_gguf_dir(impl_->mtp_gguf);
+                }
+            } else {
+                std::vector<std::string> names;
+                names.reserve(impl_->st.tensors.size());
+                for (const auto& kv : impl_->st.tensors) names.push_back(kv.first);
+                std::sort(names.begin(), names.end());
+                for (const auto& nm : names) {
+                    const auto& t = impl_->st.tensors.at(nm);
+                    mix_bytes(nm.data(), nm.size());
+                    mix_u64((uint64_t)t.nbytes);
+                    mix_bytes(t.dtype.data(), t.dtype.size());
+                    for (int64_t d : t.shape) mix_u64((uint64_t)d);
+                    if (t.shard_idx >= 0 && (size_t)t.shard_idx < impl_->st.shard_paths.size() && t.nbytes > 0) {
+                        std::ifstream sf(impl_->st.shard_paths[(size_t)t.shard_idx], std::ios::binary);
+                        if (sf) {
+                            const uint64_t offs[3] = {
+                                0ULL,
+                                (t.nbytes > 256ULL) ? ((t.nbytes / 2ULL) & ~7ULL) : 0ULL,
+                                (t.nbytes > 256ULL) ? (t.nbytes - 256ULL) : 0ULL
+                            };
+                            const int n_pts = (t.nbytes <= 256ULL) ? 1 : 3;
+                            for (int pi = 0; pi < n_pts; ++pi) {
+                                const size_t take = (size_t)std::min<uint64_t>(256ULL, t.nbytes - offs[pi]);
+                                sf.seekg((std::streamoff)(t.abs_offset + offs[pi]), std::ios::beg);
+                                if (sf.read(reinterpret_cast<char*>(sample_buf), (std::streamsize)take)) {
+                                    mix_bytes(sample_buf, take);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            impl_->model_fingerprint = fp;
         }
 
         size_t fb1 = 0;
@@ -5120,6 +5214,16 @@ void NcEngine::reset_slot(int slot) {
     }
 }
 
+void NcEngine::invalidate_slot(int slot) {
+    if (slot < 0 || slot >= opts_.parallel_slots) return;
+    reset_slot(slot);
+    impl_->checkpoints_of(slot).clear();
+    impl_->prefix_kv_of(slot).clear();
+    if (slot == 0 && impl_->mtp.loaded) {
+        impl_->mtp.pos = 0; // slot 0 is now completely wiped and clean for fresh solo MTP from pos=0
+    }
+}
+
 void NcEngine::reset_state() {
     for (int s = 0; s < opts_.parallel_slots; ++s) {
         reset_slot(s);
@@ -5146,15 +5250,13 @@ bool NcEngine::save_prefix_checkpoint_slot(int slot) {
         if (t < 0 || pkv.kv_tokens[(size_t)i] != t) return false; // physical KV must match active tokens
     }
     const bool use_mtp = (slot == 0 && impl_->mtp.loaded);
-    if (use_mtp && (impl_->mtp.pos < 0 || impl_->mtp.pos > (int)pkv.mtp_kv_tokens.size())) {
-        return false;
-    }
+    const bool mtp_ok_now = use_mtp && (impl_->mtp.pos >= 0 && impl_->mtp.pos <= (int)pkv.mtp_kv_tokens.size());
 
     Impl::PrefixCheckpoint cp;
     cp.pos = pos;
-    cp.mtp_pos = use_mtp ? impl_->mtp.pos : 0;
+    cp.mtp_pos = use_mtp ? (mtp_ok_now ? impl_->mtp.pos : -1) : 0;
     cp.tokens = act_toks;
-    if (use_mtp && cp.mtp_pos > 0) {
+    if (mtp_ok_now && cp.mtp_pos > 0) {
         cp.mtp_tokens.assign(pkv.mtp_kv_tokens.begin(), pkv.mtp_kv_tokens.begin() + cp.mtp_pos);
     }
 
@@ -5227,11 +5329,13 @@ int NcEngine::reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, 
     const auto& cps = impl_->checkpoints_of(slot);
     const bool use_mtp = (slot == 0 && impl_->mtp.loaded);
 
-    // Fast path: exact append onto active KV + GDP state (zero copy, zero rollback)
+    // Fast path: exact append onto active KV + GDP state (zero copy, zero rollback).
+    // If slot 0 has mtp.pos < 0 (desynced by prior batch/clone), trunk KV is STILL valid and reusable
+    // (mtp.pos remains -1 sticky so MTP never runs on desynced state).
     if (cur_p > 0 && cur_p <= max_match &&
         (int)act_toks.size() == cur_p &&
         (int)pkv.kv_tokens.size() >= cur_p &&
-        (!use_mtp || (impl_->mtp.pos >= 0 && impl_->mtp.pos <= (int)pkv.mtp_kv_tokens.size()))) {
+        (!use_mtp || impl_->mtp.pos < 0 || impl_->mtp.pos <= (int)pkv.mtp_kv_tokens.size())) {
         bool match = true;
         for (int i = 0; i < cur_p; ++i) {
             if (act_toks[(size_t)i] < 0 ||
@@ -5244,8 +5348,25 @@ int NcEngine::reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, 
         if (match) return cur_p;
     }
 
-    // Search saved checkpoints for longest matching prefix <= max_match whose physical DSA (& MTP for slot 0) KV is intact
-    const int best_idx = pkv.find_best_checkpoint_idx(token_ids, max_match, use_mtp, cps);
+    // Search saved checkpoints for longest trunk-valid prefix <= max_match (preferring MTP-valid at equal pos).
+    int best_idx = -1;
+    int best_pos = 0;
+    bool best_has_valid_mtp = false;
+    for (size_t idx = 0; idx < cps.size(); ++idx) {
+        const auto& cp = cps[idx];
+        if (cp.pos > max_match || !pkv.checkpoint_valid(cp, false)) continue;
+        bool match = true;
+        for (int i = 0; i < cp.pos; ++i) {
+            if (cp.tokens[(size_t)i] != token_ids[i]) { match = false; break; }
+        }
+        if (!match) continue;
+        const bool has_mtp = use_mtp && pkv.checkpoint_valid(cp, true);
+        if (cp.pos > best_pos || (cp.pos == best_pos && has_mtp && !best_has_valid_mtp)) {
+            best_idx = (int)idx;
+            best_pos = cp.pos;
+            best_has_valid_mtp = has_mtp;
+        }
+    }
     const Impl::PrefixCheckpoint* best = (best_idx >= 0) ? &cps[(size_t)best_idx] : nullptr;
 
     if (!best) {
@@ -5294,7 +5415,9 @@ int NcEngine::reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, 
     act_toks = best->tokens;
     if (slot == 0) {
         cur_pos_ = best->pos;
-        if (impl_->mtp.loaded) impl_->mtp.pos = best->mtp_pos;
+        if (impl_->mtp.loaded) {
+            impl_->mtp.pos = best_has_valid_mtp ? best->mtp_pos : -1;
+        }
         if (impl_->suffix_drafter) {
             impl_->suffix_drafter->reset();
             impl_->suffix_synced_len = 0;
@@ -5342,19 +5465,22 @@ int NcEngine::find_best_slot_prefix_match(const int* token_ids, int prompt_len, 
 }
 
 int NcEngine::find_best_free_slot_prefix_match(const int* token_ids, int prompt_len,
-                                               const bool* slot_busy, int& out_slot) const {
+                                               const bool* slot_busy, int& out_slot,
+                                               bool* out_exact_live) const {
     out_slot = -1;
+    if (out_exact_live) *out_exact_live = false;
     if (!token_ids || prompt_len <= 1) return 0;
     const int max_match = prompt_len - 1;
     int best_len = 0;
+    bool best_exact = false;
     for (int s = 0; s < opts_.parallel_slots; ++s) {
         if (slot_busy && slot_busy[s]) continue;
         const int sp = slot_pos(s);
         const auto& at = slot_active_tokens_[(size_t)s];
         const auto& pkv = impl_->prefix_kv_of(s);
         const bool use_mtp = (s == 0 && impl_->mtp.loaded);
-        if (sp > best_len && sp <= max_match && (int)at.size() == sp && (int)pkv.kv_tokens.size() >= sp &&
-            (!use_mtp || (impl_->mtp.pos >= 0 && impl_->mtp.pos <= (int)pkv.mtp_kv_tokens.size()))) {
+        if (sp > 0 && sp <= max_match && (int)at.size() == sp && (int)pkv.kv_tokens.size() >= sp &&
+            (!use_mtp || impl_->mtp.pos < 0 || impl_->mtp.pos <= (int)pkv.mtp_kv_tokens.size())) {
             bool match = true;
             for (int i = 0; i < sp; ++i) {
                 if (at[(size_t)i] < 0 || at[(size_t)i] != token_ids[i] || pkv.kv_tokens[(size_t)i] != token_ids[i]) {
@@ -5362,18 +5488,25 @@ int NcEngine::find_best_free_slot_prefix_match(const int* token_ids, int prompt_
                     break;
                 }
             }
-            if (match) {
+            if (match && (sp > best_len || (sp == best_len && !best_exact))) {
                 best_len = sp;
                 out_slot = s;
+                best_exact = true;
             }
         }
         const auto& cps = impl_->checkpoints_of(s);
-        const int cidx = pkv.find_best_checkpoint_idx(token_ids, max_match, use_mtp, cps);
-        if (cidx >= 0 && cps[(size_t)cidx].pos > best_len) {
-            best_len = cps[(size_t)cidx].pos;
-            out_slot = s;
+        const int cidx = pkv.find_best_checkpoint_idx(token_ids, max_match, false, cps);
+        if (cidx >= 0) {
+            const int cpos = cps[(size_t)cidx].pos;
+            const bool is_live = (cpos == sp);
+            if (cpos > best_len || (cpos == best_len && is_live && !best_exact)) {
+                best_len = cpos;
+                out_slot = s;
+                best_exact = is_live;
+            }
         }
     }
+    if (out_exact_live) *out_exact_live = best_exact;
     return best_len;
 }
 
@@ -5436,6 +5569,14 @@ bool NcEngine::clone_slot_prefix(int dst_slot, int src_slot, int prefix_len, std
     const size_t idx_sc_row_b = (opts_.idx_kv_type == NcIdxKvType::Q8_0)
         ? ((size_t)(cfg_.dsa_head_dim / 32) * sizeof(__half)) : 0u;
 
+    // Failure-atomic RAII guard: any mid-clone CUDA error destructively wipes dst_slot checkpoints & KV tracker.
+    struct CloneFailGuard {
+        NcEngine* eng;
+        int dst;
+        bool armed = true;
+        ~CloneFailGuard() { if (armed) eng->invalidate_slot(dst); }
+    } clone_guard{this, dst_slot, true};
+
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
         const auto& bw = impl_->blocks[(size_t)b];
         auto& g = impl_->gpus[(size_t)bw.gpu_slot];
@@ -5478,6 +5619,7 @@ bool NcEngine::clone_slot_prefix(int dst_slot, int src_slot, int prefix_len, std
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
     }
+    clone_guard.armed = false;
 
     const std::vector<int>& copied_toks = use_live ? src_at : src_cp->tokens;
     slot_pos_[(size_t)dst_slot] = prefix_len;
@@ -5496,8 +5638,8 @@ bool NcEngine::clone_slot_prefix(int dst_slot, int src_slot, int prefix_len, std
 
 namespace {
 struct NcSnapHeader {
-    char     magic[8];          // "NCSNAP02"
-    uint32_t version;           // 2
+    char     magic[8];          // "NCSNAP03"
+    uint32_t version;           // 3
     uint32_t num_gdp_layers;
     uint32_t num_dsa_layers;
     uint32_t dim;
@@ -5517,17 +5659,107 @@ struct NcSnapHeader {
     uint32_t n_active_tokens;
     uint64_t model_fingerprint;
     uint64_t payload_bytes;
-    uint64_t payload_fnv64;
+    uint64_t payload_fnv64;     // 64-bit word-wise streaming integrity hash
 };
+static_assert(sizeof(NcSnapHeader) == 104, "NcSnapHeader binary layout mismatch");
+static_assert(offsetof(NcSnapHeader, n_active_tokens) == 76, "NcSnapHeader::n_active_tokens offset mismatch");
+static_assert(offsetof(NcSnapHeader, model_fingerprint) == 80, "NcSnapHeader::model_fingerprint offset mismatch");
 
-static inline uint64_t nc_fnv1a64_update(uint64_t h, const void* data, size_t n) noexcept {
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < n; ++i) {
-        h ^= (uint64_t)p[i];
-        h *= 1099511628211ULL;
+// Chunk-boundary-invariant XXH64-style 64-bit streaming checksum (~10 GB/s, strict-aliasing safe).
+// update(A); update(B); finish() is bit-identical to update(A || B); finish() for all chunk splits.
+struct NcStreamHash64 {
+    static constexpr uint64_t kP1 = 0x9E3779B185EBCA87ULL;
+    static constexpr uint64_t kP2 = 0xC2B2AE3D27D4EB4FULL;
+    static constexpr uint64_t kP3 = 0x165667B19E3779F9ULL;
+    static constexpr uint64_t kP4 = 0x85EBCA77C2B2AE63ULL;
+    static constexpr uint64_t kP5 = 0x27D4EB2F165667C5ULL;
+    static inline uint64_t rotl64(uint64_t x, int r) noexcept { return (x << r) | (x >> (64 - r)); }
+    static inline uint64_t round64(uint64_t acc, uint64_t inp) noexcept {
+        acc += inp * kP2;
+        return rotl64(acc, 31) * kP1;
     }
-    return h;
-}
+    static inline uint64_t merge_round(uint64_t acc, uint64_t val) noexcept {
+        acc ^= round64(0, val);
+        return acc * kP1 + kP4;
+    }
+
+    uint64_t v1 = kP1 + kP2;
+    uint64_t v2 = kP2;
+    uint64_t v3 = 0;
+    uint64_t v4 = 0ULL - kP1;
+    uint64_t total = 0;
+    uint8_t  buf[32] = {};
+    size_t   buf_len = 0;
+
+    void process_stripe(const uint8_t* p) noexcept {
+        uint64_t w0, w1, w2, w3;
+        std::memcpy(&w0, p + 0,  8);
+        std::memcpy(&w1, p + 8,  8);
+        std::memcpy(&w2, p + 16, 8);
+        std::memcpy(&w3, p + 24, 8);
+        v1 = round64(v1, w0);
+        v2 = round64(v2, w1);
+        v3 = round64(v3, w2);
+        v4 = round64(v4, w3);
+    }
+
+    void update(const void* data, size_t n) noexcept {
+        if (n == 0) return;
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        total += (uint64_t)n;
+        if (buf_len > 0) {
+            const size_t fill = std::min(32u - buf_len, n);
+            std::memcpy(buf + buf_len, p, fill);
+            buf_len += fill;
+            p += fill;
+            n -= fill;
+            if (buf_len == 32u) {
+                process_stripe(buf);
+                buf_len = 0;
+            }
+        }
+        while (n >= 32u) {
+            process_stripe(p);
+            p += 32u;
+            n -= 32u;
+        }
+        if (n > 0) {
+            std::memcpy(buf, p, n);
+            buf_len = n;
+        }
+    }
+
+    uint64_t finish() const noexcept {
+        uint64_t h = 0;
+        if (total >= 32u) {
+            h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
+            h = merge_round(h, v1);
+            h = merge_round(h, v2);
+            h = merge_round(h, v3);
+            h = merge_round(h, v4);
+        } else {
+            h = kP5;
+        }
+        h += total;
+        size_t i = 0;
+        for (; i + 8u <= buf_len; i += 8u) {
+            uint64_t w = 0;
+            std::memcpy(&w, buf + i, 8);
+            h ^= round64(0, w);
+            h = rotl64(h, 27) * kP1 + kP4;
+        }
+        for (; i < buf_len; ++i) {
+            h ^= (uint64_t)buf[i] * kP5;
+            h = rotl64(h, 11) * kP1;
+        }
+        h ^= h >> 33;
+        h *= kP2;
+        h ^= h >> 29;
+        h *= kP3;
+        h ^= h >> 32;
+        return h;
+    }
+};
 } // namespace
 
 bool NcEngine::save_state_snapshot(int slot, const std::string& path, std::string& err) {
@@ -5561,8 +5793,8 @@ bool NcEngine::save_state_snapshot(int slot, const std::string& path, std::strin
     const bool save_mtp = (slot == 0 && impl_->mtp.loaded && impl_->mtp.pos > 0);
 
     NcSnapHeader hdr{};
-    std::memcpy(hdr.magic, "NCSNAP02", 8);
-    hdr.version           = 2;
+    std::memcpy(hdr.magic, "NCSNAP03", 8);
+    hdr.version           = 3;
     hdr.num_gdp_layers    = (uint32_t)cfg_.num_gdp_layers;
     hdr.num_dsa_layers    = (uint32_t)cfg_.num_dsa_layers;
     hdr.dim               = (uint32_t)cfg_.dim;
@@ -5586,13 +5818,13 @@ bool NcEngine::save_state_snapshot(int slot, const std::string& path, std::strin
     ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
     if (!ofs) { ofs.close(); cleanup_tmp(); err = "save_state_snapshot: header write failed"; return false; }
 
-    uint64_t fnv = 14695981039346656037ULL;
+    NcStreamHash64 shash;
     uint64_t written = 0;
     auto write_host = [&](const void* data, size_t nbytes) -> bool {
         if (nbytes == 0) return true;
         ofs.write(reinterpret_cast<const char*>(data), (std::streamsize)nbytes);
         if (!ofs) { err = "save_state_snapshot: file write failed"; return false; }
-        fnv = nc_fnv1a64_update(fnv, data, nbytes);
+        shash.update(data, nbytes);
         written += (uint64_t)nbytes;
         return true;
     };
@@ -5684,9 +5916,9 @@ bool NcEngine::save_state_snapshot(int slot, const std::string& path, std::strin
         if (!write_host(mt32.data(), (size_t)mp * sizeof(int32_t))) { ofs.close(); cleanup_tmp(); return false; }
     }
 
-    // Patch final header with exact payload size and 64-bit FNV-1a checksum before atomic replace.
+    // Patch final header with exact payload size and 64-bit streaming checksum before atomic replace.
     hdr.payload_bytes = written;
-    hdr.payload_fnv64 = fnv;
+    hdr.payload_fnv64 = shash.finish();
     ofs.seekp(0, std::ios::beg);
     ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
     ofs.flush();
@@ -5735,8 +5967,8 @@ bool NcEngine::load_state_snapshot(int slot, const std::string& path, std::strin
 
     NcSnapHeader hdr{};
     ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!ifs || std::memcmp(hdr.magic, "NCSNAP02", 8) != 0 || hdr.version != 2) {
-        err = "load_state_snapshot: invalid/unsupported header magic (expected NCSNAP02 v2) in '" + path + "'";
+    if (!ifs || std::memcmp(hdr.magic, "NCSNAP03", 8) != 0 || hdr.version != 3) {
+        err = "load_state_snapshot: invalid/unsupported header magic (expected NCSNAP03 v3) in '" + path + "'";
         return false;
     }
     if ((int)hdr.num_gdp_layers != cfg_.num_gdp_layers ||
@@ -5778,8 +6010,9 @@ bool NcEngine::load_state_snapshot(int slot, const std::string& path, std::strin
         return false;
     }
     if (hdr.has_mtp_state == 1u) {
-        if (hdr.mtp_pos <= 0 || hdr.mtp_pos > opts_.max_ctx) {
-            err = "load_state_snapshot: invalid mtp_pos=" + std::to_string(hdr.mtp_pos);
+        if (hdr.mtp_pos <= 0 || hdr.mtp_pos > hdr.pos || hdr.mtp_pos > opts_.max_ctx) {
+            err = "load_state_snapshot: invalid mtp_pos=" + std::to_string(hdr.mtp_pos) +
+                  " (pos=" + std::to_string(hdr.pos) + ")";
             return false;
         }
     } else if (hdr.mtp_pos != 0) {
@@ -5811,11 +6044,11 @@ bool NcEngine::load_state_snapshot(int slot, const std::string& path, std::strin
         return false;
     }
 
-    // Pre-verify full 64-bit FNV-1a payload checksum BEFORE mutating any live GPU or slot state!
+    // Pre-verify full 64-bit streaming checksum BEFORE mutating any live GPU or slot state!
     constexpr size_t kChunkBytes = 16ULL << 20;
     std::vector<uint8_t> buf(kChunkBytes);
     {
-        uint64_t calc_fnv = 14695981039346656037ULL;
+        NcStreamHash64 shash;
         uint64_t rem = expected_payload;
         while (rem > 0) {
             const size_t take = (size_t)std::min<uint64_t>((uint64_t)kChunkBytes, rem);
@@ -5824,24 +6057,26 @@ bool NcEngine::load_state_snapshot(int slot, const std::string& path, std::strin
                 err = "load_state_snapshot: truncated payload during checksum verification";
                 return false;
             }
-            calc_fnv = nc_fnv1a64_update(calc_fnv, buf.data(), take);
+            shash.update(buf.data(), take);
             rem -= (uint64_t)take;
         }
-        if (calc_fnv != hdr.payload_fnv64) {
+        if (shash.finish() != hdr.payload_fnv64) {
             err = "load_state_snapshot: payload checksum mismatch (corrupted snapshot file)";
             return false;
         }
     }
 
-    // Checksum verified! Rewind past header, map KV, and stream into GPU with transactional rollback on any error.
+    // Checksum verified! Rewind past header, map KV, and stream into GPU with destructive rollback on any error.
     ifs.clear();
     ifs.seekg((std::streamoff)sizeof(NcSnapHeader), std::ios::beg);
     if (!ifs) { err = "load_state_snapshot: seek failed"; return false; }
-    if (!impl_->ensure_kv_mapped(hdr.pos, cfg_, opts_, stats_, err)) return false;
+    const int need_kv = std::max(hdr.pos, (hdr.has_mtp_state == 1u) ? hdr.mtp_pos : 0);
+    if (!impl_->ensure_kv_mapped(need_kv, cfg_, opts_, stats_, err)) return false;
 
     auto fail_and_reset = [&](const std::string& msg) -> bool {
         err = msg;
-        reset_slot(slot);
+        // Destructive invalidation: wipe physical KV tracker & checkpoints so partially overwritten KV can NEVER be reused!
+        invalidate_slot(slot);
         return false;
     };
 
@@ -6036,9 +6271,17 @@ bool sample_from_cands_host(std::vector<std::pair<float, int>>& cands,
     return true;
 }
 
+static inline bool nc_gpu_filter_enabled() noexcept {
+    static const bool on = []() {
+        const char* v = std::getenv("STRATA_NC_GPU_FILTER");
+        return !v || !v[0] || v[0] != '0';
+    }();
+    return on;
+}
+
 bool sample_device_logits_row(GpuCtx& gl, const float* d_logits_row, int V,
                               const NcSamplingParams& sp, uint64_t rng_seed,
-                              int* out_id, std::string& err) {
+                              int* out_id, NcStats& stats, std::string& err) {
     if (sp.temp <= 0.0f) {
         nc_argmax_f32(d_logits_row, V, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
         int32_t pred = 0;
@@ -6058,27 +6301,38 @@ bool sample_device_logits_row(GpuCtx& gl, const float* d_logits_row, int V,
     }
 
     constexpr int MAX_CAND = GpuCtx::CAND_MAX;
-    nc_filter_logits_f32(d_logits_row, V, sp.temp, sp.min_p, gl.d_argmax_val,
-                         gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream);
-    // Single pinned batch copy + 1 sync (saves 1 full WDDM round-trip vs 2-sync count-then-copy!)
-    NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
-    NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_val, gl.d_cand_val, (size_t)MAX_CAND * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
-    NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_id,  gl.d_cand_id,  (size_t)MAX_CAND * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
-    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-
-    const int32_t cnt = gl.h_cand_cnt[0];
+    const bool use_gpu_flt = nc_gpu_filter_enabled() && (sp.min_p > 0.0f && sp.min_p < 1.0f);
     std::vector<std::pair<float, int>> cands;
-    if (cnt > 0 && cnt <= MAX_CAND) {
-        cands.reserve((size_t)cnt);
-        for (int i = 0; i < cnt; ++i) cands.push_back({gl.h_cand_val[i], gl.h_cand_id[i]});
-    } else {
+    bool got_cands = false;
+    if (use_gpu_flt) {
+        stats.sample_filter_calls++;
+        nc_filter_logits_f32(d_logits_row, V, sp.temp, sp.min_p, gl.d_argmax_val,
+                             gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream);
+        // Single pinned batch copy + 1 sync (saves 1 full WDDM round-trip vs 2-sync count-then-copy!)
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_val, gl.d_cand_val, (size_t)MAX_CAND * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_id,  gl.d_cand_id,  (size_t)MAX_CAND * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+
+        const int32_t cnt = gl.h_cand_cnt[0];
+        if (cnt > 0 && cnt <= MAX_CAND) {
+            stats.sample_filter_cands_sum += (uint64_t)cnt;
+            cands.reserve((size_t)cnt);
+            for (int i = 0; i < cnt; ++i) cands.push_back({gl.h_cand_val[i], gl.h_cand_id[i]});
+            got_cands = true;
+        } else {
+            stats.sample_filter_overflows++;
+        }
+    }
+    if (!got_cands) {
+        stats.sample_full_vocab_fallbacks++;
         std::vector<float> logits((size_t)V);
         NC_CUDA_CHECK(cudaMemcpyAsync(logits.data(), d_logits_row, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
         float max_l = logits[0];
         for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
-        float cut = (sp.min_p > 0.0f && sp.min_p < 1.0f) ? (max_l + sp.temp * std::log(sp.min_p)) : -1e30f;
-        cands.reserve(4096);
+        const float cut = (sp.min_p > 0.0f && sp.min_p < 1.0f) ? (max_l + sp.temp * std::log(sp.min_p)) : -1e30f;
+        cands.reserve((sp.min_p > 0.0f && sp.min_p < 1.0f) ? 4096u : (size_t)V);
         for (int i = 0; i < V; ++i) {
             if (logits[(size_t)i] >= cut) cands.push_back({logits[(size_t)i], i});
         }
@@ -6114,16 +6368,19 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
         return false;
     }
     if (B == 1) {
+        bool ok1 = false;
         if (out_logits) {
             out_logits->resize(1);
-            return forward_tokens_slot(slot_ids[0], token_ids, 1, true, &(*out_logits)[0], out_ids, err);
+            ok1 = forward_tokens_slot(slot_ids[0], token_ids, 1, true, &(*out_logits)[0], out_ids, err);
+        } else if (params && params[0].temp > 0.0f) {
+            ok1 = forward_and_sample_slot(slot_ids[0], token_ids, 1,
+                                          params[0].temp, params[0].top_p, params[0].min_p, params[0].top_k,
+                                          seeds ? seeds[0] : 42ULL, out_ids, err);
+        } else {
+            ok1 = forward_tokens_slot(slot_ids[0], token_ids, 1, false, nullptr, out_ids, err);
         }
-        if (params && params[0].temp > 0.0f) {
-            return forward_and_sample_slot(slot_ids[0], token_ids, 1,
-                                           params[0].temp, params[0].top_p, params[0].min_p, params[0].top_k,
-                                           seeds ? seeds[0] : 42ULL, out_ids, err);
-        }
-        return forward_tokens_slot(slot_ids[0], token_ids, 1, false, nullptr, out_ids, err);
+        if (!ok1) invalidate_slot(slot_ids[0]);
+        return ok1;
     }
     int positions[6] = {};
     int max_need_pos = 0;
@@ -6148,6 +6405,20 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
         if (p + 1 > max_need_pos) max_need_pos = p + 1;
     }
     if (!impl_->ensure_kv_mapped(max_need_pos, cfg_, opts_, stats_, err)) return false;
+
+    // Failure-atomic RAII guard: any early CUDA/sync/copy failure after this point destructively
+    // invalidates all B participating slots (wiping stale checkpoints & KV trackers) before returning.
+    struct BatchFailGuard {
+        NcEngine* eng;
+        const int* slots;
+        int B;
+        bool armed = true;
+        ~BatchFailGuard() {
+            if (armed) {
+                for (int i = 0; i < B; ++i) eng->invalidate_slot(slots[i]);
+            }
+        }
+    } batch_guard{this, slot_ids, B, true};
 
     const auto pf_wall0 = impl_->prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const int H = cfg_.dim;
@@ -6259,8 +6530,9 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
                 uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.moe.shared_w1.qtype)) ? g.d_act_q8 : nullptr;
                 flush_or_fuse_read(bw.ffn_conn.d_read_logit, bw.ffn_norm, g.d_ffn_in, ffn_q8);
                 impl_->queue_moe_shared(g, bw.moe, cfg_, g.d_ffn_in, g.d_shared_out, B, ffn_q8);
+                // Auto-disable dynamic LRU promotion in B>=2 batched decode (multi-stream churn regressed B=4 by 11.4%).
                 impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, B,
-                                             opts_.shortcut_overlap, opts_.promote_thresh,
+                                             opts_.shortcut_overlap, 0,
                                              stats_, moe_plan);
                 impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, B, stats_, moe_plan);
                 pw = {true, g.d_routed_out, g.d_shared_out, bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit};
@@ -6290,8 +6562,10 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
     const int sp_lm = impl_->prof.begin_gpu(Impl::ProfStage::LmHead, gl.dev_id, gl.stream);
     nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, B, gl.d_fp8_deq, gl.stream, head_q8, gl.d_act_q8, gl.fp8_deq_elems);
     bool need_filter[6] = {};
+    bool need_full_cpu_sample[6] = {};
     bool any_gpu_id = false;
     bool any_filter = false;
+    const bool gpu_flt_on = nc_gpu_filter_enabled();
     for (int b = 0; b < B; ++b) {
         const float* d_row = gl.d_logits + (size_t)b * cfg_.vocab_size;
         const NcSamplingParams sp = params ? params[b] : NcSamplingParams{};
@@ -6302,8 +6576,9 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
             nc_sample_gumbel_f32(d_row, cfg_.vocab_size, sp.temp, sp.min_p, seeds ? seeds[b] : (42ULL + (uint64_t)b),
                                  gl.d_argmax_id + b, gl.d_argmax_val + b, gl.stream);
             any_gpu_id = true;
-        } else {
+        } else if (gpu_flt_on && sp.min_p > 0.0f && sp.min_p < 1.0f) {
             // Queue GPU candidate filter right in the main stream so ALL B filtered rows complete in ONE sync!
+            stats_.sample_filter_calls++;
             nc_filter_logits_f32(d_row, cfg_.vocab_size, sp.temp, sp.min_p,
                                  gl.d_argmax_val + b, gl.d_cand_cnt + b,
                                  gl.d_cand_val + (size_t)b * GpuCtx::CAND_MAX,
@@ -6311,6 +6586,9 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
                                  GpuCtx::CAND_MAX, gl.stream);
             need_filter[b] = true;
             any_filter = true;
+        } else {
+            // Disabled min_p (<=0) or STRATA_NC_GPU_FILTER=0: exact full-vocab host sampling (zero silent truncation!).
+            need_full_cpu_sample[b] = true;
         }
     }
     impl_->prof.end_gpu(sp_lm, gl.stream);
@@ -6322,81 +6600,82 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
         impl_->prefix_kv_of(s).on_trunk_write(positions[b], token_ids + b, 1, impl_->checkpoints_of(s));
         if (s == 0) slot0_b = b;
     }
-    auto reset_batch_on_err = [&]() {
-        for (int b = 0; b < B; ++b) reset_slot(slot_ids[b]);
-    };
     if (slot0_b >= 0) {
-        if (cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)slot0_b * H,
-                            (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream) != cudaSuccess) {
-            err = "forward_batch_slots: CUDA D2D failed for saved_last_h";
-            reset_batch_on_err();
-            return false;
-        }
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)slot0_b * H,
+                                      (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream));
         if (impl_->mtp.loaded) {
-            impl_->mtp.pos = -1; // mark MTP KV desynced until slot 0 resets or re-prefills
+            impl_->mtp.pos = -1; // mark MTP KV desynced until slot 0 resets or restores an MTP-valid checkpoint
         }
     }
     if (out_logits) {
         out_logits->resize((size_t)B);
         for (int b = 0; b < B; ++b) {
             (*out_logits)[(size_t)b].resize((size_t)cfg_.vocab_size);
-            if (cudaMemcpyAsync((*out_logits)[(size_t)b].data(),
-                                gl.d_logits + (size_t)b * cfg_.vocab_size,
-                                (size_t)cfg_.vocab_size * sizeof(float),
-                                cudaMemcpyDeviceToHost, gl.stream) != cudaSuccess) {
-                err = "forward_batch_slots: CUDA D2H failed for logits";
-                reset_batch_on_err();
-                return false;
-            }
+            NC_CUDA_CHECK(cudaMemcpyAsync((*out_logits)[(size_t)b].data(),
+                                          gl.d_logits + (size_t)b * cfg_.vocab_size,
+                                          (size_t)cfg_.vocab_size * sizeof(float),
+                                          cudaMemcpyDeviceToHost, gl.stream));
         }
     }
     if (any_gpu_id) {
-        if (cudaMemcpyAsync(sampled_ids, gl.d_argmax_id, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream) != cudaSuccess) {
-            err = "forward_batch_slots: CUDA D2H failed for argmax";
-            reset_batch_on_err();
-            return false;
-        }
+        NC_CUDA_CHECK(cudaMemcpyAsync(sampled_ids, gl.d_argmax_id, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
     }
     if (any_filter) {
-        if (cudaMemcpyAsync(gl.h_cand_cnt, gl.d_cand_cnt, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream) != cudaSuccess ||
-            cudaMemcpyAsync(gl.h_cand_val, gl.d_cand_val, (size_t)B * GpuCtx::CAND_MAX * sizeof(float), cudaMemcpyDeviceToHost, gl.stream) != cudaSuccess ||
-            cudaMemcpyAsync(gl.h_cand_id,  gl.d_cand_id,  (size_t)B * GpuCtx::CAND_ID_STRIDE * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream) != cudaSuccess) {
-            err = "forward_batch_slots: CUDA D2H failed for filtered candidates";
-            reset_batch_on_err();
-            return false;
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_cnt, gl.d_cand_cnt, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_val, gl.d_cand_val, (size_t)B * GpuCtx::CAND_MAX * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_id,  gl.d_cand_id,  (size_t)B * GpuCtx::CAND_ID_STRIDE * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+    }
+    // Queue any exact full-vocab host sampling rows BEFORE the single stream sync!
+    std::vector<float> full_rows[6];
+    for (int b = 0; b < B; ++b) {
+        if (need_full_cpu_sample[b]) {
+            stats_.sample_full_vocab_fallbacks++;
+            full_rows[b].resize((size_t)cfg_.vocab_size);
+            NC_CUDA_CHECK(cudaMemcpyAsync(full_rows[b].data(), gl.d_logits + (size_t)b * cfg_.vocab_size,
+                                          (size_t)cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
         }
     }
-    if (cudaStreamSynchronize(gl.stream) != cudaSuccess) {
-        err = "forward_batch_slots: CUDA stream sync failed";
-        reset_batch_on_err();
-        return false;
+    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+
+    // Consolidate any rare GPU-filter overflow rows into a single extra sync (at most 1 sync even if multiple overflow).
+    bool overflow_row[6] = {};
+    bool any_overflow = false;
+    for (int b = 0; b < B; ++b) {
+        if (need_filter[b]) {
+            const int32_t cnt = gl.h_cand_cnt[b];
+            if (cnt <= 0 || cnt > GpuCtx::CAND_MAX) {
+                stats_.sample_filter_overflows++;
+                stats_.sample_full_vocab_fallbacks++;
+                overflow_row[b] = true;
+                any_overflow = true;
+                full_rows[b].resize((size_t)cfg_.vocab_size);
+                NC_CUDA_CHECK(cudaMemcpyAsync(full_rows[b].data(), gl.d_logits + (size_t)b * cfg_.vocab_size,
+                                              (size_t)cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+            }
+        }
+    }
+    if (any_overflow) {
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
     }
 
     for (int b = 0; b < B; ++b) {
-        if (need_filter[b]) {
+        if (need_filter[b] || need_full_cpu_sample[b]) {
             const NcSamplingParams sp = params[b];
             const uint64_t rseed = seeds ? seeds[b] : (42ULL + (uint64_t)b);
-            const int32_t cnt = gl.h_cand_cnt[b];
             std::vector<std::pair<float, int>> cands;
-            if (cnt > 0 && cnt <= GpuCtx::CAND_MAX) {
+            if (need_filter[b] && !overflow_row[b]) {
+                const int32_t cnt = gl.h_cand_cnt[b];
+                stats_.sample_filter_cands_sum += (uint64_t)cnt;
                 const float*   rval = gl.h_cand_val + (size_t)b * GpuCtx::CAND_MAX;
                 const int32_t* rid  = gl.h_cand_id  + (size_t)b * GpuCtx::CAND_ID_STRIDE;
                 cands.reserve((size_t)cnt);
                 for (int i = 0; i < cnt; ++i) cands.push_back({rval[i], rid[i]});
             } else {
-                // Rare overflow (>1024 candidates above min_p): exact full-vocab fallback for row b only.
-                std::vector<float> logits((size_t)cfg_.vocab_size);
-                if (cudaMemcpyAsync(logits.data(), gl.d_logits + (size_t)b * cfg_.vocab_size,
-                                    (size_t)cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, gl.stream) != cudaSuccess ||
-                    cudaStreamSynchronize(gl.stream) != cudaSuccess) {
-                    err = "forward_batch_slots: full-vocab fallback copy failed";
-                    reset_batch_on_err();
-                    return false;
-                }
+                const auto& logits = full_rows[b];
                 float max_l = logits[0];
                 for (int i = 1; i < cfg_.vocab_size; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
                 const float cut = (sp.min_p > 0.0f && sp.min_p < 1.0f) ? (max_l + sp.temp * std::log(sp.min_p)) : -1e30f;
-                cands.reserve(4096);
+                cands.reserve((sp.min_p > 0.0f && sp.min_p < 1.0f) ? 4096u : (size_t)cfg_.vocab_size);
                 for (int i = 0; i < cfg_.vocab_size; ++i) {
                     if (logits[(size_t)i] >= cut) cands.push_back({logits[(size_t)i], i});
                 }
@@ -6414,6 +6693,7 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
         slot_active_tokens_[(size_t)s].push_back(token_ids[b]);
         if (out_ids) out_ids[b] = (int)sampled_ids[b];
     }
+    batch_guard.armed = false;
 
     if (impl_->prof.enabled) {
         impl_->prof.drain_gpu();
@@ -6437,13 +6717,18 @@ bool NcEngine::forward_and_sample_slot(int slot, const int* token_ids, int T,
     if (temp <= 0.0f) {
         return forward_tokens_slot(slot, token_ids, T, false, nullptr, out_id, err);
     }
-    if (!forward_tokens_slot(slot, token_ids, T, true, nullptr, nullptr, err)) return false;
+    if (slot < 0 || slot >= opts_.parallel_slots) {
+        err = "invalid slot index " + std::to_string(slot);
+        return false;
+    }
+    // Pass sync_on_no_out=false so GPU sampling queues directly behind lm_head in ONE single stream sync!
+    if (!forward_input_impl(token_ids, nullptr, T, true, nullptr, nullptr, err, false, slot)) return false;
 
     auto& gl = impl_->gpus.back();
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
     return sample_device_logits_row(gl, gl.d_logits, cfg_.vocab_size,
                                     NcSamplingParams{temp, top_p, min_p, top_k},
-                                    rng_seed, out_id, err);
+                                    rng_seed, out_id, stats_, err);
 }
 
 bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
@@ -6452,6 +6737,19 @@ bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                        int* out_greedy_id,
                                        std::string& err) {
     return forward_input_impl(nullptr, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err);
+}
+
+bool NcEngine::forward_embeddings_bf16_slot(int slot, const uint16_t* emb_bf16, int T,
+                                            const int* cache_keys,
+                                            bool need_full_logits,
+                                            std::vector<float>* out_last_logits,
+                                            int* out_greedy_id,
+                                            std::string& err) {
+    if (slot < 0 || slot >= opts_.parallel_slots) {
+        err = "forward_embeddings_bf16_slot: invalid slot " + std::to_string(slot);
+        return false;
+    }
+    return forward_input_impl(cache_keys, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err, true, slot);
 }
 
 bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
@@ -6489,10 +6787,11 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             pos_ref, token_ids ? (token_ids + done) : nullptr, chunk, impl_->checkpoints_of(active_slot));
 
         impl_->sync_emb_stage();
-        if (token_ids) {
-            impl_->stage_token_embeddings(token_ids + done, chunk, H, cfg_.vocab_size, impl_->h_emb_stage);
-        } else {
+        const bool is_emb_input = (emb_bf16 != nullptr);
+        if (is_emb_input) {
             std::memcpy(impl_->h_emb_stage, emb_bf16 + (size_t)done * H, (size_t)chunk * H * sizeof(uint16_t));
+        } else {
+            impl_->stage_token_embeddings(token_ids + done, chunk, H, cfg_.vocab_size, impl_->h_emb_stage);
         }
         auto& g0 = impl_->gpus[0];
         NC_CUDA_CHECK(cudaSetDevice(g0.dev_id));
@@ -6529,7 +6828,13 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         } pw;
         const bool pb = cfg_.is_gguf;
         const bool dec_q8 = (chunk <= 6 && impl_->is_gguf);
-        impl_->decode_promos_this_step = 0;
+        if (!impl_->in_spec_step) {
+            impl_->decode_promos_this_step = 0;
+            impl_->promo_layer_seen = 0;
+            if (chunk <= 6) {
+                impl_->promo_layer_cursor = (impl_->promo_layer_cursor + 1) % std::max(1, cfg_.num_moe_layers);
+            }
+        }
         const bool fuse_wr = nc_fuse_wideres_enabled();
 
         for (int gi = 0; gi < n_gpus; ++gi) {
@@ -6643,11 +6948,17 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         if (active_slot == 0 && !slot_pos_.empty()) slot_pos_[0] = cur_pos_;
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
-        // Suppress fused head_q8 when MTP catch-up will execute next and overwrite gl.d_act_q8.
+        // If embedding-only forward (e.g. vision tokens) runs on slot 0, mark MTP KV desynced so
+        // subsequent trailing text tokens never write shifted RoPE positions into MTP KV.
+        if (active_slot == 0 && is_emb_input && impl_->mtp.loaded) {
+            impl_->mtp.pos = -1;
+        }
+        // Suppress fused head_q8 whenever ANY MTP catch-up (boundary or internal chunk > 1) will run next
+        // and overwrite gl.d_act_q8 (prevents short-prefill T=2..6 activation aliasing).
         // Require impl_->mtp.pos >= 0 so invalidated MTP state (-1) NEVER triggers negative-index GPU writes!
-        const bool mtp_active = (active_slot == 0 && token_ids && impl_->mtp.loaded && impl_->mtp.pos >= 0);
-        const bool will_run_mtp_catchup = (mtp_active && (done > 0 || had_prev) && impl_->mtp.pos < opts_.max_ctx);
-        uint8_t* head_q8 = (chunk <= 6 && is_last_chunk && !will_run_mtp_catchup && nc_qtype_is_kquant(gl.output_w.qtype))
+        const bool mtp_active = (active_slot == 0 && !is_emb_input && token_ids && impl_->mtp.loaded && impl_->mtp.pos >= 0);
+        const bool will_run_mtp_any = (mtp_active && impl_->mtp.pos < opts_.max_ctx && ((done > 0 || had_prev) || chunk > 1));
+        uint8_t* head_q8 = (chunk <= 6 && is_last_chunk && !will_run_mtp_any && nc_qtype_is_kquant(gl.output_w.qtype))
                            ? gl.d_act_q8 : nullptr;
         {
             const int sp_ro = impl_->prof.begin_gpu(Impl::ProfStage::WideRes, gl.dev_id, gl.stream);
@@ -6764,6 +7075,13 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                              std::vector<int>& out_tokens, std::string& err) {
     out_tokens.clear();
     impl_->decode_promos_this_step = 0;
+    impl_->promo_layer_seen = 0;
+    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + 1) % std::max(1, cfg_.num_moe_layers);
+    struct SpecScopeGuard {
+        bool& flag;
+        explicit SpecScopeGuard(bool& f) : flag(f) { flag = true; }
+        ~SpecScopeGuard() { flag = false; }
+    } spec_guard(impl_->in_spec_step);
     const auto mtp_wall0 = impl_->prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const double mtp_prev_wall = impl_->prof.total_wall_ms;
     const uint64_t mtp_prev_calls = impl_->prof.n_calls;
@@ -6808,7 +7126,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     std::vector<int> draft_ids;
     bool used_lookup = false;
     if (have_lookup) {
-        impl_->sync_suffix_and_append(slot_active_tokens_[0], last_token);
+        impl_->sync_suffix_and_append(slot_active_tokens_[0], last_token, cfg_.vocab_size);
         const int max_l = std::clamp(opts_.lookup_max_t, 1, max_spec_drafts);
         int32_t lbuf[5] = {};
         const int ln = impl_->suffix_drafter->propose(max_l, lbuf);

@@ -3730,17 +3730,19 @@ __global__ void k_dsa_finish12(const float* __restrict__ scores, int score_strid
 void nc_dsa_topk_from_scores(const float* scores, int score_stride,
                              int32_t* topk_out, int pos_start, int T, int topk,
                              cudaStream_t stream, uint32_t* topk_scratch,
-                             size_t topk_scratch_stride, int topk_scratch_slots) {
+                             size_t topk_scratch_stride, int topk_scratch_slots,
+                             int force_mode) {
     const int max_kv = pos_start + T;
-    if (max_kv > 8192 && max_kv > topk && topk_scratch != nullptr &&
-        topk_scratch_stride >= nc_dsa_topk_scratch_row_u32(max_kv)) {
+    const bool scratch_ok = (max_kv > topk) && (topk_scratch != nullptr) &&
+                            ((topk_scratch_stride & 3u) == 0u) &&
+                            (topk_scratch_stride >= nc_dsa_topk_scratch_row_u32(max_kv));
+    if (force_mode != 1 && scratch_ok && (force_mode == 2 || max_kv > 8192)) {
         const int max_batch = (topk_scratch_slots > 0)
             ? ((topk_scratch_slots < 6) ? topk_scratch_slots : 6)
             : ((T <= 6) ? T : 1);
         // Empirically tuned on gfx1100 (T=32): 1-launch k_dsa_radix_topk beats 6-row mini-batch
-        // launches up through 64K (2.23x faster at 32K SPARSE20, 4.03x ALL-ZERO); above 64K,
-        // 96-CU 12-bit mini-batches win by 1.51x (128K) to 3.00x (512K).
-        if (T <= max_batch || (max_batch >= 4 && max_kv > 65536)) {
+        // launches up through 64K; above 64K, 96-CU 12-bit mini-batches win by 1.5x to 3.0x.
+        if (force_mode == 2 || T <= max_batch || (max_batch >= 4 && max_kv > 65536)) {
             for (int t0 = 0; t0 < T; t0 += max_batch) {
                 const int tb = (T - t0 < max_batch) ? (T - t0) : max_batch;
                 NcInt6 kv_lens{};
@@ -3853,6 +3855,7 @@ void nc_dsa_indexer_topk_batch(const __nv_bfloat16* q_idx, const __nv_bfloat16* 
     }
 
     if (max_kv > 8192 && topk_scratch != nullptr &&
+        ((topk_scratch_stride & 3u) == 0u) &&
         topk_scratch_stride >= nc_dsa_topk_scratch_row_u32(max_kv)) {
         int nb = (max_kv + 4095) / 4096;
         if (nb > 96) nb = 96;
@@ -6166,8 +6169,8 @@ __device__ __forceinline__ float nc_splitmix_u01(uint64_t seed, uint32_t idx) {
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     z = z ^ (z >> 31);
-    // Open interval (0, 1) so logf(-logf(u)) is always finite
-    return ((float)((z >> 40) & 0xFFFFFFu) + 0.5f) * (1.0f / 16777216.0f);
+    // Provably open interval (0, 1): odd integers [1, 2^24-1] * 2^-24, exact in float32, never 0.0f or 1.0f.
+    return nc_u23_to_open_u01((uint32_t)(z >> 41));
 }
 
 __global__ void k_sample_gumbel_f32_p1(const float* __restrict__ logits, int V,
@@ -6252,8 +6255,9 @@ void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
                           cudaStream_t stream) {
     nc_argmax_f32(logits, V, d_cand_id + max_cands, d_max_val, stream);
     cudaMemsetAsync(d_cand_cnt, 0, sizeof(int32_t), stream);
-    const float eff_min_p = (min_p > 0.0f && min_p < 1.0f) ? min_p : 1e-6f;
-    const float min_off = temp * logf(eff_min_p);
+    // Preserve exact disabled min_p semantics: never substitute an arbitrary 1e-6 cutoff.
+    // When min_p <= 0, min_off = -1e30f retains the full vocabulary (overflowing max_cands cleanly if V > max_cands).
+    const float min_off = (min_p > 0.0f && min_p < 1.0f) ? (temp * logf(min_p)) : -1e30f;
     k_filter_logits_f32<<<32, 256, 0, stream>>>(
         logits, V, d_max_val, min_off, d_cand_cnt, d_cand_val, d_cand_id, max_cands);
 }

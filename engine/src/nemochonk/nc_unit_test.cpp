@@ -2041,10 +2041,74 @@ static bool test_mmproj_gguf() {
         std::printf("[FAIL] mmproj encode_rgb should fail when unloaded\n");
         return false;
     }
+
+    // 1) Deterministic check: Mistral3 channel-major spatial unfold [H, sm, sm]
+    {
+        const int nh = 4, nw = 4, H = 3, sm = 2;
+        std::vector<float> x((size_t)nh * nw * H);
+        for (int py = 0; py < nh; ++py) {
+            for (int px = 0; px < nw; ++px) {
+                for (int c = 0; c < H; ++c) {
+                    x[((size_t)py * nw + px) * H + c] = (float)(py * 100 + px * 10 + c);
+                }
+            }
+        }
+        std::vector<float> unfolded((size_t)(nh / sm) * (nw / sm) * sm * sm * H, -1.0f);
+        NcMmprojEncoder::unfold_patch_merge(x.data(), nh, nw, H, sm, unfolded.data());
+        for (int my = 0; my < nh / sm; ++my) {
+            for (int mx = 0; mx < nw / sm; ++mx) {
+                const float* row = unfolded.data() + (size_t)(my * (nw / sm) + mx) * (sm * sm * H);
+                for (int c = 0; c < H; ++c) {
+                    for (int dy = 0; dy < sm; ++dy) {
+                        for (int dx = 0; dx < sm; ++dx) {
+                            const float expected = (float)((my * sm + dy) * 100 + (mx * sm + dx) * 10 + c);
+                            const float got = row[(size_t)c * (sm * sm) + dy * sm + dx];
+                            if (std::fabs(got - expected) > 1e-6f) {
+                                std::printf("[FAIL] mmproj unfold_patch_merge mismatch at (%d,%d,c=%d,dy=%d,dx=%d): got=%.1f exp=%.1f\n",
+                                            my, mx, c, dy, dx, got, expected);
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Deterministic check: Pixtral 2D axial RoPE (py even freqs [0..hd/2), px odd freqs [hd/2..hd), adjacent pairs)
+    {
+        const int nh = 3, nw = 4, hd = 8, half = hd / 2;
+        const float base = 10000.0f;
+        std::vector<float> rcos((size_t)nh * nw * half), rsin((size_t)nh * nw * half);
+        NcMmprojEncoder::build_2d_rope(nh, nw, hd, base, rcos.data(), rsin.data());
+        std::vector<float> v((size_t)nh * nw * hd, 0.0f);
+        for (int tok = 0; tok < nh * nw; ++tok) {
+            for (int d = 0; d < hd; ++d) v[(size_t)tok * hd + d] = (d % 2 == 0) ? 1.0f : 0.25f;
+        }
+        NcMmprojEncoder::apply_2d_rope(v.data(), nh * nw, 1, hd, rcos.data(), rsin.data());
+        for (int py = 0; py < nh; ++py) {
+            for (int px = 0; px < nw; ++px) {
+                const int tok = py * nw + px;
+                const float* row = v.data() + (size_t)tok * hd;
+                for (int p = 0; p < half; ++p) {
+                    const float theta = (p < half / 2)
+                        ? ((float)py / std::pow(base, (4.0f * p) / (float)hd))
+                        : ((float)px / std::pow(base, (4.0f * (p - half / 2) + 2.0f) / (float)hd));
+                    const float exp0 = 1.0f * std::cos(theta) - 0.25f * std::sin(theta);
+                    const float exp1 = 1.0f * std::sin(theta) + 0.25f * std::cos(theta);
+                    if (std::fabs(row[2 * p] - exp0) > 1e-5f || std::fabs(row[2 * p + 1] - exp1) > 1e-5f) {
+                        std::printf("[FAIL] mmproj 2D RoPE mismatch at (py=%d,px=%d,p=%d)\n", py, px, p);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
     const char* mp = std::getenv("STRATA_TEST_MMPROJ");
     FILE* fp = (mp && mp[0]) ? std::fopen(mp, "rb") : nullptr;
     if (!fp) {
-        std::printf("[PASS/CHECK] mmproj GGUF guard OK (STRATA_TEST_MMPROJ unset, skipped live encode)\n");
+        std::printf("[PASS/CHECK] mmproj GGUF guard + 2D RoPE + unfold OK (STRATA_TEST_MMPROJ unset, skipped live encode)\n");
         return true;
     }
     std::fclose(fp);
@@ -2500,7 +2564,35 @@ static bool test_tekken_consecutive_turns() {
                  out[1].tool_calls[0].name == "f") &&
                 (out[2].role == "tool" && out[2].content == "res1") &&
                 (out[3].role == "tool" && out[3].content == "res2");
-    std::printf("[%s] Tekken v15 consecutive user/assistant normalization (8->4 turns)\n",
+
+    // Also verify multi-turn + tool-result multimodal part ordering and consecutive-user merge
+    {
+        using CP = TekkenTokenizer::ContentPart;
+        Msg u1; u1.role = "user"; u1.parts = {CP{true, "", "data:image/png;base64,AAA"}, CP{false, "first", ""}};
+        Msg u2; u2.role = "user"; u2.content = "followup";
+        Msg a1; a1.role = "assistant"; a1.content = "ok";
+        Msg t1; t1.role = "tool"; t1.parts = {CP{false, "shot:", ""}, CP{true, "", "data:image/png;base64,BBB"}};
+        Msg u3; u3.role = "user"; u3.content = "describe both";
+        auto mm_norm = TekkenTokenizer::normalize_v15_messages({u1, u2, a1, t1, u3});
+        bool mm_ok = (mm_norm.size() == 4) &&
+                     (mm_norm[0].role == "user" && mm_norm[0].parts.size() == 4 &&
+                      mm_norm[0].parts[0].is_image && mm_norm[0].parts[0].image_url == "data:image/png;base64,AAA" &&
+                      !mm_norm[0].parts[1].is_image && mm_norm[0].parts[1].text == "first" &&
+                      !mm_norm[0].parts[2].is_image && mm_norm[0].parts[2].text == "\n\n" &&
+                      !mm_norm[0].parts[3].is_image && mm_norm[0].parts[3].text == "followup") &&
+                     (mm_norm[2].role == "tool" && mm_norm[2].parts.size() == 2 &&
+                      mm_norm[2].parts[1].is_image && mm_norm[2].parts[1].image_url == "data:image/png;base64,BBB");
+        TekkenTokenizer tok;
+        std::vector<std::string> urls;
+        auto ids = tok.encode_chat_v15_messages({u1, u2, a1, t1, u3}, "none", "", &urls);
+        int img_tok_cnt = 0;
+        for (int id : ids) if (id == TekkenTokenizer::ID_IMG) ++img_tok_cnt;
+        mm_ok = mm_ok && (urls.size() == 2 && img_tok_cnt == 2 &&
+                          urls[0] == "data:image/png;base64,AAA" &&
+                          urls[1] == "data:image/png;base64,BBB");
+        pass = pass && mm_ok;
+    }
+    std::printf("[%s] Tekken v15 consecutive user/assistant + multi-turn multimodal normalization (8->4 turns)\n",
                 pass ? "PASS/CHECK" : "FAIL");
     return pass;
 }
@@ -4608,66 +4700,162 @@ static bool test_dsa_topk_zero_tie_edge_cases() {
 }
 
 static bool test_phase6_dirty_merge_and_http_parsers() {
-    // 1) CPU dirty-bitmask sparse merge vs dense merge bit-exactness (T=64, 48 experts)
-    const int T = 64, H = 768, I = 256, NE = 48;
+    // 1) CPU dirty-bitmask sparse merge ON vs OFF parity (T=131 partial mask words, 48 distinct experts,
+    //    untouched zero tokens, and repeated pool reuse verifying zero stale-data leakage!)
+    const int T = 131, H = 768, I = 256, NE = 48;
     std::mt19937 rng(60601);
     std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
     std::vector<float> lat((size_t)T * H);
     for (auto& x : lat) x = fdist(rng);
     const size_t w1p_sz = (size_t)I * (H / 2), w1s_sz = (size_t)I * (H / 32);
     const size_t w2p_sz = (size_t)H * (I / 2), w2s_sz = (size_t)H * (I / 32);
-    std::vector<uint8_t> w1p(w1p_sz), w1s(w1s_sz, 126), w2p(w2p_sz), w2s(w2s_sz, 126);
+    // Distinct weights per expert so thread ordering and dirty masks are truly exercised
+    std::vector<uint8_t> w1p((size_t)NE * w1p_sz), w1s((size_t)NE * w1s_sz, 126);
+    std::vector<uint8_t> w2p((size_t)NE * w2p_sz), w2s((size_t)NE * w2s_sz, 126);
     for (auto& b : w1p) b = (uint8_t)(rng() & 0xFFu);
     for (auto& b : w2p) b = (uint8_t)(rng() & 0xFFu);
-    std::vector<CpuExpertGroup> grps(NE);
-    for (int e = 0; e < NE; ++e) {
-        grps[e].fmt = ExpertFmt::MXFP4;
-        grps[e].w1_packed = w1p.data(); grps[e].w1_scale = w1s.data();
-        grps[e].w2_packed = w2p.data(); grps[e].w2_scale = w2s.data();
-        grps[e].count = 4;
-        for (int m = 0; m < 4; ++m) {
-            grps[e].token_idx[m] = (e * 5 + m * 7) % T;
-            grps[e].weight[m] = 0.25f;
+
+    CpuMxfp4Pool pool(4);
+    double max_diff = 0.0;
+    for (int iter = 0; iter < 2; ++iter) {
+        std::vector<CpuExpertGroup> grps(NE);
+        std::vector<uint8_t> touched((size_t)T, 0);
+        for (int e = 0; e < NE; ++e) {
+            grps[e].fmt = ExpertFmt::MXFP4;
+            grps[e].w1_packed = w1p.data() + (size_t)e * w1p_sz;
+            grps[e].w1_scale  = w1s.data() + (size_t)e * w1s_sz;
+            grps[e].w2_packed = w2p.data() + (size_t)e * w2p_sz;
+            grps[e].w2_scale  = w2s.data() + (size_t)e * w2s_sz;
+            grps[e].count = 3;
+            for (int m = 0; m < 3; ++m) {
+                // Deliberately leave tokens 0, 63, 64, 127, 130 untouched on iter 0 (and different set on iter 1)
+                int tok = (e * 5 + m * 11 + iter * 17) % (T - 10) + 1;
+                if (tok == 63 || tok == 64 || tok == 127) tok += 2;
+                grps[e].token_idx[m] = tok;
+                grps[e].weight[m] = 0.15f + 0.03f * (float)m;
+                touched[(size_t)tok] = 1;
+            }
+        }
+        std::vector<float> out_dirty((size_t)T * H, 0.0f);
+        std::vector<float> out_dense((size_t)T * H, 0.0f);
+        pool.set_dirty_merge_override(1);
+        pool.run_groups(grps.data(), NE, lat.data(), out_dirty.data(), T, H, I, 16.0f);
+        const bool dirty_active = pool.last_used_dirty_merge();
+        pool.set_dirty_merge_override(0);
+        pool.run_groups(grps.data(), NE, lat.data(), out_dense.data(), T, H, I, 16.0f);
+        const bool dense_active = pool.last_used_dirty_merge();
+        pool.set_dirty_merge_override(-1);
+        if (nc_cpu_has_avx512_vnni() && (!dirty_active || dense_active)) {
+            std::printf("[FAIL] Dirty-merge override did not toggle (dirty=%d dense=%d)\n", (int)dirty_active, (int)dense_active);
+            return false;
+        }
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < H; ++h) {
+                const float vd = out_dirty[(size_t)t * H + h];
+                const float vr = out_dense[(size_t)t * H + h];
+                if (!touched[(size_t)t] && (vd != 0.0f || vr != 0.0f)) {
+                    std::printf("[FAIL] Untouched token %d contaminated (iter=%d dirty=%g dense=%g)\n", t, iter, vd, vr);
+                    return false;
+                }
+                max_diff = std::max(max_diff, (double)std::fabs(vd - vr));
+            }
         }
     }
-    CpuMxfp4Pool pool(4);
-    std::vector<float> out_dirty((size_t)T * H, 0.0f);
-    pool.run_groups(grps.data(), NE, lat.data(), out_dirty.data(), T, H, I, 16.0f);
-    // Compare against 1-thread reference (guaranteed exact reference values, tolerance 1e-4 for dynamic thread ordering)
-    CpuMxfp4Pool pool1(1);
-    std::vector<float> out_ref((size_t)T * H, 0.0f);
-    pool1.run_groups(grps.data(), NE, lat.data(), out_ref.data(), T, H, I, 16.0f);
-    double max_diff = 0.0;
-    for (size_t i = 0; i < out_ref.size(); ++i) {
-        max_diff = std::max(max_diff, (double)std::fabs(out_dirty[i] - out_ref[i]));
-    }
     if (max_diff > 1e-3) {
-        std::printf("[FAIL] Phase6 dirty-bitmask CPU merge max_diff=%.6g > 1e-3\n", max_diff);
+        std::printf("[FAIL] Phase6+7 dirty-bitmask CPU merge ON vs OFF max_diff=%.6g > 1e-3\n", max_diff);
         return false;
     }
 
-    // 2) HTTP chunked decoder + JSON parser + UTF-16 surrogates + UTF-8 sanitizer + CORS unit checks
+    // 2) Gumbel open-interval endpoint check + disabled min_p=0 tail-mass check (Astra R5-06 & R5-07)
+    {
+        const uint32_t endpoints[] = {0u, 1u, 0x3FFFFFu, 0x7FFFFEu, 0x7FFFFFu, 0xFFFFFFFFu};
+        for (uint32_t e : endpoints) {
+            float u = nc_u23_to_open_u01(e);
+            float g = -std::log(-std::log(u));
+            if (!(u > 0.0f && u < 1.0f) || !std::isfinite(g)) {
+                std::printf("[FAIL] Gumbel open-interval violation for bits=0x%x (u=%.9g g=%.9g)\n", e, u, g);
+                return false;
+            }
+        }
+        // Disabled min_p=0.0 on V=262144 (logit[0]=0, others=-14) must NOT silently truncate to cnt=1!
+        const int V = 262144;
+        std::vector<float> h_lg(V, -14.0f);
+        h_lg[0] = 0.0f;
+        float *d_lg = nullptr, *d_mv = nullptr, *d_cv = nullptr;
+        int32_t *d_cc = nullptr, *d_ci = nullptr;
+        cudaStream_t st = nullptr;
+        if (cudaStreamCreate(&st) != cudaSuccess ||
+            cudaMalloc(&d_lg, (size_t)V * 4) != cudaSuccess ||
+            cudaMalloc(&d_mv, 64 * 4) != cudaSuccess ||
+            cudaMalloc(&d_cc, 4) != cudaSuccess ||
+            cudaMalloc(&d_cv, 1024 * 4) != cudaSuccess ||
+            cudaMalloc(&d_ci, 1088 * 4) != cudaSuccess) {
+            std::printf("[FAIL] min_p=0 CUDA alloc failed\n");
+            return false;
+        }
+        cudaMemcpy(d_lg, h_lg.data(), (size_t)V * 4, cudaMemcpyHostToDevice);
+        nc_filter_logits_f32(d_lg, V, 1.0f, 0.0f, d_mv, d_cc, d_cv, d_ci, 1024, st);
+        int32_t cnt = 0;
+        cudaMemcpyAsync(&cnt, d_cc, 4, cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        cudaFree(d_lg); cudaFree(d_mv); cudaFree(d_cc); cudaFree(d_cv); cudaFree(d_ci);
+        cudaStreamDestroy(st);
+        if (cnt != V) {
+            std::printf("[FAIL] min_p=0 GPU filter truncated vocab (got cnt=%d, expect=%d)\n", cnt, V);
+            return false;
+        }
+    }
+
+    // 3) O(N) Incremental ChunkedDecoder + strict RFC 8259 JSON + mid-stream UTF-8 + Host/Origin loopback checks
     using namespace strata::nemochonk::http_detail;
-    // Chunked payload containing literal "\r\n0\r\n\r\n" inside body must NOT truncate!
     const std::string tricky = "hello\r\n0\r\n\r\nworld";
     char hdr_buf[32];
     std::snprintf(hdr_buf, sizeof(hdr_buf), "%zx\r\n", tricky.size());
     std::string raw_chunked = std::string(hdr_buf) + tricky + "\r\n0\r\n\r\n";
-    std::string decoded;
-    if (!decode_chunked_body(raw_chunked, decoded) || decoded != tricky) {
-        std::printf("[FAIL] HTTP chunked decoder truncated embedded 0-chunk marker\n");
-        return false;
+    // Feed 1 byte at a time to stress state transitions
+    {
+        ChunkedDecoder dec;
+        ChunkedStatus st = ChunkedStatus::Incomplete;
+        for (size_t i = 0; i < raw_chunked.size(); ++i) {
+            st = dec.feed(&raw_chunked[i], 1);
+            if (i + 1 < raw_chunked.size() && st != ChunkedStatus::Incomplete) {
+                std::printf("[FAIL] ChunkedDecoder terminated early at byte %zu\n", i);
+                return false;
+            }
+        }
+        if (st != ChunkedStatus::Complete || dec.out != tricky) {
+            std::printf("[FAIL] Incremental ChunkedDecoder mismatch\n");
+            return false;
+        }
     }
-    if (decode_chunked_body("xyz\r\nhello\r\n0\r\n\r\n", decoded)) {
+    std::string decoded;
+    if (decode_chunked_body_checked("xyz\r\nhello\r\n0\r\n\r\n", decoded) != ChunkedStatus::Error) {
         std::printf("[FAIL] HTTP chunked decoder accepted malformed hex size\n");
         return false;
     }
-    if (decode_chunked_body("5\r\nhelloXX0\r\n\r\n", decoded)) {
+    if (decode_chunked_body_checked("5\r\nhelloXX0\r\n\r\n", decoded) != ChunkedStatus::Error) {
         std::printf("[FAIL] HTTP chunked decoder accepted missing CRLF after chunk\n");
         return false;
     }
-    // JSON trailing garbage rejection
+    if (decode_chunked_body_checked("4000001\r\n", decoded) != ChunkedStatus::TooLarge) {
+        std::printf("[FAIL] HTTP chunked decoder did not return TooLarge (413) for >64MiB chunk\n");
+        return false;
+    }
+    // Strict JSON checks: trailing garbage, non-finite/hex/leading-zero numbers, raw control char, unknown escape
     {
+        const char* bad_jsons[] = {
+            "{\"a\":1e999}", "{\"a\":-nan}", "{\"a\":0x10}", "{\"a\":01}",
+            "{\"a\":\"bad\\q\"}", "{\"a\":\"raw\x01ctrl\"}"
+        };
+        for (const char* bs : bad_jsons) {
+            JVal jv;
+            std::string s(bs);
+            JParser p{s, 0};
+            if (p.parse_value(jv)) {
+                std::printf("[FAIL] Strict JSON parser accepted invalid input: %s\n", bs);
+                return false;
+            }
+        }
         JVal jv;
         std::string s = "{\"a\":1} trailing";
         JParser p{s, 0};
@@ -4688,27 +4876,35 @@ static bool test_phase6_dirty_merge_and_http_parsers() {
             return false;
         }
     }
-    // Truncated UTF-8 tail sanitizer
+    // Mid-stream interior invalid UTF-8 + held-back trailing incomplete multibyte sequence
     {
-        std::string tail = std::string("ok") + "\xE2\x82";
-        std::string san = sanitize_utf8_final(tail);
-        if (san != "ok\xEF\xBF\xBD\xEF\xBF\xBD") {
+        std::string pend = std::string("A\xFF" "B\xE2\x82");
+        std::string ready = flush_complete_utf8(pend);
+        if (ready != "A\xEF\xBF\xBD" "B" || pend != "\xE2\x82") {
+            std::printf("[FAIL] flush_complete_utf8 failed interior sanitize / tail holdback\n");
+            return false;
+        }
+        if (sanitize_utf8_final(pend) != "\xEF\xBF\xBD\xEF\xBF\xBD") {
             std::printf("[FAIL] sanitize_utf8_final failed on truncated multibyte tail\n");
             return false;
         }
     }
-    // CORS must never emit wildcard '*' and must reject remote origins while reflecting loopback
+    // Loopback Origin + Host validation
     {
         std::string c_rem = build_cors_headers(true, "https://evil.example");
         std::string c_loc = build_cors_headers(true, "http://localhost:3000");
         if (c_rem.find("Access-Control-Allow-Origin") != std::string::npos ||
             c_loc.find("Access-Control-Allow-Origin: http://localhost:3000") == std::string::npos ||
-            c_loc.find("*") != std::string::npos) {
-            std::printf("[FAIL] CORS policy regression\n");
+            c_loc.find("*") != std::string::npos ||
+            !is_loopback_origin("tauri://localhost") ||
+            !is_loopback_host("127.0.0.1:8080") || !is_loopback_host("localhost") ||
+            !is_loopback_host("[::1]:18089") || is_loopback_host("evil.example:8080") ||
+            is_loopback_host("127.0.0.1.evil.com")) {
+            std::printf("[FAIL] Loopback Origin/Host/CORS policy regression\n");
             return false;
         }
     }
-    std::printf("[PASS/CHECK] Phase 6B+6C dirty-bitmask CPU merge (max_diff=%.2e) + HTTP/JSON/UTF-8/CORS parsers: PASS\n", max_diff);
+    std::printf("[PASS/CHECK] Phase 6+7 dirty-merge ON/OFF (T=131, max_diff=%.2e) + Gumbel/min_p=0 + O(N) chunked/JSON/UTF-8/Host: PASS\n", max_diff);
     return true;
 }
 
@@ -4849,14 +5045,16 @@ static void bench_512k_dsa_indexer() {
             if (dsc_q88[l]) cudaFree(dsc_q88[l]);
         }
     }
-    // Prefill T=32 Top-K A/B microbench: 1-launch 32-block k_dsa_radix_topk vs 6-row 5-kernel mini-batches (30 launches)
+    // Prefill T=32 Top-K A/B microbench with explicit force_mode (1=1blk32-1L vs 2=mini6-30L) + exact parity check!
     {
         float* d_sc32 = nullptr;
-        int32_t* d_tk32 = nullptr;
+        int32_t *d_tk32_a = nullptr, *d_tk32_b = nullptr;
         uint32_t* d_scr6 = nullptr;
         if (cudaMalloc(&d_sc32, (size_t)32 * MAX_KV * 4) == cudaSuccess &&
-            cudaMalloc(&d_tk32, (size_t)32 * TOPK * 4) == cudaSuccess &&
+            cudaMalloc(&d_tk32_a, (size_t)32 * TOPK * 4) == cudaSuccess &&
+            cudaMalloc(&d_tk32_b, (size_t)32 * TOPK * 4) == cudaSuccess &&
             cudaMalloc(&d_scr6, (size_t)6 * scr_stride * 4) == cudaSuccess) {
+            std::vector<int32_t> h_a((size_t)32 * TOPK), h_b((size_t)32 * TOPK);
             for (int is_zero : {0, 1}) {
                 if (is_zero) {
                     cudaMemsetAsync(d_sc32, 0, (size_t)32 * MAX_KV * 4, stream);
@@ -4867,11 +5065,13 @@ static void bench_512k_dsa_indexer() {
                         cudaMemcpy(d_sc32 + (size_t)r * MAX_KV, row.data(), (size_t)MAX_KV * 4, cudaMemcpyHostToDevice);
                     }
                 }
-                for (int kv : {32768, 131072, 262144, 524160}) {
-                    for (int mode : {0, 1}) { // 0=1-launch 32-blk fallback, 1=6-row parallel mini-batch
+                for (int kv : {32768, 49152, 65536, 81920, 98304, 131072, 262144, 524160}) {
+                    float ms_pair[2] = {0.0f, 0.0f};
+                    for (int mode : {0, 1}) { // 0 -> force_mode=1 (1blk32-1L), 1 -> force_mode=2 (mini6-30L)
+                        int32_t* dst = mode ? d_tk32_b : d_tk32_a;
                         auto run32 = [&]() {
-                            nc_dsa_topk_from_scores(d_sc32, kv, d_tk32, kv - 32, 32, TOPK, stream,
-                                                    mode ? d_scr6 : nullptr, mode ? scr_stride : 0, mode ? 6 : 0);
+                            nc_dsa_topk_from_scores(d_sc32, kv, dst, kv - 32, 32, TOPK, stream,
+                                                    d_scr6, scr_stride, 6, mode ? 2 : 1);
                         };
                         run32();
                         cudaStreamSynchronize(stream);
@@ -4879,18 +5079,22 @@ static void bench_512k_dsa_indexer() {
                         for (int r = 0; r < 5; ++r) run32();
                         cudaEventRecord(eb, stream);
                         cudaStreamSynchronize(stream);
-                        float ms = 0.0f;
-                        cudaEventElapsedTime(&ms, ea, eb);
-                        ms /= 5.0f;
-                        std::printf("[BENCH-512K-PF-TOPK] kv=%6d %s mode=%s : %.3f ms/tile32 (32 tiles x 8L = %.1f ms/chunk1024)\n",
-                                    kv, is_zero ? "ALL-ZERO" : "SPARSE20", mode ? "mini6-30L" : "1blk32-1L",
-                                    ms, ms * 32.0f * 8.0f);
+                        cudaEventElapsedTime(&ms_pair[mode], ea, eb);
+                        ms_pair[mode] /= 5.0f;
                     }
+                    cudaMemcpy(h_a.data(), d_tk32_a, h_a.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(h_b.data(), d_tk32_b, h_b.size() * 4, cudaMemcpyDeviceToHost);
+                    const bool exact_eq = (h_a == h_b);
+                    std::printf("[BENCH-512K-PF-TOPK] kv=%6d %s | force=1blk32-1L: %.3fms vs force=mini6-30L: %.3fms (ratio=%.2fx) parity=%s\n",
+                                kv, is_zero ? "ALL-ZERO" : "SPARSE20",
+                                ms_pair[0], ms_pair[1], ms_pair[1] / std::max(ms_pair[0], 1e-6f),
+                                exact_eq ? "EXACT" : "MISMATCH");
                 }
             }
         }
         if (d_sc32) cudaFree(d_sc32);
-        if (d_tk32) cudaFree(d_tk32);
+        if (d_tk32_a) cudaFree(d_tk32_a);
+        if (d_tk32_b) cudaFree(d_tk32_b);
         if (d_scr6) cudaFree(d_scr6);
     }
     cudaEventDestroy(ea); cudaEventDestroy(eb);

@@ -4,6 +4,7 @@
 // Every entry point here is called strictly behind runtime CPUID + XCR0 checks (nc_cpu_has_avx512 / nc_cpu_has_avx512_vnni).
 #include "nc_cpu_act_q8.hpp"
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -1130,7 +1131,10 @@ void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_
                                             int H, int I, float clamp_scale,
                                             float* my_out,
                                             void* tls_scratch, size_t tls_scratch_bytes) noexcept {
-    if (cnt <= 0 || (H & 63) != 0 || (I & 63) != 0 || !tls_scratch ||
+    if (cnt <= 0) return;
+    assert((H & 63) == 0 && (I & 63) == 0 && tls_scratch != nullptr &&
+           tls_scratch_bytes >= nc_mxfp4_expert_fused_scratch_bytes(H, I));
+    if ((H & 63) != 0 || (I & 63) != 0 || !tls_scratch ||
         tls_scratch_bytes < nc_mxfp4_expert_fused_scratch_bytes(H, I)) {
         return;
     }

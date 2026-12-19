@@ -1961,7 +1961,8 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         const char* v = std::getenv("STRATA_NC_CPU_DIRTY_MERGE");
         return !v || !v[0] || v[0] != '0';
     }();
-    use_dirty_tls_ = dirty_env_ok && use_fused_vnni_ && (n_tokens >= 16);
+    const bool dirty_ok = (dirty_merge_override_ >= 0) ? (dirty_merge_override_ != 0) : dirty_env_ok;
+    use_dirty_tls_ = dirty_ok && use_fused_vnni_ && (n_tokens >= 16);
     if (use_dirty_tls_) {
         tls_dirty_words_ = (static_cast<size_t>(n_tokens) + 63u) >> 6;
         const size_t need_dirty = static_cast<size_t>(num_threads_) * tls_dirty_words_;
