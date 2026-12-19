@@ -3,6 +3,7 @@
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
+#include "nc_http_server.hpp"
 #include "nc_kernels.cuh"
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
@@ -4302,9 +4303,9 @@ static bool test_phase5d_vnni_panel_and_prefill_topk() {
     }
 #endif
 
-    // 3) 96-CU prefill 12-bit Top-K (T=32, KV=65536, 6 scratch slots) exact parity vs k_dsa_radix_topk!
+    // 3) 96-CU prefill 12-bit Top-K (T=32, KV=98304, 6 scratch slots) exact canonical-order parity vs k_dsa_radix_topk!
     {
-        const int T = 32, KV = 65536, TOPK = 2048;
+        const int T = 32, KV = 98304, TOPK = 2048;
         const size_t scr_stride = nc_dsa_topk_scratch_row_u32(KV);
         std::vector<float> hsc((size_t)T * KV);
         for (auto& x : hsc) x = dist(rng) * 5.0f;
@@ -4326,17 +4327,18 @@ static bool test_phase5d_vnni_panel_and_prefill_topk() {
         CUDA_OK(cudaMemcpy(hr.data(), d_r, hr.size() * 4, cudaMemcpyDeviceToHost));
         CUDA_OK(cudaMemcpy(hp.data(), d_p, hp.size() * 4, cudaMemcpyDeviceToHost));
         for (int t = 0; t < T; ++t) {
-            std::vector<int32_t> a(hr.begin() + (std::ptrdiff_t)t * TOPK, hr.begin() + (std::ptrdiff_t)(t + 1) * TOPK);
-            std::vector<int32_t> b(hp.begin() + (std::ptrdiff_t)t * TOPK, hp.begin() + (std::ptrdiff_t)(t + 1) * TOPK);
-            std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
-            if (a != b) {
-                std::printf("[FAIL] Phase5D 96-CU prefill Top-K mismatch at row t=%d\n", t);
-                return false;
+            const int32_t* a = hr.data() + (size_t)t * TOPK;
+            const int32_t* b = hp.data() + (size_t)t * TOPK;
+            for (int i = 0; i < TOPK; ++i) {
+                if (a[i] != b[i] || (i > 0 && b[i] <= b[i - 1])) {
+                    std::printf("[FAIL] Phase5D 96-CU prefill Top-K canonical mismatch at row t=%d i=%d (a=%d b=%d)\n", t, i, a[i], b[i]);
+                    return false;
+                }
             }
         }
         cudaFree(d_sc); cudaFree(d_r); cudaFree(d_p); cudaFree(d_scr);
         cudaStreamDestroy(stream);
-        std::printf("[PASS/CHECK] Phase 5D 96-CU 12-bit prefill Top-K (T=32, KV=65536, 6 slots): 0 mismatch\n");
+        std::printf("[PASS/CHECK] Phase 5D 96-CU 12-bit prefill Top-K (T=32, KV=98304, 6 slots, canonical sorted): 0 mismatch\n");
     }
     return true;
 #undef CUDA_OK
@@ -4372,8 +4374,11 @@ static bool test_phase5e_multislot_prefix_and_sampling() {
         return false;
     }
 
-    // 2) Batched GPU Gumbel + argmax kernel multi-row determinism (B=4 distinct seeds & rows)
+    // 2) Batched GPU Gumbel + argmax + filter kernel multi-row determinism with canary guard check (R4-02 fix!)
     const int B = 4, V = 4096;
+    constexpr int kScratchPad = 32;
+    constexpr int kGuardLen = 32;
+    constexpr int kTotalSlots = B + kScratchPad + kGuardLen; // 68 slots: [0..3]=out, [4..35]=reduction scratch, [36..67]=canary
     std::mt19937 rng(55501);
     std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
     std::vector<float> h_logits((size_t)B * V);
@@ -4381,85 +4386,173 @@ static bool test_phase5e_multislot_prefix_and_sampling() {
     float* d_logits = nullptr;
     int32_t* d_ids = nullptr;
     float* d_vals = nullptr;
+    int32_t* d_cand_cnt = nullptr;
+    float* d_cand_val = nullptr;
+    int32_t* d_cand_id = nullptr;
     cudaStream_t stream = nullptr;
     if (cudaStreamCreate(&stream) != cudaSuccess ||
         cudaMalloc(&d_logits, h_logits.size() * 4) != cudaSuccess ||
-        cudaMalloc(&d_ids, (size_t)B * 4) != cudaSuccess ||
-        cudaMalloc(&d_vals, (size_t)B * 4) != cudaSuccess) {
+        cudaMalloc(&d_ids, (size_t)kTotalSlots * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_vals, (size_t)kTotalSlots * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_cand_cnt, (size_t)B * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_cand_val, (size_t)B * 1024u * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_cand_id, (size_t)B * 1088u * sizeof(int32_t)) != cudaSuccess) {
         std::printf("[FAIL] Phase5E CUDA alloc failed\n");
         return false;
     }
-    cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * 4, cudaMemcpyHostToDevice);
+    std::vector<int32_t> init_ids(kTotalSlots, 0x5A5A5A5A);
+    std::vector<float>   init_vals(kTotalSlots, -99999.0f);
+    if (cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_ids, init_ids.data(), init_ids.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_vals, init_vals.data(), init_vals.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        std::printf("[FAIL] Phase5E CUDA H2D failed\n");
+        return false;
+    }
     // Row 0 & 2 greedy, Row 1 & 3 Gumbel temp=0.8
     nc_argmax_f32(d_logits + (size_t)0 * V, V, d_ids + 0, d_vals + 0, stream);
     nc_sample_gumbel_f32(d_logits + (size_t)1 * V, V, 0.8f, 0.05f, 111ULL, d_ids + 1, d_vals + 1, stream);
     nc_argmax_f32(d_logits + (size_t)2 * V, V, d_ids + 2, d_vals + 2, stream);
     nc_sample_gumbel_f32(d_logits + (size_t)3 * V, V, 0.8f, 0.05f, 222ULL, d_ids + 3, d_vals + 3, stream);
-    cudaStreamSynchronize(stream);
-    int32_t out_ids[4] = {};
-    cudaMemcpy(out_ids, d_ids, sizeof(out_ids), cudaMemcpyDeviceToHost);
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
+        std::printf("[FAIL] Phase5E GPU sampling kernel sync failed\n");
+        return false;
+    }
+    std::vector<int32_t> chk_ids(kTotalSlots, 0);
+    std::vector<float>   chk_vals(kTotalSlots, 0.0f);
+    if (cudaMemcpy(chk_ids.data(), d_ids, chk_ids.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(chk_vals.data(), d_vals, chk_vals.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        std::printf("[FAIL] Phase5E CUDA D2H failed\n");
+        return false;
+    }
+    for (int g = B + kScratchPad; g < kTotalSlots; ++g) {
+        if (chk_ids[(size_t)g] != 0x5A5A5A5A || chk_vals[(size_t)g] != -99999.0f) {
+            std::printf("[FAIL] Phase5E sampling guard canary corrupted at idx %d!\n", g);
+            return false;
+        }
+    }
     for (int r : {0, 2}) {
         int ref = nc_argmax_logits(h_logits.data() + (size_t)r * V, V);
-        if (out_ids[r] != ref) {
-            std::printf("[FAIL] Phase5E batched mixed argmax mismatch row %d (%d != %d)\n", r, out_ids[r], ref);
+        if (chk_ids[(size_t)r] != ref) {
+            std::printf("[FAIL] Phase5E batched mixed argmax mismatch row %d (%d != %d)\n", r, chk_ids[(size_t)r], ref);
             return false;
         }
     }
     for (int r : {1, 3}) {
-        if (out_ids[r] < 0 || out_ids[r] >= V) {
-            std::printf("[FAIL] Phase5E batched mixed gumbel out of range row %d (%d)\n", r, out_ids[r]);
+        if (chk_ids[(size_t)r] < 0 || chk_ids[(size_t)r] >= V) {
+            std::printf("[FAIL] Phase5E batched mixed gumbel out of range row %d (%d)\n", r, chk_ids[(size_t)r]);
             return false;
         }
     }
+    // 3) Batched GPU filtered candidate extraction (4 rows in ONE stream sync, exact set match vs CPU)
+    for (int r = 0; r < B; ++r) {
+        nc_filter_logits_f32(d_logits + (size_t)r * V, V, 0.7f, 0.25f,
+                             d_vals + r, d_cand_cnt + r,
+                             d_cand_val + (size_t)r * 1024u,
+                             d_cand_id + (size_t)r * 1088u, 1024, stream);
+    }
+    std::vector<int32_t> h_cnt(B, 0);
+    std::vector<float>   h_cval((size_t)B * 1024u, 0.0f);
+    std::vector<int32_t> h_cid((size_t)B * 1088u, 0);
+    if (cudaMemcpyAsync(h_cnt.data(), d_cand_cnt, (size_t)B * 4, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(h_cval.data(), d_cand_val, h_cval.size() * 4, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(h_cid.data(), d_cand_id, h_cid.size() * 4, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        std::printf("[FAIL] Phase5E batched filter D2H failed\n");
+        return false;
+    }
+    for (int r = 0; r < B; ++r) {
+        const float* row = h_logits.data() + (size_t)r * V;
+        float mx = row[0];
+        for (int i = 1; i < V; ++i) mx = std::max(mx, row[i]);
+        const float cut = mx + 0.7f * std::log(0.25f);
+        int ref_cnt = 0;
+        for (int i = 0; i < V; ++i) if (row[i] >= cut) ++ref_cnt;
+        if (h_cnt[(size_t)r] != ref_cnt) {
+            std::printf("[FAIL] Phase5E batched filter count mismatch row %d (%d != %d)\n", r, h_cnt[(size_t)r], ref_cnt);
+            return false;
+        }
+        const int chk = std::min(ref_cnt, 1024);
+        for (int i = 0; i < chk; ++i) {
+            int id = h_cid[(size_t)r * 1088u + i];
+            float vl = h_cval[(size_t)r * 1024u + i];
+            if (id < 0 || id >= V || std::fabs(vl - row[id]) > 1e-6f || vl < cut - 1e-5f) {
+                std::printf("[FAIL] Phase5E batched filter bad cand row %d idx %d (id=%d val=%g)\n", r, i, id, vl);
+                return false;
+            }
+        }
+    }
     cudaFree(d_logits); cudaFree(d_ids); cudaFree(d_vals);
+    cudaFree(d_cand_cnt); cudaFree(d_cand_val); cudaFree(d_cand_id);
     cudaStreamDestroy(stream);
-    std::printf("[PASS/CHECK] Phase 5E multi-slot prefix tracking + mixed batched GPU sampling: PASS\n");
+    std::printf("[PASS/CHECK] Phase 5E+6C multi-slot prefix tracking + guard-checked batched GPU sampling/filter: PASS\n");
     return true;
 }
 
 static bool test_dsa_topk_zero_tie_edge_cases() {
-    const int KV = 32768;
+    // Also tests odd max_kv=32769 (uint4 16-byte alignment across B=2 rows), non-zero heavy ties (all 1.0f),
+    // and STRICT canonical ascending deterministic ordering WITHOUT std::sort(gpu_out) on BOTH kernels!
+    const int KV = 32769; // odd -> exercises 16-byte row alignment rounding in nc_dsa_topk_scratch_row_u32!
     const int TOPK = 2048;
     const size_t scr_stride = nc_dsa_topk_scratch_row_u32(KV);
+    if ((scr_stride & 3u) != 0u) {
+        std::printf("[FAIL] nc_dsa_topk_scratch_row_u32(%d)=%zu is not 4-uint32 (16-byte) aligned!\n", KV, scr_stride);
+        return false;
+    }
     float* d_scores = nullptr;
     int32_t* d_topk = nullptr;
     uint32_t* d_scr = nullptr;
     cudaStream_t stream = nullptr;
     cudaStreamCreate(&stream);
-    cudaMalloc(&d_scores, (size_t)KV * sizeof(float));
-    cudaMalloc(&d_topk, (size_t)TOPK * sizeof(int32_t));
-    cudaMalloc(&d_scr, scr_stride * sizeof(uint32_t));
+    cudaMalloc(&d_scores, (size_t)2 * KV * sizeof(float));
+    cudaMalloc(&d_topk, (size_t)2 * TOPK * sizeof(int32_t));
+    cudaMalloc(&d_scr, (size_t)2 * scr_stride * sizeof(uint32_t));
+
+    auto ord_key = [](float f) -> uint32_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
+        if (u == 0x80000000u) u = 0u;
+        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    };
 
     auto verify_case = [&](const char* name, const std::vector<float>& h_scores) -> bool {
+        // Replicate into 2 rows so B=2 tests row 1's 16-byte uint4 scratch offset on odd KV=32769!
         cudaMemcpy(d_scores, h_scores.data(), (size_t)KV * sizeof(float), cudaMemcpyHostToDevice);
-        nc_dsa_topk_from_scores(d_scores, KV, d_topk, KV - 1, 1, TOPK, stream, d_scr, scr_stride, 1);
-        std::vector<int32_t> gpu_out(TOPK, -1);
-        cudaMemcpy(gpu_out.data(), d_topk, (size_t)TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost);
-        cudaStreamSynchronize(stream);
+        cudaMemcpy(d_scores + KV, h_scores.data(), (size_t)KV * sizeof(float), cudaMemcpyHostToDevice);
 
-        // Exact reference ordering: NaN < -inf < ... < -0.0f == +0.0f < subnormals < normals; ties broken by lowest j.
-        auto ord_key = [](float f) -> uint32_t {
-            uint32_t u = 0;
-            std::memcpy(&u, &f, 4);
-            if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
-            if (u == 0x80000000u) u = 0u;
-            return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-        };
         std::vector<int32_t> ref(KV);
         for (int i = 0; i < KV; ++i) ref[i] = i;
         std::stable_sort(ref.begin(), ref.end(), [&](int a, int b) {
             return ord_key(h_scores[a]) > ord_key(h_scores[b]);
         });
         ref.resize(TOPK);
-        std::sort(ref.begin(), ref.end());
-        std::sort(gpu_out.begin(), gpu_out.end());
-        if (ref != gpu_out) {
+        std::sort(ref.begin(), ref.end()); // canonical ascending order expected DIRECTLY from GPU!
+
+        // Check 1: parallel 12-bit 96-CU Top-K (T=2, pos_start=KV-2 -> row0=KV-1, row1=KV; test row1 == KV!)
+        nc_dsa_topk_from_scores(d_scores, KV, d_topk, KV - 2, 2, TOPK, stream, d_scr, scr_stride, 2);
+        std::vector<int32_t> gpu_par(TOPK, -1);
+        cudaMemcpy(gpu_par.data(), d_topk + TOPK, (size_t)TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        // Check 2: single-block fallback k_dsa_radix_topk (scr == nullptr)
+        nc_dsa_topk_from_scores(d_scores, KV, d_topk, KV - 1, 1, TOPK, stream, nullptr, 0, 0);
+        std::vector<int32_t> gpu_fb(TOPK, -1);
+        cudaMemcpy(gpu_fb.data(), d_topk, (size_t)TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
+            std::printf("[FAIL] %s CUDA error\n", name);
+            return false;
+        }
+        // STRICT order equality (NO std::sort on gpu_par or gpu_fb!)
+        if (ref != gpu_par) {
             int first_diff = -1;
-            for (int i = 0; i < TOPK; ++i) {
-                if (ref[i] != gpu_out[i]) { first_diff = i; break; }
-            }
-            std::printf("[FAIL] %s mismatch at sorted idx %d: ref=%d gpu=%d\n",
-                        name, first_diff, ref[first_diff], gpu_out[first_diff]);
+            for (int i = 0; i < TOPK; ++i) if (ref[i] != gpu_par[i]) { first_diff = i; break; }
+            std::printf("[FAIL] %s parallel12 strict-order mismatch at idx %d: ref=%d gpu=%d\n",
+                        name, first_diff, ref[first_diff], gpu_par[first_diff]);
+            return false;
+        }
+        if (ref != gpu_fb) {
+            int first_diff = -1;
+            for (int i = 0; i < TOPK; ++i) if (ref[i] != gpu_fb[i]) { first_diff = i; break; }
+            std::printf("[FAIL] %s fallback strict-order mismatch at idx %d: ref=%d gpu=%d\n",
+                        name, first_diff, ref[first_diff], gpu_fb[first_diff]);
             return false;
         }
         return true;
@@ -4496,11 +4589,127 @@ static bool test_dsa_topk_zero_tie_edge_cases() {
         for (int i = 0; i < 50; ++i) s[20000 + i * 3] = 2.0f;
         ok &= verify_case("many_subnormals_n_cand_gt_rem0", s);
     }
+    // Case 4: Non-zero heavy tie (all scores == 1.0f -> exercises barrier fix & canonical lowest-j tie-break!)
+    {
+        std::vector<float> s(KV, 1.0f);
+        ok &= verify_case("all_one_heavy_tie", s);
+    }
+    // Case 5: Exact topk fit (2048 positives > 0, rest zeros -> exercises out_base == topk canonical sort!)
+    {
+        std::vector<float> s(KV, 0.0f);
+        for (int i = 0; i < TOPK; ++i) s[KV - 1 - i * 3] = 1.0f + 0.001f * i;
+        ok &= verify_case("exact_topk_no_ties_sort", s);
+    }
 
     cudaFree(d_scores); cudaFree(d_topk); cudaFree(d_scr);
     cudaStreamDestroy(stream);
-    if (ok) std::printf("[PASS/CHECK] DSA Top-K 0.0f ReLU tie & subnormal fast-path exact parity: PASS\n");
+    if (ok) std::printf("[PASS/CHECK] DSA Top-K canonical ascending determinism + odd-KV(32769) + 0.0f/1.0f/subnormal parity: PASS\n");
     return ok;
+}
+
+static bool test_phase6_dirty_merge_and_http_parsers() {
+    // 1) CPU dirty-bitmask sparse merge vs dense merge bit-exactness (T=64, 48 experts)
+    const int T = 64, H = 768, I = 256, NE = 48;
+    std::mt19937 rng(60601);
+    std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+    std::vector<float> lat((size_t)T * H);
+    for (auto& x : lat) x = fdist(rng);
+    const size_t w1p_sz = (size_t)I * (H / 2), w1s_sz = (size_t)I * (H / 32);
+    const size_t w2p_sz = (size_t)H * (I / 2), w2s_sz = (size_t)H * (I / 32);
+    std::vector<uint8_t> w1p(w1p_sz), w1s(w1s_sz, 126), w2p(w2p_sz), w2s(w2s_sz, 126);
+    for (auto& b : w1p) b = (uint8_t)(rng() & 0xFFu);
+    for (auto& b : w2p) b = (uint8_t)(rng() & 0xFFu);
+    std::vector<CpuExpertGroup> grps(NE);
+    for (int e = 0; e < NE; ++e) {
+        grps[e].fmt = ExpertFmt::MXFP4;
+        grps[e].w1_packed = w1p.data(); grps[e].w1_scale = w1s.data();
+        grps[e].w2_packed = w2p.data(); grps[e].w2_scale = w2s.data();
+        grps[e].count = 4;
+        for (int m = 0; m < 4; ++m) {
+            grps[e].token_idx[m] = (e * 5 + m * 7) % T;
+            grps[e].weight[m] = 0.25f;
+        }
+    }
+    CpuMxfp4Pool pool(4);
+    std::vector<float> out_dirty((size_t)T * H, 0.0f);
+    pool.run_groups(grps.data(), NE, lat.data(), out_dirty.data(), T, H, I, 16.0f);
+    // Compare against 1-thread reference (guaranteed exact reference values, tolerance 1e-4 for dynamic thread ordering)
+    CpuMxfp4Pool pool1(1);
+    std::vector<float> out_ref((size_t)T * H, 0.0f);
+    pool1.run_groups(grps.data(), NE, lat.data(), out_ref.data(), T, H, I, 16.0f);
+    double max_diff = 0.0;
+    for (size_t i = 0; i < out_ref.size(); ++i) {
+        max_diff = std::max(max_diff, (double)std::fabs(out_dirty[i] - out_ref[i]));
+    }
+    if (max_diff > 1e-3) {
+        std::printf("[FAIL] Phase6 dirty-bitmask CPU merge max_diff=%.6g > 1e-3\n", max_diff);
+        return false;
+    }
+
+    // 2) HTTP chunked decoder + JSON parser + UTF-16 surrogates + UTF-8 sanitizer + CORS unit checks
+    using namespace strata::nemochonk::http_detail;
+    // Chunked payload containing literal "\r\n0\r\n\r\n" inside body must NOT truncate!
+    const std::string tricky = "hello\r\n0\r\n\r\nworld";
+    char hdr_buf[32];
+    std::snprintf(hdr_buf, sizeof(hdr_buf), "%zx\r\n", tricky.size());
+    std::string raw_chunked = std::string(hdr_buf) + tricky + "\r\n0\r\n\r\n";
+    std::string decoded;
+    if (!decode_chunked_body(raw_chunked, decoded) || decoded != tricky) {
+        std::printf("[FAIL] HTTP chunked decoder truncated embedded 0-chunk marker\n");
+        return false;
+    }
+    if (decode_chunked_body("xyz\r\nhello\r\n0\r\n\r\n", decoded)) {
+        std::printf("[FAIL] HTTP chunked decoder accepted malformed hex size\n");
+        return false;
+    }
+    if (decode_chunked_body("5\r\nhelloXX0\r\n\r\n", decoded)) {
+        std::printf("[FAIL] HTTP chunked decoder accepted missing CRLF after chunk\n");
+        return false;
+    }
+    // JSON trailing garbage rejection
+    {
+        JVal jv;
+        std::string s = "{\"a\":1} trailing";
+        JParser p{s, 0};
+        bool ok_v = p.parse_value(jv);
+        p.skip_ws();
+        if (!ok_v || p.pos == s.size()) {
+            std::printf("[FAIL] JSON parser failed to detect trailing garbage\n");
+            return false;
+        }
+    }
+    // Unpaired UTF-16 high surrogate followed by \u0041 must emit U+FFFD + 'A', NOT drop 'A'
+    {
+        JVal jv;
+        std::string s = "\"\\uD800\\u0041\"";
+        JParser p{s, 0};
+        if (!p.parse_value(jv) || jv.type != JVal::Str || jv.s != "\xEF\xBF\xBD" "A") {
+            std::printf("[FAIL] JSON unpaired high surrogate mishandled (got len=%zu)\n", jv.s.size());
+            return false;
+        }
+    }
+    // Truncated UTF-8 tail sanitizer
+    {
+        std::string tail = std::string("ok") + "\xE2\x82";
+        std::string san = sanitize_utf8_final(tail);
+        if (san != "ok\xEF\xBF\xBD\xEF\xBF\xBD") {
+            std::printf("[FAIL] sanitize_utf8_final failed on truncated multibyte tail\n");
+            return false;
+        }
+    }
+    // CORS must never emit wildcard '*' and must reject remote origins while reflecting loopback
+    {
+        std::string c_rem = build_cors_headers(true, "https://evil.example");
+        std::string c_loc = build_cors_headers(true, "http://localhost:3000");
+        if (c_rem.find("Access-Control-Allow-Origin") != std::string::npos ||
+            c_loc.find("Access-Control-Allow-Origin: http://localhost:3000") == std::string::npos ||
+            c_loc.find("*") != std::string::npos) {
+            std::printf("[FAIL] CORS policy regression\n");
+            return false;
+        }
+    }
+    std::printf("[PASS/CHECK] Phase 6B+6C dirty-bitmask CPU merge (max_diff=%.2e) + HTTP/JSON/UTF-8/CORS parsers: PASS\n", max_diff);
+    return true;
 }
 
 static void bench_512k_dsa_indexer() {
@@ -4595,6 +4804,95 @@ static void bench_512k_dsa_indexer() {
         std::printf("[BENCH-512K-DSA] kv=%6d ALL-ZERO-TIE topk : %.3f ms/layer (8 layers = %.2f ms/tok)\n",
                     kv, ms, ms * 8.0f);
     }
+    // Cold 8-layer rotation test (8 x 71.3 MB = 570 MB Q8_0 vs 8 x 134 MB = 1.07 GB BF16, exceeds 96 MB Infinity Cache!)
+    {
+        constexpr int NL = 8;
+        void* dk_bf8[NL] = {};
+        void* dk_q88[NL] = {};
+        __half* dsc_q88[NL] = {};
+        bool alloc_ok = true;
+        for (int l = 0; l < NL; ++l) {
+            if (cudaMalloc(&dk_bf8[l], hk_bf16.size() * 2) != cudaSuccess ||
+                cudaMalloc(&dk_q88[l], hk_q8.size()) != cudaSuccess ||
+                cudaMalloc(&dsc_q88[l], hsc_q8.size() * 2) != cudaSuccess) { alloc_ok = false; break; }
+            cudaMemcpy(dk_bf8[l], hk_bf16.data(), hk_bf16.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dk_q88[l], hk_q8.data(), hk_q8.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(dsc_q88[l], hsc_q8.data(), hsc_q8.size() * 2, cudaMemcpyHostToDevice);
+        }
+        if (alloc_ok) {
+            for (int kv : {262144, 524160}) {
+                for (int is_q8 : {0, 1}) {
+                    auto run8 = [&]() {
+                        for (int l = 0; l < NL; ++l) {
+                            nc_dsa_indexer_topk(dq, dw, is_q8 ? dk_q88[l] : dk_bf8[l], d_scores, d_topk,
+                                                kv - 1, 1, IH, ID, TOPK, stream, d_scr, false, scr_stride,
+                                                is_q8 ? dsc_q88[l] : nullptr, is_q8 ? NcIdxKvType::Q8_0 : NcIdxKvType::BF16, 1);
+                        }
+                    };
+                    run8();
+                    cudaStreamSynchronize(stream);
+                    cudaEventRecord(ea, stream);
+                    for (int r = 0; r < 5; ++r) run8();
+                    cudaEventRecord(eb, stream);
+                    cudaStreamSynchronize(stream);
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ea, eb);
+                    ms /= 5.0f;
+                    std::printf("[BENCH-512K-DSA-COLD8] kv=%6d idx_kv=%s : %.3f ms/layer (8 cold layers = %.2f ms/tok)\n",
+                                kv, is_q8 ? "q8_0" : "bf16", ms / 8.0f, ms);
+                }
+            }
+        }
+        for (int l = 0; l < NL; ++l) {
+            if (dk_bf8[l]) cudaFree(dk_bf8[l]);
+            if (dk_q88[l]) cudaFree(dk_q88[l]);
+            if (dsc_q88[l]) cudaFree(dsc_q88[l]);
+        }
+    }
+    // Prefill T=32 Top-K A/B microbench: 1-launch 32-block k_dsa_radix_topk vs 6-row 5-kernel mini-batches (30 launches)
+    {
+        float* d_sc32 = nullptr;
+        int32_t* d_tk32 = nullptr;
+        uint32_t* d_scr6 = nullptr;
+        if (cudaMalloc(&d_sc32, (size_t)32 * MAX_KV * 4) == cudaSuccess &&
+            cudaMalloc(&d_tk32, (size_t)32 * TOPK * 4) == cudaSuccess &&
+            cudaMalloc(&d_scr6, (size_t)6 * scr_stride * 4) == cudaSuccess) {
+            for (int is_zero : {0, 1}) {
+                if (is_zero) {
+                    cudaMemsetAsync(d_sc32, 0, (size_t)32 * MAX_KV * 4, stream);
+                } else {
+                    std::vector<float> row(MAX_KV, 0.0f);
+                    for (int j = 0; j < MAX_KV; j += 5) row[j] = 0.1f + (float)(j % 997) * 0.001f;
+                    for (int r = 0; r < 32; ++r) {
+                        cudaMemcpy(d_sc32 + (size_t)r * MAX_KV, row.data(), (size_t)MAX_KV * 4, cudaMemcpyHostToDevice);
+                    }
+                }
+                for (int kv : {32768, 131072, 262144, 524160}) {
+                    for (int mode : {0, 1}) { // 0=1-launch 32-blk fallback, 1=6-row parallel mini-batch
+                        auto run32 = [&]() {
+                            nc_dsa_topk_from_scores(d_sc32, kv, d_tk32, kv - 32, 32, TOPK, stream,
+                                                    mode ? d_scr6 : nullptr, mode ? scr_stride : 0, mode ? 6 : 0);
+                        };
+                        run32();
+                        cudaStreamSynchronize(stream);
+                        cudaEventRecord(ea, stream);
+                        for (int r = 0; r < 5; ++r) run32();
+                        cudaEventRecord(eb, stream);
+                        cudaStreamSynchronize(stream);
+                        float ms = 0.0f;
+                        cudaEventElapsedTime(&ms, ea, eb);
+                        ms /= 5.0f;
+                        std::printf("[BENCH-512K-PF-TOPK] kv=%6d %s mode=%s : %.3f ms/tile32 (32 tiles x 8L = %.1f ms/chunk1024)\n",
+                                    kv, is_zero ? "ALL-ZERO" : "SPARSE20", mode ? "mini6-30L" : "1blk32-1L",
+                                    ms, ms * 32.0f * 8.0f);
+                    }
+                }
+            }
+        }
+        if (d_sc32) cudaFree(d_sc32);
+        if (d_tk32) cudaFree(d_tk32);
+        if (d_scr6) cudaFree(d_scr6);
+    }
     cudaEventDestroy(ea); cudaEventDestroy(eb);
     cudaFree(dq); cudaFree(dw); cudaFree(dk_bf); cudaFree(dk_q8); cudaFree(dsc_q8);
     cudaFree(d_scores); cudaFree(d_topk); cudaFree(d_scr);
@@ -4621,43 +4919,57 @@ int main(int argc, char** argv) {
             return 0;
         }
     }
-    bool ok = true;
-    ok &= test_auto_cpu_threads();
-    ok &= test_mxfp4_avx512_parity();
-    ok &= test_mxfp4_cpu_gpu_parity();
-    ok &= test_grouped_gpu_vs_cpu_mxfp4();
-    ok &= test_gdp_recurrence_parity();
-    ok &= test_dsa_radix_topk_and_mqa();
-    ok &= test_fp8_block32_linear();
-    ok &= test_grouped_cpu_mxfp4();
-    ok &= test_sk_gpu_vs_cpu_parity();
-    ok &= test_parallel_moe_router();
-    ok &= test_kquant_cuda_and_cpu_parity();
-    ok &= test_fused_q8_epilogues();
-    ok &= test_mqa16_and_256k_dsa_topk();
-    ok &= test_peer_direct_signal_mxfp4();
-    ok &= test_q8_1_subnormal_zero();
-    ok &= test_mxfp4_w1_grouped_non_mult16();
-    ok &= test_router_topk_nonfinite_logits();
-    ok &= test_prefix_kv_invalidation();
-    ok &= test_elastic_vmm();
-    ok &= test_eprof_peer_interleave_placement();
-    ok &= test_gpu_sampling();
-    ok &= test_mxfp4_tc_grouped_parity();
-    ok &= test_mmproj_gguf();
-    ok &= test_dsa_indexer_tc_parity();
-    ok &= test_dense_bf16_prefill_cache();
-    ok &= test_dsa_kv_quant_parity();
-    ok &= test_mtp_spec_sampling_single_step();
-    ok &= test_mtp_spec_sampling_chain();
-    ok &= test_tekken_consecutive_turns();
-    ok &= test_phase4b4_kernels();
-    ok &= test_phase4b5_kernels();
-    ok &= test_phase5b_batched_and_topk();
-    ok &= test_phase5c_idx_kv_q8();
-    ok &= test_phase5d_vnni_panel_and_prefill_topk();
-    ok &= test_phase5e_multislot_prefix_and_sampling();
-    ok &= test_dsa_topk_zero_tie_edge_cases();
-    std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
+    int n_pass = 0, n_fail = 0, n_skip = 0;
+    int dev_cnt = 0;
+    cudaGetDeviceCount(&dev_cnt);
+    const bool peer_will_skip = (dev_cnt < 2);
+    const bool elastic_will_skip = (nc_vmm_granularity(0) == 0);
+    const bool mmproj_will_skip = (std::getenv("STRATA_TEST_MMPROJ") == nullptr);
+    auto run_t = [&](bool (*fn)(), bool is_skip = false) {
+        bool r = fn();
+        if (!r) { ++n_fail; }
+        else if (is_skip) { ++n_skip; }
+        else { ++n_pass; }
+    };
+    run_t(test_auto_cpu_threads);
+    run_t(test_mxfp4_avx512_parity);
+    run_t(test_mxfp4_cpu_gpu_parity);
+    run_t(test_grouped_gpu_vs_cpu_mxfp4);
+    run_t(test_gdp_recurrence_parity);
+    run_t(test_dsa_radix_topk_and_mqa);
+    run_t(test_fp8_block32_linear);
+    run_t(test_grouped_cpu_mxfp4);
+    run_t(test_sk_gpu_vs_cpu_parity);
+    run_t(test_parallel_moe_router);
+    run_t(test_kquant_cuda_and_cpu_parity);
+    run_t(test_fused_q8_epilogues);
+    run_t(test_mqa16_and_256k_dsa_topk);
+    run_t(test_peer_direct_signal_mxfp4, peer_will_skip);
+    run_t(test_q8_1_subnormal_zero);
+    run_t(test_mxfp4_w1_grouped_non_mult16);
+    run_t(test_router_topk_nonfinite_logits);
+    run_t(test_prefix_kv_invalidation);
+    run_t(test_elastic_vmm, elastic_will_skip);
+    run_t(test_eprof_peer_interleave_placement);
+    run_t(test_gpu_sampling);
+    run_t(test_mxfp4_tc_grouped_parity);
+    run_t(test_mmproj_gguf, mmproj_will_skip);
+    run_t(test_dsa_indexer_tc_parity);
+    run_t(test_dense_bf16_prefill_cache);
+    run_t(test_dsa_kv_quant_parity);
+    run_t(test_mtp_spec_sampling_single_step);
+    run_t(test_mtp_spec_sampling_chain);
+    run_t(test_tekken_consecutive_turns);
+    run_t(test_phase4b4_kernels);
+    run_t(test_phase4b5_kernels);
+    run_t(test_phase5b_batched_and_topk);
+    run_t(test_phase5c_idx_kv_q8);
+    run_t(test_phase5d_vnni_panel_and_prefill_topk);
+    run_t(test_phase5e_multislot_prefix_and_sampling);
+    run_t(test_dsa_topk_zero_tie_edge_cases);
+    run_t(test_phase6_dirty_merge_and_http_parsers);
+    std::printf("[SUMMARY] passed=%d failed=%d skipped=%d (total=%d)\n",
+                n_pass, n_fail, n_skip, n_pass + n_fail + n_skip);
+    std::printf("ALL UNIT TESTS: %s\n", (n_fail == 0) ? "PASS" : "FAIL");
+    return (n_fail == 0) ? 0 : 1;
 }

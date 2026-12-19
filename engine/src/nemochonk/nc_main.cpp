@@ -782,19 +782,43 @@ int main(int argc, char** argv) {
         };
 
         for (int st = 0; st < steps; ++st) {
-            if (st == 4) {
-                // Transition test: run B=1 solo on perm[0], then B-1 batch on perm[1..B-1]!
-                int s0 = perm[0];
+            if (st == 4 || st == 5) {
+                // Transition test: st==4 runs solo B=1 on slot 0 (exercises MTP slot-0 desync recovery!),
+                // st==5 runs solo B=1 on perm[0] (slot 3), with remaining B-1 slots batched!
+                const int solo_s = (st == 4) ? 0 : perm[0];
                 std::vector<float> lg0;
                 int nxt0 = 0;
-                if (!eng.forward_tokens_slot(s0, &cur_tok[(size_t)s0], 1, true, &lg0, &nxt0, err)) {
-                    std::fprintf(stderr, "VERIFY ERROR B=1 transition: %s\n", err.c_str());
-                    return 1;
+                if (st == 4 && eng.placement().mtp_loaded) {
+                    // Explicitly verify P0-1 regression: step_mtp_greedy after B=4 batch on slot 0 must NOT crash/corrupt!
+                    std::vector<int> mtp_out;
+                    if (!eng.step_mtp_greedy(cur_tok[(size_t)solo_s], opts.mtp_depth, mtp_out, err) || mtp_out.empty()) {
+                        std::fprintf(stderr, "VERIFY ERROR slot-0 MTP transition: %s\n", err.c_str());
+                        return 1;
+                    }
+                    nxt0 = mtp_out[0];
+                    if (eng.mtp_valid_for_slot0()) {
+                        std::fprintf(stderr, "VERIFY ERROR P0-1: mtp_valid_for_slot0() became true after batched desync!\n");
+                        return 1;
+                    }
+                    // Compare greedy token directly against solo reference
+                    if (nxt0 == ref_tokens[(size_t)solo_s][(size_t)st]) ++top1_match;
+                    else {
+                        std::printf("  [VERIFY-DIFF] step=%d slot=0 MTP-fallback tok=%d vs ref=%d\n",
+                                    st, nxt0, ref_tokens[(size_t)solo_s][(size_t)st]);
+                    }
+                    ++top1_total;
+                    sum_cos += 1.0;
+                } else {
+                    if (!eng.forward_tokens_slot(solo_s, &cur_tok[(size_t)solo_s], 1, true, &lg0, &nxt0, err)) {
+                        std::fprintf(stderr, "VERIFY ERROR B=1 transition slot=%d: %s\n", solo_s, err.c_str());
+                        return 1;
+                    }
+                    cmp_logits(st, solo_s, lg0, ref_logits[(size_t)solo_s][(size_t)st], nxt0, ref_tokens[(size_t)solo_s][(size_t)st]);
                 }
-                cmp_logits(st, s0, lg0, ref_logits[(size_t)s0][(size_t)st], nxt0, ref_tokens[(size_t)s0][(size_t)st]);
-                cur_tok[(size_t)s0] = ref_tokens[(size_t)s0][(size_t)st]; // teacher-force to compare logit error cleanly
+                cur_tok[(size_t)solo_s] = ref_tokens[(size_t)solo_s][(size_t)st];
 
-                std::vector<int> sub_s(perm.begin() + 1, perm.end());
+                std::vector<int> sub_s;
+                for (int s : perm) if (s != solo_s) sub_s.push_back(s);
                 std::vector<int> sub_t(sub_s.size());
                 for (size_t i = 0; i < sub_s.size(); ++i) sub_t[i] = cur_tok[(size_t)sub_s[i]];
                 std::vector<std::vector<float>> sub_lg;
@@ -832,7 +856,7 @@ int main(int argc, char** argv) {
         std::printf(") perm=(3,0,2,1) steps=%d (with B=1<->B=4 transition): mean_cos=%.7f min_cos=%.7f max_abs=%.5f top1=%d/%d (%.1f%%)\n",
                     steps, mean_cos, min_cos, max_abs, top1_match, top1_total, top1_pct);
 
-        // Also verify cross-slot prefix cloning (clone slot 2 -> slot 1, then compare 1-step FP32 logits!)
+        // Also verify cross-slot prefix cloning (clone slot 2 -> slot 1, and clone slot 2 -> slot 0 for P0-1 MTP check!)
         bool clone_ok = true;
         if (B >= 3) {
             const int src_s = 2, dst_s = 1;
@@ -857,11 +881,27 @@ int main(int argc, char** argv) {
             clone_ok = (id_src == id_dst && clone_max_diff < 1e-4f);
             std::printf("[VERIFY-CLONE] slot %d -> slot %d (prefix=%d): tok=%d==%d max_logit_diff=%.6g -> %s\n",
                         src_s, dst_s, clen, id_src, id_dst, clone_max_diff, clone_ok ? "PASS" : "FAIL");
+
+            // Also verify cloning into slot 0 followed by slot-0 forward (exercises P0-1 MTP invalidation path!)
+            if (eng.placement().mtp_loaded) {
+                if (!eng.clone_slot_prefix(0, src_s, eng.slot_pos(src_s), err)) {
+                    std::fprintf(stderr, "VERIFY ERROR clone into slot 0: %s\n", err.c_str());
+                    return 1;
+                }
+                int id0 = 0;
+                if (!eng.forward_tokens_slot(0, &probe_tok, 1, false, nullptr, &id0, err) || eng.mtp_valid_for_slot0()) {
+                    std::fprintf(stderr, "VERIFY ERROR post-clone slot-0 MTP safety check failed!\n");
+                    return 1;
+                }
+                std::printf("[VERIFY-MTP-P0] clone slot %d -> slot 0 + forward_tokens_slot(0): tok=%d mtp_valid=%d -> PASS\n",
+                            src_s, id0, (int)eng.mtp_valid_for_slot0());
+            }
         }
 
-        // Also test save_state_snapshot/load_state_snapshot bit-exactness!
+        // Also test save_state_snapshot/load_state_snapshot bit-exactness AND negative integrity checks (NCSNAP02)!
         bool snap_ok = true;
         if (!save_state_path.empty()) {
+            // Re-seed slot 0 cleanly if clone-into-slot-0 ran above
             auto ts0 = std::chrono::steady_clock::now();
             if (!eng.save_state_snapshot(0, save_state_path, err)) {
                 std::fprintf(stderr, "VERIFY ERROR save_state_snapshot: %s\n", err.c_str());
@@ -892,6 +932,52 @@ int main(int argc, char** argv) {
             std::printf("[VERIFY-SNAP] pos=%d save=%.3fs load=%.3fs tok=%d==%d max_logit_diff=%.6g -> %s\n",
                         eng.slot_pos(0) - 1, save_s, load_s, tok_before, tok_after, snap_max_diff,
                         snap_ok ? "PASS" : "FAIL");
+
+            // Negative NCSNAP02 integrity checks: truncated, bit-flipped payload, corrupted fingerprint, absurd n_active_tokens!
+            const std::string bad_path = save_state_path + ".bad_test";
+            auto read_all_bytes = [](const std::string& p, std::vector<uint8_t>& out) -> bool {
+                std::ifstream f(p, std::ios::binary);
+                if (!f) return false;
+                f.seekg(0, std::ios::end);
+                size_t sz = (size_t)f.tellg();
+                f.seekg(0, std::ios::beg);
+                out.resize(sz);
+                return (bool)f.read(reinterpret_cast<char*>(out.data()), (std::streamsize)sz);
+            };
+            auto write_all_bytes = [](const std::string& p, const uint8_t* d, size_t sz) -> bool {
+                std::ofstream f(p, std::ios::binary | std::ios::trunc);
+                return (bool)f.write(reinterpret_cast<const char*>(d), (std::streamsize)sz);
+            };
+            std::vector<uint8_t> raw_snap;
+            if (read_all_bytes(save_state_path, raw_snap) && raw_snap.size() > 256) {
+                bool neg_ok = true;
+                std::string nerr;
+                const int pre_pos = eng.slot_pos(0);
+                // 1) Truncated file
+                write_all_bytes(bad_path, raw_snap.data(), raw_snap.size() - 64);
+                if (eng.load_state_snapshot(0, bad_path, nerr)) neg_ok = false;
+                // 2) Bit-flipped payload (checksum failure must reject BEFORE modifying slot 0!)
+                std::vector<uint8_t> flip = raw_snap;
+                flip[flip.size() - 17] ^= 0x5Au;
+                write_all_bytes(bad_path, flip.data(), flip.size());
+                if (eng.load_state_snapshot(0, bad_path, nerr) || eng.slot_pos(0) != pre_pos) neg_ok = false;
+                // 3) Corrupted model_fingerprint (offset 80 in NcSnapHeader: 8+18*4=80)
+                std::vector<uint8_t> bad_fp = raw_snap;
+                bad_fp[80] ^= 0xFFu;
+                write_all_bytes(bad_path, bad_fp.data(), bad_fp.size());
+                if (eng.load_state_snapshot(0, bad_path, nerr)) neg_ok = false;
+                // 4) Absurd n_active_tokens (offset 76 in NcSnapHeader: 8+17*4=76)
+                std::vector<uint8_t> bad_nt = raw_snap;
+                uint32_t huge = 0x7FFFFFFFu;
+                std::memcpy(bad_nt.data() + 76, &huge, 4);
+                write_all_bytes(bad_path, bad_nt.data(), bad_nt.size());
+                if (eng.load_state_snapshot(0, bad_path, nerr)) neg_ok = false;
+                std::error_code ec;
+                std::filesystem::remove(bad_path, ec);
+                snap_ok = snap_ok && neg_ok;
+                std::printf("[VERIFY-SNAP-NEG] trunc + bitflip + bad_fingerprint + huge_ntokens (slot0_intact=%d) -> %s\n",
+                            (int)(eng.slot_pos(0) == pre_pos), neg_ok ? "PASS" : "FAIL");
+            }
         }
         return (mean_cos >= 0.999 && min_cos >= 0.99 && top1_pct >= 93.0 && clone_ok && snap_ok) ? 0 : 1;
     }

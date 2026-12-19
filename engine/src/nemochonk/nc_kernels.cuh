@@ -348,7 +348,9 @@ inline const char* nc_idx_kv_type_name(NcIdxKvType t) {
 }
 
 inline size_t nc_dsa_topk_scratch_row_u32(int max_kv) noexcept {
-    return (size_t)4100u + (size_t)(max_kv > 0 ? max_kv : 0);
+    // Round up to a multiple of 4 uint32s (16 bytes) so every row is uint4-aligned for CUDA & HIP.
+    const size_t raw = (size_t)4100u + (size_t)(max_kv > 0 ? max_kv : 0);
+    return (raw + 3u) & ~size_t(3u);
 }
 
 struct NcDsaBatchArgs {

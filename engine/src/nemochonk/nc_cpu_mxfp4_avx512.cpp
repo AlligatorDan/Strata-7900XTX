@@ -1130,7 +1130,10 @@ void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_
                                             int H, int I, float clamp_scale,
                                             float* my_out,
                                             void* tls_scratch, size_t tls_scratch_bytes) noexcept {
-    (void)tls_scratch_bytes;
+    if (cnt <= 0 || (H & 63) != 0 || (I & 63) != 0 || !tls_scratch ||
+        tls_scratch_bytes < nc_mxfp4_expert_fused_scratch_bytes(H, I)) {
+        return;
+    }
     const int hb = H >> 5;
     const int ib = I >> 5;
     const int ip = I >> 6;
@@ -1400,6 +1403,41 @@ void nc_f32_reduce_add_avx512_impl(float* dst, const float* base, size_t stride,
 
 #endif  // NC_BUILD_AVX512_VNNI_KERNELS
 
+void nc_f32_add_ptrs_avx512_impl(float* dst, const float* const* srcs,
+                                 int n_srcs, size_t n) noexcept {
+    if (n_srcs <= 0) return;
+    size_t i = 0;
+    for (; i + 63u < n; i += 64u) {
+        __m512 a0 = _mm512_loadu_ps(dst + i + 0);
+        __m512 a1 = _mm512_loadu_ps(dst + i + 16);
+        __m512 a2 = _mm512_loadu_ps(dst + i + 32);
+        __m512 a3 = _mm512_loadu_ps(dst + i + 48);
+        for (int t = 0; t < n_srcs; ++t) {
+            const float* s = srcs[t] + i;
+            a0 = _mm512_add_ps(a0, _mm512_loadu_ps(s + 0));
+            a1 = _mm512_add_ps(a1, _mm512_loadu_ps(s + 16));
+            a2 = _mm512_add_ps(a2, _mm512_loadu_ps(s + 32));
+            a3 = _mm512_add_ps(a3, _mm512_loadu_ps(s + 48));
+        }
+        _mm512_storeu_ps(dst + i + 0,  a0);
+        _mm512_storeu_ps(dst + i + 16, a1);
+        _mm512_storeu_ps(dst + i + 32, a2);
+        _mm512_storeu_ps(dst + i + 48, a3);
+    }
+    for (; i + 15u < n; i += 16u) {
+        __m512 a0 = _mm512_loadu_ps(dst + i);
+        for (int t = 0; t < n_srcs; ++t) {
+            a0 = _mm512_add_ps(a0, _mm512_loadu_ps(srcs[t] + i));
+        }
+        _mm512_storeu_ps(dst + i, a0);
+    }
+    for (; i < n; ++i) {
+        float a = dst[i];
+        for (int t = 0; t < n_srcs; ++t) a += srcs[t][i];
+        dst[i] = a;
+    }
+}
+
 #else
 
 float nc_mxfp4_dot_f32_avx512_impl(const uint8_t*, const uint8_t*, const float*, int) noexcept { return 0.0f; }
@@ -1415,6 +1453,12 @@ void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t*, size_t, const uint8_
 void nc_f32_reduce_add_avx512_impl(float* dst, const float* base, size_t stride, int n_srcs, size_t n) noexcept {
     for (int t = 0; t < n_srcs; ++t) {
         const float* s = base + static_cast<size_t>(t) * stride;
+        for (size_t i = 0; i < n; ++i) dst[i] += s[i];
+    }
+}
+void nc_f32_add_ptrs_avx512_impl(float* dst, const float* const* srcs, int n_srcs, size_t n) noexcept {
+    for (int t = 0; t < n_srcs; ++t) {
+        const float* s = srcs[t];
         for (size_t i = 0; i < n; ++i) dst[i] += s[i];
     }
 }

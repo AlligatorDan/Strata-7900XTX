@@ -160,6 +160,9 @@ private:
     std::vector<int> grp_order_;
     std::vector<float> inter_buf_;
     std::vector<float> tls_out_;
+    std::vector<uint64_t> tls_dirty_;
+    size_t tls_dirty_words_ = 0;
+    bool use_dirty_tls_ = false;
     std::vector<uint8_t> tls_fused_scratch_;
     size_t tls_fused_stride_ = 0;
     bool use_fused_vnni_ = false;
@@ -245,6 +248,8 @@ void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_
                                             void* tls_scratch, size_t tls_scratch_bytes) noexcept;
 void nc_f32_reduce_add_avx512_impl(float* dst, const float* base, size_t stride,
                                    int n_srcs, size_t n) noexcept;
+void nc_f32_add_ptrs_avx512_impl(float* dst, const float* const* srcs,
+                                 int n_srcs, size_t n) noexcept;
 #endif
 
 }  // namespace strata::nemochonk

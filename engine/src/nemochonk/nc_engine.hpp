@@ -267,6 +267,13 @@ public:
     // Returns matched length (>0) and sets out_src_slot, or 0 and out_src_slot=-1 if none.
     int find_best_slot_prefix_match(const int* token_ids, int prompt_len, int exclude_slot, int& out_src_slot) const;
 
+    // Find the best FREE slot (slot_busy[s] == false) matching the longest reusable prefix of token_ids[0..prompt_len-1),
+    // enforcing slot-0 MTP consistency when MTP is loaded. Returns matched length (>0) and sets out_slot, or 0 / -1.
+    int find_best_free_slot_prefix_match(const int* token_ids, int prompt_len, const bool* slot_busy, int& out_slot) const;
+
+    // True iff MTP head is loaded and slot-0 MTP KV cache is currently synchronized (mtp.pos >= 0).
+    bool mtp_valid_for_slot0() const;
+
     // Clone live or checkpointed GDP+DSA prefix [0..prefix_len) from src_slot into dst_slot via GPU D2D copy.
     bool clone_slot_prefix(int dst_slot, int src_slot, int prefix_len, std::string& err);
 

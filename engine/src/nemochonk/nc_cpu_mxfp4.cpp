@@ -1099,6 +1099,29 @@ int nc_physical_cpu_count() {
     int phys = 0, usable = 0;
     (void)win_discover_cpu_order(false, &phys, &usable);
     if (phys > 0) return phys;
+#elif defined(__linux__)
+    const std::vector<int> cpus = affinity_cpus();
+    if (!cpus.empty()) {
+        std::set<std::pair<int, int>> cores;
+        auto read_sysfs_int = [](const std::string& p, int& out) -> bool {
+            FILE* f = std::fopen(p.c_str(), "r");
+            if (!f) return false;
+            int v = -1;
+            const bool ok = (std::fscanf(f, "%d", &v) == 1);
+            std::fclose(f);
+            if (ok) out = v;
+            return ok;
+        };
+        for (int cpu : cpus) {
+            int pkg = 0, core = 0;
+            const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
+            if (read_sysfs_int(base + "physical_package_id", pkg) &&
+                read_sysfs_int(base + "core_id", core)) {
+                cores.insert({pkg, core});
+            }
+        }
+        if (!cores.empty()) return static_cast<int>(cores.size());
+    }
 #endif
     return nc_usable_cpu_count();
 }
@@ -1552,18 +1575,36 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         // Zero kq_inter_q8_ DDR5 round-trip, zero W2 PackedQ8Acts re-packing, AVX-512 clamped ReLU^2!
         const size_t kq_per_H = static_cast<size_t>(H >> 5);
         float* my_out = tls_out_.data() + static_cast<size_t>(tid) * static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
-        std::memset(my_out, 0, static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H) * sizeof(float));
+        uint64_t* my_dirty = use_dirty_tls_ ? (tls_dirty_.data() + static_cast<size_t>(tid) * tls_dirty_words_) : nullptr;
+        if (my_dirty) {
+            std::memset(my_dirty, 0, tls_dirty_words_ * sizeof(uint64_t));
+        } else {
+            std::memset(my_out, 0, static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H) * sizeof(float));
+        }
         void* my_scratch = tls_fused_scratch_.data() + static_cast<size_t>(tid) * tls_fused_stride_;
         while (true) {
             int g_i = next_work_.fetch_add(1, std::memory_order_relaxed);
             if (g_i >= n_groups) break;
             const int ord = (static_cast<size_t>(g_i) < grp_order_.size()) ? grp_order_[static_cast<size_t>(g_i)] : g_i;
             const auto& grp = cur_groups_[ord];
+            const int* toks = grp.tokens();
+            if (my_dirty) {
+                for (int m = 0; m < grp.count; ++m) {
+                    const int tok = toks[m];
+                    const size_t w = static_cast<size_t>(tok) >> 6;
+                    const uint64_t bit = 1ULL << (tok & 63);
+                    if ((my_dirty[w] & bit) == 0u) {
+                        my_dirty[w] |= bit;
+                        std::memset(my_out + static_cast<size_t>(tok) * static_cast<size_t>(H), 0,
+                                    static_cast<size_t>(H) * sizeof(float));
+                    }
+                }
+            }
             nc_mxfp4_expert_fused_avx512_vnni_impl(
                 grp.w1_packed, w1_pstride, grp.w1_scale, w1_sstride,
                 grp.w2_packed, w2_pstride, grp.w2_scale, w2_sstride,
                 kq_x_q8_.data(), kq_per_H,
-                grp.tokens(), grp.weights(), grp.count,
+                toks, grp.weights(), grp.count,
                 H, I, cur_clamp_, my_out, my_scratch, tls_fused_stride_);
         }
 #endif
@@ -1571,6 +1612,50 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         // Parallel bit-exact reduction of tls_out_ across active_threads_ (identical t=0..active_threads_-1 order)
         const size_t out_elems = static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
         const size_t nt = static_cast<size_t>(active_threads_);
+        if (use_dirty_tls_) {
+            // Dirty-bitmask sparse reduction: sum ONLY workers that touched token `tok` (cuts ~70% merge DDR5 traffic!)
+            const size_t t_span = (static_cast<size_t>(cur_n_tokens_) + nt - 1u) / nt;
+            const size_t t0 = static_cast<size_t>(tid) * t_span;
+            const size_t t1 = std::min(static_cast<size_t>(cur_n_tokens_), t0 + t_span);
+            const float* srcs[64];
+            for (size_t tok = t0; tok < t1; ++tok) {
+                const size_t w = tok >> 6;
+                const uint64_t bit = 1ULL << (tok & 63u);
+                float* dst = cur_out_ + tok * static_cast<size_t>(H);
+                int n_s = 0;
+                for (int t = 0; t < active_threads_; ++t) {
+                    if ((tls_dirty_[static_cast<size_t>(t) * tls_dirty_words_ + w] & bit) != 0u) {
+                        srcs[n_s++] = tls_out_.data() + static_cast<size_t>(t) * out_elems + tok * static_cast<size_t>(H);
+                        if (n_s == 64) {
+#if defined(NC_HAVE_AVX512_TU)
+                            if (mxfp4_mode_ >= Mxfp4IsaMode::AVX512_F32) {
+                                nc_f32_add_ptrs_avx512_impl(dst, srcs, n_s, static_cast<size_t>(H));
+                            } else
+#endif
+                            {
+                                for (int s = 0; s < n_s; ++s) {
+                                    for (int h = 0; h < H; ++h) dst[h] += srcs[s][h];
+                                }
+                            }
+                            n_s = 0;
+                        }
+                    }
+                }
+                if (n_s > 0) {
+#if defined(NC_HAVE_AVX512_TU)
+                    if (mxfp4_mode_ >= Mxfp4IsaMode::AVX512_F32) {
+                        nc_f32_add_ptrs_avx512_impl(dst, srcs, n_s, static_cast<size_t>(H));
+                    } else
+#endif
+                    {
+                        for (int s = 0; s < n_s; ++s) {
+                            for (int h = 0; h < H; ++h) dst[h] += srcs[s][h];
+                        }
+                    }
+                }
+            }
+            return;
+        }
         const size_t span = (out_elems + nt - 1u) / nt;
         const size_t i0 = static_cast<size_t>(tid) * span;
         const size_t i1 = std::min(out_elems, i0 + span);
@@ -1872,6 +1957,16 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     }
     const size_t need_tls = static_cast<size_t>(num_threads_) * static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
     if (tls_out_.size() < need_tls) tls_out_.resize(need_tls);
+    const bool dirty_env_ok = []() {
+        const char* v = std::getenv("STRATA_NC_CPU_DIRTY_MERGE");
+        return !v || !v[0] || v[0] != '0';
+    }();
+    use_dirty_tls_ = dirty_env_ok && use_fused_vnni_ && (n_tokens >= 16);
+    if (use_dirty_tls_) {
+        tls_dirty_words_ = (static_cast<size_t>(n_tokens) + 63u) >> 6;
+        const size_t need_dirty = static_cast<size_t>(num_threads_) * tls_dirty_words_;
+        if (tls_dirty_.size() < need_dirty) tls_dirty_.resize(need_dirty);
+    }
 
     auto run_phase = [&](int ph) {
         const int need_workers = active_threads_ - 1;
@@ -1926,8 +2021,11 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     const auto prof_t1 = profile_timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
-    if (active_threads_ > 1 && out_elems >= 4096u) {
+    if (active_threads_ > 1 && (out_elems >= 4096u || use_dirty_tls_)) {
         run_phase(3);
+    } else if (use_dirty_tls_) {
+        phase_.store(3, std::memory_order_relaxed);
+        run_single_range(0);
     } else {
 #if defined(NC_HAVE_AVX512_TU)
         if (mxfp4_mode_ >= Mxfp4IsaMode::AVX512_F32) {
