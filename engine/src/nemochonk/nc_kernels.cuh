@@ -240,6 +240,11 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
                           cudaStream_t stream, size_t scratch_elems = 0);
 
+// Fused planar Q8_0 decode GEMV + ClampedReLU^2 + Q8_1 epilogue (M <= 8, returns true if handled)
+bool nc_kquant_linear_relu2_q8(const uint8_t* A_act_img, const NcLinearWeight& W,
+                               uint8_t* out_act_q8, int M, float clamp_scale,
+                               cudaStream_t stream, __nv_bfloat16* opt_out_bf16 = nullptr);
+
 // Sticky per-thread error reporting for nc_kquant_linear / nc_kquant_linear_f32 (e.g. undersized scratch).
 void nc_kquant_clear_error() noexcept;
 bool nc_kquant_take_last_error(char* buf, size_t buf_sz) noexcept;
@@ -295,6 +300,36 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
                          int T, int n_heads, int head_v_dim, float eps, cudaStream_t stream,
                          uint8_t* out_act_q8 = nullptr);
+
+// Single-launch fused decode GDP (conv1d+SiLU + 3xHH Wave32 recurrence + gated RMSNorm + Q8_1 epilogue)
+// Requires dk==128, dv==64, n_hh==3, T<=8 (bit-exact with unfused 3-kernel path).
+void nc_gdp_decode_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
+                         const __nv_bfloat16* k_in, __nv_bfloat16* k_st, const __nv_bfloat16* k_w,
+                         const __nv_bfloat16* v_in, __nv_bfloat16* v_st, const __nv_bfloat16* v_w,
+                         const __nv_bfloat16* gate_in,
+                         const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                         const float* A_log, const float* dt_bias,
+                         float* ssm_state, const __nv_bfloat16* o_norm_w,
+                         __nv_bfloat16* onorm_out,
+                         int T, int n_heads, float decay_lower_bound, float eps,
+                         cudaStream_t stream,
+                         __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr,
+                         __nv_bfloat16* v_hist = nullptr, float* ssm_hist = nullptr,
+                         bool neg_exp_a_prebaked = false, bool hh_outer = false,
+                         uint8_t* out_act_q8 = nullptr);
+
+void nc_gdp_decode_fused_batch(const __nv_bfloat16* q_in, const __nv_bfloat16* q_w,
+                               const __nv_bfloat16* k_in, const __nv_bfloat16* k_w,
+                               const __nv_bfloat16* v_in, const __nv_bfloat16* v_w,
+                               const __nv_bfloat16* gate_in,
+                               const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                               const float* A_log, const float* dt_bias,
+                               const NcGdpBatchPtrs& ptrs, const __nv_bfloat16* o_norm_w,
+                               __nv_bfloat16* onorm_out,
+                               int B, int n_heads, float decay_lower_bound, float eps,
+                               cudaStream_t stream,
+                               bool neg_exp_a_prebaked = false, bool hh_outer = false,
+                               uint8_t* out_act_q8 = nullptr);
 
 struct GdpRollbackEntry {
     __nv_bfloat16* q_dst;
@@ -512,7 +547,8 @@ void nc_mxfp4_experts_gpu_grouped(
     int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream, bool use_tc = false,
     int inter_tok_base = 0,
-    const int32_t* d_n_groups = nullptr);
+    const int32_t* d_n_groups = nullptr,
+    float* w2_part_out = nullptr);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
@@ -624,6 +660,12 @@ struct NcSlotUpdateBatch {
     int32_t count;
 };
 
+// Per-token canonical-order task index map for zero-atomicAdd deterministic W2 reduction in decode mailbox
+struct NcMailTokHot {
+    int32_t cnt[NcMailLayerReq::MAX_T];
+    int32_t task[NcMailLayerReq::MAX_T][NcMailLayerReq::MAX_K];
+};
+
 void nc_update_slot_table_batch(int32_t* d_expert_to_slot, int E,
                                 const NcSlotUpdateBatch& upd, cudaStream_t stream);
 
@@ -635,7 +677,21 @@ void nc_moe_mail_publish(const int32_t* d_topk_ids, const float* d_topk_wts,
                          int32_t* d_hot_ngrp, int32_t* d_n_cold,
                          NcMailLayerReq* d_req,
                          int T, int E, int K, int L, uint32_t step_seq,
-                         cudaStream_t stream);
+                         cudaStream_t stream,
+                         NcMailTokHot* d_tok_hot = nullptr);
+
+// Fused router Top-K + hot/cold partition + coherent mailbox publish (1 launch, E <= 512, T <= 8, K <= 16)
+void nc_moe_router_topk_and_mail_publish(const float* router_logits, const float* router_biases,
+                                         const int32_t* d_expert_to_slot, const uint8_t* d_expert_pool,
+                                         size_t slot_stride, size_t off_s1, size_t off_w2, size_t off_s2,
+                                         const __nv_bfloat16* d_latent_in, float* d_latent_accum,
+                                         GpuExpertGroup* d_hot_groups, int32_t* d_hot_toks, float* d_hot_wts,
+                                         int32_t* d_hot_ngrp, int32_t* d_n_cold,
+                                         NcMailLayerReq* d_req,
+                                         int T, int E, int K, int L,
+                                         float routed_scale, bool bias_in_score_space,
+                                         uint32_t step_seq, cudaStream_t stream,
+                                         NcMailTokHot* d_tok_hot = nullptr);
 
 void nc_moe_mb_wait_and_rmsnorm(const float* d_latent_accum,
                                 const int32_t* d_n_cold,
@@ -647,6 +703,8 @@ void nc_moe_mb_wait_and_rmsnorm(const float* d_latent_accum,
                                 int T, int L, float eps,
                                 cudaStream_t stream,
                                 uint8_t* out_act_q8 = nullptr,
-                                uint64_t timeout_ns = 1500000000ULL);
+                                uint64_t timeout_ns = 1500000000ULL,
+                                const float* d_w2_part = nullptr,
+                                const NcMailTokHot* d_tok_hot = nullptr);
 
 }  // namespace strata::nemochonk

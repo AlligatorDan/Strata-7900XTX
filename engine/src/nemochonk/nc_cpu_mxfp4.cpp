@@ -1181,6 +1181,10 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     }
     active_threads_ = num_threads_;
     decode_workers_ = (num_threads_ > phys_cpus_ && phys_cpus_ > 2) ? (phys_cpus_ - 1) : num_threads_;
+    if (const char* dc_env = std::getenv("STRATA_NC_CPU_DECODE_CORES"); dc_env && dc_env[0]) {
+        const int req = std::atoi(dc_env);
+        if (req >= 1) decode_workers_ = std::min(num_threads_, req);
+    }
 #if defined(_WIN32)
     const char* pin_env = std::getenv("STRATA_NC_CPU_PIN");
     const char* one_l3_env = std::getenv("STRATA_NC_CPU_ONE_L3");
@@ -1228,12 +1232,16 @@ CpuMxfp4Pool::~CpuMxfp4Pool() {
     for (auto& w : workers_) if (w.joinable()) w.join();
 }
 
-void CpuMxfp4Pool::async_loop() {
+void CpuMxfp4Pool::pin_current_thread_as_worker0() const noexcept {
 #if defined(_WIN32)
     if (pin_enabled_ && !pin_cpus_.empty()) {
         win_pin_current_thread(pin_cpus_[0]);
     }
 #endif
+}
+
+void CpuMxfp4Pool::async_loop() {
+    pin_current_thread_as_worker0();
     uint64_t seen = 0;
     while (true) {
         uint64_t cur = async_epoch_.load(std::memory_order_acquire);
@@ -1863,9 +1871,9 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     cur_latent_dim_ = latent_dim;
     cur_inter_dim_ = inter_dim;
     cur_clamp_ = clamp_scale;
-    // Decode/verify (T<=6) is DDR5-bandwidth-bound -> cap to physical cores-1 to avoid SMT contention;
-    // Prefill (T>6) is AVX-512 VNNI compute-bound -> unleash all SMT workers (+30% measured on Zen 5!).
-    if (n_tokens <= 6 && decode_workers_ < num_threads_) {
+    // Decode/verify (T<=8) is DDR5-bandwidth-bound -> cap to physical decode_workers_ to avoid SMT contention;
+    // Prefill (T>8) is AVX-512 VNNI compute-bound -> unleash all SMT workers (+30% measured on Zen 5!).
+    if (n_tokens <= 8 && decode_workers_ < num_threads_) {
         active_threads_ = decode_workers_;
     } else {
         active_threads_ = num_threads_;
@@ -1900,11 +1908,20 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         const char* v = std::getenv("STRATA_NC_CPU_FUSED");
         return !v || !v[0] || v[0] != '0';
     }();
+    const int decode_fused_mode = []() {
+        const char* v = std::getenv("STRATA_NC_CPU_DECODE_FUSED");
+        if (!v || !v[0]) return 0;
+        return std::atoi(v);
+    }();
+    const bool decode_fused_ok =
+        (decode_fused_mode >= 2 && n_tokens >= 1 && n_groups >= std::max(4, active_threads_ / 2)) ||
+        (decode_fused_mode == 1 && n_tokens >= 2 && n_groups >= active_threads_);
     use_fused_vnni_ = fused_env_ok && has_mxfp4_groups_ && !has_kq_groups_ && !has_sk_groups_ &&
-                      (mxfp4_mode_ == Mxfp4IsaMode::AVX512_VNNI ||
-                       (mxfp4_mode_ == Mxfp4IsaMode::AVX512_HYBRID && n_tokens >= 8)) &&
                       ((latent_dim & 63) == 0) && ((inter_dim & 63) == 0) &&
-                      (n_groups >= std::max(8, num_threads_ * 2));
+                      ((mxfp4_mode_ == Mxfp4IsaMode::AVX512_VNNI &&
+                        (n_groups >= std::max(8, num_threads_ * 2) || decode_fused_ok)) ||
+                       (mxfp4_mode_ == Mxfp4IsaMode::AVX512_HYBRID &&
+                        ((n_tokens >= 8 && n_groups >= std::max(8, num_threads_ * 2)) || decode_fused_ok)));
 #else
     use_vnni_mxfp4_1tok_ = false;
     use_vnni_mxfp4_multi_ = false;

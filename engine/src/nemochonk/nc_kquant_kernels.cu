@@ -1466,14 +1466,14 @@ k_f16_gemv_vec(const __nv_bfloat16* __restrict__ A,
     if (row >= N) return;
     const int K8 = K >> 3;
     const uint4* wr = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
-    float acc[6] = {0, 0, 0, 0, 0, 0};
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int i = lane; i < K8; i += 32) {
         uint4 wv = __ldg(wr + i);
         const __half2* wh = reinterpret_cast<const __half2*>(&wv);
         float2 w0 = __half22float2(wh[0]), w1 = __half22float2(wh[1]);
         float2 w2 = __half22float2(wh[2]), w3 = __half22float2(wh[3]);
         #pragma unroll
-        for (int m = 0; m < 6; ++m) {
+        for (int m = 0; m < 8; ++m) {
             if (m < M) {
                 uint4 av = __ldg(reinterpret_cast<const uint4*>(A + (int64_t)m * K) + i);
                 const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
@@ -1487,7 +1487,7 @@ k_f16_gemv_vec(const __nv_bfloat16* __restrict__ A,
         }
     }
     #pragma unroll
-    for (int m = 0; m < 6; ++m) {
+    for (int m = 0; m < 8; ++m) {
         if (m < M) {
             float s = kq_warp_sum(acc[m]);
             if (lane == 0) {
@@ -1509,11 +1509,11 @@ k_f32_gemv_vec(const __nv_bfloat16* __restrict__ A,
     if (row >= N) return;
     const int K4 = K >> 2;
     const float4* wr = reinterpret_cast<const float4*>(W + (int64_t)row * K);
-    float acc[6] = {0, 0, 0, 0, 0, 0};
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int i = lane; i < K4; i += 32) {
         float4 wv = __ldg(wr + i);
         #pragma unroll
-        for (int m = 0; m < 6; ++m) {
+        for (int m = 0; m < 8; ++m) {
             if (m < M) {
                 uint2 av = __ldg(reinterpret_cast<const uint2*>(A + (int64_t)m * K) + i);
                 const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
@@ -1527,13 +1527,102 @@ k_f32_gemv_vec(const __nv_bfloat16* __restrict__ A,
         }
     }
     #pragma unroll
-    for (int m = 0; m < 6; ++m) {
+    for (int m = 0; m < 8; ++m) {
         if (m < M) {
             float s = kq_warp_sum(acc[m]);
             if (lane == 0) {
                 if constexpr (sizeof(OutT) == 4) C[(int64_t)m * N + row] = s;
                 else C[(int64_t)m * N + row] = kq_f32_to_bf16(s);
             }
+        }
+    }
+}
+
+__device__ __forceinline__ float kq_clamped_relu2_fp32(float x, float clamp_scale, float inv_clamp) {
+    if (x <= 0.0f) return 0.0f;
+    float c = clamp_scale * tanhf(x * inv_clamp);
+    return (c > 0.0f) ? (c * c) : 0.0f;
+}
+
+// Fused planar Q8_0 decode GEMV + ClampedReLU^2 + Q8_1 epilogue (1 block = 32 output rows = 1 exact Q8_1 block!)
+template <int NC, bool ExactM, int NB_CONST = 0>
+__global__ void __launch_bounds__(256, 2)
+k_q8_0_planar_gemv_relu2_q8(const uint8_t* __restrict__ W,
+                            const uint8_t* __restrict__ act_img,
+                            uint8_t* __restrict__ out_act_q8,
+                            __nv_bfloat16* __restrict__ opt_out_bf16,
+                            int M, int N, int K,
+                            size_t in_col_bytes,
+                            size_t out_col_bytes, size_t out_dsz,
+                            float clamp_scale, float inv_clamp) {
+    const int blk_idx = blockIdx.x;       // 0 .. (N/32 - 1)
+    const int warp_id = threadIdx.x >> 5; // 0..7 -> 4 rows/warp = 32 rows/block
+    const int lane    = threadIdx.x & 31;
+    const int base_r  = blk_idx * 32;
+    if (base_r >= N) return;
+
+    const int nb = (NB_CONST > 0) ? NB_CONST : (K >> 5);
+    const size_t rb = (size_t)nb * 34u;
+    __shared__ float s_out[NC][32];
+
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int lr0 = warp_id * 4 + pass * 2;
+        const int r0  = base_r + lr0;
+        const uint8_t* qr[2];
+        const __half*  dr[2];
+        qr[0] = W + (size_t)r0 * rb;
+        dr[0] = reinterpret_cast<const __half*>(qr[0] + (size_t)((NB_CONST > 0) ? (NB_CONST * 32) : K));
+        qr[1] = W + (size_t)(r0 + 1) * rb;
+        dr[1] = reinterpret_cast<const __half*>(qr[1] + (size_t)((NB_CONST > 0) ? (NB_CONST * 32) : K));
+
+        float acc[2][NC];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r)
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
+
+        if constexpr (NB_CONST > 0) {
+            warp_dot_q8_0_planar_fixed<NC, 2, NB_CONST, ExactM>(qr, dr, act_img, in_col_bytes, M, lane, acc);
+        } else {
+            warp_dot_q8_0_planar<NC, 2, false, ExactM>(qr, dr, nb, act_img, in_col_bytes, K, M, lane, acc);
+        }
+
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (ExactM || j < M) {
+                    float s = kq_warp_sum(acc[r][j]);
+                    if (lane == 0) {
+                        const float sb = kq_bf16_to_f32(kq_f32_to_bf16(s));
+                        const __nv_bfloat16 ob = kq_f32_to_bf16(kq_clamped_relu2_fp32(sb, clamp_scale, inv_clamp));
+                        s_out[j][lr0 + r] = kq_bf16_to_f32(ob);
+                        if (opt_out_bf16 != nullptr) {
+                            opt_out_bf16[(int64_t)j * N + r0 + r] = ob;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp_id < M) {
+        const float v = s_out[warp_id][lane];
+        const float amax = kq_warp_max(fabsf(v));
+        const bool live = amax >= 1e-30f;
+        const float id = live ? (127.0f / amax) : 0.0f;
+        const float r = fminf(127.0f, fmaxf(-127.0f, v * id));
+        const int q = __float2int_rn(r);
+        const int sum_q = kq_warp_sum_i32(q);
+
+        uint8_t* xc = out_act_q8 + (size_t)warp_id * out_col_bytes;
+        reinterpret_cast<int8_t*>(xc)[(blk_idx << 5) + lane] = (int8_t)q;
+        if (lane == 0) {
+            const float d = live ? (amax / 127.0f) : 0.0f;
+            reinterpret_cast<float*>(xc + N)[blk_idx] = d;
+            reinterpret_cast<float*>(xc + N + out_dsz)[blk_idx] = d * (float)sum_q;
         }
     }
 }
@@ -2069,7 +2158,7 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
         k_kquant_gemv<QT, 4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
     } else {
         const int blocks = (N + 3) / 4;
-        k_kquant_gemv<QT, 6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        k_kquant_gemv<QT, 8, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
     }
 }
 
@@ -2111,11 +2200,11 @@ void launch_q8_0_planar_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C
     else if (M == 4) dispatch_exact(std::integral_constant<int, 4>{});
     else {
         if (N >= 1536) {
-            k_q8_0_planar_gemv<6, 2, OutT, 4, false, 0><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, M, N, K, cs);
+            k_q8_0_planar_gemv<8, 2, OutT, 4, false, 0><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, M, N, K, cs);
         } else if (N >= 384) {
-            k_q8_0_planar_gemv<6, 2, OutT, 2, false, 0><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
+            k_q8_0_planar_gemv<8, 2, OutT, 2, false, 0><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
         } else {
-            k_q8_0_planar_gemv<6, 1, OutT, 2, false, 0><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
+            k_q8_0_planar_gemv<8, 1, OutT, 2, false, 0><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
         }
     }
 }
@@ -2206,9 +2295,9 @@ void nc_kquant_linear(cublasHandle_t handle,
     const int N = W.N, K = W.K;
     if (W.qtype == NcQuantType::F16) {
         const size_t need_f16 = (size_t)M * ((size_t)K + (size_t)N);
-        if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f16)) {
-            for (int m = 0; m < M; m += 6) {
-                int mc = (M - m < 6) ? (M - m) : 6;
+        if (M <= 8 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f16)) {
+            for (int m = 0; m < M; m += 8) {
+                int mc = (M - m < 8) ? (M - m) : 8;
                 k_f16_gemv_vec<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(
                     A + (int64_t)m * K, reinterpret_cast<const __half*>(W.raw), C + (int64_t)m * N, mc, N, K);
             }
@@ -2230,9 +2319,9 @@ void nc_kquant_linear(cublasHandle_t handle,
     }
     if (W.qtype == NcQuantType::F32) {
         const size_t need_f32 = (size_t)2 * (size_t)M * ((size_t)K + (size_t)N);
-        if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
-            for (int m = 0; m < M; m += 6) {
-                int mc = (M - m < 6) ? (M - m) : 6;
+        if (M <= 8 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
+            for (int m = 0; m < M; m += 8) {
+                int mc = (M - m < 8) ? (M - m) : 8;
                 k_f32_gemv_vec<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(
                     A + (int64_t)m * K, reinterpret_cast<const float*>(W.raw), C + (int64_t)m * N, mc, N, K);
             }
@@ -2253,7 +2342,7 @@ void nc_kquant_linear(cublasHandle_t handle,
         return;
     }
 
-    if (M <= 6) {
+    if (M <= 8 && (A_act_img != nullptr || act_scratch != nullptr)) {
         const uint8_t* img = A_act_img;
         if (img == nullptr) {
             nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
@@ -2339,9 +2428,9 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     const int N = W.N, K = W.K;
     if (W.qtype == NcQuantType::F16) {
         const size_t need_f16 = (size_t)M * (size_t)K;
-        if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f16)) {
-            for (int m = 0; m < M; m += 6) {
-                int mc = (M - m < 6) ? (M - m) : 6;
+        if (M <= 8 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f16)) {
+            for (int m = 0; m < M; m += 8) {
+                int mc = (M - m < 8) ? (M - m) : 8;
                 k_f16_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
                     A + (int64_t)m * K, reinterpret_cast<const __half*>(W.raw), C + (int64_t)m * N, mc, N, K);
             }
@@ -2361,9 +2450,9 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     }
     if (W.qtype == NcQuantType::F32) {
         const size_t need_f32 = (size_t)2 * (size_t)M * (size_t)K;
-        if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
-            for (int m = 0; m < M; m += 6) {
-                int mc = (M - m < 6) ? (M - m) : 6;
+        if (M <= 8 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
+            for (int m = 0; m < M; m += 8) {
+                int mc = (M - m < 8) ? (M - m) : 8;
                 k_f32_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
                     A + (int64_t)m * K, reinterpret_cast<const float*>(W.raw), C + (int64_t)m * N, mc, N, K);
             }
@@ -2382,7 +2471,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         return;
     }
 
-    if (M <= 6) {
+    if (M <= 8 && (A_act_img != nullptr || act_scratch != nullptr)) {
         const uint8_t* img = A_act_img;
         if (img == nullptr) {
             nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
@@ -2456,6 +2545,40 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                          C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
             "nc_kquant_linear_f32:F16", M, N, K);
     }
+}
+
+bool nc_kquant_linear_relu2_q8(const uint8_t* A_act_img, const NcLinearWeight& W,
+                               uint8_t* out_act_q8, int M, float clamp_scale,
+                               cudaStream_t stream, __nv_bfloat16* opt_out_bf16) {
+    if (M <= 0 || M > 8 || !A_act_img || !out_act_q8 || !W.raw) return false;
+    if (W.qtype != NcQuantType::Q8_0 || !W.planar_q8) return false;
+    const int N = W.N;
+    const int K = W.K;
+    if (N <= 0 || K <= 0 || (N & 31) != 0 || (K & 31) != 0) return false;
+
+    const size_t in_cs   = nc_act_img_col_bytes(K);
+    const size_t out_dsz = nc_act_img_dsz(N);
+    const size_t out_cs  = nc_act_img_col_bytes(N);
+    const int blocks = N >> 5;
+    const float inv_clamp = 1.0f / clamp_scale;
+    const bool fk96 = (K == 3072);
+    if (M == 1) {
+        if (fk96) k_q8_0_planar_gemv_relu2_q8<1, true, 96><<<blocks, 256, 0, stream>>>(W.raw, A_act_img, out_act_q8, opt_out_bf16, M, N, K, in_cs, out_cs, out_dsz, clamp_scale, inv_clamp);
+        else      k_q8_0_planar_gemv_relu2_q8<1, true, 0><<<blocks, 256, 0, stream>>>(W.raw, A_act_img, out_act_q8, opt_out_bf16, M, N, K, in_cs, out_cs, out_dsz, clamp_scale, inv_clamp);
+    } else if (M == 2) {
+        if (fk96) k_q8_0_planar_gemv_relu2_q8<2, true, 96><<<blocks, 256, 0, stream>>>(W.raw, A_act_img, out_act_q8, opt_out_bf16, M, N, K, in_cs, out_cs, out_dsz, clamp_scale, inv_clamp);
+        else      k_q8_0_planar_gemv_relu2_q8<2, true, 0><<<blocks, 256, 0, stream>>>(W.raw, A_act_img, out_act_q8, opt_out_bf16, M, N, K, in_cs, out_cs, out_dsz, clamp_scale, inv_clamp);
+    } else if (M == 3) {
+        if (fk96) k_q8_0_planar_gemv_relu2_q8<3, true, 96><<<blocks, 256, 0, stream>>>(W.raw, A_act_img, out_act_q8, opt_out_bf16, M, N, K, in_cs, out_cs, out_dsz, clamp_scale, inv_clamp);
+        else      k_q8_0_planar_gemv_relu2_q8<3, true, 0><<<blocks, 256, 0, stream>>>(W.raw, A_act_img, out_act_q8, opt_out_bf16, M, N, K, in_cs, out_cs, out_dsz, clamp_scale, inv_clamp);
+    } else if (M == 4) {
+        if (fk96) k_q8_0_planar_gemv_relu2_q8<4, true, 96><<<blocks, 256, 0, stream>>>(W.raw, A_act_img, out_act_q8, opt_out_bf16, M, N, K, in_cs, out_cs, out_dsz, clamp_scale, inv_clamp);
+        else      k_q8_0_planar_gemv_relu2_q8<4, true, 0><<<blocks, 256, 0, stream>>>(W.raw, A_act_img, out_act_q8, opt_out_bf16, M, N, K, in_cs, out_cs, out_dsz, clamp_scale, inv_clamp);
+    } else {
+        k_q8_0_planar_gemv_relu2_q8<8, false, 0><<<blocks, 256, 0, stream>>>(
+            W.raw, A_act_img, out_act_q8, opt_out_bf16, M, N, K, in_cs, out_cs, out_dsz, clamp_scale, inv_clamp);
+    }
+    return true;
 }
 
 void nc_kquant_experts_gpu_batched(

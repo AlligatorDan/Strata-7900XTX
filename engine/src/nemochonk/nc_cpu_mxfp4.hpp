@@ -92,6 +92,7 @@ public:
     int num_threads() const { return num_threads_; }
     Mxfp4IsaMode isa_mode() const { return mxfp4_mode_; }
     bool pinned() const { return pin_enabled_; }
+    void pin_current_thread_as_worker0() const noexcept;
     void set_profile_timing(bool on) { profile_timing_ = on; }
     void set_dirty_merge_override(int mode) { dirty_merge_override_ = mode; } // -1=env/auto, 0=off, 1=on
     bool last_used_dirty_merge() const { return use_dirty_tls_; }

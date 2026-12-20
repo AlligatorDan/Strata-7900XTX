@@ -434,13 +434,14 @@ static int nc_prefill_gpu_cold_min() {
     return val;
 }
 
-// Lossless MTP draft-head shortlist (STRATA_NC_DRAFT_VOCAB, default 0 = full vocab; e.g. 32768 or 49152).
+// Lossless MTP draft-head shortlist (STRATA_NC_DRAFT_VOCAB, default 32768 for V>=65536; 0 = full vocab).
 // Tekken v15 orders token IDs as 0..999 special + 1000..1255 bytes + 1256+ by BPE merge rank, and planar Q8_0
 // rows are self-contained -> slicing draft_w.N requires 0 extra VRAM & 0 remap while verification keeps full vocab!
+// Measured -0.61 to -0.97 ms/step (-8x draft lm_head time) on RX 7900 XTX with 100% lossless full-vocab verify.
 static int nc_draft_vocab() {
     static const int val = []() {
         const char* v = std::getenv("STRATA_NC_DRAFT_VOCAB");
-        if (!v || !v[0]) return 0;
+        if (!v || !v[0]) return 32768;
         const int n = std::atoi(v);
         return (n >= 1024) ? n : 0;
     }();
@@ -463,6 +464,31 @@ static int nc_stage_copy_threads() {
 static bool nc_mtp_cost_adaptive_enabled() {
     static const bool on = []() {
         const char* v = std::getenv("STRATA_NC_MTP_COST_ADAPTIVE");
+        if (!v || !v[0]) return true;
+        return v[0] != '0';
+    }();
+    return on;
+}
+
+// Phase 9B.3 single-launch decode fusions (STRATA_NC_FUSE_DECODE bitmask):
+//   0 = off, 1 = GDP fused, 2 = FFN planar W1+ReLU2+Q8, 4 = router+publish fused, 8 = zero-atomicAdd W2, 15 = all.
+static int nc_fuse_decode_mask() {
+    static const int mask = []() {
+        const char* v = std::getenv("STRATA_NC_FUSE_DECODE");
+        if (!v || !v[0]) return 0; // opt-in for Sprint 9B.3 isolation A/B before flipping winners ON
+        return std::atoi(v);
+    }();
+    return mask;
+}
+static bool nc_fuse_gdp_enabled()    { return (nc_fuse_decode_mask() & 1) != 0; }
+static bool nc_fuse_ffn_enabled()    { return (nc_fuse_decode_mask() & 2) != 0; }
+static bool nc_fuse_router_enabled() { return (nc_fuse_decode_mask() & 4) != 0; }
+static bool nc_fuse_w2part_enabled() { return (nc_fuse_decode_mask() & 8) != 0; }
+
+// Cost-aware suffix-lookup gating when MTP is also loaded (STRATA_NC_LOOKUP_COST_GATE, default ON).
+static bool nc_lookup_cost_gate_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("STRATA_NC_LOOKUP_COST_GATE");
         if (!v || !v[0]) return true;
         return v[0] != '0';
     }();
@@ -584,7 +610,8 @@ struct GpuCtx {
     // Reusable scratch for FP8/K-quant prefill dequant (sm_80+) OR Turing sm_75 FP16 TC prefill fallback
     __nv_bfloat16* d_fp8_deq = nullptr;
     size_t         fp8_deq_elems = 0;
-    uint8_t*       d_act_q8 = nullptr;       // decode Q8_1 activation image scratch (M<=4 DP4A)
+    uint8_t*       d_act_q8 = nullptr;       // decode Q8_1 activation image scratch (M<=8 DP4A)
+    uint8_t*       d_act_q8_out = nullptr;   // secondary decode Q8_1 scratch for alias-free fused W1+ReLU2->Q8_1
     uint8_t*       d_moe_lat_q8 = nullptr;   // MoE latent Q8_1 activation scratch
     uint8_t*       d_moe_glat_q8 = nullptr;  // MoE grouped latent Q8_1 scratch (prefill)
     uint8_t*       d_moe_inter_q8 = nullptr; // MoE intermediate Q8_1 scratch
@@ -700,12 +727,14 @@ struct GpuCtx {
     bool            cpu_ring_busy[CPU_OUT_RING] = {};
     int             cpu_ring_cur = 0;
 
-    // Single-submission queue-ahead GPU<->CPU decode mailbox (Sprint 9B.2)
+    // Single-submission queue-ahead GPU<->CPU decode mailbox (Sprint 9B.2 / 9B.3)
     GpuExpertGroup*  d_mb_hot_groups = nullptr;
     int32_t*         d_mb_hot_toks = nullptr;
     float*           d_mb_hot_wts = nullptr;
     int32_t*         d_mb_hot_ngrp = nullptr;
     int32_t*         d_mb_n_cold = nullptr;
+    float*           d_mb_w2_part = nullptr; // [MAX_PAIRS, L] zero-atomicAdd deterministic W2 partials (L2-resident)
+    NcMailTokHot*    d_mb_tok_hot = nullptr; // per-token canonical hot task map for deterministic W2 reduction
     int              mb_n_layers = 0;
     NcMailLayerReq*  h_mb_req = nullptr;
     NcMailLayerReq*  d_mb_req = nullptr;
@@ -834,6 +863,10 @@ struct GpuCtx {
         d_mb_hot_wts = nullptr;
         d_mb_hot_ngrp = nullptr;
         d_mb_n_cold = nullptr;
+        d_mb_w2_part = nullptr;
+        d_mb_tok_hot = nullptr;
+        d_act_q8 = nullptr;
+        d_act_q8_out = nullptr;
         mb_n_layers = 0;
         d_router_d2h_mapped = nullptr;
         d_task_pkt_mapped = nullptr;
@@ -1343,8 +1376,8 @@ struct NcEngine::Impl {
                          int ring_win = 0) {
         dc.kv_type     = opts.kv_type;
         dc.idx_kv_type = opts.idx_kv_type;
-        const bool use_ring = (ring_win > 0 && ring_win + 6 <= opts.max_ctx);
-        const int alloc_toks = use_ring ? (ring_win + 6) : opts.max_ctx;
+        const bool use_ring = (ring_win > 0 && ring_win + 7 <= opts.max_ctx);
+        const int alloc_toks = use_ring ? (ring_win + 7) : opts.max_ctx;
         dc.max_tokens  = alloc_toks;
         dc.ring_window = use_ring ? ring_win : 0;
         const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
@@ -1491,21 +1524,26 @@ struct NcEngine::Impl {
     const NcPrefixKvTracker& prefix_kv_of(int slot) const { return slot_prefix_kv[(size_t)slot]; }
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
     size_t suffix_synced_len = 0;
+    int gdp_hist_slots = 0;
     double mtp_accept_ema = 0.70;
     int mtp_eff_depth = 3;
     int mtp_cooldown = 0;
-    double mtp_pos_acc[5] = {0.72, 0.50, 0.35, 0.25, 0.20};
-    double mtp_step_ms[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double mtp_pos_acc[7] = {0.72, 0.50, 0.35, 0.25, 0.20, 0.16, 0.12};
+    double mtp_step_ms[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     uint64_t mtp_cost_steps = 0;
+    double lookup_acc_ema = 0.70;
+    int lookup_cooldown = 0;
 
     void reset_mtp_controller(int max_depth) {
         mtp_accept_ema = 0.70;
         mtp_eff_depth = max_depth;
         mtp_cooldown = 0;
         mtp_pos_acc[0] = 0.72; mtp_pos_acc[1] = 0.50; mtp_pos_acc[2] = 0.35;
-        mtp_pos_acc[3] = 0.25; mtp_pos_acc[4] = 0.20;
+        mtp_pos_acc[3] = 0.25; mtp_pos_acc[4] = 0.20; mtp_pos_acc[5] = 0.16; mtp_pos_acc[6] = 0.12;
         for (double& ms : mtp_step_ms) ms = 0.0;
         mtp_cost_steps = 0;
+        lookup_acc_ema = 0.70;
+        lookup_cooldown = 0;
     }
 
     void sync_suffix_and_append(const std::vector<int>& committed, int pending_token, int vocab_size) {
@@ -2699,7 +2737,7 @@ struct NcEngine::Impl {
 
         const int sp_dsa_lin0 = prof.begin_gpu(ProfStage::DsaLinear, g.dev_id, g.stream);
         const uint8_t* x_q8 = x_q8_pre;
-        if (!x_q8 && T <= 6 && (d.fused_in_mode == 4 || d.fused_in_mode == 0) &&
+        if (!x_q8 && T <= 8 && (d.fused_in_mode == 4 || d.fused_in_mode == 0) &&
             (nc_qtype_is_kquant(d.w_fused_in.qtype) || nc_qtype_is_kquant(d.wv.qtype) || nc_qtype_is_kquant(d.wq.qtype))) {
             nc_quant_bf16_to_act_img(x_in, g.d_act_q8, T, cfg.dim, g.stream);
             x_q8 = g.d_act_q8;
@@ -2766,7 +2804,7 @@ struct NcEngine::Impl {
             if (d.fused_in_mode == 0 || d.fused_in_mode == 40) {
                 nc_linear(g.cublas, x_in, d.idx_w_proj, g.d_idx_w, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
             }
-            uint8_t* idxq_q8 = (T <= 6 && nc_qtype_is_kquant(d.idx_wq_b.qtype)) ? g.d_act_q8 : nullptr;
+            uint8_t* idxq_q8 = (T <= 8 && nc_qtype_is_kquant(d.idx_wq_b.qtype)) ? g.d_act_q8 : nullptr;
             nc_layernorm_bf16(x_in, d.idx_q_norm_w, d.idx_q_norm_b, g.d_idx_qin, T, cfg.dim, cfg.dsa_norm_eps, g.stream, idxq_q8);
             nc_linear(g.cublas, g.d_idx_qin, d.idx_wq_b, g.d_idx_q, T, g.d_fp8_deq, g.stream, idxq_q8, g.d_act_q8, g.fp8_deq_elems);
 
@@ -2807,8 +2845,8 @@ struct NcEngine::Impl {
         const int mqa_max_kv = sparse_ptr ? cfg.dsa_topk : (eff_pos + T);
         const bool mqa_uses_merge = (cfg.head_dim != 256 || (cfg.n_heads & 15) != 0) ||
                                     (T == 1 && mqa_max_kv >= 512) ||
-                                    (T >= 2 && T <= 6 && mqa_max_kv >= 256);
-        uint8_t* wo_q8 = (T <= 6 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
+                                    (T >= 2 && T <= 8 && mqa_max_kv >= 256);
+        uint8_t* wo_q8 = (T <= 8 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
         nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
                          g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
                          eff_pos, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type);
@@ -2982,7 +3020,7 @@ struct NcEngine::Impl {
 
         const int sp_gdp_lin0 = prof.begin_gpu(ProfStage::GdpLinear, g.dev_id, g.stream);
         const uint8_t* x_q8 = x_q8_pre;
-        if (!x_q8 && T <= 6 && (w.fused_in_mode == 5 || w.fused_in_mode == 0) &&
+        if (!x_q8 && T <= 8 && (w.fused_in_mode == 5 || w.fused_in_mode == 0) &&
             (nc_qtype_is_kquant(w.w_fused_in.qtype) || nc_qtype_is_kquant(w.wv.qtype) || nc_qtype_is_kquant(w.wq.qtype))) {
             nc_quant_bf16_to_act_img(x_in, g.d_act_q8, T, cfg.dim, g.stream);
             x_q8 = g.d_act_q8;
@@ -3027,40 +3065,63 @@ struct NcEngine::Impl {
         prof.end_gpu(sp_gdp_lin0, g.stream);
 
         const int sp_gdp_rec = prof.begin_gpu(ProfStage::GdpConvRec, g.dev_id, g.stream);
-        const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
-        nc_gdp_conv1d_silu_qkv(p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
-                               p_k, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk,
-                               p_v, g.d_gdp_v_c, st.v_conv, w.v_conv1d, dv,
-                               T, g.stream,
-                               rec ? st.q_conv_hist : nullptr,
-                               rec ? st.k_conv_hist : nullptr,
-                               rec ? st.v_conv_hist : nullptr);
+        const bool rec = record_gdp_hist && (T <= gdp_hist_slots) && (st.ssm_hist != nullptr);
+        uint8_t* onorm_q8 = (T <= 8 && nc_qtype_is_kquant(w.wo.qtype)) ? g.d_act_q8 : nullptr;
+        const bool use_fused_gdp = nc_fuse_gdp_enabled() && (T <= 8) &&
+                                   cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
+                                   cfg.gdp_num_householder == 3;
+        if (use_fused_gdp) {
+            nc_gdp_decode_fused(p_q, st.q_conv, w.q_conv1d,
+                                p_k, st.k_conv, w.k_conv1d,
+                                p_v, st.v_conv, w.v_conv1d,
+                                p_g, p_d, p_b, w.A_log, w.dt_bias,
+                                st.ssm, w.o_norm, g.d_gdp_onorm,
+                                T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, cfg.norm_eps,
+                                g.stream,
+                                rec ? st.q_conv_hist : nullptr,
+                                rec ? st.k_conv_hist : nullptr,
+                                rec ? st.v_conv_hist : nullptr,
+                                rec ? st.ssm_hist : nullptr,
+                                cfg.is_gguf, cfg.gdp_hh_outer, onorm_q8);
+            prof.end_gpu(sp_gdp_rec, g.stream);
 
-        const bool try_wy = (T >= 32 && !rec && nc_gdp_wy_enabled() &&
-                             cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
-                             cfg.gdp_num_householder == 3 && g.d_fp8_deq != nullptr &&
-                             g.fp8_deq_elems * sizeof(__nv_bfloat16) >= nc_gdp_wy_workspace_bytes(32, cfg.gdp_n_v_heads));
-        if (!try_wy || !nc_gdp_wy_prefill(g.cublas, g.d_fp8_deq, g.fp8_deq_elems * sizeof(__nv_bfloat16),
-                                          g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
-                                          p_d, p_b, w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
-                                          T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, g.stream,
-                                          cfg.is_gguf, cfg.gdp_hh_outer)) {
-            nc_gdp_recurrence(g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
-                              p_d, p_b,
-                              w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
-                              T, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
-                              cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream,
-                              rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
+            const int sp_gdp_wo = prof.begin_gpu(ProfStage::GdpLinear, g.dev_id, g.stream);
+            nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream, onorm_q8, g.d_act_q8, g.fp8_deq_elems);
+            prof.end_gpu(sp_gdp_wo, g.stream);
+        } else {
+            nc_gdp_conv1d_silu_qkv(p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
+                                   p_k, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk,
+                                   p_v, g.d_gdp_v_c, st.v_conv, w.v_conv1d, dv,
+                                   T, g.stream,
+                                   rec ? st.q_conv_hist : nullptr,
+                                   rec ? st.k_conv_hist : nullptr,
+                                   rec ? st.v_conv_hist : nullptr);
+
+            const bool try_wy = (T >= 32 && !rec && nc_gdp_wy_enabled() &&
+                                 cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
+                                 cfg.gdp_num_householder == 3 && g.d_fp8_deq != nullptr &&
+                                 g.fp8_deq_elems * sizeof(__nv_bfloat16) >= nc_gdp_wy_workspace_bytes(32, cfg.gdp_n_v_heads));
+            if (!try_wy || !nc_gdp_wy_prefill(g.cublas, g.d_fp8_deq, g.fp8_deq_elems * sizeof(__nv_bfloat16),
+                                              g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+                                              p_d, p_b, w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
+                                              T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, g.stream,
+                                              cfg.is_gguf, cfg.gdp_hh_outer)) {
+                nc_gdp_recurrence(g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+                                  p_d, p_b,
+                                  w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
+                                  T, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
+                                  cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream,
+                                  rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
+            }
+            prof.end_gpu(sp_gdp_rec, g.stream);
+
+            const int sp_gdp_wo = prof.begin_gpu(ProfStage::GdpLinear, g.dev_id, g.stream);
+            nc_gdp_o_norm_gated(g.d_gdp_o, p_g, w.o_norm, g.d_gdp_onorm,
+                                T, cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.norm_eps, g.stream, onorm_q8);
+
+            nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream, onorm_q8, g.d_act_q8, g.fp8_deq_elems);
+            prof.end_gpu(sp_gdp_wo, g.stream);
         }
-        prof.end_gpu(sp_gdp_rec, g.stream);
-
-        const int sp_gdp_wo = prof.begin_gpu(ProfStage::GdpLinear, g.dev_id, g.stream);
-        uint8_t* onorm_q8 = (T <= 6 && nc_qtype_is_kquant(w.wo.qtype)) ? g.d_act_q8 : nullptr;
-        nc_gdp_o_norm_gated(g.d_gdp_o, p_g, w.o_norm, g.d_gdp_onorm,
-                            T, cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.norm_eps, g.stream, onorm_q8);
-
-        nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream, onorm_q8, g.d_act_q8, g.fp8_deq_elems);
-        prof.end_gpu(sp_gdp_wo, g.stream);
     }
 
     // Multi-slot batched GDP decode (B <= 6 independent slots): shares fused_in + o_norm + wo across all B slots!
@@ -3117,24 +3178,40 @@ struct NcEngine::Impl {
             gptrs.v_st[b] = st.v_conv;
             gptrs.ssm[b]  = st.ssm;
         }
-        nc_gdp_conv1d_silu_qkv_batch(p_q, g.d_gdp_q_c, w.q_conv1d, dq,
-                                     p_k, g.d_gdp_k_c, w.k_conv1d, dk,
-                                     p_v, g.d_gdp_v_c, w.v_conv1d, dv,
-                                     gptrs, B, g.stream);
-        nc_gdp_recurrence_batch(g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
-                                p_d, p_b,
-                                w.A_log, w.dt_bias, gptrs, g.d_gdp_o,
-                                B, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
-                                cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream,
-                                cfg.is_gguf, cfg.gdp_hh_outer);
-        prof.end_gpu(sp_gdp_rec, g.stream);
-
-        const int sp_gdp_wo = prof.begin_gpu(ProfStage::GdpLinear, g.dev_id, g.stream);
         uint8_t* onorm_q8 = nc_qtype_is_kquant(w.wo.qtype) ? g.d_act_q8 : nullptr;
-        nc_gdp_o_norm_gated(g.d_gdp_o, p_g, w.o_norm, g.d_gdp_onorm,
-                            B, cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.norm_eps, g.stream, onorm_q8);
-        nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, B, g.d_fp8_deq, g.stream, onorm_q8, g.d_act_q8, g.fp8_deq_elems);
-        prof.end_gpu(sp_gdp_wo, g.stream);
+        const bool use_fused_gdp = nc_fuse_gdp_enabled() && (B <= 6) &&
+                                   cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
+                                   cfg.gdp_num_householder == 3;
+        if (use_fused_gdp) {
+            nc_gdp_decode_fused_batch(p_q, w.q_conv1d, p_k, w.k_conv1d, p_v, w.v_conv1d,
+                                      p_g, p_d, p_b, w.A_log, w.dt_bias,
+                                      gptrs, w.o_norm, g.d_gdp_onorm,
+                                      B, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, cfg.norm_eps,
+                                      g.stream, cfg.is_gguf, cfg.gdp_hh_outer, onorm_q8);
+            prof.end_gpu(sp_gdp_rec, g.stream);
+
+            const int sp_gdp_wo = prof.begin_gpu(ProfStage::GdpLinear, g.dev_id, g.stream);
+            nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, B, g.d_fp8_deq, g.stream, onorm_q8, g.d_act_q8, g.fp8_deq_elems);
+            prof.end_gpu(sp_gdp_wo, g.stream);
+        } else {
+            nc_gdp_conv1d_silu_qkv_batch(p_q, g.d_gdp_q_c, w.q_conv1d, dq,
+                                         p_k, g.d_gdp_k_c, w.k_conv1d, dk,
+                                         p_v, g.d_gdp_v_c, w.v_conv1d, dv,
+                                         gptrs, B, g.stream);
+            nc_gdp_recurrence_batch(g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+                                    p_d, p_b,
+                                    w.A_log, w.dt_bias, gptrs, g.d_gdp_o,
+                                    B, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
+                                    cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream,
+                                    cfg.is_gguf, cfg.gdp_hh_outer);
+            prof.end_gpu(sp_gdp_rec, g.stream);
+
+            const int sp_gdp_wo = prof.begin_gpu(ProfStage::GdpLinear, g.dev_id, g.stream);
+            nc_gdp_o_norm_gated(g.d_gdp_o, p_g, w.o_norm, g.d_gdp_onorm,
+                                B, cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.norm_eps, g.stream, onorm_q8);
+            nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, B, g.d_fp8_deq, g.stream, onorm_q8, g.d_act_q8, g.fp8_deq_elems);
+            prof.end_gpu(sp_gdp_wo, g.stream);
+        }
     }
 
     struct MoeDispatchPlan {
@@ -3221,6 +3298,7 @@ struct NcEngine::Impl {
     uint64_t mb_last_cpu_tasks = 0;
 
     void mb_service_loop() {
+        if (cpu_pool) cpu_pool->pin_current_thread_as_worker0();
         uint64_t seen = 0;
         while (true) {
             uint64_t cur = mb_arm_epoch.load(std::memory_order_acquire);
@@ -3445,16 +3523,32 @@ struct NcEngine::Impl {
         const size_t off_s2 = off_w2 + m.eb.w2_packed;
 
         const int sp_router = prof.begin_gpu(ProfStage::MoeRouter, g.dev_id, g.stream);
+        const bool use_fused_rt = nc_fuse_router_enabled() && E <= 512;
+        const bool use_w2_part  = nc_fuse_w2part_enabled() && g.d_mb_w2_part != nullptr && g.d_mb_tok_hot != nullptr;
         nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
-        nc_moe_router_topk(g.d_router_logits, m.router_biases, g.d_topk_ids, g.d_topk_wts,
-                           T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream);
-        nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
-        nc_moe_mail_publish(g.d_topk_ids, g.d_topk_wts, m.d_expert_to_slot, m.d_expert_pool,
-                            m.eb.total(), off_s1, off_w2, off_s2,
-                            g.d_latent_in, g.d_latent_accum,
-                            g.d_mb_hot_groups, g.d_mb_hot_toks, g.d_mb_hot_wts,
-                            g.d_mb_hot_ngrp, g.d_mb_n_cold,
-                            g.d_mb_req + moe_idx, T, E, K, L, seq, g.stream);
+        if (use_fused_rt) {
+            nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
+            nc_moe_router_topk_and_mail_publish(
+                g.d_router_logits, m.router_biases, m.d_expert_to_slot, m.d_expert_pool,
+                m.eb.total(), off_s1, off_w2, off_s2,
+                g.d_latent_in, use_w2_part ? nullptr : g.d_latent_accum,
+                g.d_mb_hot_groups, g.d_mb_hot_toks, g.d_mb_hot_wts,
+                g.d_mb_hot_ngrp, g.d_mb_n_cold,
+                g.d_mb_req + moe_idx, T, E, K, L,
+                cfg.routed_scale, cfg.router_bias_in_score_space, seq, g.stream,
+                use_w2_part ? g.d_mb_tok_hot : nullptr);
+        } else {
+            nc_moe_router_topk(g.d_router_logits, m.router_biases, g.d_topk_ids, g.d_topk_wts,
+                               T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream);
+            nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
+            nc_moe_mail_publish(g.d_topk_ids, g.d_topk_wts, m.d_expert_to_slot, m.d_expert_pool,
+                                m.eb.total(), off_s1, off_w2, off_s2,
+                                g.d_latent_in, use_w2_part ? nullptr : g.d_latent_accum,
+                                g.d_mb_hot_groups, g.d_mb_hot_toks, g.d_mb_hot_wts,
+                                g.d_mb_hot_ngrp, g.d_mb_n_cold,
+                                g.d_mb_req + moe_idx, T, E, K, L, seq, g.stream,
+                                use_w2_part ? g.d_mb_tok_hot : nullptr);
+        }
         prof.end_gpu(sp_router, g.stream);
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         const int kick = nc_decode_mailbox_kick();
@@ -3469,21 +3563,25 @@ struct NcEngine::Impl {
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
         const int K = cfg.num_experts_per_tok;
+        const bool use_w2_part = nc_fuse_w2part_enabled() && g.d_mb_w2_part != nullptr && g.d_mb_tok_hot != nullptr;
 
         const int sp_gpu_exp = prof.begin_gpu(ProfStage::MoeGpuExp, g.dev_id, g.stream);
         nc_mxfp4_experts_gpu_grouped(
             g.d_latent_in, g.d_mb_hot_groups, T * K,
             g.d_mb_hot_toks, g.d_mb_hot_wts,
-            g.d_moe_inter, g.d_latent_accum,
-            L, I, cfg.clamp_scale, g.stream, false, 0, g.d_mb_hot_ngrp);
+            g.d_moe_inter, use_w2_part ? nullptr : g.d_latent_accum,
+            L, I, cfg.clamp_scale, g.stream, false, 0, g.d_mb_hot_ngrp,
+            use_w2_part ? g.d_mb_w2_part : nullptr);
         prof.end_gpu(sp_gpu_exp, g.stream);
 
         const int sp_lat = prof.begin_gpu(ProfStage::MoeLatentOut, g.dev_id, g.stream);
-        uint8_t* lat_q8 = (T <= 6 && nc_qtype_is_kquant(m.up_proj.qtype)) ? g.d_act_q8 : nullptr;
+        uint8_t* lat_q8 = (T <= 8 && nc_qtype_is_kquant(m.up_proj.qtype)) ? g.d_act_q8 : nullptr;
         nc_moe_mb_wait_and_rmsnorm(
-            g.d_latent_accum, g.d_mb_n_cold, g.d_mb_resp + moe_idx, g.d_mb_ctrl,
+            use_w2_part ? nullptr : g.d_latent_accum, g.d_mb_n_cold, g.d_mb_resp + moe_idx, g.d_mb_ctrl,
             moe_idx, seq, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps,
-            g.stream, lat_q8, nc_decode_mailbox_timeout_ns());
+            g.stream, lat_q8, nc_decode_mailbox_timeout_ns(),
+            use_w2_part ? g.d_mb_w2_part : nullptr,
+            use_w2_part ? g.d_mb_tok_hot : nullptr);
         nc_linear(g.cublas, g.d_latent_normed, m.up_proj, routed_out, T, g.d_fp8_deq, g.stream, lat_q8, g.d_act_q8, g.fp8_deq_elems);
         prof.end_gpu(sp_lat, g.stream);
     }
@@ -3682,14 +3780,22 @@ struct NcEngine::Impl {
                           const uint8_t* ffn_q8 = nullptr) {
         const int sp_sh = prof.begin_gpu(ProfStage::MoeShared, g.dev_id, g.stream);
         const int I = cfg.expert_hidden_dim;
-        nc_linear(g.cublas, ffn_in, m.shared_w1, g.d_shared_inter, T, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
-        uint8_t* sh_q8 = (T <= 6 && nc_qtype_is_kquant(m.shared_w2.qtype)) ? g.d_act_q8 : nullptr;
-        nc_clamped_relu2_inplace(g.d_shared_inter, (int64_t)T * I, cfg.clamp_scale, g.stream, sh_q8, I);
-        nc_linear(g.cublas, g.d_shared_inter, m.shared_w2, shared_out, T, g.d_fp8_deq, g.stream, sh_q8, g.d_act_q8, g.fp8_deq_elems);
+        const bool fused_sh = nc_fuse_ffn_enabled() && T <= 8 && ffn_q8 != nullptr &&
+                              g.d_act_q8_out != nullptr && nc_qtype_is_kquant(m.shared_w2.qtype) &&
+                              nc_kquant_linear_relu2_q8(ffn_q8, m.shared_w1, g.d_act_q8_out, T, cfg.clamp_scale, g.stream);
+        if (fused_sh) {
+            nc_linear(g.cublas, g.d_shared_inter, m.shared_w2, shared_out, T, g.d_fp8_deq, g.stream,
+                      g.d_act_q8_out, g.d_act_q8_out, g.fp8_deq_elems);
+        } else {
+            nc_linear(g.cublas, ffn_in, m.shared_w1, g.d_shared_inter, T, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
+            uint8_t* sh_q8 = (T <= 8 && nc_qtype_is_kquant(m.shared_w2.qtype)) ? g.d_act_q8 : nullptr;
+            nc_clamped_relu2_inplace(g.d_shared_inter, (int64_t)T * I, cfg.clamp_scale, g.stream, sh_q8, I);
+            nc_linear(g.cublas, g.d_shared_inter, m.shared_w2, shared_out, T, g.d_fp8_deq, g.stream, sh_q8, g.d_act_q8, g.fp8_deq_elems);
+        }
         prof.end_gpu(sp_sh, g.stream);
         // On Windows WDDM, flushing after shared FFN overlaps large prefill chunks (+9% pp)
-        // without paying +56/step WDDM submit latency during small-batch decode (T<=6).
-        if (T > 6 && nc_wddm_kick_enabled()) {
+        // without paying +56/step WDDM submit latency during small-batch decode (T<=8).
+        if (T > 8 && nc_wddm_kick_enabled()) {
             (void)cudaStreamQuery(g.stream);
         }
     }
@@ -5440,9 +5546,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
     }
     // Note: full weight-sampled 64-bit model_fingerprint is computed after MTP weights load below.
-    // Scratch/staging buffers must hold at least max(6, parallel_slots) rows even when --chunk 1 is requested
-    // (required for MTP verify T<=6 and forward_batch_slots B<=6).
-    const int Tmax_alloc = std::max(Tmax, std::max(6, opts_.parallel_slots));
+    // Scratch/staging buffers must hold at least max(8, parallel_slots) rows even when --chunk 1 is requested
+    // (required for MTP/lookup verify T<=8 and forward_batch_slots B<=6).
+    const int Tmax_alloc = std::max(Tmax, std::max(8, opts_.parallel_slots));
     // Opt-in STRATA_NC_MIX_CHUNK: run mixer, dense FFN, shared expert and MTP prefill catchup in sub-chunks
     // of Tmix tokens so their ~200 KB/tok scratch buffers scale with Tmix instead of Tmax, enabling large
     // MoE prefill chunks (2048/4096) that stream cold CPU experts once instead of 2-4x!
@@ -5460,7 +5566,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         Tmix = 2048;
     }
     impl_->mix_chunk = (Tmix < Tmax) ? Tmix : 0;
-    const int Tmix_alloc = std::max(Tmix, std::max(6, opts_.parallel_slots));
+    const int Tmix_alloc = std::max(Tmix, std::max(8, opts_.parallel_slots));
     const int Temb_alloc = opts.dump_taps_dir.empty() ? Tmix_alloc : Tmax_alloc;
     if (impl_->mix_chunk > 0 && !opts.quiet) {
         std::fprintf(stderr, "[nc]   prefill: chunk %d, mixer/dense/shared sub-chunk %d (STRATA_NC_MIX_CHUNK)\n",
@@ -5572,7 +5678,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_groups   = g.dev_alloc<GpuExpertGroup>((size_t)Tmax_alloc * K, err))) return false;
         if (impl_->is_gguf) {
             const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
-            if (!(g.d_act_q8 = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
+            if (!(g.d_act_q8     = g.dev_alloc<uint8_t>((size_t)8 * nc_act_img_col_bytes(max_act_k), err))) return false;
+            if (!(g.d_act_q8_out = g.dev_alloc<uint8_t>((size_t)8 * nc_act_img_col_bytes(max_act_k), err))) return false;
             if (has_kquant_moe_global) {
                 if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax_alloc * nc_act_img_col_bytes(L), err))) return false;
                 if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax_alloc * K * nc_act_img_col_bytes(L), err))) return false;
@@ -5632,6 +5739,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!(g.d_mb_hot_wts    = g.dev_alloc<float>(NcMailLayerReq::MAX_PAIRS, err))) return false;
             if (!(g.d_mb_hot_ngrp   = g.dev_alloc<int32_t>(1, err))) return false;
             if (!(g.d_mb_n_cold     = g.dev_alloc<int32_t>(1, err))) return false;
+            if (!(g.d_mb_w2_part    = g.dev_alloc<float>((size_t)NcMailLayerReq::MAX_PAIRS * (size_t)L, err))) return false;
+            if (!(g.d_mb_tok_hot    = g.dev_alloc<NcMailTokHot>(1, err))) return false;
             g.mb_n_layers = cfg_.num_moe_layers;
             const size_t req_b  = (size_t)g.mb_n_layers * sizeof(NcMailLayerReq);
             const size_t resp_b = (size_t)g.mb_n_layers * sizeof(NcMailLayerResp);
@@ -5663,6 +5772,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     impl_->blocks.resize((size_t)n_blocks);
     impl_->gdp_states.resize((size_t)cfg_.num_gdp_layers);
+    {
+        int hs = 0;
+        const bool mtp_ok = opts.load_mtp && (cfg_.has_mtp || !impl_->is_gguf);
+        if (mtp_ok || opts.lookup_min_match > 0) {
+            const int md = mtp_ok ? std::clamp(opts.mtp_depth, 1, 7) : 0;
+            const int ld = (opts.lookup_min_match > 0) ? std::clamp(opts.lookup_max_t, 1, 7) : 0;
+            hs = std::clamp(1 + std::max(md, ld), 2, 8);
+        }
+        impl_->gdp_hist_slots = hs;
+    }
     impl_->dsa_caches.resize((size_t)cfg_.num_dsa_layers);
     size_t total_ram_bytes = 0;
 
@@ -5693,11 +5812,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_k_dim() * 3, err))) return false;
                 if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
                 if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
-                if ((opts.load_mtp && cfg_.has_mtp) || opts.lookup_min_match > 0) {
-                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_q_dim() * 3, err))) return false;
-                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_k_dim() * 3, err))) return false;
-                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_v_dim() * 3, err))) return false;
-                    if (!(gs.ssm_hist    = g.dev_alloc<float>((size_t)6 * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                if (impl_->gdp_hist_slots > 0) {
+                    const size_t hs = (size_t)impl_->gdp_hist_slots;
+                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>(hs * cfg_.gdp_q_dim() * 3, err))) return false;
+                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>(hs * cfg_.gdp_k_dim() * 3, err))) return false;
+                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>(hs * cfg_.gdp_v_dim() * 3, err))) return false;
+                    if (!(gs.ssm_hist    = g.dev_alloc<float>(hs * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
                 }
                 blk_state_bytes += (g.tracked_alloc_bytes - st0);
             } else {
@@ -5760,11 +5880,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_k_dim() * 3, err))) return false;
                 if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
                 if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
-                if (opts.load_mtp || opts.lookup_min_match > 0) {
-                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_q_dim() * 3, err))) return false;
-                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_k_dim() * 3, err))) return false;
-                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_v_dim() * 3, err))) return false;
-                    if (!(gs.ssm_hist    = g.dev_alloc<float>((size_t)6 * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                if (impl_->gdp_hist_slots > 0) {
+                    const size_t hs = (size_t)impl_->gdp_hist_slots;
+                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>(hs * cfg_.gdp_q_dim() * 3, err))) return false;
+                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>(hs * cfg_.gdp_k_dim() * 3, err))) return false;
+                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>(hs * cfg_.gdp_v_dim() * 3, err))) return false;
+                    if (!(gs.ssm_hist    = g.dev_alloc<float>(hs * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
                 }
                 blk_state_bytes += (g.tracked_alloc_bytes - st0);
             } else {
@@ -5857,7 +5978,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const size_t tr_out_sc0 = gl.tracked_alloc_bytes;
         if (!(gl.d_final_h      = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax_alloc * H, err))) return false;
         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
-        if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)6 * cfg_.vocab_size, err))) return false;
+        if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)8 * cfg_.vocab_size, err))) return false;
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(256, err))) return false;
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(256, err))) return false;
         if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(GpuCtx::MAX_BATCH_SLOTS, err))) return false;
@@ -7865,10 +7986,18 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
                 uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w1.qtype)) ? g.d_act_q8 : nullptr;
                 flush_or_fuse_read(bw.ffn_conn.d_read_logit, bw.ffn_norm, g.d_ffn_in, ffn_q8);
                 const int sp_df = impl_->prof.begin_gpu(Impl::ProfStage::DenseFfn, g.dev_id, g.stream);
-                nc_linear(g.cublas, g.d_ffn_in, bw.dense.w1, g.d_dense_inter, B, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
-                uint8_t* dinter_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w2.qtype)) ? g.d_act_q8 : nullptr;
-                nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)B * cfg_.hidden_dim, cfg_.clamp_scale, g.stream, dinter_q8, cfg_.hidden_dim);
-                nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, B, g.d_fp8_deq, g.stream, dinter_q8, g.d_act_q8, g.fp8_deq_elems);
+                const bool fused_df = nc_fuse_ffn_enabled() && dec_q8 && ffn_q8 != nullptr &&
+                                      g.d_act_q8_out != nullptr && nc_qtype_is_kquant(bw.dense.w2.qtype) &&
+                                      nc_kquant_linear_relu2_q8(ffn_q8, bw.dense.w1, g.d_act_q8_out, B, cfg_.clamp_scale, g.stream);
+                if (fused_df) {
+                    nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, B, g.d_fp8_deq, g.stream,
+                              g.d_act_q8_out, g.d_act_q8_out, g.fp8_deq_elems);
+                } else {
+                    nc_linear(g.cublas, g.d_ffn_in, bw.dense.w1, g.d_dense_inter, B, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
+                    uint8_t* dinter_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w2.qtype)) ? g.d_act_q8 : nullptr;
+                    nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)B * cfg_.hidden_dim, cfg_.clamp_scale, g.stream, dinter_q8, cfg_.hidden_dim);
+                    nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, B, g.d_fp8_deq, g.stream, dinter_q8, g.d_act_q8, g.fp8_deq_elems);
+                }
                 impl_->prof.end_gpu(sp_df, g.stream);
                 pw = {true, g.d_ffn_out, nullptr, bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit};
                 if (!fuse_wr) flush_pending_write();
@@ -8192,11 +8321,11 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             const float* ret_param   = nullptr;
         } pw;
         const bool pb = cfg_.is_gguf;
-        const bool dec_q8 = (chunk <= 6 && impl_->is_gguf);
+        const bool dec_q8 = (chunk <= 8 && impl_->is_gguf);
         if (!impl_->in_spec_step) {
             impl_->decode_promos_this_step = 0;
             impl_->promo_layer_seen = 0;
-            if (chunk <= 6) {
+            if (chunk <= 8) {
                 impl_->promo_layer_cursor = (impl_->promo_layer_cursor + 1) % std::max(1, cfg_.num_moe_layers);
             }
         }
@@ -8368,10 +8497,18 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w1.qtype)) ? g.d_act_q8 : nullptr;
                         flush_or_fuse_read(bw.ffn_conn.d_read_logit, bw.ffn_norm, g.d_ffn_in, ffn_q8);
                         const int sp_df = impl_->prof.begin_gpu(Impl::ProfStage::DenseFfn, g.dev_id, g.stream);
-                        nc_linear(g.cublas, g.d_ffn_in, bw.dense.w1, g.d_dense_inter, chunk, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
-                        uint8_t* dinter_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w2.qtype)) ? g.d_act_q8 : nullptr;
-                        nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)chunk * cfg_.hidden_dim, cfg_.clamp_scale, g.stream, dinter_q8, cfg_.hidden_dim);
-                        nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, chunk, g.d_fp8_deq, g.stream, dinter_q8, g.d_act_q8, g.fp8_deq_elems);
+                        const bool fused_df = nc_fuse_ffn_enabled() && dec_q8 && ffn_q8 != nullptr &&
+                                              g.d_act_q8_out != nullptr && nc_qtype_is_kquant(bw.dense.w2.qtype) &&
+                                              nc_kquant_linear_relu2_q8(ffn_q8, bw.dense.w1, g.d_act_q8_out, chunk, cfg_.clamp_scale, g.stream);
+                        if (fused_df) {
+                            nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, chunk, g.d_fp8_deq, g.stream,
+                                      g.d_act_q8_out, g.d_act_q8_out, g.fp8_deq_elems);
+                        } else {
+                            nc_linear(g.cublas, g.d_ffn_in, bw.dense.w1, g.d_dense_inter, chunk, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
+                            uint8_t* dinter_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w2.qtype)) ? g.d_act_q8 : nullptr;
+                            nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)chunk * cfg_.hidden_dim, cfg_.clamp_scale, g.stream, dinter_q8, cfg_.hidden_dim);
+                            nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, chunk, g.d_fp8_deq, g.stream, dinter_q8, g.d_act_q8, g.fp8_deq_elems);
+                        }
                         impl_->prof.end_gpu(sp_df, g.stream);
                         pw = {true, g.d_ffn_out, nullptr, bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit};
                         if (!fuse_wr) flush_pending_write();
@@ -8416,7 +8553,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         const bool mtp_active = (active_slot == 0 && impl_->mtp.loaded && impl_->mtp.pos >= 0 &&
                                  (is_emb_input || token_ids != nullptr));
         const bool will_run_mtp_any = (mtp_active && impl_->mtp.pos < opts_.max_ctx && ((done > 0 || had_prev) || chunk > 1));
-        uint8_t* head_q8 = (chunk <= 6 && is_last_chunk && !will_run_mtp_any && nc_qtype_is_kquant(gl.output_w.qtype))
+        uint8_t* head_q8 = (chunk <= 8 && is_last_chunk && !will_run_mtp_any && nc_qtype_is_kquant(gl.output_w.qtype))
                            ? gl.d_act_q8 : nullptr;
         {
             const int sp_ro = impl_->prof.begin_gpu(Impl::ProfStage::WideRes, gl.dev_id, gl.stream);
@@ -8585,10 +8722,12 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     const uint64_t mtp_prev_calls = impl_->prof.n_calls;
     const uint64_t mtp_prev_toks = impl_->prof.n_tokens;
     nc_kquant_clear_error();
-    // Enforce 1 <= Vlen <= min(6, max_chunk, remaining_context) across both MTP and suffix lookup
-    // so verify_in never splits across chunks and always fits 6-slot histories + d_act_q8/d_logits.
-    const int max_spec_drafts = std::min(5, std::min(std::max(0, opts_.max_chunk - 1),
-                                                     std::max(0, opts_.max_ctx - cur_pos_ - 1)));
+    // Enforce 1 <= Vlen <= min(gdp_hist_slots, 8, max_chunk, remaining_context) across both MTP and suffix lookup
+    // so verify_in never splits across chunks and always fits GDP histories + d_act_q8/d_logits.
+    const int hist_cap = (impl_->gdp_hist_slots > 1) ? (impl_->gdp_hist_slots - 1) : 0;
+    const int max_spec_drafts = std::min(std::min(7, hist_cap),
+                                         std::min(std::max(0, opts_.max_chunk - 1),
+                                                  std::max(0, opts_.max_ctx - cur_pos_ - 1)));
     depth = std::min(std::max(0, depth), max_spec_drafts);
     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 && max_spec_drafts > 0);
     int req_depth = depth;
@@ -8649,17 +8788,30 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     std::vector<int> draft_ids;
     bool used_lookup = false;
     int spec_ov_cnt = 0;
-    int spec_ov_log_pos[6] = {};
+    int spec_ov_log_pos[7] = {};
     if (have_lookup) {
         impl_->sync_suffix_and_append(slot_active_tokens_[0], last_token, cfg_.vocab_size);
-        const int max_l = std::clamp(opts_.lookup_max_t, 1, max_spec_drafts);
-        int32_t lbuf[5] = {};
-        const int ln = impl_->suffix_drafter->propose(max_l, lbuf);
-        const int min_accept_len = (impl_->mtp.loaded && depth >= 2) ? 2 : 1;
-        if (ln >= min_accept_len && ln <= max_spec_drafts && saved_pos + 1 + ln < opts_.max_ctx) {
-            draft_ids.reserve((size_t)ln);
-            for (int i = 0; i < ln; ++i) draft_ids.push_back((int)lbuf[i]);
-            used_lookup = true;
+        bool try_lookup = true;
+        if (impl_->mtp.loaded && nc_lookup_cost_gate_enabled() && impl_->lookup_cooldown > 0) {
+            --impl_->lookup_cooldown;
+            try_lookup = false;
+        }
+        if (try_lookup) {
+            int max_l = std::clamp(opts_.lookup_max_t, 1, max_spec_drafts);
+            if (impl_->mtp.loaded && nc_lookup_cost_gate_enabled() &&
+                impl_->lookup_acc_ema < 0.55 && stats_.cpu_expert_misses > 0) {
+                max_l = std::min(max_l, 3);
+            }
+            int32_t lbuf[7] = {};
+            const int ln = impl_->suffix_drafter->propose(max_l, lbuf);
+            const int min_accept_len = (impl_->mtp.loaded && nc_lookup_cost_gate_enabled())
+                ? ((impl_->lookup_acc_ema >= 0.70) ? 2 : 3)
+                : ((impl_->mtp.loaded && depth >= 2) ? 2 : 1);
+            if (ln >= min_accept_len && ln <= max_spec_drafts && saved_pos + 1 + ln < opts_.max_ctx) {
+                draft_ids.reserve((size_t)ln);
+                for (int i = 0; i < ln; ++i) draft_ids.push_back((int)lbuf[i]);
+                used_lookup = true;
+            }
         }
     }
 
@@ -8685,13 +8837,13 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
 
         NcLinearWeight draft_w = gl.output_w;
         const int draft_vocab_cap = nc_draft_vocab();
-        if (draft_vocab_cap >= 1024 && draft_vocab_cap < draft_w.N) {
+        if (draft_vocab_cap >= 1024 && draft_w.N >= 65536 && draft_vocab_cap < draft_w.N) {
             draft_w.N = draft_vocab_cap;
         }
         for (int d = 0; d < req_depth; ++d) {
             if (m.pos >= opts_.max_ctx) break;
             int ov_slot = -1;
-            if (d > 0 && m.cache.ring_window > 0 && m.pos >= m.cache.ring_window && spec_ov_cnt < 6) {
+            if (d > 0 && m.cache.ring_window > 0 && m.pos >= m.cache.ring_window && spec_ov_cnt < 7) {
                 ov_slot = spec_ov_cnt;
                 spec_ov_log_pos[spec_ov_cnt++] = m.pos;
             }
@@ -8734,10 +8886,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     m.loaded = old_mtp_flag;
     if (!ok) return false;
 
-    // 3. Exact greedy verification over all Vlen<=4 verify positions in ONE single batched lm_head read!
+    // 3. Exact greedy verification over all Vlen<=8 verify positions in ONE single batched lm_head read!
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
     const int sp_vlm = impl_->prof.begin_gpu(Impl::ProfStage::LmHead, gl.dev_id, gl.stream);
-    const uint8_t* vlm_q8 = (Vlen <= 6 && impl_->is_gguf && nc_qtype_is_kquant(gl.output_w.qtype)) ? gl.d_act_q8 : nullptr;
+    const uint8_t* vlm_q8 = (Vlen <= 8 && impl_->is_gguf && nc_qtype_is_kquant(gl.output_w.qtype)) ? gl.d_act_q8 : nullptr;
     nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream, vlm_q8, gl.d_act_q8, gl.fp8_deq_elems);
     int accepted = 0;
     if (!sp) {
@@ -8782,6 +8934,13 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
 
     if (used_lookup) {
         impl_->suffix_drafter->observe((int)draft_ids.size(), accepted);
+        if (!draft_ids.empty()) {
+            const double lacc = (double)accepted / (double)draft_ids.size();
+            impl_->lookup_acc_ema = 0.85 * impl_->lookup_acc_ema + 0.15 * lacc;
+            if (impl_->mtp.loaded && nc_lookup_cost_gate_enabled() && impl_->lookup_acc_ema < 0.35) {
+                impl_->lookup_cooldown = 8;
+            }
+        }
         stats_.lookup_drafted += (uint64_t)draft_ids.size();
         stats_.lookup_accepted += (uint64_t)accepted;
         stats_.lookup_steps += 1;
@@ -8794,14 +8953,14 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 const int D = (int)draft_ids.size();
                 const double step_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - step_wall0).count();
-                if (D >= 1 && D <= 5 && step_ms > 0.05 && step_ms < 5000.0) {
+                if (D >= 1 && D <= 7 && step_ms > 0.05 && step_ms < 5000.0) {
                     impl_->mtp_step_ms[D] = (impl_->mtp_step_ms[D] <= 0.0)
                                             ? step_ms
                                             : (0.85 * impl_->mtp_step_ms[D] + 0.15 * step_ms);
                 }
                 // Update conditional acceptance EMA only for draft positions actually reached (0..min(accepted, D-1)).
                 const int reached = std::min(accepted, D - 1);
-                for (int k = 0; k <= reached && k < 5; ++k) {
+                for (int k = 0; k <= reached && k < 7; ++k) {
                     const double hit = (k < accepted) ? 1.0 : 0.0;
                     impl_->mtp_pos_acc[k] = 0.85 * impl_->mtp_pos_acc[k] + 0.15 * hit;
                 }
@@ -8811,7 +8970,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 double best_tps = 0.0;
                 double surv = 1.0;
                 double exp_tok = 1.0;
-                for (int d = 1; d <= depth && d <= 5; ++d) {
+                for (int d = 1; d <= depth && d <= 7; ++d) {
                     surv *= impl_->mtp_pos_acc[d - 1];
                     exp_tok += surv;
                     const double est_ms = (impl_->mtp_step_ms[d] > 0.0)
