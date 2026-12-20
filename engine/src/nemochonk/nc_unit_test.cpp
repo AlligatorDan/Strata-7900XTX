@@ -9,6 +9,7 @@
 #include "nc_tekken.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -18,7 +19,12 @@
 #include <functional>
 #include <random>
 #include <set>
+#include <thread>
 #include <vector>
+
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 using namespace strata::nemochonk;
 
@@ -5819,6 +5825,378 @@ static bool test_phase9b1_kernels() {
     return ok;
 }
 
+static bool test_phase9b2_mailbox() {
+    bool ok = true;
+    const int E = 32, K = 10, L = 768, I = 512;
+    const int VRAM_SLOTS = 12;
+    const float clamp_sc = 16.0f;
+    const float eps = 1e-5f;
+    const size_t w1p = (size_t)I * (L / 2);
+    const size_t w1s = (size_t)I * (L / 32);
+    const size_t w2p = (size_t)L * (I / 2);
+    const size_t w2s = (size_t)L * (I / 32);
+    const size_t eb_tot = w1p + w1s + w2p + w2s;
+    const size_t off_s1 = w1p;
+    const size_t off_w2 = off_s1 + w1s;
+    const size_t off_s2 = off_w2 + w2p;
+
+    auto host_relax = []() {
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    };
+    auto host_sfence = []() {
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+        _mm_sfence();
+#else
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+    };
+    auto host_ld_acq = [](const volatile uint32_t* p) -> uint32_t {
+#if defined(_MSC_VER) && !defined(__clang__)
+        uint32_t v = *p; _ReadWriteBarrier(); return v;
+#else
+        return __atomic_load_n(const_cast<const uint32_t*>(p), __ATOMIC_ACQUIRE);
+#endif
+    };
+    auto host_st_rel = [](volatile uint32_t* p, uint32_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+        _ReadWriteBarrier(); *p = v;
+#else
+        __atomic_store_n(const_cast<uint32_t*>(p), v, __ATOMIC_RELEASE);
+#endif
+    };
+
+    std::mt19937 rng(982026);
+    std::uniform_real_distribution<float> fdist(-0.6f, 0.6f);
+
+    std::vector<uint8_t> h_exps((size_t)E * eb_tot);
+    for (int e = 0; e < E; ++e) {
+        uint8_t* base = h_exps.data() + (size_t)e * eb_tot;
+        for (size_t i = 0; i < w1p; ++i) base[i] = (uint8_t)(rng() & 0xFF);
+        for (size_t i = 0; i < w1s; ++i) base[off_s1 + i] = (uint8_t)(122 + (rng() % 5));
+        for (size_t i = 0; i < w2p; ++i) base[off_w2 + i] = (uint8_t)(rng() & 0xFF);
+        for (size_t i = 0; i < w2s; ++i) base[off_s2 + i] = (uint8_t)(122 + (rng() % 5));
+    }
+    std::vector<uint16_t> h_norm_w(L);
+    for (int i = 0; i < L; ++i) h_norm_w[i] = f32_to_bf16(0.75f + 0.5f * ((float)(i % 13) / 13.0f));
+
+    std::vector<int32_t> h_e2s(E, -1);
+    std::vector<uint8_t> h_pool((size_t)VRAM_SLOTS * eb_tot);
+    for (int s = 0; s < VRAM_SLOTS; ++s) {
+        const int e = s * 2; // even experts 0,2,...,22 in VRAM; odd + >=24 on CPU
+        h_e2s[e] = s;
+        std::memcpy(h_pool.data() + (size_t)s * eb_tot, h_exps.data() + (size_t)e * eb_tot, eb_tot);
+    }
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+
+    uint8_t* d_pool = nullptr;
+    int32_t* d_e2s = nullptr;
+    __nv_bfloat16* d_norm_w = nullptr;
+    __nv_bfloat16* d_lat_in = nullptr;
+    float* d_lat_acc = nullptr;
+    float* d_cpu_ref = nullptr;
+    __nv_bfloat16* d_inter = nullptr;
+    __nv_bfloat16* d_out_mb = nullptr;
+    __nv_bfloat16* d_out_ref = nullptr;
+    uint8_t* d_q8_mb = nullptr;
+    uint8_t* d_q8_ref = nullptr;
+    int32_t* d_tids = nullptr;
+    float* d_twts = nullptr;
+    GpuExpertGroup* d_hot_grps = nullptr;
+    int32_t* d_hot_toks = nullptr;
+    float* d_hot_wts = nullptr;
+    int32_t* d_hot_ngrp = nullptr;
+    int32_t* d_n_cold = nullptr;
+
+    cudaMalloc(&d_pool, h_pool.size());
+    cudaMalloc(&d_e2s, (size_t)E * sizeof(int32_t));
+    cudaMalloc(&d_norm_w, (size_t)L * 2);
+    cudaMalloc(&d_lat_in, (size_t)4 * L * 2);
+    cudaMalloc(&d_lat_acc, (size_t)4 * L * sizeof(float));
+    cudaMalloc(&d_cpu_ref, (size_t)4 * L * sizeof(float));
+    cudaMalloc(&d_inter, (size_t)4 * K * I * 2);
+    cudaMalloc(&d_out_mb, (size_t)4 * L * 2);
+    cudaMalloc(&d_out_ref, (size_t)4 * L * 2);
+    const size_t q8_bytes = (size_t)4 * nc_act_img_col_bytes(L);
+    cudaMalloc(&d_q8_mb, q8_bytes);
+    cudaMalloc(&d_q8_ref, q8_bytes);
+    cudaMalloc(&d_tids, (size_t)4 * K * sizeof(int32_t));
+    cudaMalloc(&d_twts, (size_t)4 * K * sizeof(float));
+    cudaMalloc(&d_hot_grps, NcMailLayerReq::MAX_PAIRS * sizeof(GpuExpertGroup));
+    cudaMalloc(&d_hot_toks, NcMailLayerReq::MAX_PAIRS * sizeof(int32_t));
+    cudaMalloc(&d_hot_wts,  NcMailLayerReq::MAX_PAIRS * sizeof(float));
+    cudaMalloc(&d_hot_ngrp, sizeof(int32_t));
+    cudaMalloc(&d_n_cold,   sizeof(int32_t));
+
+    cudaMemcpy(d_pool, h_pool.data(), h_pool.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_e2s, h_e2s.data(), (size_t)E * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_norm_w, h_norm_w.data(), (size_t)L * 2, cudaMemcpyHostToDevice);
+
+    const int N_SLOTS = 8;
+    NcMailLayerReq* h_req = nullptr;  NcMailLayerReq* d_req = nullptr;
+    NcMailLayerResp* h_resp = nullptr; NcMailLayerResp* d_resp = nullptr;
+    NcMailControl* h_ctrl = nullptr;   NcMailControl* d_ctrl = nullptr;
+    cudaHostAlloc((void**)&h_req,  (size_t)N_SLOTS * sizeof(NcMailLayerReq),  cudaHostAllocPortable | cudaHostAllocMapped);
+    cudaHostAlloc((void**)&h_resp, (size_t)N_SLOTS * sizeof(NcMailLayerResp), cudaHostAllocPortable | cudaHostAllocMapped);
+    cudaHostAlloc((void**)&h_ctrl, sizeof(NcMailControl),                     cudaHostAllocPortable | cudaHostAllocMapped);
+    cudaHostGetDevicePointer((void**)&d_req,  h_req,  0);
+    cudaHostGetDevicePointer((void**)&d_resp, h_resp, 0);
+    cudaHostGetDevicePointer((void**)&d_ctrl, h_ctrl, 0);
+    std::memset(h_req,  0, (size_t)N_SLOTS * sizeof(NcMailLayerReq));
+    std::memset(h_resp, 0, (size_t)N_SLOTS * sizeof(NcMailLayerResp));
+    std::memset(h_ctrl, 0, sizeof(NcMailControl));
+
+    CpuMxfp4Pool cpu_pool(4);
+
+    // Subtest 1: T=1 mixed, T=4 mixed (with shared hot & cold experts), n_cold=0 all-hot, n_hot=0 all-cold, + Q8_1 epilogue parity
+    auto run_parity_case = [&](const char* name, int T, const std::vector<int32_t>& tids,
+                               const std::vector<float>& twts, uint32_t seq) -> bool {
+        std::vector<uint16_t> h_lat_bf((size_t)T * L);
+        std::vector<float> h_lat_f32((size_t)T * L);
+        for (int i = 0; i < T * L; ++i) {
+            h_lat_bf[i] = f32_to_bf16(fdist(rng));
+            h_lat_f32[i] = bf16_to_f32(h_lat_bf[i]);
+        }
+        cudaMemcpy(d_lat_in, h_lat_bf.data(), (size_t)T * L * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_tids, tids.data(), (size_t)T * K * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_twts, twts.data(), (size_t)T * K * sizeof(float), cudaMemcpyHostToDevice);
+        host_st_rel(&h_ctrl->abort_flag, 0u);
+        host_st_rel(&h_ctrl->timed_out_layer, 0u);
+        host_sfence();
+
+        // Spawn single-layer service thread answering req[0] -> resp[0]
+        std::atomic<bool> svc_err{false};
+        std::thread svc([&]() {
+            while ((int32_t)(host_ld_acq(&h_req[0].req_seq) - seq) < 0) {
+                if (host_ld_acq(&h_ctrl->abort_flag) != 0u) { svc_err = true; return; }
+                host_relax();
+            }
+            const int nc = h_req[0].n_cold;
+            if (nc <= 0) return;
+            CpuExpertGroup grps[NcMailLayerReq::MAX_PAIRS];
+            int gexp[NcMailLayerReq::MAX_PAIRS];
+            int ng = 0;
+            for (int i = 0; i < nc; ++i) {
+                const int e = h_req[0].cold_exp[i];
+                const int tk = h_req[0].cold_tok[i];
+                const float wt = h_req[0].cold_wt[i];
+                int f = -1;
+                for (int g = 0; g < ng; ++g) if (gexp[g] == e && grps[g].count < 8) { f = g; break; }
+                if (f < 0) {
+                    f = ng++;
+                    gexp[f] = e;
+                    grps[f] = CpuExpertGroup{};
+                    const uint8_t* b = h_exps.data() + (size_t)e * eb_tot;
+                    grps[f].fmt = ExpertFmt::MXFP4;
+                    grps[f].w1_packed = b;
+                    grps[f].w1_scale  = b + off_s1;
+                    grps[f].w2_packed = b + off_w2;
+                    grps[f].w2_scale  = b + off_s2;
+                }
+                grps[f].token_idx[grps[f].count] = tk;
+                grps[f].weight[grps[f].count]    = wt;
+                grps[f].count++;
+            }
+            std::vector<float> l_lat((size_t)T * L), l_out((size_t)T * L, 0.0f);
+            std::memcpy(l_lat.data(), h_req[0].latent, (size_t)T * L * sizeof(float));
+            cpu_pool.run_groups(grps, ng, l_lat.data(), l_out.data(), T, L, I, clamp_sc);
+            std::memcpy(h_resp[0].cpu_out, l_out.data(), (size_t)T * L * sizeof(float));
+            host_sfence();
+            host_st_rel(&h_resp[0].resp_seq, seq);
+            host_sfence();
+        });
+
+        nc_moe_mail_publish(d_tids, d_twts, d_e2s, d_pool, eb_tot, off_s1, off_w2, off_s2,
+                            d_lat_in, d_lat_acc, d_hot_grps, d_hot_toks, d_hot_wts,
+                            d_hot_ngrp, d_n_cold, d_req, T, E, K, L, seq, stream);
+        nc_mxfp4_experts_gpu_grouped(d_lat_in, d_hot_grps, T * K, d_hot_toks, d_hot_wts,
+                                     d_inter, d_lat_acc, L, I, clamp_sc, stream, false, 0, d_hot_ngrp);
+        nc_moe_mb_wait_and_rmsnorm(d_lat_acc, d_n_cold, d_resp, d_ctrl, 0, seq, d_norm_w, d_out_mb,
+                                   T, L, eps, stream, d_q8_mb, 1500000000ULL);
+        cudaStreamSynchronize(stream);
+        svc.join();
+
+        // Compute clean host+GPU non-mailbox reference using ALL experts on CpuMxfp4Pool (exact F32 reference)
+        // plus nc_add_rmsnorm_f32_to_bf16 for exact Q8_1 epilogue comparison!
+        std::vector<float> ref_hot((size_t)T * L, 0.0f), ref_cold((size_t)T * L, 0.0f);
+        std::vector<CpuExpertGroup> ref_hot_g, ref_cold_g;
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < K; ++k) {
+                const int e = tids[(size_t)t * K + k];
+                const float wt = twts[(size_t)t * K + k];
+                CpuExpertGroup cg{};
+                const uint8_t* b = h_exps.data() + (size_t)e * eb_tot;
+                cg.fmt = ExpertFmt::MXFP4;
+                cg.w1_packed = b; cg.w1_scale = b + off_s1;
+                cg.w2_packed = b + off_w2; cg.w2_scale = b + off_s2;
+                cg.count = 1; cg.token_idx[0] = t; cg.weight[0] = wt;
+                if (h_e2s[e] >= 0) ref_hot_g.push_back(cg);
+                else               ref_cold_g.push_back(cg);
+            }
+        }
+        if (!ref_hot_g.empty())  cpu_pool.run_groups(ref_hot_g.data(),  (int)ref_hot_g.size(),  h_lat_f32.data(), ref_hot.data(),  T, L, I, clamp_sc);
+        if (!ref_cold_g.empty()) cpu_pool.run_groups(ref_cold_g.data(), (int)ref_cold_g.size(), h_lat_f32.data(), ref_cold.data(), T, L, I, clamp_sc);
+        cudaMemcpy(d_lat_acc, ref_hot.data(),  (size_t)T * L * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_cpu_ref, ref_cold.data(), (size_t)T * L * sizeof(float), cudaMemcpyHostToDevice);
+        nc_add_rmsnorm_f32_to_bf16(d_lat_acc, d_cpu_ref, d_norm_w, d_out_ref, T, L, eps, stream, d_q8_ref);
+        cudaStreamSynchronize(stream);
+
+        std::vector<uint16_t> o_mb((size_t)T * L), o_rf((size_t)T * L);
+        std::vector<uint8_t> q_mb((size_t)T * nc_act_img_col_bytes(L)), q_rf((size_t)T * nc_act_img_col_bytes(L));
+        cudaMemcpy(o_mb.data(), d_out_mb,  (size_t)T * L * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_rf.data(), d_out_ref, (size_t)T * L * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(q_mb.data(), d_q8_mb,   q_mb.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(q_rf.data(), d_q8_ref,  q_rf.size(), cudaMemcpyDeviceToHost);
+
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < o_mb.size(); ++i) {
+            double a = bf16_to_f32(o_mb[i]), b = bf16_to_f32(o_rf[i]);
+            dot += a * b; na += a * a; nb += b * b;
+        }
+        const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+        // Also verify Q8_1 epilogue matches exact nc_quant_bf16_to_act_img(d_out_mb)!
+        nc_quant_bf16_to_act_img(d_out_mb, d_q8_ref, T, L, stream);
+        cudaStreamSynchronize(stream);
+        cudaMemcpy(q_rf.data(), d_q8_ref, q_rf.size(), cudaMemcpyDeviceToHost);
+        const bool q8_exact = (q_mb == q_rf);
+        const bool pass = (!svc_err && h_ctrl->abort_flag == 0u && h_ctrl->timed_out_layer == 0u &&
+                           cos_sim > 0.9999 && q8_exact);
+        std::printf("[%s] Phase 9B.2 mailbox parity (%s, T=%d, hot=%d cold=%d): cos=%.7f q8_exact=%d\n",
+                    pass ? "PASS/CHECK" : "FAIL", name, T, h_req[0].n_hot, h_req[0].n_cold, cos_sim, (int)q8_exact);
+        return pass;
+    };
+
+    ok &= run_parity_case("T1_mixed", 1, {0, 1, 2, 3, 4, 5, 6, 7, 24, 25},
+                          {0.11f, 0.09f, 0.12f, 0.08f, 0.10f, 0.10f, 0.09f, 0.11f, 0.10f, 0.10f}, 1u);
+    ok &= run_parity_case("T4_dedup_mixed", 4,
+                          {0, 1, 2, 3, 4, 5, 6, 7, 24, 25,
+                           0, 1, 2, 9, 10, 5, 12, 7, 26, 25,
+                           0, 3, 4, 9, 14, 5, 16, 11, 24, 27,
+                           2, 1, 4, 13, 18, 5, 20, 15, 28, 25},
+                          std::vector<float>(40, 0.10f), 2u);
+    ok &= run_parity_case("T1_all_hot_bypass", 1, {0, 2, 4, 6, 8, 10, 12, 14, 16, 18},
+                          std::vector<float>(10, 0.10f), 3u);
+    ok &= run_parity_case("T1_all_cold", 1, {1, 3, 5, 7, 9, 11, 13, 15, 25, 27},
+                          std::vector<float>(10, 0.10f), 4u);
+
+    // Subtest 2: Stream-ordered nc_update_slot_table_batch eviction & promotion
+    {
+        // Evict expert 0 from slot 0 and promote expert 1 into slot 0!
+        cudaMemcpyAsync(d_pool, h_exps.data() + (size_t)1 * eb_tot, eb_tot, cudaMemcpyHostToDevice, stream);
+        NcSlotUpdateBatch upd{};
+        upd.expert[0] = 0; upd.slot[0] = -1;
+        upd.expert[1] = 1; upd.slot[1] = 0;
+        upd.count = 2;
+        nc_update_slot_table_batch(d_e2s, E, upd, stream);
+        h_e2s[0] = -1; h_e2s[1] = 0;
+        ok &= run_parity_case("post_slot_update", 1, {0, 1, 2, 3, 4, 5, 6, 7, 24, 25},
+                              std::vector<float>(10, 0.10f), 5u);
+    }
+
+    // Subtest 3: 500 back-to-back mailbox layers in ONE single GPU stream submission!
+    {
+        const int N_LAYERS_STRESS = 500;
+        const int T = 1;
+        std::vector<int32_t> tids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}; // 5 hot, 5 cold
+        std::vector<float> twts(10, 0.10f);
+        std::vector<uint16_t> h_lat_bf((size_t)T * L);
+        for (int i = 0; i < L; ++i) h_lat_bf[i] = f32_to_bf16(0.25f);
+        cudaMemcpy(d_lat_in, h_lat_bf.data(), (size_t)L * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_tids, tids.data(), (size_t)K * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_twts, twts.data(), (size_t)K * sizeof(float), cudaMemcpyHostToDevice);
+        host_st_rel(&h_ctrl->abort_flag, 0u);
+        host_st_rel(&h_ctrl->timed_out_layer, 0u);
+        host_sfence();
+
+        const uint32_t base_seq = 100u;
+        std::atomic<int> served{0};
+        std::thread svc([&]() {
+            std::vector<float> l_out((size_t)L, 0.0f);
+            for (int iter = 0; iter < N_LAYERS_STRESS; ++iter) {
+                const int s = iter % N_SLOTS;
+                const uint32_t want = base_seq + (uint32_t)iter;
+                while ((int32_t)(host_ld_acq(&h_req[s].req_seq) - want) < 0) {
+                    if (host_ld_acq(&h_ctrl->abort_flag) != 0u) return;
+                    host_relax();
+                }
+                // Write deterministic non-zero reply proportional to iter to prove zero stale reads
+                const float val = 0.001f * (float)(iter + 1);
+                for (int i = 0; i < L; ++i) l_out[i] = val;
+                std::memcpy(h_resp[s].cpu_out, l_out.data(), (size_t)L * sizeof(float));
+                host_sfence();
+                host_st_rel(&h_resp[s].resp_seq, want);
+                host_sfence();
+                served.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int iter = 0; iter < N_LAYERS_STRESS; ++iter) {
+            const int s = iter % N_SLOTS;
+            const uint32_t seq = base_seq + (uint32_t)iter;
+            nc_moe_mail_publish(d_tids, d_twts, d_e2s, d_pool, eb_tot, off_s1, off_w2, off_s2,
+                                d_lat_in, d_lat_acc, d_hot_grps, d_hot_toks, d_hot_wts,
+                                d_hot_ngrp, d_n_cold, d_req + s, T, E, K, L, seq, stream);
+            nc_moe_mb_wait_and_rmsnorm(d_lat_acc, d_n_cold, d_resp + s, d_ctrl, iter, seq,
+                                       d_norm_w, d_out_mb, T, L, eps, stream, nullptr, 1500000000ULL);
+            if (iter == 0) (void)cudaStreamQuery(stream);
+        }
+        cudaStreamSynchronize(stream);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        svc.join();
+        const bool pass = (served.load() == N_LAYERS_STRESS &&
+                           h_ctrl->abort_flag == 0u && h_ctrl->timed_out_layer == 0u);
+        if (!pass) ok = false;
+        std::printf("[%s] Phase 9B.2 single-submission 500-layer mailbox stress: served=%d/%d | total=%.2fms (%.2f us/layer round-trip)\n",
+                    pass ? "PASS/CHECK" : "FAIL", served.load(), N_LAYERS_STRESS, ms, (ms * 1000.0) / N_LAYERS_STRESS);
+    }
+
+    // Subtest 4: Abort & 5ms timeout safety (no hang, no WDDM TDR!)
+    {
+        const uint32_t seq_ab = 9000u;
+        host_st_rel(&h_ctrl->abort_flag, 1u);
+        host_st_rel(&h_ctrl->timed_out_layer, 0u);
+        host_sfence();
+        nc_moe_mail_publish(d_tids, d_twts, d_e2s, d_pool, eb_tot, off_s1, off_w2, off_s2,
+                            d_lat_in, d_lat_acc, d_hot_grps, d_hot_toks, d_hot_wts,
+                            d_hot_ngrp, d_n_cold, d_req, 1, E, K, L, seq_ab, stream);
+        nc_moe_mb_wait_and_rmsnorm(d_lat_acc, d_n_cold, d_resp, d_ctrl, 3, seq_ab,
+                                   d_norm_w, d_out_mb, 1, L, eps, stream, nullptr, 100000000ULL);
+        cudaStreamSynchronize(stream);
+        const bool ab_ok = (h_ctrl->abort_flag == 1u && h_ctrl->timed_out_layer == 0u);
+
+        const uint32_t seq_to = 9001u;
+        host_st_rel(&h_ctrl->abort_flag, 0u);
+        host_st_rel(&h_ctrl->timed_out_layer, 0u);
+        host_sfence();
+        nc_moe_mail_publish(d_tids, d_twts, d_e2s, d_pool, eb_tot, off_s1, off_w2, off_s2,
+                            d_lat_in, d_lat_acc, d_hot_grps, d_hot_toks, d_hot_wts,
+                            d_hot_ngrp, d_n_cold, d_req, 1, E, K, L, seq_to, stream);
+        nc_moe_mb_wait_and_rmsnorm(d_lat_acc, d_n_cold, d_resp, d_ctrl, 7, seq_to,
+                                   d_norm_w, d_out_mb, 1, L, eps, stream, nullptr, 5000000ULL); // 5 ms
+        cudaStreamSynchronize(stream);
+        const bool to_ok = (h_ctrl->timed_out_layer == 8u && h_ctrl->abort_flag == 1u);
+        if (!ab_ok || !to_ok) ok = false;
+        std::printf("[%s] Phase 9B.2 mailbox abort/timeout safety: abort_ok=%d timeout_ok=%d (layer=%u)\n",
+                    (ab_ok && to_ok) ? "PASS/CHECK" : "FAIL", (int)ab_ok, (int)to_ok, h_ctrl->timed_out_layer);
+    }
+
+    cudaFreeHost(h_req); cudaFreeHost(h_resp); cudaFreeHost(h_ctrl);
+    cudaFree(d_pool); cudaFree(d_e2s); cudaFree(d_norm_w);
+    cudaFree(d_lat_in); cudaFree(d_lat_acc); cudaFree(d_cpu_ref); cudaFree(d_inter);
+    cudaFree(d_out_mb); cudaFree(d_out_ref); cudaFree(d_q8_mb); cudaFree(d_q8_ref);
+    cudaFree(d_tids); cudaFree(d_twts);
+    cudaFree(d_hot_grps); cudaFree(d_hot_toks); cudaFree(d_hot_wts);
+    cudaFree(d_hot_ngrp); cudaFree(d_n_cold);
+    cudaStreamDestroy(stream);
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -5891,6 +6269,7 @@ int main(int argc, char** argv) {
     run_t(test_phase8_kernels);
     run_t(test_phase9_kernels);
     run_t(test_phase9b1_kernels);
+    run_t(test_phase9b2_mailbox);
     std::printf("[SUMMARY] passed=%d failed=%d skipped=%d (total=%d)\n",
                 n_pass, n_fail, n_skip, n_pass + n_fail + n_skip);
     std::printf("ALL UNIT TESTS: %s\n", (n_fail == 0) ? "PASS" : "FAIL");

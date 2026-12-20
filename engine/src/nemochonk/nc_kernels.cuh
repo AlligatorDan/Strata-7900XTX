@@ -511,7 +511,8 @@ void nc_mxfp4_experts_gpu_grouped(
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream, bool use_tc = false,
-    int inter_tok_base = 0);
+    int inter_tok_base = 0,
+    const int32_t* d_n_groups = nullptr);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
@@ -583,5 +584,69 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
                      const volatile uint32_t* d_abort_dev = nullptr,
                      uint64_t timeout_ns = 5000000000ULL,
                      uint32_t* d_timed_out = nullptr);
+
+// ---- Single-Submission Queue-Ahead GPU<->CPU Decode Mailbox (zero per-layer host syncs) ----
+struct alignas(64) NcMailLayerReq {
+    static constexpr int MAX_T     = 8;
+    static constexpr int MAX_K     = 16;
+    static constexpr int MAX_PAIRS = MAX_T * MAX_K;
+    static constexpr int MAX_L     = 1024;
+
+    int32_t T;
+    int32_t K;
+    int32_t n_cold;
+    int32_t n_hot;
+    int32_t all_ids[MAX_PAIRS];
+    int32_t cold_tok[MAX_PAIRS];
+    int32_t cold_exp[MAX_PAIRS];
+    float   cold_wt[MAX_PAIRS];
+    float   latent[MAX_T * MAX_L];
+    alignas(64) uint32_t req_seq;
+};
+
+struct alignas(64) NcMailLayerResp {
+    static constexpr int MAX_T = NcMailLayerReq::MAX_T;
+    static constexpr int MAX_L = NcMailLayerReq::MAX_L;
+
+    float cpu_out[MAX_T * MAX_L];
+    alignas(64) uint32_t resp_seq;
+};
+
+struct alignas(64) NcMailControl {
+    alignas(64) uint32_t abort_flag;
+    alignas(64) uint32_t timed_out_layer;
+};
+
+struct NcSlotUpdateBatch {
+    static constexpr int MAX_UPDATES = 8;
+    int32_t expert[MAX_UPDATES];
+    int32_t slot[MAX_UPDATES];
+    int32_t count;
+};
+
+void nc_update_slot_table_batch(int32_t* d_expert_to_slot, int E,
+                                const NcSlotUpdateBatch& upd, cudaStream_t stream);
+
+void nc_moe_mail_publish(const int32_t* d_topk_ids, const float* d_topk_wts,
+                         const int32_t* d_expert_to_slot, const uint8_t* d_expert_pool,
+                         size_t slot_stride, size_t off_s1, size_t off_w2, size_t off_s2,
+                         const __nv_bfloat16* d_latent_in, float* d_latent_accum,
+                         GpuExpertGroup* d_hot_groups, int32_t* d_hot_toks, float* d_hot_wts,
+                         int32_t* d_hot_ngrp, int32_t* d_n_cold,
+                         NcMailLayerReq* d_req,
+                         int T, int E, int K, int L, uint32_t step_seq,
+                         cudaStream_t stream);
+
+void nc_moe_mb_wait_and_rmsnorm(const float* d_latent_accum,
+                                const int32_t* d_n_cold,
+                                const NcMailLayerResp* d_resp,
+                                NcMailControl* d_ctrl,
+                                int layer_idx, uint32_t step_seq,
+                                const __nv_bfloat16* norm_w,
+                                __nv_bfloat16* out,
+                                int T, int L, float eps,
+                                cudaStream_t stream,
+                                uint8_t* out_act_q8 = nullptr,
+                                uint64_t timeout_ns = 1500000000ULL);
 
 }  // namespace strata::nemochonk
