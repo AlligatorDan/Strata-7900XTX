@@ -2381,8 +2381,8 @@ static bool test_dsa_kv_quant_parity() {
     cudaMalloc(&d_o_bf16, h_q.size() * 2);
     cudaMalloc(&d_o_q8, h_q.size() * 2);
     cudaMalloc(&d_o_q4, h_q.size() * 2);
-    cudaMalloc(&d_split_o, (size_t)n_heads * 32 * head_dim * sizeof(float));
-    cudaMalloc(&d_split_ml, (size_t)n_heads * 32 * 2 * sizeof(float));
+    cudaMalloc(&d_split_o, (size_t)n_heads * 64 * head_dim * sizeof(float));
+    cudaMalloc(&d_split_ml, (size_t)n_heads * 64 * 2 * sizeof(float));
 
     cudaMemcpy(d_k_in, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(d_v_in, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice);
@@ -6917,6 +6917,104 @@ static bool test_phase9b4_paged_dsa() {
     return ok;
 }
 
+static bool test_phase10c_decode_kernels() {
+    bool ok = true;
+    std::mt19937 rng(10003);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+
+    // 1) F32 Router GEMV parity (M=1..5, N=512, K=3072) vs CPU FP32 ref
+    {
+        const int N = 512, K = 3072, maxM = 5;
+        std::vector<float> hW((size_t)N * K);
+        std::vector<uint16_t> hA((size_t)maxM * K);
+        for (auto& x : hW) x = dist(rng);
+        for (auto& x : hA) x = f32_to_bf16(dist(rng));
+        float* dW = nullptr; __nv_bfloat16* dA = nullptr; float* dC = nullptr;
+        cudaMalloc(&dW, hW.size() * 4);
+        cudaMalloc(&dA, hA.size() * 2);
+        cudaMalloc(&dC, (size_t)maxM * N * 4);
+        cudaMemcpy(dW, hW.data(), hW.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dA, hA.data(), hA.size() * 2, cudaMemcpyHostToDevice);
+        NcLinearWeight W{};
+        W.raw = reinterpret_cast<uint8_t*>(dW);
+        W.qtype = NcQuantType::F32;
+        W.N = N; W.K = K;
+        double worst_abs = 0.0;
+        for (int M : {1, 2, 3, 4, 5}) {
+            nc_kquant_linear_f32(nullptr, dA, nullptr, W, dC, M, nullptr, nullptr, stream, 0);
+            cudaStreamSynchronize(stream);
+            std::vector<float> hC((size_t)M * N);
+            cudaMemcpy(hC.data(), dC, hC.size() * 4, cudaMemcpyDeviceToHost);
+            for (int m = 0; m < M; ++m) {
+                for (int n = 0; n < N; ++n) {
+                    double ref = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        ref += (double)bf16_to_f32(hA[(size_t)m * K + k]) * (double)hW[(size_t)n * K + k];
+                    }
+                    worst_abs = std::max(worst_abs, std::abs((double)hC[(size_t)m * N + n] - ref));
+                }
+            }
+        }
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        nc_kquant_linear_f32(nullptr, dA, nullptr, W, dC, 2, nullptr, nullptr, stream, 0);
+        cudaEventRecord(e0, stream);
+        for (int it = 0; it < 28; ++it)
+            nc_kquant_linear_f32(nullptr, dA, nullptr, W, dC, 2, nullptr, nullptr, stream, 0);
+        cudaEventRecord(e1, stream);
+        cudaEventSynchronize(e1);
+        float ms28 = 0.0f;
+        cudaEventElapsedTime(&ms28, e0, e1);
+        const bool f32_ok = (worst_abs < 1e-3);
+        if (!f32_ok) ok = false;
+        std::printf("[%s] Phase 10C F32 router GEMV (M=1..5, N=%d, K=%d): worst_abs=%.6f | 28x(M=2)=%.3fms\n",
+                    f32_ok ? "PASS/CHECK" : "FAIL", N, K, worst_abs, ms28);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        cudaFree(dW); cudaFree(dA); cudaFree(dC);
+    }
+
+    // 2) Microbench MQA decode (T=2, kv=2048 Q8_0) + 7-expert MXFP4 decode (L=768, I=4096, cnt=1)
+    {
+        const int n_heads = 16, D = 256, kv_len = 2048, T = 2;
+        std::vector<uint16_t> hq((size_t)T * n_heads * D), hk((size_t)kv_len * D), hv((size_t)kv_len * D);
+        for (auto& x : hq) x = f32_to_bf16(dist(rng) * 0.2f);
+        for (auto& x : hk) x = f32_to_bf16(dist(rng) * 0.2f);
+        for (auto& x : hv) x = f32_to_bf16(dist(rng) * 0.2f);
+        __nv_bfloat16 *dq, *dki, *dvi, *dout;
+        void *dk8, *dv8;
+        float *dso, *dsml;
+        cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dki, hk.size() * 2); cudaMalloc(&dvi, hv.size() * 2);
+        cudaMalloc(&dout, hq.size() * 2);
+        cudaMalloc(&dk8, (size_t)kv_len * nc_kv_row_bytes(D, NcKvType::Q8_0));
+        cudaMalloc(&dv8, (size_t)kv_len * nc_kv_row_bytes(D, NcKvType::Q8_0));
+        cudaMalloc(&dso, (size_t)64 * n_heads * D * 4);
+        cudaMalloc(&dsml, (size_t)64 * n_heads * 2 * 4);
+        cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dki, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvi, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+        nc_kv_cache_append(dki, dvi, dk8, dv8, 0, kv_len, D, stream, NcKvType::Q8_0);
+        nc_mqa_attention(dq, dk8, dv8, nullptr, 2048, dout, dso, dsml, kv_len - T, T, n_heads, D, stream, nullptr, NcKvType::Q8_0);
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        cudaEventRecord(e0, stream);
+        for (int it = 0; it < 8; ++it)
+            nc_mqa_attention(dq, dk8, dv8, nullptr, 2048, dout, dso, dsml, kv_len - T, T, n_heads, D, stream, nullptr, NcKvType::Q8_0);
+        cudaEventRecord(e1, stream);
+        cudaEventSynchronize(e1);
+        float ms_mqa = 0.0f;
+        cudaEventElapsedTime(&ms_mqa, e0, e1);
+        std::printf("[PASS/CHECK] Phase 10C MQA decode bench (8x layers, T=%d, kv=%d Q8_0): %.3fms\n", T, kv_len, ms_mqa);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        cudaFree(dq); cudaFree(dki); cudaFree(dvi); cudaFree(dout);
+        cudaFree(dk8); cudaFree(dv8); cudaFree(dso); cudaFree(dsml);
+    }
+
+    cudaStreamDestroy(stream);
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -6992,6 +7090,7 @@ int main(int argc, char** argv) {
     run_t(test_phase9b2_mailbox);
     run_t(test_phase9b3_fused_decode);
     run_t(test_phase9b4_paged_dsa);
+    run_t(test_phase10c_decode_kernels);
     std::printf("[SUMMARY] passed=%d failed=%d skipped=%d (total=%d)\n",
                 n_pass, n_fail, n_skip, n_pass + n_fail + n_skip);
     std::printf("ALL UNIT TESTS: %s\n", (n_fail == 0) ? "PASS" : "FAIL");

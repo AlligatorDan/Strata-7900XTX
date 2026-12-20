@@ -1498,24 +1498,54 @@ k_f16_gemv_vec(const __nv_bfloat16* __restrict__ A,
     }
 }
 
-template <typename OutT>
-__global__ void __launch_bounds__(128, 4)
-k_f32_gemv_vec(const __nv_bfloat16* __restrict__ A,
-               const float* __restrict__ W,
-               OutT* __restrict__ C, int M, int N, int K) {
+// Phase 10C: Specialized F32 decode GEMV (2 warps/CTA = 256 CTAs on N=512 saturating all 96 CUs,
+// compile-time unrolled NC=1..4 with zero inner-loop branches and 2x K-ILP float4 loads).
+template <int NC, bool ExactM, typename OutT>
+__global__ void __launch_bounds__(64, 8)
+k_f32_gemv_vec_t(const __nv_bfloat16* __restrict__ A,
+                 const float* __restrict__ W,
+                 OutT* __restrict__ C, int M, int N, int K) {
     const int warp_id = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
-    const int row     = blockIdx.x * 4 + warp_id;
+    const int row     = blockIdx.x * 2 + warp_id;
     if (row >= N) return;
     const int K4 = K >> 2;
     const float4* wr = reinterpret_cast<const float4*>(W + (int64_t)row * K);
-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (int i = lane; i < K4; i += 32) {
-        float4 wv = __ldg(wr + i);
+    float acc[NC];
+    #pragma unroll
+    for (int m = 0; m < NC; ++m) acc[m] = 0.0f;
+
+    int i = lane;
+    for (; i + 32 < K4; i += 64) {
+        const float4 wv0 = __ldg(wr + i);
+        const float4 wv1 = __ldg(wr + i + 32);
         #pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            if (m < M) {
-                uint2 av = __ldg(reinterpret_cast<const uint2*>(A + (int64_t)m * K) + i);
+        for (int m = 0; m < NC; ++m) {
+            if (ExactM || m < M) {
+                const uint2* ar = reinterpret_cast<const uint2*>(A + (int64_t)m * K);
+                const uint2 av0 = __ldg(ar + i);
+                const uint2 av1 = __ldg(ar + i + 32);
+                const __nv_bfloat16* ab0 = reinterpret_cast<const __nv_bfloat16*>(&av0);
+                const __nv_bfloat16* ab1 = reinterpret_cast<const __nv_bfloat16*>(&av1);
+                float s = acc[m];
+                s = fmaf(kq_bf16_to_f32(ab0[0]), wv0.x, s);
+                s = fmaf(kq_bf16_to_f32(ab0[1]), wv0.y, s);
+                s = fmaf(kq_bf16_to_f32(ab0[2]), wv0.z, s);
+                s = fmaf(kq_bf16_to_f32(ab0[3]), wv0.w, s);
+                s = fmaf(kq_bf16_to_f32(ab1[0]), wv1.x, s);
+                s = fmaf(kq_bf16_to_f32(ab1[1]), wv1.y, s);
+                s = fmaf(kq_bf16_to_f32(ab1[2]), wv1.z, s);
+                s = fmaf(kq_bf16_to_f32(ab1[3]), wv1.w, s);
+                acc[m] = s;
+            }
+        }
+    }
+    if (i < K4) {
+        const float4 wv = __ldg(wr + i);
+        #pragma unroll
+        for (int m = 0; m < NC; ++m) {
+            if (ExactM || m < M) {
+                const uint2 av = __ldg(reinterpret_cast<const uint2*>(A + (int64_t)m * K) + i);
                 const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
                 float s = acc[m];
                 s = fmaf(kq_bf16_to_f32(ab[0]), wv.x, s);
@@ -1527,14 +1557,30 @@ k_f32_gemv_vec(const __nv_bfloat16* __restrict__ A,
         }
     }
     #pragma unroll
-    for (int m = 0; m < 8; ++m) {
-        if (m < M) {
+    for (int m = 0; m < NC; ++m) {
+        if (ExactM || m < M) {
             float s = kq_warp_sum(acc[m]);
             if (lane == 0) {
                 if constexpr (sizeof(OutT) == 4) C[(int64_t)m * N + row] = s;
                 else C[(int64_t)m * N + row] = kq_f32_to_bf16(s);
             }
         }
+    }
+}
+
+template <typename OutT>
+static void launch_f32_gemv_vec(const __nv_bfloat16* A, const float* W, OutT* C,
+                                int M, int N, int K, cudaStream_t stream) {
+    const int grid = (N + 1) / 2;
+    for (int m = 0; m < M; m += 8) {
+        const int mc = (M - m < 8) ? (M - m) : 8;
+        const __nv_bfloat16* Am = A + (int64_t)m * K;
+        OutT* Cm = C + (int64_t)m * N;
+        if (mc == 1)      k_f32_gemv_vec_t<1, true, OutT><<<grid, 64, 0, stream>>>(Am, W, Cm, 1, N, K);
+        else if (mc == 2) k_f32_gemv_vec_t<2, true, OutT><<<grid, 64, 0, stream>>>(Am, W, Cm, 2, N, K);
+        else if (mc == 3) k_f32_gemv_vec_t<3, true, OutT><<<grid, 64, 0, stream>>>(Am, W, Cm, 3, N, K);
+        else if (mc == 4) k_f32_gemv_vec_t<4, true, OutT><<<grid, 64, 0, stream>>>(Am, W, Cm, 4, N, K);
+        else              k_f32_gemv_vec_t<8, false, OutT><<<grid, 64, 0, stream>>>(Am, W, Cm, mc, N, K);
     }
 }
 
@@ -2320,11 +2366,7 @@ void nc_kquant_linear(cublasHandle_t handle,
     if (W.qtype == NcQuantType::F32) {
         const size_t need_f32 = (size_t)2 * (size_t)M * ((size_t)K + (size_t)N);
         if (M <= 8 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
-            for (int m = 0; m < M; m += 8) {
-                int mc = (M - m < 8) ? (M - m) : 8;
-                k_f32_gemv_vec<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(
-                    A + (int64_t)m * K, reinterpret_cast<const float*>(W.raw), C + (int64_t)m * N, mc, N, K);
-            }
+            launch_f32_gemv_vec<__nv_bfloat16>(A, reinterpret_cast<const float*>(W.raw), C, M, N, K, stream);
             return;
         }
         float* a_f32 = reinterpret_cast<float*>(deq_scratch);
@@ -2451,11 +2493,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     if (W.qtype == NcQuantType::F32) {
         const size_t need_f32 = (size_t)2 * (size_t)M * (size_t)K;
         if (M <= 8 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
-            for (int m = 0; m < M; m += 8) {
-                int mc = (M - m < 8) ? (M - m) : 8;
-                k_f32_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
-                    A + (int64_t)m * K, reinterpret_cast<const float*>(W.raw), C + (int64_t)m * N, mc, N, K);
-            }
+            launch_f32_gemv_vec<float>(A, reinterpret_cast<const float*>(W.raw), C, M, N, K, stream);
             return;
         }
         float* a_f32 = reinterpret_cast<float*>(deq_scratch);
