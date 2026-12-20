@@ -2722,7 +2722,11 @@ struct NcEngine::Impl {
                 suffix_drafter->reset();
                 suffix_synced_len = 0;
             }
-            for (size_t i = suffix_synced_len; i < committed.size(); ++i) {
+            size_t start_i = suffix_synced_len;
+            if (start_i == 0 && committed.size() > 16384u) {
+                start_i = committed.size() - 16384u;
+            }
+            for (size_t i = start_i; i < committed.size(); ++i) {
                 if (committed[i] >= 0 && committed[i] < vocab_size) suffix_drafter->append((int32_t)committed[i]);
             }
             suffix_synced_len = committed.size();
@@ -8977,10 +8981,10 @@ bool NcEngine::save_state_snapshot(int slot, const std::string& path, std::strin
         if (idx_sc_row_b > 0 && mdc.idx_k_scale) {
             if (!write_dev_bytes(gl.dev_id, gl.stream, mdc.idx_k_scale, (size_t)mp * idx_sc_row_b)) { ofs.close(); cleanup_tmp(); return false; }
         }
-        const auto& pkv0 = impl_->prefix_kv_of(0);
+        const auto& pkv_owner = impl_->prefix_kv_of(slot);
         std::vector<int32_t> mt32((size_t)mp, -1);
-        const size_t copy_n = std::min<size_t>((size_t)mp, pkv0.mtp_kv_tokens.size());
-        for (size_t i = 0; i < copy_n; ++i) mt32[i] = (int32_t)pkv0.mtp_kv_tokens[i];
+        const size_t copy_n = std::min<size_t>((size_t)mp, pkv_owner.mtp_kv_tokens.size());
+        for (size_t i = 0; i < copy_n; ++i) mt32[i] = (int32_t)pkv_owner.mtp_kv_tokens[i];
         if (!write_host(mt32.data(), (size_t)mp * sizeof(int32_t))) { ofs.close(); cleanup_tmp(); return false; }
     }
 
@@ -9246,7 +9250,7 @@ bool NcEngine::load_state_snapshot(int slot, const std::string& path, std::strin
     // Load optional MTP KV payload BEFORE committing any host slot metadata!
     int loaded_mtp_pos = -1;
     std::vector<int> loaded_mtp_toks;
-    if (slot == 0 && impl_->mtp.loaded && hdr.has_mtp_state == 1u) {
+    if (impl_->mtp.loaded && hdr.has_mtp_state == 1u) {
         auto& gl = impl_->gpus.back();
         auto& mdc = impl_->mtp.cache;
         const int mtp_cap_lim = (mdc.ring_window > 0) ? mdc.ring_window : mdc.max_tokens;
@@ -9292,16 +9296,18 @@ bool NcEngine::load_state_snapshot(int slot, const std::string& path, std::strin
         impl_->suffix_drafter->reset();
         impl_->suffix_synced_len = 0;
     }
-    if (slot == 0 && impl_->mtp.loaded) {
+    if (impl_->mtp.loaded) {
         if (loaded_mtp_pos >= 0) {
-            impl_->mtp.owner_slot = 0;
+            const int prev_owner = impl_->mtp.owner_slot;
+            if (prev_owner >= 0 && prev_owner != slot && prev_owner < opts_.parallel_slots) {
+                impl_->prefix_kv_of(prev_owner).mtp_kv_tokens.clear();
+            }
+            impl_->mtp.owner_slot = slot;
             impl_->mtp.pos = loaded_mtp_pos;
-            impl_->prefix_kv_of(0).mtp_kv_tokens = std::move(loaded_mtp_toks);
-        } else if (impl_->mtp.owner_slot == 0) {
+            impl_->prefix_kv_of(slot).mtp_kv_tokens = std::move(loaded_mtp_toks);
+        } else if (impl_->mtp.owner_slot == slot) {
             impl_->mtp.pos = -1;
         }
-    } else if (slot == impl_->mtp.owner_slot && impl_->mtp.loaded) {
-        impl_->mtp.pos = -1;
     }
     return true;
 }

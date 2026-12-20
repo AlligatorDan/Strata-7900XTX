@@ -17,6 +17,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <iomanip>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -981,10 +982,27 @@ public:
 
     void wake() { cv_.notify_one(); }
 
+    struct StepTelemetry {
+        struct Bucket {
+            uint64_t steps = 0;
+            uint64_t tokens = 0;
+            double wall_ms = 0.0;
+        };
+        // dec[0] = B=1 (MTP/Lookup), dec[1] = B=1 (base), dec[2..6] = B=2..6
+        Bucket dec[7];
+        uint64_t pf_slices = 0;
+        uint64_t pf_tokens = 0;
+        double pf_wall_ms = 0.0;
+    };
+
     int total_slots() const { return num_slots_; }
     int slots_processing() const { return slots_busy_.load(std::memory_order_relaxed); }
     int slots_idle() const { return std::max(0, num_slots_ - slots_processing()); }
     int queue_depth() const { return queue_depth_.load(std::memory_order_relaxed); }
+    StepTelemetry telemetry_snapshot() const {
+        std::lock_guard<std::mutex> lk(telem_mu_);
+        return telem_;
+    }
 
 private:
     struct SlotState {
@@ -1044,11 +1062,71 @@ private:
         sl.prefill_started = sl.prefill_done = sl.slot_done = sl.sys_cp_pending = sl.had_concurrent_batch = false;
     }
 
+    void record_decode_step(int bucket, int n_toks, double dt_ms) {
+        if (bucket < 0 || bucket >= 7 || n_toks <= 0 || dt_ms <= 0.0) return;
+        std::lock_guard<std::mutex> lk(telem_mu_);
+        auto& b = telem_.dec[bucket];
+        b.steps += 1;
+        b.tokens += (uint64_t)n_toks;
+        b.wall_ms += dt_ms;
+        telem_dirty_ = true;
+    }
+
+    void record_prefill_slice(int n_toks, double dt_ms) {
+        if (n_toks <= 0 || dt_ms <= 0.0) return;
+        std::lock_guard<std::mutex> lk(telem_mu_);
+        telem_.pf_slices += 1;
+        telem_.pf_tokens += (uint64_t)n_toks;
+        telem_.pf_wall_ms += dt_ms;
+        telem_dirty_ = true;
+    }
+
+    void maybe_log_telemetry() {
+        StepTelemetry snap{};
+        {
+            std::lock_guard<std::mutex> lk(telem_mu_);
+            if (!telem_dirty_) return;
+            telem_dirty_ = false;
+            snap = telem_;
+        }
+        char line[640];
+        int off = std::snprintf(line, sizeof(line), "[nc-http] telemetry:");
+        const char* names[7] = {"b1_mtp", "b1_base", "b2", "b3", "b4", "b5", "b6"};
+        const int streams[7] = {1, 1, 2, 3, 4, 5, 6};
+        for (int i = 0; i < 7; ++i) {
+            const auto& b = snap.dec[i];
+            if (b.steps == 0 || b.wall_ms <= 0.0) continue;
+            const double agg = 1000.0 * (double)b.tokens / b.wall_ms;
+            if (off < (int)sizeof(line) - 1) {
+                if (streams[i] > 1) {
+                    off += std::snprintf(line + off, sizeof(line) - (size_t)off,
+                                         " %s=%.1f(%.1f/s,%llut/%llust)", names[i], agg,
+                                         agg / (double)streams[i],
+                                         (unsigned long long)b.tokens, (unsigned long long)b.steps);
+                } else {
+                    off += std::snprintf(line + off, sizeof(line) - (size_t)off,
+                                         " %s=%.1f(%llut/%llust)", names[i], agg,
+                                         (unsigned long long)b.tokens, (unsigned long long)b.steps);
+                }
+            }
+        }
+        if (snap.pf_slices > 0 && snap.pf_wall_ms > 0.0 && off < (int)sizeof(line) - 1) {
+            const double pf_tps = 1000.0 * (double)snap.pf_tokens / snap.pf_wall_ms;
+            off += std::snprintf(line + off, sizeof(line) - (size_t)off,
+                                 " pp_gpu=%.1f(%llut/%llusl)", pf_tps,
+                                 (unsigned long long)snap.pf_tokens, (unsigned long long)snap.pf_slices);
+        }
+        std::fprintf(stderr, "%s\n", line);
+        std::fflush(stderr);
+    }
+
     void finish_slot(int s, const int* final_toks = nullptr, int n_final_toks = 0) {
         auto& sl = slots_[(size_t)s];
         if (!sl.job) return;
         const auto now = std::chrono::steady_clock::now();
-        if (sl.prefill_done && sl.gen_emitted > 0 && eng_.slot_pos(s) >= 16) {
+        if (!sl.prefill_done) {
+            eng_.release_prefill_scratch_now();
+        } else if (sl.gen_emitted > 0 && eng_.slot_pos(s) >= 16) {
             eng_.save_prefix_checkpoint_slot(s);
         }
         slot_lru_ts_[(size_t)s] = ++lru_clock_;
@@ -1075,6 +1153,8 @@ private:
         done_job->cv.notify_all();
         sl.job.reset();
         sl.prefill_started = sl.prefill_done = sl.slot_done = sl.sys_cp_pending = sl.had_concurrent_batch = false;
+        completed_jobs_++;
+        if (completed_jobs_ % 25 == 0) maybe_log_telemetry();
     }
 
     void update_busy_count() {
@@ -1105,6 +1185,11 @@ private:
                 int busy_now = 0;
                 for (int s = 0; s < num_slots_; ++s) if (slots_[(size_t)s].job) ++busy_now;
                 slots_busy_.store(busy_now, std::memory_order_relaxed);
+                if (busy_now == 0 && pending_.empty()) {
+                    lk.unlock();
+                    maybe_log_telemetry();
+                    lk.lock();
+                }
                 if (busy_now == 0 && pending_.empty()) {
                     cv_.wait(lk, [&]() { return stop_flag_.load(std::memory_order_acquire) || !pending_.empty(); });
                     if (stop_flag_.load(std::memory_order_acquire)) break;
@@ -1268,9 +1353,11 @@ private:
                     std::vector<int> step_toks;
                     const uint64_t ma0 = eng_.stats().mtp_accepted;
                     const uint64_t md0 = eng_.stats().mtp_drafted;
+                    const auto dec_t0 = std::chrono::steady_clock::now();
                     const bool ok = (sl.job->sp.temp <= 0.0f)
                         ? eng_.step_mtp_greedy_slot(solo_s, sl.cur_tok, opts_.mtp_depth, step_toks, err)
                         : eng_.step_mtp_sample_slot(solo_s, sl.cur_tok, opts_.mtp_depth, sl.job->sp, sl.rng, step_toks, err);
+                    const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dec_t0).count();
                     const auto& st_after = eng_.stats();
                     if (st_after.mtp_accepted >= ma0) sl.mtp_acc += (st_after.mtp_accepted - ma0);
                     if (st_after.mtp_drafted  >= md0) sl.mtp_drf += (st_after.mtp_drafted  - md0);
@@ -1288,6 +1375,7 @@ private:
                                 break;
                             }
                         }
+                        record_decode_step(0, (int)emit_toks.size(), dec_ms);
                         if (sl.slot_done) {
                             finish_slot(solo_s, emit_toks.data(), (int)emit_toks.size());
                         } else {
@@ -1310,9 +1398,13 @@ private:
                         sp_arr[b] = sl.job->sp;
                         seeds[b] = sl.rng();
                     }
-                    if (!eng_.forward_batch_slots_sample(dec_slots, in_toks, n_dec, sp_arr, seeds, out_toks, err)) {
+                    const auto dec_t0 = std::chrono::steady_clock::now();
+                    const bool ok = eng_.forward_batch_slots_sample(dec_slots, in_toks, n_dec, sp_arr, seeds, out_toks, err);
+                    const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dec_t0).count();
+                    if (!ok) {
                         for (int b = 0; b < n_dec; ++b) fail_slot(dec_slots[b], err);
                     } else {
+                        record_decode_step(n_dec, n_dec, dec_ms);
                         for (int b = 0; b < n_dec; ++b) {
                             auto& sl = slots_[(size_t)dec_slots[b]];
                             const int tid = out_toks[b];
@@ -1456,6 +1548,9 @@ private:
                     }
 
                     if (img_ok) {
+                        if (n_dec == 0 && eng_.mtp_loaded() && !eng_.mtp_valid_for_slot(pf_slot)) {
+                            eng_.claim_mtp_for_slot(pf_slot);
+                        }
                         const int rem_room = opts_.max_ctx - total_n;
                         if (rem_room < 1) {
                             err = "No context room left after multimodal prefill";
@@ -1504,12 +1599,15 @@ private:
                                 while (cp_idx < cp_splits.size() && cp_splits[cp_idx] <= pos) ++cp_idx;
                                 const int next_cp = (cp_idx < cp_splits.size() && cp_splits[cp_idx] <= to) ? cp_splits[cp_idx] : to;
                                 const int step_end = std::min(next_cp, pos + pf_step_cap);
+                                const auto pf_t0 = std::chrono::steady_clock::now();
                                 eng_.set_defer_prefill_release(n_dec == 0);
                                 if (!eng_.forward_tokens_slot(pf_slot, canonical_ids.data() + pos, step_end - pos,
                                                               false, nullptr, nullptr, err)) {
                                     eng_.release_prefill_scratch_now();
                                     return false;
                                 }
+                                record_prefill_slice(step_end - pos,
+                                                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf_t0).count());
                                 pos = step_end;
                                 if (cp_idx < cp_splits.size() && pos == cp_splits[cp_idx]) {
                                     eng_.save_prefix_checkpoint_slot(pf_slot);
@@ -1536,6 +1634,7 @@ private:
                             }
                             const int skip = cur - sp.pos_start;
                             const int take = sp.n_tokens - skip;
+                            const auto pf_t0 = std::chrono::steady_clock::now();
                             eng_.set_defer_prefill_release(n_dec == 0);
                             img_ok = eng_.forward_embeddings_bf16_slot(
                                 pf_slot,
@@ -1543,6 +1642,10 @@ private:
                                 take,
                                 canonical_ids.data() + cur,
                                 false, nullptr, nullptr, err);
+                            if (img_ok) {
+                                record_prefill_slice(take,
+                                                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf_t0).count());
+                            }
                             cur += take;
                         }
                         if (img_ok) {
@@ -1566,11 +1669,16 @@ private:
                                         was_cancelled = true;
                                         img_ok = false;
                                     } else {
+                                        const auto pf_t0 = std::chrono::steady_clock::now();
                                         eng_.set_defer_prefill_release(false);
                                         img_ok = eng_.forward_and_sample_slot(
                                             pf_slot, canonical_ids.data() + cur, total_n - cur,
                                             job.sp.temp, job.sp.top_p, job.sp.min_p, job.sp.top_k,
                                             sl.rng(), &first_tok, err);
+                                        if (img_ok) {
+                                            record_prefill_slice(total_n - cur,
+                                                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf_t0).count());
+                                        }
                                     }
                                 }
                             }
@@ -1734,6 +1842,7 @@ private:
                         continue;
                     }
                     const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - chunk_t0).count();
+                    record_prefill_slice(take, dt_s * 1000.0);
                     if (take >= 512 && dt_s > 1e-4) {
                         ewma_pp_tps_ = 0.7 * ewma_pp_tps_ + 0.3 * std::clamp((double)take / dt_s, 200.0, 4000.0);
                     }
@@ -1753,6 +1862,7 @@ private:
                             continue;
                         }
                         const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - chunk_t0).count();
+                        record_prefill_slice(slice_max, dt_s * 1000.0);
                         if (slice_max >= 512 && dt_s > 1e-4) {
                             ewma_pp_tps_ = 0.7 * ewma_pp_tps_ + 0.3 * std::clamp((double)slice_max / dt_s, 200.0, 4000.0);
                         }
@@ -1767,6 +1877,7 @@ private:
                             continue;
                         }
                         const auto now = std::chrono::steady_clock::now();
+                        record_prefill_slice(rem, std::chrono::duration<double, std::milli>(now - chunk_t0).count());
                         if (n >= 16) eng_.save_prefix_checkpoint_slot(pf_slot);
                         const auto& st = eng_.stats();
                         sl.stat_lookups_0 = st.total_expert_lookups;
@@ -1913,6 +2024,10 @@ private:
     uint32_t next_img_id_ = 1;
     double ewma_pp_tps_ = 1200.0;
     int dec_steps_since_pf_ = 0;
+    uint64_t completed_jobs_ = 0;
+    mutable std::mutex telem_mu_;
+    StepTelemetry telem_{};
+    bool telem_dirty_ = false;
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::shared_ptr<HttpGenJob>> pending_;
@@ -2127,6 +2242,7 @@ inline int run_openai_http_server(NcEngine& eng,
         }
 
         if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
+            const auto telem = sched->telemetry_snapshot();
             std::ostringstream oss;
             oss << "{\"status\":\"ok\",\"arch\":\"nemochonk\",\"model\":\"" << json_escape(model_id)
                 << "\",\"gpus\":" << pl.num_gpus
@@ -2141,7 +2257,28 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"max_ctx\":" << opts.max_ctx
                 << ",\"vram_experts\":" << pl.total_vram_experts
                 << ",\"total_experts\":" << pl.total_moe_experts
-                << ",\"requests_served\":" << req_counter.load(std::memory_order_relaxed) << "}";
+                << ",\"requests_served\":" << req_counter.load(std::memory_order_relaxed)
+                << std::fixed << std::setprecision(1)
+                << ",\"decode_buckets\":{";
+            const char* bnames[7] = {"b1_mtp", "b1_base", "b2", "b3", "b4", "b5", "b6"};
+            const int bstreams[7] = {1, 1, 2, 3, 4, 5, 6};
+            const int max_b = std::min(6, std::max(1, sched->total_slots()));
+            for (int bi = 0; bi <= max_b; ++bi) {
+                const auto& bk = telem.dec[bi];
+                const double agg = (bk.wall_ms > 0.0) ? (1000.0 * (double)bk.tokens / bk.wall_ms) : 0.0;
+                const double per = agg / (double)bstreams[bi];
+                if (bi > 0) oss << ",";
+                oss << "\"" << bnames[bi] << "\":{\"steps\":" << bk.steps
+                    << ",\"tokens\":" << bk.tokens
+                    << ",\"wall_ms\":" << bk.wall_ms
+                    << ",\"agg_tok_s\":" << agg
+                    << ",\"per_stream_tok_s\":" << per << "}";
+            }
+            const double pf_tps = (telem.pf_wall_ms > 0.0) ? (1000.0 * (double)telem.pf_tokens / telem.pf_wall_ms) : 0.0;
+            oss << "},\"prefill_gpu\":{\"slices\":" << telem.pf_slices
+                << ",\"tokens\":" << telem.pf_tokens
+                << ",\"wall_ms\":" << telem.pf_wall_ms
+                << ",\"tok_s\":" << pf_tps << "}}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             return;
         }
