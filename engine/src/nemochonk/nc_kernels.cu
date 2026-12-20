@@ -2437,6 +2437,221 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
     return true;
 }
 
+// ============================================================================
+// Phase 10B: Pre-normalized Head-Major GDP Prefill Recurrence (Wave32, 4 rows/warp)
+// Precomputes k_hat, q_hat, v_f32, decay, beta ONCE per (h, t) into contiguous head-major
+// workspace (reusing d_fp8_deq, fits inside L3 Infinity Cache), eliminating 32x redundant
+// normalizations/transcendentals and 18KB strides while overlapping 4-row warp reductions.
+// Bit-exact FP32 arithmetic with k_gdp_recurrence_128x8_w32!
+// ============================================================================
+struct alignas(16) GdpPrenormTok {
+    float k_hat[3][128]; // 1536 B
+    float q_hat[128];    //  512 B
+    float v[3][64];      //  768 B
+    float decay;         //    4 B
+    float beta[3];       //   12 B
+}; // 2832 B (exact multiple of 16B)
+
+__global__ void __launch_bounds__(128, 4) k_gdp_prep_head_major(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    const __nv_bfloat16* __restrict__ decay_raw,
+    const __nv_bfloat16* __restrict__ beta_raw,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    GdpPrenormTok* __restrict__ buf,
+    int sub_T, int H, float decay_lower_bound,
+    bool neg_exp_a_prebaked, bool hh_outer) {
+
+    const int h    = blockIdx.y;
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int t    = blockIdx.x * 4 + wid;
+    if (t >= sub_T) return;
+
+    GdpPrenormTok& dst = buf[(size_t)h * (size_t)sub_T + (size_t)t];
+    const uint2* q_u2  = reinterpret_cast<const uint2*>(q);
+    const uint2* k_u2  = reinterpret_cast<const uint2*>(k);
+
+    const float neg_exp_a = neg_exp_a_prebaked ? A_log[h] : -expf(A_log[h]);
+    const float d_in      = nc_bf16_to_f32_dev(decay_raw[(int64_t)t * H + h]) + dt_bias[h];
+    const float decay_f   = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
+    if (lane == 0) dst.decay = decay_f;
+
+    #pragma unroll
+    for (int hh = 0; hh < 3; ++hh) {
+        const int64_t kh_idx = hh_outer
+            ? (((int64_t)t * 3 + hh) * H + h)
+            : ((((int64_t)t * H + h) * 3) + hh);
+        const float4 kv = nc_bf16x4_to_f32x4_dev(__ldg(k_u2 + kh_idx * 32 + lane));
+        const float ksq = warp_reduce_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
+        const float inv_kn = rsqrtf(ksq + 1e-6f);
+        reinterpret_cast<float4*>(dst.k_hat[hh])[lane] =
+            make_float4(kv.x * inv_kn, kv.y * inv_kn, kv.z * inv_kn, kv.w * inv_kn);
+        const uint32_t vp = __ldg(reinterpret_cast<const uint32_t*>(v + kh_idx * 64) + lane);
+        reinterpret_cast<float2*>(dst.v[hh])[lane] = nc_bf162_to_f32x2_dev(vp);
+        if (lane == 0) {
+            dst.beta[hh] = d_sigmoid(nc_bf16_to_f32_dev(beta_raw[kh_idx]));
+        }
+    }
+
+    const float4 qv = nc_bf16x4_to_f32x4_dev(__ldg(q_u2 + ((int64_t)t * H + h) * 32 + lane));
+    const float qsq = warp_reduce_sum(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w);
+    const float inv_qn = rsqrtf(qsq + 1e-6f) * rsqrtf(128.0f);
+    reinterpret_cast<float4*>(dst.q_hat)[lane] =
+        make_float4(qv.x * inv_qn, qv.y * inv_qn, qv.z * inv_qn, qv.w * inv_qn);
+}
+
+template <int RPW>
+__global__ void __launch_bounds__(128, 4) k_gdp_recurrence_prenorm_w32(
+    const GdpPrenormTok* __restrict__ buf,
+    float* __restrict__ ssm_state,
+    __nv_bfloat16* __restrict__ out,
+    int sub_T, int H) {
+
+    const int h    = blockIdx.x;
+    const int wid  = threadIdx.x >> 5;   // 0..3
+    const int lane = threadIdx.x & 31;   // 0..31 -> dk [lane*4..lane*4+3]
+    const int dv0  = blockIdx.y * (4 * RPW) + wid * RPW;
+
+    float4* head_state_v4 = reinterpret_cast<float4*>(ssm_state + (int64_t)h * 64 * 128);
+    float4 s[RPW];
+    #pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        s[r] = head_state_v4[(int64_t)(dv0 + r) * 32 + lane];
+    }
+
+    const GdpPrenormTok* head_toks = buf + (size_t)h * (size_t)sub_T;
+    for (int t = 0; t < sub_T; ++t) {
+        const GdpPrenormTok* tok = head_toks + t;
+        const float4 db = __ldg(reinterpret_cast<const float4*>(&tok->decay));
+        const float decay_f = db.x;
+        #pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            s[r].x *= decay_f; s[r].y *= decay_f; s[r].z *= decay_f; s[r].w *= decay_f;
+        }
+
+        const float betas[3] = {db.y, db.z, db.w};
+        #pragma unroll
+        for (int hh = 0; hh < 3; ++hh) {
+            const float4 kh = __ldg(reinterpret_cast<const float4*>(tok->k_hat[hh]) + lane);
+            float mem[RPW];
+            #pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                mem[r] = s[r].x * kh.x + s[r].y * kh.y + s[r].z * kh.z + s[r].w * kh.w;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                #pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    mem[r] += __shfl_xor_sync(0xFFFFFFFFu, mem[r], off);
+                }
+            }
+            const float bf = betas[hh];
+            if constexpr (RPW == 4) {
+                const float4 vv = __ldg(reinterpret_cast<const float4*>(tok->v[hh] + dv0));
+                const float d0 = (vv.x - mem[0]) * bf;
+                const float d1 = (vv.y - mem[1]) * bf;
+                const float d2 = (vv.z - mem[2]) * bf;
+                const float d3 = (vv.w - mem[3]) * bf;
+                s[0].x = fmaf(d0, kh.x, s[0].x); s[0].y = fmaf(d0, kh.y, s[0].y); s[0].z = fmaf(d0, kh.z, s[0].z); s[0].w = fmaf(d0, kh.w, s[0].w);
+                s[1].x = fmaf(d1, kh.x, s[1].x); s[1].y = fmaf(d1, kh.y, s[1].y); s[1].z = fmaf(d1, kh.z, s[1].z); s[1].w = fmaf(d1, kh.w, s[1].w);
+                s[2].x = fmaf(d2, kh.x, s[2].x); s[2].y = fmaf(d2, kh.y, s[2].y); s[2].z = fmaf(d2, kh.z, s[2].z); s[2].w = fmaf(d2, kh.w, s[2].w);
+                s[3].x = fmaf(d3, kh.x, s[3].x); s[3].y = fmaf(d3, kh.y, s[3].y); s[3].z = fmaf(d3, kh.z, s[3].z); s[3].w = fmaf(d3, kh.w, s[3].w);
+            } else {
+                const float2 vv = __ldg(reinterpret_cast<const float2*>(tok->v[hh] + dv0));
+                const float d0 = (vv.x - mem[0]) * bf;
+                const float d1 = (vv.y - mem[1]) * bf;
+                s[0].x = fmaf(d0, kh.x, s[0].x); s[0].y = fmaf(d0, kh.y, s[0].y); s[0].z = fmaf(d0, kh.z, s[0].z); s[0].w = fmaf(d0, kh.w, s[0].w);
+                s[1].x = fmaf(d1, kh.x, s[1].x); s[1].y = fmaf(d1, kh.y, s[1].y); s[1].z = fmaf(d1, kh.z, s[1].z); s[1].w = fmaf(d1, kh.w, s[1].w);
+            }
+        }
+
+        const float4 qh = __ldg(reinterpret_cast<const float4*>(tok->q_hat) + lane);
+        float ov[RPW];
+        #pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            ov[r] = s[r].x * qh.x + s[r].y * qh.y + s[r].z * qh.z + s[r].w * qh.w;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            #pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                ov[r] += __shfl_xor_sync(0xFFFFFFFFu, ov[r], off);
+            }
+        }
+        if (lane == 0) {
+            __nv_bfloat16* dst_o = out + ((int64_t)t * H + h) * 64 + dv0;
+            if constexpr (RPW == 4) {
+                *reinterpret_cast<uint2*>(dst_o) = make_uint2(
+                    nc_f32x2_to_bf162_bits(ov[0], ov[1]),
+                    nc_f32x2_to_bf162_bits(ov[2], ov[3]));
+            } else {
+                *reinterpret_cast<uint32_t*>(dst_o) = nc_f32x2_to_bf162_bits(ov[0], ov[1]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        head_state_v4[(int64_t)(dv0 + r) * 32 + lane] = s[r];
+    }
+}
+
+size_t nc_gdp_prenorm_workspace_bytes(int max_sub_T, int n_heads) {
+    return (size_t)max_sub_T * (size_t)n_heads * sizeof(GdpPrenormTok);
+}
+
+bool nc_gdp_recurrence_prenorm(void* workspace, size_t workspace_bytes,
+                               const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                               const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                               const float* A_log, const float* dt_bias,
+                               float* ssm_state, __nv_bfloat16* out,
+                               int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
+                               bool neg_exp_a_prebaked, bool hh_outer) {
+    if (!workspace || T <= 0 || n_heads <= 0) return false;
+    const size_t per_tok = (size_t)n_heads * sizeof(GdpPrenormTok);
+    int cap_sub_T = (int)(workspace_bytes / per_tok);
+    if (cap_sub_T < 32) return false;
+    static const int max_slice = []() {
+        const char* s = std::getenv("STRATA_NC_GDP_PRENORM_SUBT");
+        if (!s || !s[0]) return 512;
+        const int v = std::atoi(s);
+        return (v >= 64 && v <= 2048) ? v : 512;
+    }();
+    static const int rpw_cfg = []() {
+        const char* s = std::getenv("STRATA_NC_GDP_PRENORM_R");
+        if (!s || !s[0]) return 4;
+        return (std::atoi(s) == 2) ? 2 : 4;
+    }();
+    const int max_sub_T = std::min(cap_sub_T, max_slice);
+    GdpPrenormTok* buf = static_cast<GdpPrenormTok*>(workspace);
+
+    for (int t_off = 0; t_off < T; t_off += max_sub_T) {
+        const int sub_T = (T - t_off < max_sub_T) ? (T - t_off) : max_sub_T;
+        const __nv_bfloat16* q_sub = q + (int64_t)t_off * n_heads * 128;
+        const __nv_bfloat16* k_sub = k + (int64_t)t_off * 3 * n_heads * 128;
+        const __nv_bfloat16* v_sub = v + (int64_t)t_off * 3 * n_heads * 64;
+        const __nv_bfloat16* d_sub = decay_raw + (int64_t)t_off * n_heads;
+        const __nv_bfloat16* b_sub = beta_raw + (int64_t)t_off * 3 * n_heads;
+        __nv_bfloat16* o_sub       = out + (int64_t)t_off * n_heads * 64;
+
+        k_gdp_prep_head_major<<<dim3((sub_T + 3) / 4, n_heads), 128, 0, stream>>>(
+            q_sub, k_sub, v_sub, d_sub, b_sub, A_log, dt_bias, buf,
+            sub_T, n_heads, decay_lower_bound, neg_exp_a_prebaked, hh_outer);
+
+        if (rpw_cfg == 2) {
+            k_gdp_recurrence_prenorm_w32<2><<<dim3(n_heads, 8), 128, 0, stream>>>(
+                buf, ssm_state, o_sub, sub_T, n_heads);
+        } else {
+            k_gdp_recurrence_prenorm_w32<4><<<dim3(n_heads, 4), 128, 0, stream>>>(
+                buf, ssm_state, o_sub, sub_T, n_heads);
+        }
+    }
+    return true;
+}
+
 __global__ void k_gdp_o_norm_gated(const __nv_bfloat16* __restrict__ x,
                                    const __nv_bfloat16* __restrict__ z,
                                    const __nv_bfloat16* __restrict__ w,

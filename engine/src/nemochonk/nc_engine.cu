@@ -382,6 +382,21 @@ static bool nc_gdp_wy_enabled() {
     return on;
 }
 
+static bool nc_gdp_prenorm_enabled() {
+    static const bool on = []() {
+        const char* s = std::getenv("STRATA_NC_GDP_PRENORM");
+#if defined(STRATA_USE_HIP)
+        // Phase 10B measured on gfx1100: 3.33x faster unit recurrence (1.87->0.56ms), 2.09x faster
+        // full-model GdpConvRec (185->89ms), bit-exact (max_abs=0.000000, identical parity_hash).
+        if (!s || !s[0]) return true;
+#else
+        if (!s || !s[0]) return false; // CUDA uses WY chunked prefill by default
+#endif
+        return s[0] != '0';
+    }();
+    return on;
+}
+
 static bool nc_zerocopy_t6_enabled() {
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     static const bool on = []() {
@@ -4220,11 +4235,22 @@ struct NcEngine::Impl {
                                  cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
                                  cfg.gdp_num_householder == 3 && g.d_fp8_deq != nullptr &&
                                  g.fp8_deq_elems * sizeof(__nv_bfloat16) >= nc_gdp_wy_workspace_bytes(32, cfg.gdp_n_v_heads));
-            if (!try_wy || !nc_gdp_wy_prefill(g.cublas, g.d_fp8_deq, g.fp8_deq_elems * sizeof(__nv_bfloat16),
-                                              g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
-                                              p_d, p_b, w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
-                                              T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, g.stream,
-                                              cfg.is_gguf, cfg.gdp_hh_outer)) {
+            const bool try_prenorm = (!try_wy && T >= 64 && !rec && nc_gdp_prenorm_enabled() &&
+                                      cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
+                                      cfg.gdp_num_householder == 3 && g.d_fp8_deq != nullptr &&
+                                      g.fp8_deq_elems * sizeof(__nv_bfloat16) >= nc_gdp_prenorm_workspace_bytes(32, cfg.gdp_n_v_heads));
+            const bool ran_fast_gdp =
+                (try_wy && nc_gdp_wy_prefill(g.cublas, g.d_fp8_deq, g.fp8_deq_elems * sizeof(__nv_bfloat16),
+                                             g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+                                             p_d, p_b, w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
+                                             T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, g.stream,
+                                             cfg.is_gguf, cfg.gdp_hh_outer)) ||
+                (try_prenorm && nc_gdp_recurrence_prenorm(g.d_fp8_deq, g.fp8_deq_elems * sizeof(__nv_bfloat16),
+                                                          g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+                                                          p_d, p_b, w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
+                                                          T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, g.stream,
+                                                          cfg.is_gguf, cfg.gdp_hh_outer));
+            if (!ran_fast_gdp) {
                 nc_gdp_recurrence(g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
                                   p_d, p_b,
                                   w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,

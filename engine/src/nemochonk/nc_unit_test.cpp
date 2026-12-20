@@ -269,6 +269,42 @@ static bool test_gdp_recurrence_parity() {
         wy_ok = ran && (o_cos > 0.9999) && (s_cos > 0.9999);
         std::printf("[%s] GDP WY Chunked Prefill (T=%d, H=%d): out_cos=%.7f state_cos=%.7f | seq=%.3fms wy=%.3fms (%.2fx)\n",
                     wy_ok ? "PASS/CHECK" : "FAIL", Tw, H, o_cos, s_cos, ms_seq / 3.0f, ms_wy / 3.0f, ms_seq / (ms_wy + 1e-6f));
+
+        // Phase 10B: verify Pre-normalized Head-Major GDP Prefill vs sequential GPU recurrence (T=1024, H=24)
+        const size_t pn_bytes = nc_gdp_prenorm_workspace_bytes(512, H);
+        void* dpn = nullptr;
+        cudaMalloc(&dpn, pn_bytes);
+        cudaMemset(dssm_wy, 0, state.size() * 4);
+        cudaMemset(dout_wy, 0, (size_t)Tw * H * dv * 2);
+        bool ran_pn = nc_gdp_recurrence_prenorm(dpn, pn_bytes, dqw, dkw, dvw, ddecw, dbetw, dA, ddt, dssm_wy, dout_wy, Tw, H, -1e30f, 0, false, true);
+        cudaDeviceSynchronize();
+        cudaMemcpy(o_wy.data(), dout_wy, o_wy.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(s_wy.data(), dssm_wy, s_wy.size() * 4, cudaMemcpyDeviceToHost);
+        double pdot = 0, pna = 0, pnb = 0, psdot = 0, psna = 0, psnb = 0, pmax = 0;
+        for (size_t i = 0; i < o_seq.size(); ++i) {
+            double a = bf16_to_f32(o_seq[i]), b = bf16_to_f32(o_wy[i]);
+            pdot += a * b; pna += a * a; pnb += b * b;
+            pmax = std::max(pmax, std::abs(a - b));
+        }
+        for (size_t i = 0; i < s_seq.size(); ++i) {
+            double a = s_seq[i], b = s_wy[i];
+            psdot += a * b; psna += a * a; psnb += b * b;
+        }
+        double po_cos = pdot / (std::sqrt(pna * pnb) + 1e-12);
+        double ps_cos = psdot / (std::sqrt(psna * psnb) + 1e-12);
+        cudaEventRecord(e1);
+        for (int it = 0; it < 3; ++it)
+            nc_gdp_recurrence_prenorm(dpn, pn_bytes, dqw, dkw, dvw, ddecw, dbetw, dA, ddt, dssm_wy, dout_wy, Tw, H, -1e30f, 0, false, true);
+        cudaEventRecord(e2);
+        cudaEventSynchronize(e2);
+        float ms_pn = 0;
+        cudaEventElapsedTime(&ms_pn, e1, e2);
+        bool pn_ok = ran_pn && (po_cos > 0.999999) && (ps_cos > 0.999999) && (pmax < 1e-3);
+        std::printf("[%s] Phase 10B GDP Prenorm Head-Major (T=%d, H=%d): out_cos=%.7f state_cos=%.7f max_abs=%.6f | seq=%.3fms prenorm=%.3fms (%.2fx)\n",
+                    pn_ok ? "PASS/CHECK" : "FAIL", Tw, H, po_cos, ps_cos, pmax, ms_seq / 3.0f, ms_pn / 3.0f, ms_seq / (ms_pn + 1e-6f));
+        wy_ok = wy_ok && pn_ok;
+        cudaFree(dpn);
+
         cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
         cublasDestroy(cublas);
         cudaFree(dqw); cudaFree(dkw); cudaFree(dvw); cudaFree(ddecw); cudaFree(dbetw);
