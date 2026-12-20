@@ -2828,6 +2828,49 @@ void nc_dsa_kv_idx_append_batch(const __nv_bfloat16* k, const __nv_bfloat16* v,
     }
 }
 
+__global__ void k_dsa_kv_copy_row(uint8_t* __restrict__ k_cache,
+                                  uint8_t* __restrict__ v_cache,
+                                  uint8_t* __restrict__ idx_k_cache,
+                                  __half* __restrict__ idx_k_scale,
+                                  int dst_row, int src_row,
+                                  size_t kv_row_b, size_t idx_row_b, size_t sc_row_elems) {
+    const int tid = threadIdx.x;
+    const size_t k_dst = (size_t)dst_row * kv_row_b;
+    const size_t k_src = (size_t)src_row * kv_row_b;
+    for (size_t i = (size_t)tid; i < kv_row_b; i += 256u) {
+        k_cache[k_dst + i] = k_cache[k_src + i];
+        v_cache[k_dst + i] = v_cache[k_src + i];
+    }
+    const size_t i_dst = (size_t)dst_row * idx_row_b;
+    const size_t i_src = (size_t)src_row * idx_row_b;
+    for (size_t i = (size_t)tid; i < idx_row_b; i += 256u) {
+        idx_k_cache[i_dst + i] = idx_k_cache[i_src + i];
+    }
+    if (idx_k_scale != nullptr && sc_row_elems > 0u) {
+        const size_t s_dst = (size_t)dst_row * sc_row_elems;
+        const size_t s_src = (size_t)src_row * sc_row_elems;
+        for (size_t i = (size_t)tid; i < sc_row_elems; i += 256u) {
+            idx_k_scale[s_dst + i] = idx_k_scale[s_src + i];
+        }
+    }
+}
+
+void nc_dsa_kv_copy_row(void* k_cache, void* v_cache, void* idx_k_cache, __half* idx_k_scale,
+                        int dst_row, int src_row, int head_dim, int idx_dim,
+                        cudaStream_t stream,
+                        NcKvType kv_type, NcIdxKvType idx_kv_type) {
+    if (dst_row == src_row || dst_row < 0 || src_row < 0) return;
+    const size_t kv_row_b = nc_kv_row_bytes(head_dim, kv_type);
+    const size_t idx_row_b = (idx_kv_type == NcIdxKvType::Q8_0)
+        ? (size_t)idx_dim
+        : ((size_t)idx_dim * sizeof(__nv_bfloat16));
+    const size_t sc_row_elems = (idx_kv_type == NcIdxKvType::Q8_0) ? (size_t)(idx_dim >> 5) : 0u;
+    k_dsa_kv_copy_row<<<1, 256, 0, stream>>>(
+        static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache),
+        static_cast<uint8_t*>(idx_k_cache), idx_k_scale,
+        dst_row, src_row, kv_row_b, idx_row_b, sc_row_elems);
+}
+
 template <NcIdxKvType IKV>
 __device__ __forceinline__ void d_load_idx_k8_f32(const void* idx_k_cache, const __half* idx_k_scale,
                                                   int j, int slane, bool valid, float out[8]) {
@@ -3249,6 +3292,10 @@ struct NcInt6 {
     int32_t v[6];
 };
 
+struct NcInt32 {
+    int32_t v[32];
+};
+
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     uint32_t u = __float_as_uint(f);
     // NaN sorts strictly below -inf (0u); normalize -0.0f to +0.0f so both tie identically.
@@ -3511,10 +3558,10 @@ __global__ void k_dsa_radix_topk_batch(const float* __restrict__ scores, int sco
                          kv_lens.v[b], topk);
 }
 
-// Multi-block 96-CU 12-bit parallel radix Top-K for long-context B<=6 decode & MTP verify
+// Multi-block 96-CU 12-bit parallel radix Top-K for long-context B<=6 decode, MTP verify & T<=32 prefill
 // Per-row scratch layout (stride >= 4100 + max_kv):
 //   [0..4095] g_hist, [4096..4099] g_meta {bound_bin, rem, out_cnt, cand_cnt}, [4100..] g_cand_idx
-__global__ void k_dsa_zero_hist12(NcInt6 kv_lens, int topk,
+__global__ void k_dsa_zero_hist12(NcInt32 kv_lens, int topk,
                                   uint32_t* __restrict__ scratch, size_t scratch_stride,
                                   int32_t* __restrict__ topk_out) {
     const int b = blockIdx.y;
@@ -3536,7 +3583,7 @@ __global__ void k_dsa_zero_hist12(NcInt6 kv_lens, int topk,
 
 __global__ void __launch_bounds__(256, 2)
 k_dsa_hist12(const float* __restrict__ scores, int score_stride,
-             NcInt6 kv_lens, int topk,
+             NcInt32 kv_lens, int topk,
              uint32_t* __restrict__ scratch, size_t scratch_stride) {
     const int b = blockIdx.y;
     const int kv_len = kv_lens.v[b];
@@ -3574,7 +3621,7 @@ k_dsa_hist12(const float* __restrict__ scores, int score_stride,
 }
 
 __global__ void __launch_bounds__(256, 2)
-k_dsa_find_bin12(NcInt6 kv_lens, int topk,
+k_dsa_find_bin12(NcInt32 kv_lens, int topk,
                  uint32_t* __restrict__ scratch, size_t scratch_stride) {
     const int b = blockIdx.y;
     const int kv_len = kv_lens.v[b];
@@ -3627,7 +3674,7 @@ k_dsa_find_bin12(NcInt6 kv_lens, int topk,
 
 __global__ void __launch_bounds__(256, 2)
 k_dsa_emit12(const float* __restrict__ scores, int score_stride,
-             NcInt6 kv_lens, int topk,
+             NcInt32 kv_lens, int topk,
              uint32_t* __restrict__ scratch, size_t scratch_stride,
              int32_t* __restrict__ topk_out) {
     const int b = blockIdx.y;
@@ -3715,7 +3762,7 @@ k_dsa_emit12(const float* __restrict__ scores, int score_stride,
 }
 
 __global__ void k_dsa_finish12(const float* __restrict__ scores, int score_stride,
-                               NcInt6 kv_lens, int topk,
+                               NcInt32 kv_lens, int topk,
                                uint32_t* __restrict__ scratch, size_t scratch_stride,
                                int32_t* __restrict__ topk_out) {
     const int b = blockIdx.y;
@@ -3938,27 +3985,34 @@ void nc_dsa_topk_from_scores(const float* scores, int score_stride,
                              cudaStream_t stream, uint32_t* topk_scratch,
                              size_t topk_scratch_stride, int topk_scratch_slots,
                              int force_mode) {
+    static const int prefill_min_kv = []() {
+        const char* v = std::getenv("STRATA_NC_TOPK12_PREFILL_MIN_KV");
+        if (!v || !v[0]) return 65536;
+        const int n = std::atoi(v);
+        return (n >= 8192) ? n : 65536;
+    }();
     const int max_kv = pos_start + T;
     const bool scratch_ok = (max_kv > topk) && (topk_scratch != nullptr) &&
                             ((topk_scratch_stride & 3u) == 0u) &&
                             (topk_scratch_stride >= nc_dsa_topk_scratch_row_u32(max_kv));
     if (force_mode != 1 && scratch_ok && (force_mode == 2 || max_kv > 8192)) {
         const int max_batch = (topk_scratch_slots > 0)
-            ? ((topk_scratch_slots < 6) ? topk_scratch_slots : 6)
+            ? ((topk_scratch_slots < 32) ? topk_scratch_slots : 32)
             : ((T <= 6) ? T : 1);
         // Empirically tuned on gfx1100 (T=32): 1-launch k_dsa_radix_topk beats 6-row mini-batch
-        // launches up through 64K; above 64K, 96-CU 12-bit mini-batches win by 1.5x to 3.0x.
-        if (force_mode == 2 || T <= max_batch || (max_batch >= 4 && max_kv > 65536)) {
+        // launches up through 64K; with 32-row scratch (0 extra VRAM via d_fp8_deq), all 32 rows
+        // run in 5 launches instead of 30 above prefill_min_kv!
+        if (force_mode == 2 || T <= max_batch || (max_batch >= 4 && max_kv > prefill_min_kv)) {
             for (int t0 = 0; t0 < T; t0 += max_batch) {
                 const int tb = (T - t0 < max_batch) ? (T - t0) : max_batch;
-                NcInt6 kv_lens{};
+                NcInt32 kv_lens{};
                 int local_max = 0;
                 for (int i = 0; i < tb; ++i) {
                     kv_lens.v[i] = pos_start + t0 + i + 1;
                     if (kv_lens.v[i] > local_max) local_max = kv_lens.v[i];
                 }
                 int nb = (local_max + 4095) / 4096;
-                const int nb_cap = (tb == 1) ? 96 : ((96 + tb - 1) / tb);
+                const int nb_cap = (tb == 1) ? 96 : std::max(4, (192 + tb - 1) / tb);
                 if (nb > nb_cap) nb = nb_cap;
                 if (nb < 1) nb = 1;
                 const float* sc_sub = scores + (int64_t)t0 * score_stride;
@@ -4063,13 +4117,15 @@ void nc_dsa_indexer_topk_batch(const __nv_bfloat16* q_idx, const __nv_bfloat16* 
     if (max_kv > 8192 && topk_scratch != nullptr &&
         ((topk_scratch_stride & 3u) == 0u) &&
         topk_scratch_stride >= nc_dsa_topk_scratch_row_u32(max_kv)) {
+        NcInt32 kv_lens32{};
+        for (int b = 0; b < B; ++b) kv_lens32.v[b] = kv_lens.v[b];
         int nb = (max_kv + 4095) / 4096;
         if (nb > 96) nb = 96;
-        k_dsa_zero_hist12<<<dim3(4, B), 256, 0, stream>>>(kv_lens, topk, topk_scratch, topk_scratch_stride, topk_out);
-        k_dsa_hist12<<<dim3(nb, B), 256, 0, stream>>>(score_scratch, max_kv, kv_lens, topk, topk_scratch, topk_scratch_stride);
-        k_dsa_find_bin12<<<dim3(1, B), 256, 0, stream>>>(kv_lens, topk, topk_scratch, topk_scratch_stride);
-        k_dsa_emit12<<<dim3(nb, B), 256, 0, stream>>>(score_scratch, max_kv, kv_lens, topk, topk_scratch, topk_scratch_stride, topk_out);
-        k_dsa_finish12<<<dim3(1, B), 256, 0, stream>>>(score_scratch, max_kv, kv_lens, topk, topk_scratch, topk_scratch_stride, topk_out);
+        k_dsa_zero_hist12<<<dim3(4, B), 256, 0, stream>>>(kv_lens32, topk, topk_scratch, topk_scratch_stride, topk_out);
+        k_dsa_hist12<<<dim3(nb, B), 256, 0, stream>>>(score_scratch, max_kv, kv_lens32, topk, topk_scratch, topk_scratch_stride);
+        k_dsa_find_bin12<<<dim3(1, B), 256, 0, stream>>>(kv_lens32, topk, topk_scratch, topk_scratch_stride);
+        k_dsa_emit12<<<dim3(nb, B), 256, 0, stream>>>(score_scratch, max_kv, kv_lens32, topk, topk_scratch, topk_scratch_stride, topk_out);
+        k_dsa_finish12<<<dim3(1, B), 256, 0, stream>>>(score_scratch, max_kv, kv_lens32, topk, topk_scratch, topk_scratch_stride, topk_out);
     } else {
         k_dsa_radix_topk_batch<<<B, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, kv_lens, topk);
@@ -5645,10 +5701,12 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
     const GpuExpertGroup* __restrict__ groups,
     const int32_t* __restrict__ group_tok_ids,
     __nv_bfloat16* __restrict__ inter_out,
-    int inter_dim, int latent_dim, float clamp_scale, float inv_clamp) {
+    int inter_dim, int latent_dim, float clamp_scale, float inv_clamp,
+    int inter_tok_base = 0) {
 
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int cnt = grp.count;
+    const int inter_off = grp.tok_offset - inter_tok_base;
     __shared__ int32_t s_toks[8];
     __shared__ LutT    s_lut[256];
     init_e2m1_pair_lut_128(s_lut);
@@ -5656,7 +5714,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
     __syncthreads();
 
     if (cnt == 1) {
-        mxfp4_w1_batched_body(latent_in, grp.w1_packed, grp.w1_scale, s_toks[0], grp.tok_offset,
+        mxfp4_w1_batched_body(latent_in, grp.w1_packed, grp.w1_scale, s_toks[0], inter_off,
                               inter_out, inter_dim, latent_dim, clamp_scale, inv_clamp, s_lut);
         return;
     }
@@ -5703,7 +5761,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
             s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 4); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 2); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1);
             s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 4); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 2); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1);
             if (sub_lane == 0) {
-                const int64_t base = (int64_t)(grp.tok_offset + m) * inter_dim;
+                const int64_t base = (int64_t)(inter_off + m) * inter_dim;
                 inter_out[base + row0] = nc_f32_to_bf16_dev(d_clamped_relu2(s0, clamp_scale, inv_clamp));
                 inter_out[base + row1] = nc_f32_to_bf16_dev(d_clamped_relu2(s1, clamp_scale, inv_clamp));
             }
@@ -5736,7 +5794,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
             s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
             s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
             if (sub_lane == 0) {
-                inter_out[(int64_t)(grp.tok_offset + m) * inter_dim + row] =
+                inter_out[(int64_t)(inter_off + m) * inter_dim + row] =
                     nc_f32_to_bf16_dev(d_clamped_relu2(s, clamp_scale, inv_clamp));
             }
         }
@@ -5750,10 +5808,12 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
     const int32_t* __restrict__ group_tok_ids,
     const float* __restrict__ group_weights,
     float* __restrict__ latent_accum,
-    int latent_dim, int inter_dim) {
+    int latent_dim, int inter_dim,
+    int inter_tok_base = 0) {
 
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int cnt = grp.count;
+    const int inter_off = grp.tok_offset - inter_tok_base;
     __shared__ LutT s_lut[256];
     init_e2m1_pair_lut_128(s_lut);
     __syncthreads();
@@ -5761,7 +5821,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
     if (cnt == 1) {
         mxfp4_w2_batched_body(inter_in, grp.w2_packed, grp.w2_scale,
                               group_tok_ids[grp.tok_offset], group_weights[grp.tok_offset],
-                              grp.tok_offset, latent_accum, latent_dim, inter_dim, s_lut);
+                              inter_off, latent_accum, latent_dim, inter_dim, s_lut);
         return;
     }
 
@@ -5790,7 +5850,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
             #pragma unroll
             for (int m = 0; m < 4; ++m) {
                 if (m >= cnt) break;
-                const uint4* xb = reinterpret_cast<const uint4*>(inter_in + (int64_t)(grp.tok_offset + m) * inter_dim) + (blk << 2);
+                const uint4* xb = reinterpret_cast<const uint4*>(inter_in + (int64_t)(inter_off + m) * inter_dim) + (blk << 2);
                 float b0 = 0.0f, b1 = 0.0f;
                 dot8_mxfp4_2rows_lut(wv0.x, wv1.x, __ldg(xb + 0), s_lut, b0, b1);
                 dot8_mxfp4_2rows_lut(wv0.y, wv1.y, __ldg(xb + 1), s_lut, b0, b1);
@@ -5828,7 +5888,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
             #pragma unroll
             for (int m = 0; m < 8; ++m) {
                 if (m >= cnt) break;
-                const uint4* xb = reinterpret_cast<const uint4*>(inter_in + (int64_t)(grp.tok_offset + m) * inter_dim) + (blk << 2);
+                const uint4* xb = reinterpret_cast<const uint4*>(inter_in + (int64_t)(inter_off + m) * inter_dim) + (blk << 2);
                 acc[m] += dot32_mxfp4_bf16_lut(wv, sc_half, xb, s_lut);
             }
         }
@@ -5973,9 +6033,11 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     const GpuExpertGroup* __restrict__ groups,
     const int32_t* __restrict__ group_tok_ids,
     __nv_bfloat16* __restrict__ inter_out,
-    int inter_dim, int latent_dim, float clamp_scale, float inv_clamp) {
+    int inter_dim, int latent_dim, float clamp_scale, float inv_clamp,
+    int inter_tok_base = 0) {
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
     const GpuExpertGroup grp = groups[blockIdx.y];
+    const int inter_off = grp.tok_offset - inter_tok_base;
     const int row0 = blockIdx.x * 32;
     const int tid  = threadIdx.x;       // 0..63
     const int wid  = tid >> 5;          // 0..1
@@ -6077,20 +6139,21 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
         const int c0 = 2 * tig;
         const int c1 = c0 + 1;
         if (r0 < inter_dim) {
-            if (c0 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + c0) * inter_dim + r0] = nc_f32_to_bf16_dev(d_clamped_relu2(acc0[0], clamp_scale, inv_clamp));
-            if (c1 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + c1) * inter_dim + r0] = nc_f32_to_bf16_dev(d_clamped_relu2(acc0[1], clamp_scale, inv_clamp));
-            if (8 + c0 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + 8 + c0) * inter_dim + r0] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[0], clamp_scale, inv_clamp));
-            if (8 + c1 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + 8 + c1) * inter_dim + r0] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[1], clamp_scale, inv_clamp));
+            if (c0 < tc) inter_out[(int64_t)(inter_off + t0 + c0) * inter_dim + r0] = nc_f32_to_bf16_dev(d_clamped_relu2(acc0[0], clamp_scale, inv_clamp));
+            if (c1 < tc) inter_out[(int64_t)(inter_off + t0 + c1) * inter_dim + r0] = nc_f32_to_bf16_dev(d_clamped_relu2(acc0[1], clamp_scale, inv_clamp));
+            if (8 + c0 < tc) inter_out[(int64_t)(inter_off + t0 + 8 + c0) * inter_dim + r0] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[0], clamp_scale, inv_clamp));
+            if (8 + c1 < tc) inter_out[(int64_t)(inter_off + t0 + 8 + c1) * inter_dim + r0] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[1], clamp_scale, inv_clamp));
         }
         if (r1 < inter_dim) {
-            if (c0 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + c0) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc0[2], clamp_scale, inv_clamp));
-            if (c1 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + c1) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc0[3], clamp_scale, inv_clamp));
-            if (8 + c0 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + 8 + c0) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[2], clamp_scale, inv_clamp));
-            if (8 + c1 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + 8 + c1) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[3], clamp_scale, inv_clamp));
+            if (c0 < tc) inter_out[(int64_t)(inter_off + t0 + c0) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc0[2], clamp_scale, inv_clamp));
+            if (c1 < tc) inter_out[(int64_t)(inter_off + t0 + c1) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc0[3], clamp_scale, inv_clamp));
+            if (8 + c0 < tc) inter_out[(int64_t)(inter_off + t0 + 8 + c0) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[2], clamp_scale, inv_clamp));
+            if (8 + c1 < tc) inter_out[(int64_t)(inter_off + t0 + 8 + c1) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[3], clamp_scale, inv_clamp));
         }
     }
 #elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const GpuExpertGroup grp = groups[blockIdx.y];
+    const int inter_off = grp.tok_offset - inter_tok_base;
     const int row0 = blockIdx.x * 32;
     const int tid  = threadIdx.x;       // 0..63
     const int wid  = tid >> 5;          // 0..1
@@ -6167,7 +6230,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
             const int r = idx >> 5;
             const int c = idx & 31;
             if (row0 + c < inter_dim) {
-                inter_out[(int64_t)(grp.tok_offset + t0 + r) * inter_dim + row0 + c] =
+                inter_out[(int64_t)(inter_off + t0 + r) * inter_dim + row0 + c] =
                     nc_f32_to_bf16_dev(d_clamped_relu2(s_C[r][c], clamp_scale, inv_clamp));
             }
         }
@@ -6178,6 +6241,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     // Reads & pure-integer-dequants MXFP4 weights ONCE across all cnt<=64 tokens (eliminates 2x double-read on cnt=33..64!)
     // and reuses s_W fragments across both 32-token halves (c_acc0 + c_acc1). Total LDS = 25.5 KB (2 WGs/CU).
     const GpuExpertGroup grp = groups[blockIdx.y];
+    const int inter_off = grp.tok_offset - inter_tok_base;
     const int row0    = blockIdx.x * 32;
     const int tid     = threadIdx.x;       // 0..127
     const int wid     = tid >> 5;          // 0..3
@@ -6273,7 +6337,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
                 for (int i = 0; i < 8; ++i) {
                     const int r = w_tok * 16 + 2 * i + lane_hi;
                     if (r < tc0) {
-                        inter_out[(int64_t)(grp.tok_offset + t0 + r) * inter_dim + out_n] =
+                        inter_out[(int64_t)(inter_off + t0 + r) * inter_dim + out_n] =
                             nc_f32_to_bf16_dev(d_clamped_relu2(c_acc0[i], clamp_scale, inv_clamp));
                     }
                 }
@@ -6283,7 +6347,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
                 for (int i = 0; i < 8; ++i) {
                     const int r = w_tok * 16 + 2 * i + lane_hi;
                     if (r < tc1) {
-                        inter_out[(int64_t)(grp.tok_offset + t0 + 32 + r) * inter_dim + out_n] =
+                        inter_out[(int64_t)(inter_off + t0 + 32 + r) * inter_dim + out_n] =
                             nc_f32_to_bf16_dev(d_clamped_relu2(c_acc1[i], clamp_scale, inv_clamp));
                     }
                 }
@@ -6292,7 +6356,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     }
 #else
     (void)latent_in; (void)groups; (void)group_tok_ids; (void)inter_out;
-    (void)inter_dim; (void)latent_dim; (void)clamp_scale; (void)inv_clamp;
+    (void)inter_dim; (void)latent_dim; (void)clamp_scale; (void)inv_clamp; (void)inter_tok_base;
 #endif
 }
 
@@ -6306,9 +6370,11 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     const int32_t* __restrict__ group_tok_ids,
     const float* __restrict__ group_weights,
     float* __restrict__ latent_accum,
-    int latent_dim, int inter_dim) {
+    int latent_dim, int inter_dim,
+    int inter_tok_base = 0) {
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
     const GpuExpertGroup grp = groups[blockIdx.y];
+    const int inter_off = grp.tok_offset - inter_tok_base;
     const int row0 = blockIdx.x * 32;
     const int tid  = threadIdx.x;
     const int wid  = tid >> 5;
@@ -6349,7 +6415,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                 float amax = 0.0f;
                 if (r < tc) {
                     const uint4 v = __ldg(reinterpret_cast<const uint4*>(
-                        inter_in + (int64_t)(grp.tok_offset + t0 + r) * inter_dim + blk * 32 + ql * 8));
+                        inter_in + (int64_t)(inter_off + t0 + r) * inter_dim + blk * 32 + ql * 8));
                     float2 p0 = nc_bf162_to_f32x2_dev(v.x);
                     float2 p1 = nc_bf162_to_f32x2_dev(v.y);
                     float2 p2 = nc_bf162_to_f32x2_dev(v.z);
@@ -6428,6 +6494,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     }
 #elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const GpuExpertGroup grp = groups[blockIdx.y];
+    const int inter_off = grp.tok_offset - inter_tok_base;
     const int row0 = blockIdx.x * 32;
     const int tid  = threadIdx.x;       // 0..63
     const int wid  = tid >> 5;          // 0..1
@@ -6458,7 +6525,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                 const int c = (tid & 3) << 3;
                 if (r < tc) {
                     const uint4 v = __ldg(reinterpret_cast<const uint4*>(
-                        inter_in + (int64_t)(grp.tok_offset + t0 + r) * inter_dim + blk * 32 + c));
+                        inter_in + (int64_t)(inter_off + t0 + r) * inter_dim + blk * 32 + c));
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = v;
                 } else {
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
@@ -6515,6 +6582,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     // RDNA3 Wave32 WMMA BF16 Grouped Prefill W2+accum (128 threads = 4 waves: 32 rows x up to 64 tokens, BK=128).
     // Reads & pure-integer-dequants MXFP4 weights ONCE across all cnt<=64 tokens (eliminates 2x double-read on cnt=33..64!)
     const GpuExpertGroup grp = groups[blockIdx.y];
+    const int inter_off = grp.tok_offset - inter_tok_base;
     const int row0    = blockIdx.x * 32;
     const int tid     = threadIdx.x;       // 0..127
     const int wid     = tid >> 5;          // 0..3
@@ -6562,7 +6630,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                 const int r = ar0 + s * 8;
                 *reinterpret_cast<uint4*>(&s_A[r][ac]) = (r < tc0 && blk0 * 32 + ac < inter_dim)
                     ? __ldg(reinterpret_cast<const uint4*>(
-                          inter_in + (int64_t)(grp.tok_offset + t0 + r) * inter_dim + blk0 * 32 + ac))
+                          inter_in + (int64_t)(inter_off + t0 + r) * inter_dim + blk0 * 32 + ac))
                     : make_uint4(0u, 0u, 0u, 0u);
             }
             const int blk = blk0 + blk4;
@@ -6591,7 +6659,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                     const int r = ar0 + s * 8;
                     *reinterpret_cast<uint4*>(&s_A[r][ac]) = (r < tc1 && blk0 * 32 + ac < inter_dim)
                         ? __ldg(reinterpret_cast<const uint4*>(
-                              inter_in + (int64_t)(grp.tok_offset + t0 + 32 + r) * inter_dim + blk0 * 32 + ac))
+                              inter_in + (int64_t)(inter_off + t0 + 32 + r) * inter_dim + blk0 * 32 + ac))
                         : make_uint4(0u, 0u, 0u, 0u);
                 }
                 __syncthreads();
@@ -6633,7 +6701,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     }
 #else
     (void)inter_in; (void)groups; (void)group_tok_ids; (void)group_weights;
-    (void)latent_accum; (void)latent_dim; (void)inter_dim;
+    (void)latent_accum; (void)latent_dim; (void)inter_dim; (void)inter_tok_base;
 #endif
 }
 
@@ -6643,19 +6711,19 @@ void nc_mxfp4_experts_gpu_grouped(
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
-    bool use_tc) {
+    bool use_tc, int inter_tok_base) {
     if (n_groups <= 0) return;
 #if !defined(STRATA_USE_HIP)
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
         dim3 g1((inter_dim + 31) / 32, n_groups);
         k_mxfp4_w1_tc_grouped<<<g1, 64, 0, stream>>>(
             latent_in, d_groups, d_group_tok_ids, inter_scratch,
-            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale, inter_tok_base);
 
         dim3 g2((latent_dim + 31) / 32, n_groups);
         k_mxfp4_w2_tc_grouped<<<g2, 64, 0, stream>>>(
             inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
-            latent_dim, inter_dim);
+            latent_dim, inter_dim, inter_tok_base);
         return;
     }
 #else
@@ -6663,12 +6731,12 @@ void nc_mxfp4_experts_gpu_grouped(
         dim3 g1((inter_dim + 31) / 32, n_groups);
         k_mxfp4_w1_tc_grouped<<<g1, 128, 0, stream>>>(
             latent_in, d_groups, d_group_tok_ids, inter_scratch,
-            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale, inter_tok_base);
 
         dim3 g2((latent_dim + 31) / 32, n_groups);
         k_mxfp4_w2_tc_grouped<<<g2, 128, 0, stream>>>(
             inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
-            latent_dim, inter_dim);
+            latent_dim, inter_dim, inter_tok_base);
         return;
     }
 #endif
@@ -6677,17 +6745,17 @@ void nc_mxfp4_experts_gpu_grouped(
     if (nc_hip_vdot2_enabled()) {
         k_mxfp4_w1_act_grouped<uint32_t><<<g1, 128, 0, stream>>>(
             latent_in, d_groups, d_group_tok_ids, inter_scratch,
-            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale, inter_tok_base);
         k_mxfp4_w2_accum_grouped<uint32_t><<<g2, 128, 0, stream>>>(
             inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
-            latent_dim, inter_dim);
+            latent_dim, inter_dim, inter_tok_base);
     } else {
         k_mxfp4_w1_act_grouped<float2><<<g1, 128, 0, stream>>>(
             latent_in, d_groups, d_group_tok_ids, inter_scratch,
-            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale, inter_tok_base);
         k_mxfp4_w2_accum_grouped<float2><<<g2, 128, 0, stream>>>(
             inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
-            latent_dim, inter_dim);
+            latent_dim, inter_dim, inter_tok_base);
     }
 }
 

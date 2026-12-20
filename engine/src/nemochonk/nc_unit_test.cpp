@@ -5524,6 +5524,301 @@ static bool test_phase9_kernels() {
     return ok;
 }
 
+static bool test_phase9b1_kernels() {
+    std::printf("\n--- Test: Phase 9B.1 kernels (nc_dsa_kv_copy_row, 32-row Top-K, waved MXFP4 inter_tok_base, dynamic split) ---\n");
+    bool ok = true;
+    std::mt19937 rng(98101);
+
+    // 1) nc_dsa_kv_copy_row bit-exact across BF16, Q8_0, Q4_0 KV and BF16 / Q8_0 idx_k
+    {
+        const int head_dim = 256, idx_dim = 128, n_rows = 16;
+        const int src_row = 12, dst_row = 3;
+        const NcKvType kv_types[3] = {NcKvType::BF16, NcKvType::Q8_0, NcKvType::Q4_0};
+        const NcIdxKvType idx_types[2] = {NcIdxKvType::BF16, NcIdxKvType::Q8_0};
+        bool copy_ok = true;
+        std::uniform_int_distribution<int> bd(0, 255);
+        for (NcKvType kvt : kv_types) {
+            for (NcIdxKvType ikt : idx_types) {
+                const size_t kv_rb = nc_kv_row_bytes(head_dim, kvt);
+                const size_t ik_rb = (ikt == NcIdxKvType::Q8_0) ? (size_t)idx_dim : ((size_t)idx_dim * 2u);
+                const size_t sc_re = (ikt == NcIdxKvType::Q8_0) ? (size_t)(idx_dim / 32) : 0u;
+                std::vector<uint8_t> hk((size_t)n_rows * kv_rb), hv((size_t)n_rows * kv_rb), hik((size_t)n_rows * ik_rb);
+                std::vector<uint16_t> hsc((size_t)n_rows * std::max<size_t>(1u, sc_re));
+                for (auto& b : hk)  b = (uint8_t)bd(rng);
+                for (auto& b : hv)  b = (uint8_t)bd(rng);
+                for (auto& b : hik) b = (uint8_t)bd(rng);
+                for (auto& s : hsc) s = (uint16_t)(0x3800u + (bd(rng) & 0x3FFu));
+
+                uint8_t *dk = nullptr, *dv = nullptr, *dik = nullptr;
+                __half *dsc = nullptr;
+                cudaMalloc(&dk, hk.size()); cudaMalloc(&dv, hv.size()); cudaMalloc(&dik, hik.size());
+                cudaMemcpy(dk, hk.data(), hk.size(), cudaMemcpyHostToDevice);
+                cudaMemcpy(dv, hv.data(), hv.size(), cudaMemcpyHostToDevice);
+                cudaMemcpy(dik, hik.data(), hik.size(), cudaMemcpyHostToDevice);
+                if (sc_re > 0) {
+                    cudaMalloc(&dsc, hsc.size() * sizeof(__half));
+                    cudaMemcpy(dsc, hsc.data(), hsc.size() * sizeof(__half), cudaMemcpyHostToDevice);
+                }
+
+                nc_dsa_kv_copy_row(dk, dv, dik, dsc, dst_row, src_row, head_dim, idx_dim, 0, kvt, ikt);
+                cudaDeviceSynchronize();
+
+                std::vector<uint8_t> ok_k(hk.size()), ok_v(hv.size()), ok_ik(hik.size());
+                std::vector<uint16_t> ok_sc(hsc.size());
+                cudaMemcpy(ok_k.data(), dk, hk.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(ok_v.data(), dv, hv.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(ok_ik.data(), dik, hik.size(), cudaMemcpyDeviceToHost);
+                if (sc_re > 0) cudaMemcpy(ok_sc.data(), dsc, hsc.size() * sizeof(__half), cudaMemcpyDeviceToHost);
+
+                std::vector<uint8_t> exp_k = hk, exp_v = hv, exp_ik = hik;
+                std::vector<uint16_t> exp_sc = hsc;
+                std::memcpy(exp_k.data() + (size_t)dst_row * kv_rb, hk.data() + (size_t)src_row * kv_rb, kv_rb);
+                std::memcpy(exp_v.data() + (size_t)dst_row * kv_rb, hv.data() + (size_t)src_row * kv_rb, kv_rb);
+                std::memcpy(exp_ik.data() + (size_t)dst_row * ik_rb, hik.data() + (size_t)src_row * ik_rb, ik_rb);
+                if (sc_re > 0) {
+                    std::memcpy(exp_sc.data() + (size_t)dst_row * sc_re, hsc.data() + (size_t)src_row * sc_re, sc_re * 2u);
+                }
+                if (ok_k != exp_k || ok_v != exp_v || ok_ik != exp_ik || (sc_re > 0 && ok_sc != exp_sc)) {
+                    copy_ok = false;
+                }
+                cudaFree(dk); cudaFree(dv); cudaFree(dik);
+                if (dsc) cudaFree(dsc);
+            }
+        }
+        if (!copy_ok) ok = false;
+        std::printf("[%s] Phase 9B.1 nc_dsa_kv_copy_row bit-exact (BF16/Q8_0/Q4_0 x BF16/Q8_0)\n",
+                    copy_ok ? "PASS/CHECK" : "FAIL");
+    }
+
+    // 2) 32-row prefill nc_dsa_topk_from_scores (T=32, pos_start=98272, max_kv=98304, slots=32) vs force_mode=1
+    {
+        const int T = 32, topk = 2048, pos_start = 98272, max_kv = pos_start + T;
+        const size_t stride = nc_dsa_topk_scratch_row_u32(max_kv);
+        std::vector<float> h_scores((size_t)T * max_kv);
+        std::uniform_real_distribution<float> sd(-2.0f, 8.0f);
+        for (size_t i = 0; i < h_scores.size(); ++i) {
+            float v = sd(rng);
+            h_scores[i] = (v > 0.0f) ? v : 0.0f;
+        }
+        float* d_scores = nullptr;
+        int32_t *d_ref = nullptr, *d_32 = nullptr;
+        uint32_t* d_scr = nullptr;
+        cudaMalloc(&d_scores, h_scores.size() * sizeof(float));
+        cudaMalloc(&d_ref, (size_t)T * topk * sizeof(int32_t));
+        cudaMalloc(&d_32,  (size_t)T * topk * sizeof(int32_t));
+        cudaMalloc(&d_scr, (size_t)T * stride * sizeof(uint32_t));
+        cudaMemcpy(d_scores, h_scores.data(), h_scores.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+        nc_dsa_topk_from_scores(d_scores, max_kv, d_ref, pos_start, T, topk, 0, nullptr, 0, 0, 1);
+        nc_dsa_topk_from_scores(d_scores, max_kv, d_32,  pos_start, T, topk, 0, d_scr, stride, T, 2);
+        cudaDeviceSynchronize();
+
+        std::vector<int32_t> h_ref((size_t)T * topk), h_32((size_t)T * topk);
+        cudaMemcpy(h_ref.data(), d_ref, h_ref.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_32.data(),  d_32,  h_32.size()  * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        int mismatches = 0;
+        for (size_t i = 0; i < h_ref.size(); ++i) {
+            if (h_ref[i] != h_32[i]) ++mismatches;
+        }
+        const bool tk_ok = (mismatches == 0);
+        if (!tk_ok) ok = false;
+        std::printf("[%s] Phase 9B.1 32-row prefill DSA Top-K (T=32, kv=%d, mismatches=%d)\n",
+                    tk_ok ? "PASS/CHECK" : "FAIL", max_kv, mismatches);
+        cudaFree(d_scores); cudaFree(d_ref); cudaFree(d_32); cudaFree(d_scr);
+    }
+
+    // 3) Waved nc_mxfp4_experts_gpu_grouped (inter_tok_base > 0) vs single-wave (inter_tok_base == 0), both TC & scalar
+    {
+        const int T = 48, L = 128, I = 128, n_exps = 6;
+        const size_t w1p_b = (size_t)I * (L / 2), w1s_b = (size_t)I * (L / 32);
+        const size_t w2p_b = (size_t)L * (I / 2), w2s_b = (size_t)L * (I / 32);
+        const size_t eb = w1p_b + w1s_b + w2p_b + w2s_b;
+        std::vector<uint8_t> h_bank((size_t)n_exps * eb);
+        std::uniform_int_distribution<int> bd(0, 255);
+        for (int e = 0; e < n_exps; ++e) {
+            uint8_t* p = h_bank.data() + (size_t)e * eb;
+            for (size_t i = 0; i < eb; ++i) p[i] = (uint8_t)bd(rng);
+            for (size_t i = 0; i < w1s_b; ++i) p[w1p_b + i] = (uint8_t)(124 + (bd(rng) & 3));
+            for (size_t i = 0; i < w2s_b; ++i) p[w1p_b + w1s_b + w2p_b + i] = (uint8_t)(124 + (bd(rng) & 3));
+        }
+        std::vector<uint16_t> h_lat((size_t)T * L);
+        std::uniform_real_distribution<float> xf(-0.5f, 0.5f);
+        for (auto& v : h_lat) v = f32_to_bf16(xf(rng));
+
+        uint8_t* d_bank = nullptr;
+        __nv_bfloat16 *d_lat = nullptr, *d_inter_full = nullptr, *d_inter_small = nullptr;
+        float *d_acc_ref = nullptr, *d_acc_wav = nullptr;
+        cudaMalloc(&d_bank, h_bank.size());
+        cudaMemcpy(d_bank, h_bank.data(), h_bank.size(), cudaMemcpyHostToDevice);
+        cudaMalloc(&d_lat, h_lat.size() * 2);
+        cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * 2, cudaMemcpyHostToDevice);
+
+        bool wave_ok = true;
+        for (int tc_mode = 0; tc_mode < 2; ++tc_mode) {
+            const bool use_tc = (tc_mode == 1);
+            const int cnt = use_tc ? 20 : 6;
+            std::vector<GpuExpertGroup> h_grps;
+            std::vector<int32_t> h_toks;
+            std::vector<float> h_wts;
+            int off = 0;
+            for (int e = 0; e < n_exps; ++e) {
+                const uint8_t* b = d_bank + (size_t)e * eb;
+                h_grps.push_back({b, b + w1p_b, b + w1p_b + w1s_b, b + w1p_b + w1s_b + w2p_b, off, cnt});
+                for (int j = 0; j < cnt; ++j) {
+                    h_toks.push_back((e * 11 + j * 3) % T);
+                    h_wts.push_back(0.1f + 0.05f * (float)(j & 3));
+                }
+                off += cnt;
+            }
+            GpuExpertGroup* d_grps = nullptr;
+            int32_t* d_toks = nullptr;
+            float* d_wts = nullptr;
+            cudaMalloc(&d_grps, h_grps.size() * sizeof(GpuExpertGroup));
+            cudaMalloc(&d_toks, h_toks.size() * sizeof(int32_t));
+            cudaMalloc(&d_wts,  h_wts.size() * sizeof(float));
+            cudaMemcpy(d_grps, h_grps.data(), h_grps.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_toks, h_toks.data(), h_toks.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_wts,  h_wts.data(),  h_wts.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+            const int small_cap = cnt * 2;
+            cudaMalloc(&d_inter_full,  (size_t)off * I * 2);
+            cudaMalloc(&d_inter_small, (size_t)small_cap * I * 2);
+            cudaMalloc(&d_acc_ref, (size_t)T * L * 4);
+            cudaMalloc(&d_acc_wav, (size_t)T * L * 4);
+            cudaMemset(d_acc_ref, 0, (size_t)T * L * 4);
+            cudaMemset(d_acc_wav, 0, (size_t)T * L * 4);
+
+            nc_mxfp4_experts_gpu_grouped(d_lat, d_grps, (int)h_grps.size(), d_toks, d_wts,
+                                         d_inter_full, d_acc_ref, L, I, 16.0f, 0, use_tc, 0);
+            for (int g0 = 0; g0 < (int)h_grps.size(); g0 += 2) {
+                const int gc = std::min(2, (int)h_grps.size() - g0);
+                nc_mxfp4_experts_gpu_grouped(d_lat, d_grps + g0, gc, d_toks, d_wts,
+                                             d_inter_small, d_acc_wav, L, I, 16.0f, 0, use_tc, h_grps[(size_t)g0].tok_offset);
+            }
+            cudaDeviceSynchronize();
+
+            std::vector<float> r_ref((size_t)T * L), r_wav((size_t)T * L);
+            cudaMemcpy(r_ref.data(), d_acc_ref, r_ref.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(r_wav.data(), d_acc_wav, r_wav.size() * 4, cudaMemcpyDeviceToHost);
+            double dot = 0.0, n0 = 0.0, n1 = 0.0, sum_sq_d = 0.0;
+            float max_d = 0.0f, max_ref = 0.0f;
+            for (size_t i = 0; i < r_ref.size(); ++i) {
+                if (!std::isfinite(r_wav[i])) wave_ok = false;
+                const double a = r_ref[i], b = r_wav[i];
+                dot += a * b; n0 += a * a; n1 += b * b;
+                sum_sq_d += (a - b) * (a - b);
+                max_d = std::max(max_d, std::fabs(r_ref[i] - r_wav[i]));
+                max_ref = std::max(max_ref, std::fabs(r_ref[i]));
+            }
+            const double cos_sim = (n0 > 0 && n1 > 0) ? (dot / std::sqrt(n0 * n1)) : 0.0;
+            const double rel_l2  = (n0 > 0) ? std::sqrt(sum_sq_d / n0) : 0.0;
+            if (cos_sim < 0.999999 || rel_l2 > 1e-5) wave_ok = false;
+            std::printf("  [wave tc=%d] cos=%.7f rel_l2=%.3e max_abs=%.4g (max_ref=%.4g)\n",
+                        tc_mode, cos_sim, rel_l2, max_d, max_ref);
+            cudaFree(d_grps); cudaFree(d_toks); cudaFree(d_wts);
+            cudaFree(d_inter_full); cudaFree(d_inter_small);
+            cudaFree(d_acc_ref); cudaFree(d_acc_wav);
+        }
+        // Also verify exact 0.0f bit-identical output when tokens are disjoint across waves (no atomicAdd order variance)
+        {
+            const int cnt = 8, T_disj = n_exps * cnt;
+            std::vector<uint16_t> h_lat_d((size_t)T_disj * L);
+            for (auto& v : h_lat_d) v = f32_to_bf16(xf(rng));
+            __nv_bfloat16* d_lat_d = nullptr;
+            cudaMalloc(&d_lat_d, h_lat_d.size() * 2);
+            cudaMemcpy(d_lat_d, h_lat_d.data(), h_lat_d.size() * 2, cudaMemcpyHostToDevice);
+            std::vector<GpuExpertGroup> h_grps;
+            std::vector<int32_t> h_toks;
+            std::vector<float> h_wts;
+            int off = 0;
+            for (int e = 0; e < n_exps; ++e) {
+                const uint8_t* b = d_bank + (size_t)e * eb;
+                h_grps.push_back({b, b + w1p_b, b + w1p_b + w1s_b, b + w1p_b + w1s_b + w2p_b, off, cnt});
+                for (int j = 0; j < cnt; ++j) {
+                    h_toks.push_back(off + j); // strictly disjoint token per task!
+                    h_wts.push_back(0.25f);
+                }
+                off += cnt;
+            }
+            GpuExpertGroup* d_grps = nullptr; int32_t* d_toks = nullptr; float* d_wts = nullptr;
+            cudaMalloc(&d_grps, h_grps.size() * sizeof(GpuExpertGroup));
+            cudaMalloc(&d_toks, h_toks.size() * sizeof(int32_t));
+            cudaMalloc(&d_wts,  h_wts.size() * sizeof(float));
+            cudaMemcpy(d_grps, h_grps.data(), h_grps.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_toks, h_toks.data(), h_toks.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_wts,  h_wts.data(),  h_wts.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMalloc(&d_inter_full,  (size_t)off * I * 2);
+            cudaMalloc(&d_inter_small, (size_t)(cnt * 2) * I * 2);
+            cudaMalloc(&d_acc_ref, (size_t)T_disj * L * 4);
+            cudaMalloc(&d_acc_wav, (size_t)T_disj * L * 4);
+            for (int tc_mode = 0; tc_mode < 2; ++tc_mode) {
+                cudaMemset(d_acc_ref, 0, (size_t)T_disj * L * 4);
+                cudaMemset(d_acc_wav, 0, (size_t)T_disj * L * 4);
+                nc_mxfp4_experts_gpu_grouped(d_lat_d, d_grps, (int)h_grps.size(), d_toks, d_wts,
+                                             d_inter_full, d_acc_ref, L, I, 16.0f, 0, tc_mode == 1, 0);
+                for (int g0 = 0; g0 < (int)h_grps.size(); g0 += 2) {
+                    nc_mxfp4_experts_gpu_grouped(d_lat_d, d_grps + g0, 2, d_toks, d_wts,
+                                                 d_inter_small, d_acc_wav, L, I, 16.0f, 0, tc_mode == 1, h_grps[(size_t)g0].tok_offset);
+                }
+                cudaDeviceSynchronize();
+                std::vector<float> r_ref((size_t)T_disj * L), r_wav((size_t)T_disj * L);
+                cudaMemcpy(r_ref.data(), d_acc_ref, r_ref.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(r_wav.data(), d_acc_wav, r_wav.size() * 4, cudaMemcpyDeviceToHost);
+                float max_d = 0.0f;
+                for (size_t i = 0; i < r_ref.size(); ++i) max_d = std::max(max_d, std::fabs(r_ref[i] - r_wav[i]));
+                if (max_d != 0.0f) wave_ok = false;
+                std::printf("  [wave disjoint tc=%d] max_abs=%.4g\n", tc_mode, max_d);
+            }
+            cudaFree(d_lat_d); cudaFree(d_grps); cudaFree(d_toks); cudaFree(d_wts);
+            cudaFree(d_inter_full); cudaFree(d_inter_small); cudaFree(d_acc_ref); cudaFree(d_acc_wav);
+        }
+        cudaFree(d_bank); cudaFree(d_lat);
+        if (!wave_ok) ok = false;
+        std::printf("[%s] Phase 9B.1 waved nc_mxfp4_experts_gpu_grouped (inter_tok_base, TC & scalar)\n",
+                    wave_ok ? "PASS/CHECK" : "FAIL");
+    }
+
+    // 4) nc_plan_cold_expert_split makespan optimality, monotonicity, and min_gpu_toks guard
+    {
+        NcPrefillSplitParams sp{};
+        sp.t_pcie_us = 145.0; sp.t_cpu_read_us = 52.0; sp.t_cpu_tok_us = 1.30; sp.t_gpu_tok_us = 0.30; sp.min_gpu_toks = 16;
+        bool split_ok = true;
+        std::vector<uint8_t> mask;
+        if (nc_plan_cold_expert_split({}, sp, mask) != 0 || !mask.empty()) split_ok = false;
+        if (nc_plan_cold_expert_split({1, 4, 8, 15, 12}, sp, mask) != 0) split_ok = false;
+        std::vector<int> skew;
+        for (int i = 0; i < 200; ++i) skew.push_back(2 + (i % 15));
+        for (int i = 0; i < 100; ++i) skew.push_back(20 + i * 3);
+        int ng = nc_plan_cold_expert_split(skew, sp, mask);
+        if (ng <= 10 || ng >= 250) split_ok = false;
+        int min_gpu_c = INT_MAX, max_cpu_c = -1;
+        double cpu_t = 0.0, gpu_t = 0.0;
+        for (size_t i = 0; i < skew.size(); ++i) {
+            if (mask[i]) {
+                min_gpu_c = std::min(min_gpu_c, skew[i]);
+                gpu_t += sp.t_pcie_us + (double)skew[i] * sp.t_gpu_tok_us;
+            } else {
+                max_cpu_c = std::max(max_cpu_c, skew[i]);
+                cpu_t += sp.t_cpu_read_us + (double)skew[i] * sp.t_cpu_tok_us;
+            }
+        }
+        double all_cpu = 0.0;
+        for (int c : skew) all_cpu += sp.t_cpu_read_us + (double)c * sp.t_cpu_tok_us;
+        if (min_gpu_c < sp.min_gpu_toks || min_gpu_c < max_cpu_c || std::max(cpu_t, gpu_t) >= all_cpu * 0.75) {
+            split_ok = false;
+        }
+        // Monotonicity with GPU headstart: large overlapped GPU mixer+shared+resident time reduces PCIe offload
+        std::vector<uint8_t> mask_hs;
+        int ng_hs = nc_plan_cold_expert_split(skew, sp, mask_hs, 22000.0);
+        if (ng_hs >= ng) split_ok = false;
+        if (!split_ok) ok = false;
+        std::printf("[%s] Phase 9B.1 dynamic CPU/PCIe split (n_gpu=%d/300 -> hs22ms:%d/300, all_cpu=%.1fms -> max(cpu=%.1f,gpu=%.1f)ms)\n",
+                    split_ok ? "PASS/CHECK" : "FAIL", ng, ng_hs, all_cpu / 1000.0, cpu_t / 1000.0, gpu_t / 1000.0);
+    }
+
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -5595,6 +5890,7 @@ int main(int argc, char** argv) {
     run_t(test_phase6_dirty_merge_and_http_parsers);
     run_t(test_phase8_kernels);
     run_t(test_phase9_kernels);
+    run_t(test_phase9b1_kernels);
     std::printf("[SUMMARY] passed=%d failed=%d skipped=%d (total=%d)\n",
                 n_pass, n_fail, n_skip, n_pass + n_fail + n_skip);
     std::printf("ALL UNIT TESTS: %s\n", (n_fail == 0) ? "PASS" : "FAIL");

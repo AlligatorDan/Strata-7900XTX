@@ -86,13 +86,21 @@ struct NcPlacementSummary {
     std::vector<int> gpu_ids;
     std::vector<int> block_start;      // per GPU
     std::vector<int> block_end;        // per GPU (exclusive)
-    std::vector<double> dense_gib;     // per GPU
-    std::vector<double> kv_state_gib;  // per GPU
+    std::vector<double> dense_gib;     // per GPU (legacy total non-expert block+output+cache)
+    std::vector<double> kv_state_gib;  // per GPU (legacy scratch + extra slots)
+    std::vector<double> weights_gib;   // per GPU: raw GPU dense + MoE-dense + MTP-dense weights
+    std::vector<double> dsa_kv_gib;    // per GPU: main DSA K/V + idx_k caches across all slots
+    std::vector<double> mtp_kv_gib;    // per GPU: MTP blk DSA KV cache
+    std::vector<double> gdp_state_gib; // per GPU: GDP conv/SSM states + rollback history
+    std::vector<double> scratch_gib;   // per GPU: shared activation/dequant/staging/indexer scratch
+    std::vector<double> bf16_cache_gib;// per GPU: dense BF16 prefill cache
+    std::vector<double> runtime_overhead_gib; // per GPU: rocBLAS/cuBLAS/HIP allocator overhead
     std::vector<double> expert_vram_gib;
     std::vector<int> vram_slots_per_moe;
     double expert_ram_gib = 0.0;
     int total_vram_experts = 0;
     int total_moe_experts = 0;
+    int mtp_kv_cap = 0;
     int peer_device = -1;
     double peer_expert_vram_gib = 0.0;
     int peer_slots_per_moe = 0;
@@ -101,6 +109,65 @@ struct NcPlacementSummary {
     bool mtp_loaded = false;
     bool eprof_loaded = false;
 };
+
+struct NcPrefillSplitParams {
+    double t_pcie_us           = 240.0; // Host copy + PCIe H2D + WMMA staging cost per cold expert (us)
+    double t_cpu_read_us       = 55.0;  // DDR5 weight read cost per cold expert on CPU pool (us)
+    double t_cpu_tok_us        = 1.55;  // CPU compute cost per routed token in AVX-512 VNNI (us)
+    double t_gpu_tok_us        = 0.30;  // GPU WMMA compute cost per routed token (us)
+    double t_gpu_base_per_tok  = 4.50;  // Overlapped GPU mixer + shared FFN headstart per chunk token (us/tok)
+    int    min_gpu_toks        = 32;    // Never PCIe-stage a cold expert with fewer than min_gpu_toks tokens
+};
+
+// Partition cold MoE experts between CPU pool (lightest token counts) and PCIe-staged GPU WMMA
+// (heaviest token counts) to minimize predicted parallel makespan max(T_cpu, gpu_headstart_us + T_pcie_gpu).
+// Returns the number of experts assigned to PCIe-staged GPU (out_is_gpu[i] == true).
+inline int nc_plan_cold_expert_split(const std::vector<int>& counts,
+                                     const NcPrefillSplitParams& p,
+                                     std::vector<uint8_t>& out_is_gpu,
+                                     double gpu_headstart_us = 0.0) {
+    const size_t M = counts.size();
+    out_is_gpu.assign(M, 0u);
+    if (M == 0) return 0;
+
+    std::vector<size_t> order(M);
+    for (size_t i = 0; i < M; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return (counts[a] != counts[b]) ? (counts[a] < counts[b]) : (a < b);
+    });
+
+    std::vector<double> cpu_pref(M + 1, 0.0);
+    for (size_t i = 0; i < M; ++i) {
+        const double c = (double)std::max(0, counts[order[i]]);
+        cpu_pref[i + 1] = cpu_pref[i] + p.t_cpu_read_us + c * p.t_cpu_tok_us;
+    }
+    std::vector<double> gpu_suff(M + 1, 0.0);
+    for (size_t i = M; i-- > 0; ) {
+        const double c = (double)std::max(0, counts[order[i]]);
+        gpu_suff[i] = gpu_suff[i + 1] + p.t_pcie_us + c * p.t_gpu_tok_us;
+    }
+
+    // Smallest k such that every expert in [k..M) meets min_gpu_toks
+    size_t min_k = 0;
+    while (min_k < M && counts[order[min_k]] < p.min_gpu_toks) ++min_k;
+
+    const double base_gpu = std::max(0.0, gpu_headstart_us);
+    size_t best_k = M; // default: all CPU
+    double best_makespan = std::max(cpu_pref[M], base_gpu);
+    for (size_t k = min_k; k <= M; ++k) {
+        const double mk = std::max(cpu_pref[k], base_gpu + gpu_suff[k]);
+        if (mk < best_makespan) {
+            best_makespan = mk;
+            best_k = k;
+        }
+    }
+    int n_gpu = 0;
+    for (size_t i = best_k; i < M; ++i) {
+        out_is_gpu[order[i]] = 1u;
+        ++n_gpu;
+    }
+    return n_gpu;
+}
 
 
 // Tracks exact token IDs physically resident in trunk DSA KV caches and MTP KV cache so
@@ -201,6 +268,17 @@ struct NcPrefixKvTracker {
         }
         for (int j = 0; j < T; ++j) {
             mtp_kv_tokens[w0 + (size_t)j] = encode_tag(tok_ids ? tok_ids[j] : -1);
+        }
+    }
+
+    // Invalidate all MTP-side prefix checkpoint validity when a bounded MTP KV ring wraps or skips
+    // older prefill tokens (trunk KV checkpoints remain 100% intact and reusable!).
+    template <typename CheckpointVec>
+    void on_mtp_ring_invalidate(CheckpointVec& checkpoints) {
+        mtp_kv_tokens.clear();
+        for (auto& c : checkpoints) {
+            c.mtp_pos = -1;
+            c.mtp_tokens.clear();
         }
     }
 

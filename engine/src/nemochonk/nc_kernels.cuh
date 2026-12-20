@@ -382,6 +382,13 @@ void nc_dsa_kv_idx_append_batch(const __nv_bfloat16* k, const __nv_bfloat16* v,
                                 NcKvType kv_type = NcKvType::BF16,
                                 NcIdxKvType idx_kv_type = NcIdxKvType::BF16);
 
+// Copy 1 DSA KV + indexer-K row on-device in 1 launch (used for bounded MTP ring commit of accepted drafts)
+void nc_dsa_kv_copy_row(void* k_cache, void* v_cache, void* idx_k_cache, __half* idx_k_scale,
+                        int dst_row, int src_row, int head_dim, int idx_dim,
+                        cudaStream_t stream,
+                        NcKvType kv_type = NcKvType::BF16,
+                        NcIdxKvType idx_kv_type = NcIdxKvType::BF16);
+
 // force_mode: 0 = auto, 1 = force 1-block/row k_dsa_radix_topk, 2 = force 96-CU 12-bit mini-batch (bench/test)
 void nc_dsa_topk_from_scores(const float* scores, int score_stride,
                              int32_t* topk_out, int pos_start, int T, int topk,
@@ -503,7 +510,8 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false);
+    cudaStream_t stream, bool use_tc = false,
+    int inter_tok_base = 0);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
