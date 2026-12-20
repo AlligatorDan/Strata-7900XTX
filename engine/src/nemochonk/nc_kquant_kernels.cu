@@ -425,7 +425,7 @@ __device__ __forceinline__ void warp_dot_q8_0(const uint8_t* const (&wr)[R], int
 
 // Planar 16B-aligned Q8_0 (0 extra bytes: int8 qs[N*K] followed by fp16 d[N*(K/32)]):
 // Replaces 9 unaligned 16-bit loads/lane with 1 coalesced int4 load + 1 coalesced fp16 load!
-template <int NC, int R, bool Smem = false>
+template <int NC, int R, bool Smem = false, bool ExactM = false>
 __device__ __forceinline__ void warp_dot_q8_0_planar(const uint8_t* const (&qr)[R],
                                                      const __half* const (&dr)[R],
                                                      int nb,
@@ -446,7 +446,7 @@ __device__ __forceinline__ void warp_dot_q8_0_planar(const uint8_t* const (&qr)[
             }
             #pragma unroll
             for (int j = 0; j < NC; ++j) {
-                if (j < nc) {
+                if (ExactM || j < nc) {
                     const uint8_t* xc = xb + (size_t)j * cs;
                     const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xc + K + 4 * b));
                     const int4 a4 = kq_ld_act<Smem>(reinterpret_cast<const int4*>(xc + 32 * b + 16 * hf));
@@ -1278,7 +1278,7 @@ k_kquant_gemv(const uint8_t* __restrict__ W,
     }
 }
 
-template <int NC, int R, typename OutT, int WPB = 4>
+template <int NC, int R, typename OutT, int WPB = 4, bool ExactM = false>
 __global__ void __launch_bounds__(WPB * 32, 4)
 k_q8_0_planar_gemv(const uint8_t* __restrict__ W,
                    const uint8_t* __restrict__ act_img,
@@ -1306,13 +1306,13 @@ k_q8_0_planar_gemv(const uint8_t* __restrict__ W,
         #pragma unroll
         for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
 
-    warp_dot_q8_0_planar<NC, R, false>(qr, dr, nb, act_img, col_bytes, K, M, lane, acc);
+    warp_dot_q8_0_planar<NC, R, false, ExactM>(qr, dr, nb, act_img, col_bytes, K, M, lane, acc);
 
     #pragma unroll
     for (int r = 0; r < R; ++r) {
         #pragma unroll
         for (int j = 0; j < NC; ++j) {
-            if (j < M) acc[r][j] = kq_warp_sum(acc[r][j]);
+            if (ExactM || j < M) acc[r][j] = kq_warp_sum(acc[r][j]);
         }
     }
 
@@ -1323,7 +1323,7 @@ k_q8_0_planar_gemv(const uint8_t* __restrict__ W,
             if (row < N) {
                 #pragma unroll
                 for (int j = 0; j < NC; ++j) {
-                    if (j < M) {
+                    if (ExactM || j < M) {
                         if constexpr (sizeof(OutT) == 4) {
                             C[(int64_t)j * N + row] = acc[r][j];
                         } else {
@@ -1959,29 +1959,27 @@ template <typename OutT>
 void launch_q8_0_planar_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
                                int M, int N, int K, cudaStream_t stream) {
     const size_t cs = nc_act_img_col_bytes(K);
-    if (M == 1) {
+    auto dispatch_exact = [&](auto nc_tag) {
+        constexpr int NC = decltype(nc_tag)::value;
         if (N >= 1536) {
-            k_q8_0_planar_gemv<1, 2, OutT, 4><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs);
+            k_q8_0_planar_gemv<NC, 2, OutT, 4, true><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, NC, N, K, cs);
         } else if (N >= 384) {
-            k_q8_0_planar_gemv<1, 2, OutT, 2><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs);
+            k_q8_0_planar_gemv<NC, 2, OutT, 2, true><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, NC, N, K, cs);
         } else {
-            k_q8_0_planar_gemv<1, 1, OutT, 2><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs);
+            k_q8_0_planar_gemv<NC, 1, OutT, 2, true><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, NC, N, K, cs);
         }
-    } else if (M <= 4) {
+    };
+    if (M == 1)      dispatch_exact(std::integral_constant<int, 1>{});
+    else if (M == 2) dispatch_exact(std::integral_constant<int, 2>{});
+    else if (M == 3) dispatch_exact(std::integral_constant<int, 3>{});
+    else if (M == 4) dispatch_exact(std::integral_constant<int, 4>{});
+    else {
         if (N >= 1536) {
-            k_q8_0_planar_gemv<4, 2, OutT, 4><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, M, N, K, cs);
+            k_q8_0_planar_gemv<6, 2, OutT, 4, false><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, M, N, K, cs);
         } else if (N >= 384) {
-            k_q8_0_planar_gemv<4, 2, OutT, 2><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
+            k_q8_0_planar_gemv<6, 2, OutT, 2, false><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
         } else {
-            k_q8_0_planar_gemv<4, 1, OutT, 2><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
-        }
-    } else {
-        if (N >= 1536) {
-            k_q8_0_planar_gemv<6, 2, OutT, 4><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, M, N, K, cs);
-        } else if (N >= 384) {
-            k_q8_0_planar_gemv<6, 2, OutT, 2><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
-        } else {
-            k_q8_0_planar_gemv<6, 1, OutT, 2><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
+            k_q8_0_planar_gemv<6, 1, OutT, 2, false><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
         }
     }
 }
@@ -2137,7 +2135,7 @@ void nc_kquant_linear(cublasHandle_t handle,
     if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
         std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear scratch undersized (have=%zu need=%zu ptr=%p)\n",
                      scratch_elems, need, (const void*)deq_scratch);
-        std::exit(1);
+        return;
     }
     float alpha = 1.0f, beta = 0.0f;
     nc_cublas_check_after(cublasSetStream(handle, stream), "nc_kquant_linear:SetStream", M, N, K);
@@ -2267,7 +2265,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
         std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear_f32 scratch undersized (have=%zu need=%zu ptr=%p)\n",
                      scratch_elems, need, (const void*)deq_scratch);
-        std::exit(1);
+        return;
     }
     float alpha = 1.0f, beta = 0.0f;
     nc_cublas_check_after(cublasSetStream(handle, stream), "nc_kquant_linear_f32:SetStream", M, N, K);

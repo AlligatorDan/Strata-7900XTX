@@ -427,7 +427,20 @@ void nc_mqa_attention_batch(const __nv_bfloat16* q,
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int32_t* topk_ids, float* topk_weights,
                         int T, int E, int K, float routed_scale,
-                        bool bias_in_score_space, cudaStream_t stream);
+                        bool bias_in_score_space, cudaStream_t stream,
+                        const int32_t* allowed_slots = nullptr);
+
+void nc_mxfp4_experts_gpu_from_slots(
+    const __nv_bfloat16* latent_in,
+    const int32_t* d_topk_ids,
+    const float* d_topk_weights,
+    const int32_t* d_expert_to_slot,
+    const uint8_t* d_expert_pool,
+    size_t slot_stride, size_t off_s1, size_t off_w2, size_t off_s2,
+    __nv_bfloat16* inter_scratch,
+    float* latent_accum,
+    int K, int E, int latent_dim, int inter_dim, float clamp_scale,
+    cudaStream_t stream);
 
 struct NcMxfp4BatchedArgs {
     static constexpr int MAX_TASKS = 16;
@@ -541,6 +554,7 @@ inline float nc_u23_to_open_u01(uint32_t bits23) noexcept {
 }
 
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
+void nc_argmax_f32_batched(const float* logits, int V, int B, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,
                           int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
