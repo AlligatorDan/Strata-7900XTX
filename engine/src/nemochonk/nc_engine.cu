@@ -298,7 +298,13 @@ static int nc_cpu_max_group() {
 static bool nc_gdp_wy_enabled() {
     static const bool on = []() {
         const char* s = std::getenv("STRATA_NC_GDP_WY");
-        if (!s || !s[0]) return true; // default ON for T >= 32 (exact FP32 WY chunked Householder-3!)
+#if defined(STRATA_USE_HIP)
+        // On gfx1100 HIP, barrier-free Wave32 recurrence (STRATA_NC_GDP_NOBARRIER=1) measured 2.01ms vs 2.32ms WY
+        // and +3.5-4.7% faster end-to-end prefill across pp512..8192 while eliminating batched GEMM launch overhead.
+        if (!s || !s[0]) return false;
+#else
+        if (!s || !s[0]) return true; // default ON on CUDA for T >= 32 (exact FP32 WY chunked Householder-3!)
+#endif
         return s[0] != '0';
     }();
     return on;
@@ -377,6 +383,41 @@ static int nc_prefill_gpu_cold_min() {
         return (n > 0) ? n : 0;
     }();
     return val;
+}
+
+// Lossless MTP draft-head shortlist (STRATA_NC_DRAFT_VOCAB, default 0 = full vocab; e.g. 32768 or 49152).
+// Tekken v15 orders token IDs as 0..999 special + 1000..1255 bytes + 1256+ by BPE merge rank, and planar Q8_0
+// rows are self-contained -> slicing draft_w.N requires 0 extra VRAM & 0 remap while verification keeps full vocab!
+static int nc_draft_vocab() {
+    static const int val = []() {
+        const char* v = std::getenv("STRATA_NC_DRAFT_VOCAB");
+        if (!v || !v[0]) return 0;
+        const int n = std::atoi(v);
+        return (n >= 1024) ? n : 0;
+    }();
+    return val;
+}
+
+// Optional parallel host->pinned staging copy threads for GPU_COLD_MIN (default 1 = single-threaded, 2..4 opt-in A/B).
+static int nc_stage_copy_threads() {
+    static const int val = []() {
+        const char* v = std::getenv("STRATA_NC_STAGE_COPY_THREADS");
+        if (!v || !v[0]) return 1;
+        const int n = std::atoi(v);
+        return std::clamp(n, 1, 4);
+    }();
+    return val;
+}
+
+// Cost-based MTP depth controller (STRATA_NC_MTP_COST_ADAPTIVE, default ON for --mtp-adaptive 1).
+// Tracks conditional per-position acceptance + measured wall-clock ms per depth to maximize E[tok]/ms.
+static bool nc_mtp_cost_adaptive_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("STRATA_NC_MTP_COST_ADAPTIVE");
+        if (!v || !v[0]) return true;
+        return v[0] != '0';
+    }();
+    return on;
 }
 
 struct GpuCtx {
@@ -1261,6 +1302,19 @@ struct NcEngine::Impl {
     double mtp_accept_ema = 0.70;
     int mtp_eff_depth = 3;
     int mtp_cooldown = 0;
+    double mtp_pos_acc[5] = {0.72, 0.50, 0.35, 0.25, 0.20};
+    double mtp_step_ms[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    uint64_t mtp_cost_steps = 0;
+
+    void reset_mtp_controller(int max_depth) {
+        mtp_accept_ema = 0.70;
+        mtp_eff_depth = max_depth;
+        mtp_cooldown = 0;
+        mtp_pos_acc[0] = 0.72; mtp_pos_acc[1] = 0.50; mtp_pos_acc[2] = 0.35;
+        mtp_pos_acc[3] = 0.25; mtp_pos_acc[4] = 0.20;
+        for (double& ms : mtp_step_ms) ms = 0.0;
+        mtp_cost_steps = 0;
+    }
 
     void sync_suffix_and_append(const std::vector<int>& committed, int pending_token, int vocab_size) {
         if (!suffix_drafter) return;
@@ -3658,12 +3712,15 @@ struct NcEngine::Impl {
             if (!plan.cpu_groups.empty()) {
                 prof.cpu_groups += (uint64_t)plan.cpu_groups.size();
                 prof.cpu_tasks += cpu_t;
-                prof.cpu_capped_bytes += (uint64_t)plan.cpu_groups.size() * (uint64_t)m.eb.total();
+                const int fused_cap = std::max(1, nc_mxfp4_expert_fused_chunk_cap());
+                uint64_t cpu_sweeps = 0;
                 const uint8_t* prev_p = nullptr;
                 uint64_t distinct_e = 0;
                 for (const auto& cg : plan.cpu_groups) {
+                    cpu_sweeps += (uint64_t)((cg.count + fused_cap - 1) / fused_cap);
                     if (cg.w1_packed != prev_p) { distinct_e++; prev_p = cg.w1_packed; }
                 }
+                prof.cpu_capped_bytes += cpu_sweeps * (uint64_t)m.eb.total();
                 prof.cpu_distinct_exps += distinct_e;
                 prof.cpu_distinct_bytes += distinct_e * (uint64_t)m.eb.total();
             }
@@ -3794,9 +3851,29 @@ struct NcEngine::Impl {
                 float* dst_wts = g.h_staged_wt[hb];
                 int tok_off = 0, grp_cnt = 0, n_tc = 0;
 
-                for (int si = 0; si < cnt_e; ++si) {
-                    const auto& se = plan.staged_exps[(size_t)(base + si)];
-                    std::memcpy(h_half + (size_t)si * eb_tot, m.host_w1_p(se.expert), eb_tot);
+                const int copy_thr = std::min(nc_stage_copy_threads(), cnt_e);
+                if (copy_thr <= 1) {
+                    for (int si = 0; si < cnt_e; ++si) {
+                        const auto& se = plan.staged_exps[(size_t)(base + si)];
+                        std::memcpy(h_half + (size_t)si * eb_tot, m.host_w1_p(se.expert), eb_tot);
+                    }
+                } else {
+                    std::vector<std::thread> copiers;
+                    copiers.reserve((size_t)(copy_thr - 1));
+                    auto copy_slice = [&](int s0, int s1) {
+                        for (int si = s0; si < s1; ++si) {
+                            const auto& se = plan.staged_exps[(size_t)(base + si)];
+                            std::memcpy(h_half + (size_t)si * eb_tot, m.host_w1_p(se.expert), eb_tot);
+                        }
+                    };
+                    const int per = (cnt_e + copy_thr - 1) / copy_thr;
+                    for (int ti = 1; ti < copy_thr; ++ti) {
+                        const int s0 = ti * per;
+                        const int s1 = std::min(cnt_e, s0 + per);
+                        if (s0 < s1) copiers.emplace_back(copy_slice, s0, s1);
+                    }
+                    copy_slice(0, std::min(cnt_e, per));
+                    for (auto& th : copiers) th.join();
                 }
                 if (use_tc_stage) {
                     for (int si = 0; si < cnt_e; ++si) {
@@ -5522,9 +5599,7 @@ void NcEngine::reset_slot(int slot) {
             impl_->suffix_drafter->reset();
             impl_->suffix_synced_len = 0;
         }
-        impl_->mtp_accept_ema = 0.70;
-        impl_->mtp_eff_depth = opts_.mtp_depth;
-        impl_->mtp_cooldown = 0;
+        impl_->reset_mtp_controller(opts_.mtp_depth);
         if (impl_->mtp.loaded) impl_->mtp.pos = 0;
     }
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
@@ -5752,9 +5827,7 @@ int NcEngine::reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, 
             impl_->suffix_drafter->reset();
             impl_->suffix_synced_len = 0;
         }
-        impl_->mtp_accept_ema = 0.70;
-        impl_->mtp_eff_depth = opts_.mtp_depth;
-        impl_->mtp_cooldown = 0;
+        impl_->reset_mtp_controller(opts_.mtp_depth);
     }
     return best->pos;
 }
@@ -6552,52 +6625,10 @@ bool NcEngine::forward_tokens_slot(int slot, const int* token_ids, int T,
 namespace {
 bool sample_from_cands_host(std::vector<std::pair<float, int>>& cands,
                             const NcSamplingParams& sp, uint64_t rng_seed, int* out_id) {
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
-        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-    });
-    if (sp.top_k > 0 && (int)cands.size() > sp.top_k) cands.resize((size_t)sp.top_k);
-
-    const float max_l = cands.empty() ? 0.0f : cands[0].first;
-    const float inv_t = 1.0f / sp.temp;
-    std::vector<double> probs(cands.size());
-    double sum_p = 0.0;
-    for (size_t i = 0; i < cands.size(); ++i) {
-        double p = std::exp((double)(cands[i].first - max_l) * (double)inv_t);
-        probs[i] = p;
-        sum_p += p;
-    }
-    if (sum_p <= 0.0 || cands.empty()) { *out_id = cands.empty() ? 0 : cands[0].second; return true; }
-    for (double& p : probs) p /= sum_p;
-
-    if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
-        double thr = (double)sp.min_p * probs[0];
-        size_t keep = 1;
-        while (keep < probs.size() && probs[keep] >= thr) ++keep;
-        probs.resize(keep);
-        cands.resize(keep);
-    }
-    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
-        double cum = 0.0;
-        size_t keep = 0;
-        for (size_t i = 0; i < probs.size(); ++i) {
-            cum += probs[i];
-            keep = i + 1;
-            if (cum >= (double)sp.top_p) break;
-        }
-        probs.resize(keep);
-        cands.resize(keep);
-    }
-
-    double tot = 0.0;
-    for (double p : probs) tot += p;
+    NcSamplingDist d;
+    nc_sampling_dist_from_cands(cands, sp, d);
     std::mt19937_64 rgen(rng_seed);
-    std::uniform_real_distribution<double> u01(0.0, tot);
-    double r = u01(rgen), acc = 0.0;
-    for (size_t i = 0; i < probs.size(); ++i) {
-        acc += probs[i];
-        if (r <= acc) { *out_id = cands[i].second; return true; }
-    }
-    *out_id = cands.back().second;
+    *out_id = nc_sample_dist(d, rgen);
     return true;
 }
 
@@ -6607,6 +6638,70 @@ static inline bool nc_gpu_filter_enabled() noexcept {
         return !v || !v[0] || v[0] != '0';
     }();
     return on;
+}
+
+// Build an exact NcSamplingDist from a device logit row using GPU filtering when safe,
+// falling back seamlessly to full-vocab D2H + partial_sort on overflow or under-filled top_k.
+bool build_device_sampling_dist(GpuCtx& gl, const float* d_logits_row, int V,
+                                const NcSamplingParams& sp, NcSamplingDist& out_d,
+                                NcStats& stats, std::string& err,
+                                std::vector<float>* fallback_buf = nullptr) {
+    if (sp.temp <= 0.0f) {
+        nc_argmax_f32(d_logits_row, V, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+        int32_t pred = 0;
+        NC_CUDA_CHECK(cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        out_d.ids.assign(1, pred);
+        out_d.w.assign(1, 1.0);
+        out_d.total = 1.0;
+        out_d.greedy = true;
+        return true;
+    }
+
+    constexpr int MAX_CAND = GpuCtx::CAND_MAX;
+    const bool have_min_p = (sp.min_p > 0.0f && sp.min_p < 1.0f);
+    // When min_p is off but top_k > 0 fits in MAX_CAND, probe with conservative eff_min_p = 1e-5:
+    // if at least top_k tokens survive without overflowing MAX_CAND, the global top_k is guaranteed exact!
+    const bool probe_topk = (!have_min_p && sp.top_k > 0 && sp.top_k <= MAX_CAND);
+    const bool use_gpu_flt = nc_gpu_filter_enabled() && (have_min_p || probe_topk);
+    std::vector<std::pair<float, int>> cands;
+    bool got_cands = false;
+    if (use_gpu_flt) {
+        stats.sample_filter_calls++;
+        const float eff_min_p = have_min_p ? sp.min_p : 1e-5f;
+        nc_filter_logits_f32(d_logits_row, V, sp.temp, eff_min_p, gl.d_argmax_val,
+                             gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream);
+        // Single pinned batch copy + 1 sync (saves 1 full WDDM round-trip vs 2-sync count-then-copy!)
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_val, gl.d_cand_val, (size_t)MAX_CAND * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_id,  gl.d_cand_id,  (size_t)MAX_CAND * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+
+        const int32_t cnt = gl.h_cand_cnt[0];
+        const bool cnt_ok = have_min_p ? (cnt > 0 && cnt <= MAX_CAND)
+                                       : (cnt >= sp.top_k && cnt <= MAX_CAND);
+        if (cnt_ok) {
+            stats.sample_filter_cands_sum += (uint64_t)cnt;
+            cands.reserve((size_t)cnt);
+            for (int i = 0; i < cnt; ++i) cands.push_back({gl.h_cand_val[i], gl.h_cand_id[i]});
+            got_cands = true;
+        } else {
+            stats.sample_filter_overflows++;
+        }
+    }
+    if (got_cands) {
+        nc_sampling_dist_from_cands(cands, sp, out_d);
+        return true;
+    }
+
+    stats.sample_full_vocab_fallbacks++;
+    std::vector<float> local_buf;
+    std::vector<float>& logits = fallback_buf ? *fallback_buf : local_buf;
+    logits.resize((size_t)V);
+    NC_CUDA_CHECK(cudaMemcpyAsync(logits.data(), d_logits_row, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+    nc_sampling_dist(logits.data(), V, sp, out_d);
+    return true;
 }
 
 bool sample_device_logits_row(GpuCtx& gl, const float* d_logits_row, int V,
@@ -6630,44 +6725,11 @@ bool sample_device_logits_row(GpuCtx& gl, const float* d_logits_row, int V,
         return true;
     }
 
-    constexpr int MAX_CAND = GpuCtx::CAND_MAX;
-    const bool use_gpu_flt = nc_gpu_filter_enabled() && (sp.min_p > 0.0f && sp.min_p < 1.0f);
-    std::vector<std::pair<float, int>> cands;
-    bool got_cands = false;
-    if (use_gpu_flt) {
-        stats.sample_filter_calls++;
-        nc_filter_logits_f32(d_logits_row, V, sp.temp, sp.min_p, gl.d_argmax_val,
-                             gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream);
-        // Single pinned batch copy + 1 sync (saves 1 full WDDM round-trip vs 2-sync count-then-copy!)
-        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
-        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_val, gl.d_cand_val, (size_t)MAX_CAND * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
-        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_id,  gl.d_cand_id,  (size_t)MAX_CAND * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
-        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-
-        const int32_t cnt = gl.h_cand_cnt[0];
-        if (cnt > 0 && cnt <= MAX_CAND) {
-            stats.sample_filter_cands_sum += (uint64_t)cnt;
-            cands.reserve((size_t)cnt);
-            for (int i = 0; i < cnt; ++i) cands.push_back({gl.h_cand_val[i], gl.h_cand_id[i]});
-            got_cands = true;
-        } else {
-            stats.sample_filter_overflows++;
-        }
-    }
-    if (!got_cands) {
-        stats.sample_full_vocab_fallbacks++;
-        std::vector<float> logits((size_t)V);
-        NC_CUDA_CHECK(cudaMemcpyAsync(logits.data(), d_logits_row, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
-        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        float max_l = logits[0];
-        for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
-        const float cut = (sp.min_p > 0.0f && sp.min_p < 1.0f) ? (max_l + sp.temp * std::log(sp.min_p)) : -1e30f;
-        cands.reserve((sp.min_p > 0.0f && sp.min_p < 1.0f) ? 4096u : (size_t)V);
-        for (int i = 0; i < V; ++i) {
-            if (logits[(size_t)i] >= cut) cands.push_back({logits[(size_t)i], i});
-        }
-    }
-    return sample_from_cands_host(cands, sp, rng_seed, out_id);
+    NcSamplingDist d;
+    if (!build_device_sampling_dist(gl, d_logits_row, V, sp, d, stats, err)) return false;
+    std::mt19937_64 rgen(rng_seed);
+    *out_id = nc_sample_dist(d, rgen);
+    return true;
 }
 } // namespace
 
@@ -7090,6 +7152,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                   bool sync_on_no_out,
                                   int active_slot) {
     if (T <= 0) return true;
+    nc_kquant_clear_error();
     if (!token_ids && !emb_bf16) {
         err = "forward_input_impl: both token_ids and emb_bf16 are null";
         return false;
@@ -7470,6 +7533,13 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         impl_->prof.n_calls += 1;
         impl_->prof.n_tokens += (uint64_t)T;
     }
+    {
+        char kq_err[256] = {};
+        if (nc_kquant_take_last_error(kq_err, sizeof(kq_err))) {
+            err = kq_err;
+            return false;
+        }
+    }
     return true;
 }
 
@@ -7495,10 +7565,12 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         explicit SpecScopeGuard(bool& f) : flag(f) { flag = true; }
         ~SpecScopeGuard() { flag = false; }
     } spec_guard(impl_->in_spec_step);
-    const auto mtp_wall0 = impl_->prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto step_wall0 = std::chrono::steady_clock::now();
+    const auto mtp_wall0 = impl_->prof.enabled ? step_wall0 : std::chrono::steady_clock::time_point{};
     const double mtp_prev_wall = impl_->prof.total_wall_ms;
     const uint64_t mtp_prev_calls = impl_->prof.n_calls;
     const uint64_t mtp_prev_toks = impl_->prof.n_tokens;
+    nc_kquant_clear_error();
     // Enforce 1 <= Vlen <= min(6, max_chunk, remaining_context) across both MTP and suffix lookup
     // so verify_in never splits across chunks and always fits 6-slot histories + d_act_q8/d_logits.
     const int max_spec_drafts = std::min(5, std::min(std::max(0, opts_.max_chunk - 1),
@@ -7507,20 +7579,44 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 && max_spec_drafts > 0);
     int req_depth = depth;
     if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
-        req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
-        if (req_depth == 0) {
-            if (++impl_->mtp_cooldown >= 16) {
-                impl_->mtp_cooldown = 0;
-                req_depth = 1;
+        if (nc_mtp_cost_adaptive_enabled()) {
+            // Seed each depth 1..depth once so we have real measured wall-clock ms per depth, then maximize E[tok]/ms!
+            int unmeasured = 0;
+            for (int d = 1; d <= depth; ++d) {
+                if (impl_->mtp_step_ms[d] <= 0.0) { unmeasured = d; break; }
+            }
+            if (unmeasured > 0) {
+                req_depth = unmeasured;
+            } else {
+                req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
+                if (req_depth == 0) {
+                    if (++impl_->mtp_cooldown >= 16) {
+                        impl_->mtp_cooldown = 0;
+                        req_depth = 1;
+                    }
+                } else if (impl_->mtp_cost_steps > 0 && (impl_->mtp_cost_steps % 48u) == 0u) {
+                    // Periodic single-step adjacent probe so step_ms & per-position acceptance track workload shifts.
+                    const int probe = (req_depth < depth && ((impl_->mtp_cost_steps / 48u) & 1u) == 0u)
+                                      ? (req_depth + 1) : std::max(1, req_depth - 1);
+                    req_depth = probe;
+                }
+            }
+        } else {
+            req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
+            if (req_depth == 0) {
+                if (++impl_->mtp_cooldown >= 16) {
+                    impl_->mtp_cooldown = 0;
+                    req_depth = 1;
+                }
             }
         }
     }
     if (max_spec_drafts <= 0 || ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup)) {
         int nxt = 0;
         if (sp) {
-            std::vector<float> lg;
-            if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
-            nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
+            if (!forward_and_sample(&last_token, 1, sp->temp, sp->top_p, sp->min_p, sp->top_k, (*rng)(), &nxt, err)) {
+                return false;
+            }
         } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
             return false;
         }
@@ -7555,9 +7651,9 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         if (!impl_->mtp.loaded || req_depth <= 0 || m.pos < 0) {
             int nxt = 0;
             if (sp) {
-                std::vector<float> lg;
-                if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
-                nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
+                if (!forward_and_sample(&last_token, 1, sp->temp, sp->top_p, sp->min_p, sp->top_k, (*rng)(), &nxt, err)) {
+                    return false;
+                }
             } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
                 return false;
             }
@@ -7571,15 +7667,20 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         int cur_tok = last_token;
         __nv_bfloat16* cur_h = gl.d_saved_last_h;
 
+        NcLinearWeight draft_w = gl.output_w;
+        const int draft_vocab_cap = nc_draft_vocab();
+        if (draft_vocab_cap >= 1024 && draft_vocab_cap < draft_w.N) {
+            draft_w.N = draft_vocab_cap;
+        }
         for (int d = 0; d < req_depth; ++d) {
             if (m.pos >= opts_.max_ctx) break;
             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
                                 opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
             cur_h = gl.d_final_h;
             const int sp_dlm = impl_->prof.begin_gpu(Impl::ProfStage::MtpDraft, gl.dev_id, gl.stream, true);
-            const uint8_t* draft_lm_q8 = nc_qtype_is_kquant(gl.output_w.qtype) ? gl.d_act_q8 : nullptr;
-            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, draft_lm_q8, gl.d_act_q8, gl.fp8_deq_elems);
-            nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            const uint8_t* draft_lm_q8 = nc_qtype_is_kquant(draft_w.qtype) ? gl.d_act_q8 : nullptr;
+            nc_linear_f32(gl.cublas, gl.d_final_h, draft_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, draft_lm_q8, gl.d_act_q8, gl.fp8_deq_elems);
+            nc_argmax_f32(gl.d_logits, draft_w.N, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
             impl_->prof.end_gpu(sp_dlm, gl.stream);
             int pred = 0;
             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
@@ -7636,23 +7737,18 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         }
     } else {
         impl_->prof.end_gpu(sp_vlm, gl.stream);
-        // Speculative sampling instead of greedy verification (nc_sampling.hpp). Logit rows are copied one at a time,
-        // so a rejected draft skips the rows behind it.
+        // GPU-filtered speculative sampling (#10363): filters each verify row on-device into pinned candidate
+        // buffers lazily (a rejected draft skips rows behind it), falling back to full-row + partial_sort on overflow.
         const int V = cfg_.vocab_size;
-        std::vector<float>& row = impl_->h_spec_logits;
-        row.resize((size_t)V);
-        std::string copy_err;
-        auto target_logits = [&](int i) -> const float* {
-            cudaError_t ce = cudaMemcpyAsync(row.data(), gl.d_logits + (size_t)i * V, (size_t)V * sizeof(float),
-                                             cudaMemcpyDeviceToHost, gl.stream);
-            if (ce == cudaSuccess) ce = cudaStreamSynchronize(gl.stream);
-            if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
-            return row.data();
+        std::string dist_err;
+        auto target_dist = [&](int i, NcSamplingDist& d_out) -> bool {
+            return build_device_sampling_dist(gl, gl.d_logits + (size_t)i * V, V, *sp, d_out,
+                                              stats_, dist_err, &impl_->h_spec_logits);
         };
-        accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
+        accepted = nc_spec_verify_drafts_dist(draft_ids, target_dist, *rng, out_tokens);
         if (impl_->prof.enabled) impl_->prof.drain_gpu();
         if (accepted < 0) {
-            err = "MTP speculative sampling: logits copy failed: " + copy_err;
+            err = "MTP speculative sampling failed: " + dist_err;
             return false;
         }
     }
@@ -7667,16 +7763,53 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         stats_.mtp_accepted += (uint64_t)accepted;
         stats_.mtp_steps += 1;
         if (opts_.mtp_adaptive && depth > 1 && !draft_ids.empty()) {
-            const double step_acc = (double)accepted / (double)draft_ids.size();
-            impl_->mtp_accept_ema = 0.80 * impl_->mtp_accept_ema + 0.20 * step_acc;
-            if (impl_->mtp_accept_ema >= 0.65) {
-                impl_->mtp_eff_depth = depth;
-            } else if (impl_->mtp_accept_ema >= 0.45) {
-                impl_->mtp_eff_depth = std::min(depth, 2);
-            } else if (impl_->mtp_accept_ema >= 0.25) {
-                impl_->mtp_eff_depth = 1;
+            if (nc_mtp_cost_adaptive_enabled()) {
+                const int D = (int)draft_ids.size();
+                const double step_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - step_wall0).count();
+                if (D >= 1 && D <= 5 && step_ms > 0.05 && step_ms < 5000.0) {
+                    impl_->mtp_step_ms[D] = (impl_->mtp_step_ms[D] <= 0.0)
+                                            ? step_ms
+                                            : (0.85 * impl_->mtp_step_ms[D] + 0.15 * step_ms);
+                }
+                // Update conditional acceptance EMA only for draft positions actually reached (0..min(accepted, D-1)).
+                const int reached = std::min(accepted, D - 1);
+                for (int k = 0; k <= reached && k < 5; ++k) {
+                    const double hit = (k < accepted) ? 1.0 : 0.0;
+                    impl_->mtp_pos_acc[k] = 0.85 * impl_->mtp_pos_acc[k] + 0.15 * hit;
+                }
+                impl_->mtp_cost_steps++;
+                const double base_ms = (impl_->mtp_step_ms[1] > 0.0) ? impl_->mtp_step_ms[1] : step_ms;
+                int best_d = 1;
+                double best_tps = 0.0;
+                double surv = 1.0;
+                double exp_tok = 1.0;
+                for (int d = 1; d <= depth && d <= 5; ++d) {
+                    surv *= impl_->mtp_pos_acc[d - 1];
+                    exp_tok += surv;
+                    const double est_ms = (impl_->mtp_step_ms[d] > 0.0)
+                                          ? impl_->mtp_step_ms[d]
+                                          : (base_ms * (1.0 + 0.28 * (double)(d - 1)));
+                    const double tps = exp_tok / std::max(0.1, est_ms);
+                    if (tps > best_tps) { best_tps = tps; best_d = d; }
+                }
+                if (impl_->mtp_pos_acc[0] < 0.15 && stats_.cpu_expert_misses > 0) {
+                    impl_->mtp_eff_depth = 0;
+                } else {
+                    impl_->mtp_eff_depth = best_d;
+                }
             } else {
-                impl_->mtp_eff_depth = (stats_.cpu_expert_misses > 0) ? 0 : 1;
+                const double step_acc = (double)accepted / (double)draft_ids.size();
+                impl_->mtp_accept_ema = 0.80 * impl_->mtp_accept_ema + 0.20 * step_acc;
+                if (impl_->mtp_accept_ema >= 0.65) {
+                    impl_->mtp_eff_depth = depth;
+                } else if (impl_->mtp_accept_ema >= 0.45) {
+                    impl_->mtp_eff_depth = std::min(depth, 2);
+                } else if (impl_->mtp_accept_ema >= 0.25) {
+                    impl_->mtp_eff_depth = 1;
+                } else {
+                    impl_->mtp_eff_depth = (stats_.cpu_expert_misses > 0) ? 0 : 1;
+                }
             }
         }
     }
@@ -7742,6 +7875,13 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         impl_->prof.total_wall_ms = mtp_prev_wall + std::chrono::duration<double, std::milli>(mtp_wall1 - mtp_wall0).count();
         impl_->prof.n_calls = mtp_prev_calls + 1;
         impl_->prof.n_tokens = mtp_prev_toks + (uint64_t)out_tokens.size();
+    }
+    {
+        char kq_err[256] = {};
+        if (nc_kquant_take_last_error(kq_err, sizeof(kq_err))) {
+            err = kq_err;
+            return false;
+        }
     }
     return true;
 }

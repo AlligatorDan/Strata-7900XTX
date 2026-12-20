@@ -240,6 +240,10 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
                           cudaStream_t stream, size_t scratch_elems = 0);
 
+// Sticky per-thread error reporting for nc_kquant_linear / nc_kquant_linear_f32 (e.g. undersized scratch).
+void nc_kquant_clear_error() noexcept;
+bool nc_kquant_take_last_error(char* buf, size_t buf_sz) noexcept;
+
 // ---- GDP (Gated Delta Product, num_householder=3, conv_k=4, mamba2 output gate) ----
 void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
                         __nv_bfloat16* conv_state, const __nv_bfloat16* conv_w,

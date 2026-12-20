@@ -240,6 +240,7 @@ void nc_mxfp4_tile_multi_tok_avx512_vnni_impl(const uint8_t* packed_base, size_t
                                               const NcCpuActQ8_1* const* act_ptrs, int cnt,
                                               int K, int nrows, float* out_row_major) noexcept;
 size_t nc_mxfp4_expert_fused_scratch_bytes(int H, int I) noexcept;
+int nc_mxfp4_expert_fused_chunk_cap() noexcept;
 void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_pstride,
                                             const uint8_t* w1_scale,  size_t w1_sstride,
                                             const uint8_t* w2_packed, size_t w2_pstride,
@@ -253,6 +254,8 @@ void nc_f32_reduce_add_avx512_impl(float* dst, const float* base, size_t stride,
                                    int n_srcs, size_t n) noexcept;
 void nc_f32_add_ptrs_avx512_impl(float* dst, const float* const* srcs,
                                  int n_srcs, size_t n) noexcept;
+#else
+inline int nc_mxfp4_expert_fused_chunk_cap() noexcept { return 64; }
 #endif
 
 }  // namespace strata::nemochonk

@@ -5334,6 +5334,196 @@ static bool test_phase8_kernels() {
     return ok;
 }
 
+static bool test_phase9_kernels() {
+    bool ok = true;
+    std::mt19937 rng(90909);
+
+    // 1) Sticky nc_kquant_linear scratch-overflow error propagation
+    {
+        nc_kquant_clear_error();
+        NcLinearWeight W{};
+        W.qtype = NcQuantType::Q8_0;
+        W.N = 128;
+        W.K = 256;
+        W.raw = reinterpret_cast<uint8_t*>(0x1000);
+        __nv_bfloat16* dummy_a = reinterpret_cast<__nv_bfloat16*>(0x2000);
+        __nv_bfloat16* dummy_c = reinterpret_cast<__nv_bfloat16*>(0x3000);
+        nc_kquant_linear(nullptr, dummy_a, nullptr, W, dummy_c, 8, dummy_a, nullptr, nullptr, 1);
+        char ebuf[256] = {};
+        const bool caught = nc_kquant_take_last_error(ebuf, sizeof(ebuf));
+        const bool has_msg = caught && (std::strstr(ebuf, "undersized") != nullptr);
+        const bool cleared = !nc_kquant_take_last_error(ebuf, sizeof(ebuf));
+        const bool sub_ok = caught && has_msg && cleared;
+        if (!sub_ok) ok = false;
+        std::printf("[%s] Phase 9 sticky kquant scratch error: caught=%d msg_ok=%d cleared=%d\n",
+                    sub_ok ? "PASS/CHECK" : "FAIL", (int)caught, (int)has_msg, (int)cleared);
+    }
+
+    // 2) Fixed-K pipelined planar Q8_0 (K in {768, 1536, 3072, 4096}, M=1..4) + zero-VRAM draft_vocab prefix slicing
+    {
+        const int Ks[4] = {768, 1536, 3072, 4096};
+        bool fk_ok = true;
+        float worst_diff = 0.0f;
+        for (int ki = 0; ki < 4; ++ki) {
+            const int K = Ks[ki];
+            const int N = 1024;
+            const int N_draft = 512;
+            const int nb = K / 32;
+            const size_t row_b = (size_t)nb * 34u;
+            std::vector<uint8_t> h_raw((size_t)N * row_b);
+            std::vector<uint8_t> h_planar((size_t)N * row_b);
+            std::uniform_int_distribution<int> qd(-64, 64);
+            for (int r = 0; r < N; ++r) {
+                for (int b = 0; b < nb; ++b) {
+                    uint8_t* blk = h_raw.data() + (size_t)r * row_b + (size_t)b * 34u;
+                    __half dh = __float2half(0.01f * (float)(1 + ((r + b) & 7)));
+                    std::memcpy(blk, &dh, 2);
+                    for (int i = 0; i < 32; ++i) blk[2 + i] = (uint8_t)(int8_t)qd(rng);
+                }
+            }
+            nc_repack_q8_0_to_planar_host(h_raw.data(), h_planar.data(), N, K);
+
+            uint8_t* d_raw = nullptr;
+            uint8_t* d_planar = nullptr;
+            __nv_bfloat16* d_a = nullptr;
+            uint8_t* d_act = nullptr;
+            float* d_out_ref = nullptr;
+            float* d_out_fk = nullptr;
+            float* d_out_draft = nullptr;
+            cudaMalloc(&d_raw, h_raw.size());
+            cudaMalloc(&d_planar, h_planar.size());
+            cudaMalloc(&d_a, (size_t)4 * K * sizeof(__nv_bfloat16));
+            cudaMalloc(&d_act, (size_t)4 * nc_act_img_col_bytes(K));
+            cudaMalloc(&d_out_ref, (size_t)4 * N * sizeof(float));
+            cudaMalloc(&d_out_fk, (size_t)4 * N * sizeof(float));
+            cudaMalloc(&d_out_draft, (size_t)N_draft * sizeof(float));
+
+            std::vector<__nv_bfloat16> h_a((size_t)4 * K);
+            std::uniform_real_distribution<float> af(-1.0f, 1.0f);
+            for (auto& v : h_a) v = f32_to_bf16(af(rng));
+
+            cudaMemcpy(d_raw, h_raw.data(), h_raw.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_planar, h_planar.data(), h_planar.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_a, h_a.data(), h_a.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+
+            NcLinearWeight w_ref{}; w_ref.qtype = NcQuantType::Q8_0; w_ref.raw = d_raw; w_ref.N = N; w_ref.K = K; w_ref.planar_q8 = false;
+            NcLinearWeight w_fk{};  w_fk.qtype = NcQuantType::Q8_0;  w_fk.raw = d_planar; w_fk.N = N; w_fk.K = K; w_fk.planar_q8 = true;
+            NcLinearWeight w_dr = w_fk; w_dr.N = N_draft;
+
+            for (int M : {1, 2, 3, 4}) {
+                nc_kquant_linear_f32(nullptr, d_a, nullptr, w_ref, d_out_ref, M, nullptr, d_act, nullptr, 0);
+                nc_kquant_linear_f32(nullptr, d_a, nullptr, w_fk,  d_out_fk,  M, nullptr, d_act, nullptr, 0);
+                cudaDeviceSynchronize();
+                std::vector<float> href((size_t)M * N), hfk((size_t)M * N);
+                cudaMemcpy(href.data(), d_out_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(hfk.data(),  d_out_fk,  hfk.size() * sizeof(float),  cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < href.size(); ++i) {
+                    float d = std::fabs(href[i] - hfk[i]);
+                    if (!std::isfinite(hfk[i]) || d > 1e-3f) fk_ok = false;
+                    if (d > worst_diff) worst_diff = d;
+                }
+                if (M == 1) {
+                    nc_kquant_linear_f32(nullptr, d_a, nullptr, w_dr, d_out_draft, 1, nullptr, d_act, nullptr, 0);
+                    cudaDeviceSynchronize();
+                    std::vector<float> hdr((size_t)N_draft);
+                    cudaMemcpy(hdr.data(), d_out_draft, hdr.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    for (int r = 0; r < N_draft; ++r) {
+                        if (hdr[(size_t)r] != hfk[(size_t)r]) fk_ok = false;
+                    }
+                }
+            }
+            cudaFree(d_raw); cudaFree(d_planar); cudaFree(d_a); cudaFree(d_act);
+            cudaFree(d_out_ref); cudaFree(d_out_fk); cudaFree(d_out_draft);
+        }
+        if (!fk_ok) ok = false;
+        std::printf("[%s] Phase 9 Fixed-K planar Q8_0 (K=768..4096, M=1..4) + draft_vocab slice: worst_diff=%.6g\n",
+                    fk_ok ? "PASS/CHECK" : "FAIL", worst_diff);
+    }
+
+    // 3) nc_sampling_dist_from_cands + partial_sort + nc_spec_verify_drafts_dist exact parity
+    {
+        const int V = 8192;
+        std::vector<float> lg((size_t)V);
+        std::normal_distribution<float> nd(0.0f, 2.5f);
+        for (int i = 0; i < V; ++i) lg[(size_t)i] = nd(rng);
+        lg[42] = 12.0f; lg[100] = 11.4f; lg[7] = 11.4f; // tie-break check
+
+        bool samp_ok = true;
+        const NcSamplingParams cases[2] = {
+            {0.7f, 0.95f, 0.005f, 0},
+            {0.8f, 0.90f, 0.0f,   20}
+        };
+        for (const auto& sp : cases) {
+            NcSamplingDist d_full, d_cands;
+            nc_sampling_dist(lg.data(), V, sp, d_full);
+            float max_l = *std::max_element(lg.begin(), lg.end());
+            const float eff_minp = (sp.min_p > 0.0f) ? sp.min_p : 1e-5f;
+            const float cut = max_l + sp.temp * std::log(eff_minp);
+            std::vector<std::pair<float, int>> cands;
+            for (int i = 0; i < V; ++i) if (lg[(size_t)i] >= cut) cands.push_back({lg[(size_t)i], i});
+            nc_sampling_dist_from_cands(cands, sp, d_cands);
+            if (d_full.ids != d_cands.ids || d_full.w.size() != d_cands.w.size()) samp_ok = false;
+            for (size_t i = 0; i < d_full.w.size() && i < d_cands.w.size(); ++i) {
+                if (std::fabs(d_full.w[i] - d_cands.w[i]) > 1e-9) samp_ok = false;
+            }
+        }
+        // Verify nc_spec_verify_drafts_dist matches nc_spec_verify_drafts identically
+        std::vector<int> drafts = {42, 100};
+        std::vector<int> out_a, out_b;
+        std::mt19937_64 r1(123456ULL), r2(123456ULL);
+        int acc_a = nc_spec_verify_drafts(drafts, V, cases[0], [&](int) { return lg.data(); }, r1, out_a);
+        int acc_b = nc_spec_verify_drafts_dist(drafts, [&](int, NcSamplingDist& d) {
+            nc_sampling_dist(lg.data(), V, cases[0], d);
+            return true;
+        }, r2, out_b);
+        if (acc_a != acc_b || out_a != out_b) samp_ok = false;
+        if (!samp_ok) ok = false;
+        std::printf("[%s] Phase 9 GPU-filter sampling dist + partial_sort + spec_verify_dist parity\n",
+                    samp_ok ? "PASS/CHECK" : "FAIL");
+    }
+
+    // 4) AVX-512 fused cnt=159 single-sweep + E8M0=255 -> 0.0f finite check
+#if defined(__x86_64__) || defined(_M_X64)
+    if (nc_cpu_has_avx512_vnni()) {
+        const int H = 256, I = 256, cnt = 159;
+        const size_t w1p = H / 2, w1s = H / 32, w2p = I / 2, w2s = I / 32;
+        std::vector<uint8_t> wp1((size_t)I * w1p), ws1((size_t)I * w1s);
+        std::vector<uint8_t> wp2((size_t)H * w2p), ws2((size_t)H * w2s);
+        std::uniform_int_distribution<int> bd(0, 255);
+        for (auto& b : wp1) b = (uint8_t)bd(rng);
+        for (auto& b : wp2) b = (uint8_t)bd(rng);
+        for (auto& s : ws1) s = (uint8_t)(124 + (bd(rng) & 3));
+        for (auto& s : ws2) s = (uint8_t)(124 + (bd(rng) & 3));
+        ws1[0] = 255u; // E8M0 0xFF must decode to 0.0f (zero NaN!)
+        ws2[0] = 255u;
+
+        std::vector<float> hx((size_t)cnt * H);
+        std::uniform_real_distribution<float> xf(-0.5f, 0.5f);
+        for (auto& v : hx) v = xf(rng);
+        std::vector<NcCpuActQ8_1> xq((size_t)cnt * (H / 32));
+        for (int t = 0; t < cnt; ++t) {
+            nc_quant_f32_to_q8_1_avx512_impl(hx.data() + (size_t)t * H, xq.data() + (size_t)t * (H / 32), H);
+        }
+        std::vector<int> tids((size_t)cnt);
+        std::vector<float> twts((size_t)cnt, 0.25f);
+        for (int t = 0; t < cnt; ++t) tids[(size_t)t] = t;
+        std::vector<float> out((size_t)cnt * H, 0.0f);
+        std::vector<uint8_t> scratch(nc_mxfp4_expert_fused_scratch_bytes(H, I));
+        nc_mxfp4_expert_fused_avx512_vnni_impl(
+            wp1.data(), w1p, ws1.data(), w1s, wp2.data(), w2p, ws2.data(), w2s,
+            xq.data(), (size_t)(H / 32), tids.data(), twts.data(), cnt, H, I, 16.0f,
+            out.data(), scratch.data(), scratch.size());
+        bool fin_ok = (nc_mxfp4_expert_fused_chunk_cap() >= 160);
+        for (float v : out) if (!std::isfinite(v)) { fin_ok = false; break; }
+        if (!fin_ok) ok = false;
+        std::printf("[%s] Phase 9 AVX-512 fused cnt=159 single-sweep (cap=%d) + E8M0=255 finite check\n",
+                    fin_ok ? "PASS/CHECK" : "FAIL", nc_mxfp4_expert_fused_chunk_cap());
+    }
+#endif
+
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -5404,6 +5594,7 @@ int main(int argc, char** argv) {
     run_t(test_dsa_topk_zero_tie_edge_cases);
     run_t(test_phase6_dirty_merge_and_http_parsers);
     run_t(test_phase8_kernels);
+    run_t(test_phase9_kernels);
     std::printf("[SUMMARY] passed=%d failed=%d skipped=%d (total=%d)\n",
                 n_pass, n_fail, n_skip, n_pass + n_fail + n_skip);
     std::printf("ALL UNIT TESTS: %s\n", (n_fail == 0) ? "PASS" : "FAIL");

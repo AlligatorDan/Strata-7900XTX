@@ -33,7 +33,7 @@ struct E8m0HalfBits {
         for (int e = 2; e <= 254; ++e) {
             u[e] = static_cast<uint32_t>(e - 1) << 23;  // 2^(e - 128) exact
         }
-        u[255] = 0x7F800000u;  // 0.5f * +Inf = +Inf
+        u[255] = 0u;  // OCP MX E8M0 0xFF (NaN/zero sentinel) -> 0.0f consistently with GPU/CPU
     }
 };
 constexpr E8m0HalfBits kE8m0HalfBits{};
@@ -904,9 +904,25 @@ inline void run_2rows_tile(int tc, const uint8_t* w_p, size_t pstride,
     }
 }
 
-constexpr int kFusedMaxChunk = 64;
-constexpr int kFusedMaxSub   = kFusedMaxChunk / 8;
-constexpr int kPanelKB       = 32;  // 32 blocks = 1024 cols -> 16 KB u8 panel + 2 KB scales (L1d resident!)
+constexpr int kFusedMaxChunkCap = 256;
+constexpr int kFusedMaxSubCap   = kFusedMaxChunkCap / 8;
+constexpr int kPanelKB          = 32;  // 32 blocks = 1024 cols -> 16 KB u8 panel + 2 KB scales (L1d resident!)
+
+// Runtime-tunable AVX-512 fused expert token chunk cap (STRATA_NC_CPU_FUSED_CHUNK, default 160).
+// Raising from 64 -> 160 keeps ~1000 KiB TLS scratch inside Zen 5's 1 MiB private L2 while eliminating
+// repeated 3.19 MiB DDR5 weight sweeps + panel transposes for all cold groups <= 160 tokens!
+inline int nc_fused_max_chunk() noexcept {
+    static const int v = []() noexcept {
+        const char* s = std::getenv("STRATA_NC_CPU_FUSED_CHUNK");
+        if (!s || !s[0]) return 160;
+        int x = std::atoi(s);
+        if (x < 32) x = 32;
+        if (x > kFusedMaxChunkCap) x = kFusedMaxChunkCap;
+        x = (x & ~7);
+        return (x >= 32) ? x : 32;
+    }();
+    return v;
+}
 
 inline size_t align64(size_t n) noexcept { return (n + 63u) & ~size_t(63u); }
 
@@ -1109,18 +1125,25 @@ inline bool nc_vnni_panel_enabled() noexcept {
 
 }  // namespace
 
+int nc_mxfp4_expert_fused_chunk_cap() noexcept {
+    return nc_fused_max_chunk();
+}
+
 size_t nc_mxfp4_expert_fused_scratch_bytes(int H, int I) noexcept {
+    const size_t mc = static_cast<size_t>(nc_fused_max_chunk());
     const size_t hb = static_cast<size_t>(H >> 5);
     const size_t ib = static_cast<size_t>(I >> 5);
-    const size_t w1_q_b = align64(hb * kFusedMaxChunk * 32u);
-    const size_t w1_d_b = align64(hb * kFusedMaxChunk * sizeof(float));
-    const size_t w2_q_b = align64(ib * kFusedMaxChunk * 32u);
-    const size_t w2_d_b = align64(ib * kFusedMaxChunk * sizeof(float));
-    return 64u + w1_q_b + 2u * w1_d_b + w2_q_b + 2u * w2_d_b;
+    const size_t w1_q_b   = align64(hb * mc * 32u);
+    const size_t w1_d_b   = align64(hb * mc * sizeof(float));
+    const size_t w2_q_b   = align64(ib * mc * 32u);
+    const size_t w2_d_b   = align64(ib * mc * sizeof(float));
+    const size_t w1_out_b = align64(mc * 4u * sizeof(__m512));
+    const size_t w2_acc_b = align64(mc * sizeof(__m512));
+    return 64u + w1_q_b + 2u * w1_d_b + w2_q_b + 2u * w2_d_b + w1_out_b + w2_acc_b;
 }
 
 // Fused 1-expert-per-worker AVX-512 VNNI prefill kernel:
-// - Panel-transposed 16x8 broadcast-VNNI GEMM (unpacks each 16-row weight strip ONCE into L1d across all <=64 tokens!)
+// - Panel-transposed 16x8 broadcast-VNNI GEMM (unpacks each 16-row weight strip ONCE into L1d across all <=max_chunk tokens!)
 // - Inner loop is 89% pure vpdpbusd with {1to16} embedded broadcast, zero horizontal reductions, zero DDR5 inter round-trip!
 void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_pstride,
                                             const uint8_t* w1_scale,  size_t w1_sstride,
@@ -1138,6 +1161,8 @@ void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_
         tls_scratch_bytes < nc_mxfp4_expert_fused_scratch_bytes(H, I)) {
         return;
     }
+    const int max_chunk = nc_fused_max_chunk();
+    const size_t mc = static_cast<size_t>(max_chunk);
     const int hb = H >> 5;
     const int ib = I >> 5;
     const int ip = I >> 6;
@@ -1148,10 +1173,10 @@ void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_
         // Fallback / cnt==1: legacy 2-row streaming VNNI avoids 16-row transpose overhead on 1-token cold experts
         const int hp = H >> 6;
         const int prefetch_ahead = nc_prefetch_distance();
-        const size_t w1_qs_b = align64(static_cast<size_t>(hp) * kFusedMaxChunk * 64u);
-        const size_t w1_d_b  = align64(static_cast<size_t>(hp) * kFusedMaxChunk * sizeof(float));
-        const size_t w2_qs_b = align64(static_cast<size_t>(ip) * kFusedMaxChunk * 64u);
-        const size_t w2_d_b  = align64(static_cast<size_t>(ip) * kFusedMaxChunk * sizeof(float));
+        const size_t w1_qs_b = align64(static_cast<size_t>(hp) * mc * 64u);
+        const size_t w1_d_b  = align64(static_cast<size_t>(hp) * mc * sizeof(float));
+        const size_t w2_qs_b = align64(static_cast<size_t>(ip) * mc * 64u);
+        const size_t w2_d_b  = align64(static_cast<size_t>(ip) * mc * sizeof(float));
         __m512i* w1_qs_all = reinterpret_cast<__m512i*>(ptr); ptr += w1_qs_b;
         float*   w1_d0_all = reinterpret_cast<float*>(ptr);   ptr += w1_d_b;
         float*   w1_d1_all = reinterpret_cast<float*>(ptr);   ptr += w1_d_b;
@@ -1159,10 +1184,10 @@ void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_
         float*   w2_d0_all = reinterpret_cast<float*>(ptr);   ptr += w2_d_b;
         float*   w2_d1_all = reinterpret_cast<float*>(ptr);
 
-        for (int c0 = 0; c0 < cnt; c0 += kFusedMaxChunk) {
-            const int B = (cnt - c0 < kFusedMaxChunk) ? (cnt - c0) : kFusedMaxChunk;
+        for (int c0 = 0; c0 < cnt; c0 += max_chunk) {
+            const int B = (cnt - c0 < max_chunk) ? (cnt - c0) : max_chunk;
             const int nb = (B + 7) >> 3;
-            int sb_tc[kFusedMaxSub], sb_w1_off[kFusedMaxSub], sb_w2_off[kFusedMaxSub];
+            int sb_tc[kFusedMaxSubCap], sb_w1_off[kFusedMaxSubCap], sb_w2_off[kFusedMaxSubCap];
             int w1_cur = 0, w2_cur = 0;
             for (int sb = 0; sb < nb; ++sb) {
                 const int tc = ((B - sb * 8) < 8) ? (B - sb * 8) : 8;
@@ -1236,30 +1261,31 @@ void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_
         return;
     }
 
-    const size_t w1_q_b = align64(static_cast<size_t>(hb) * kFusedMaxChunk * 32u);
-    const size_t w1_d_b = align64(static_cast<size_t>(hb) * kFusedMaxChunk * sizeof(float));
-    const size_t w2_q_b = align64(static_cast<size_t>(ib) * kFusedMaxChunk * 32u);
-    const size_t w2_d_b = align64(static_cast<size_t>(ib) * kFusedMaxChunk * sizeof(float));
+    const size_t w1_q_b   = align64(static_cast<size_t>(hb) * mc * 32u);
+    const size_t w1_d_b   = align64(static_cast<size_t>(hb) * mc * sizeof(float));
+    const size_t w2_q_b   = align64(static_cast<size_t>(ib) * mc * 32u);
+    const size_t w2_d_b   = align64(static_cast<size_t>(ib) * mc * sizeof(float));
+    const size_t w1_out_b = align64(mc * 4u * sizeof(__m512));
 
     int32_t* w1_q_dw   = reinterpret_cast<int32_t*>(ptr); ptr += w1_q_b;
     float*   w1_q_d    = reinterpret_cast<float*>(ptr);   ptr += w1_d_b;
     int32_t* w1_q_bias = reinterpret_cast<int32_t*>(ptr); ptr += w1_d_b;
     int32_t* w2_q_dw   = reinterpret_cast<int32_t*>(ptr); ptr += w2_q_b;
     float*   w2_q_d    = reinterpret_cast<float*>(ptr);   ptr += w2_d_b;
-    int32_t* w2_q_bias = reinterpret_cast<int32_t*>(ptr);
+    int32_t* w2_q_bias = reinterpret_cast<int32_t*>(ptr); ptr += w2_d_b;
+    __m512*  w1_out    = reinterpret_cast<__m512*>(ptr);  ptr += w1_out_b;
+    __m512*  w2_acc    = reinterpret_cast<__m512*>(ptr);
 
     alignas(64) __m512i w_panel[kPanelKB * 8];
     alignas(64) __m512  w_sc[kPanelKB];
     alignas(64) uint8_t w_live[kPanelKB];
-    alignas(64) __m512  w1_out[kFusedMaxChunk][4];
-    alignas(64) __m512  w2_acc[kFusedMaxChunk];
 
-    for (int c0 = 0; c0 < cnt; c0 += kFusedMaxChunk) {
-        const int B = (cnt - c0 < kFusedMaxChunk) ? (cnt - c0) : kFusedMaxChunk;
+    for (int c0 = 0; c0 < cnt; c0 += max_chunk) {
+        const int B = (cnt - c0 < max_chunk) ? (cnt - c0) : max_chunk;
         const int nb = (B + 7) >> 3;
-        int sb_tc[kFusedMaxSub];
-        int sb_w1_off[kFusedMaxSub];
-        int sb_w2_off[kFusedMaxSub];
+        int sb_tc[kFusedMaxSubCap];
+        int sb_w1_off[kFusedMaxSubCap];
+        int sb_w2_off[kFusedMaxSubCap];
         int w1_cur = 0, w2_cur = 0;
         for (int sb = 0; sb < nb; ++sb) {
             const int tc = ((B - sb * 8) < 8) ? (B - sb * 8) : 8;
@@ -1298,12 +1324,12 @@ void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_
                         if (k0 == 0) {
                             for (int m = 0; m < tc; ++m) acc[m] = _mm512_setzero_ps();
                         } else {
-                            for (int m = 0; m < tc; ++m) acc[m] = w1_out[sb * 8 + m][q];
+                            for (int m = 0; m < tc; ++m) acc[m] = w1_out[(sb * 8 + m) * 4 + q];
                         }
                         run_16xNT_panel(tc, w_panel, w_sc, w_live,
                                         w1_q_dw + b_off * 8, w1_q_d + b_off, w1_q_bias + b_off,
                                         kb, acc);
-                        for (int m = 0; m < tc; ++m) w1_out[sb * 8 + m][q] = acc[m];
+                        for (int m = 0; m < tc; ++m) w1_out[(sb * 8 + m) * 4 + q] = acc[m];
                     }
                 }
             }
@@ -1314,10 +1340,10 @@ void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_
                 const int w2_b1 = sb_w2_off[sb] + (2 * p_out + 1) * tc;
                 for (int m = 0; m < tc; ++m) {
                     const int tm = sb * 8 + m;
-                    const __m512 y0 = clamped_relu2_avx512(w1_out[tm][0], clamp_scale);
-                    const __m512 y1 = clamped_relu2_avx512(w1_out[tm][1], clamp_scale);
-                    const __m512 y2 = clamped_relu2_avx512(w1_out[tm][2], clamp_scale);
-                    const __m512 y3 = clamped_relu2_avx512(w1_out[tm][3], clamp_scale);
+                    const __m512 y0 = clamped_relu2_avx512(w1_out[tm * 4 + 0], clamp_scale);
+                    const __m512 y1 = clamped_relu2_avx512(w1_out[tm * 4 + 1], clamp_scale);
+                    const __m512 y2 = clamped_relu2_avx512(w1_out[tm * 4 + 2], clamp_scale);
+                    const __m512 y3 = clamped_relu2_avx512(w1_out[tm * 4 + 3], clamp_scale);
                     quant_32_to_q8_gemm(y0, y1, w2_q_dw + (w2_b0 + m) * 8, w2_q_d[w2_b0 + m], w2_q_bias[w2_b0 + m]);
                     quant_32_to_q8_gemm(y2, y3, w2_q_dw + (w2_b1 + m) * 8, w2_q_d[w2_b1 + m], w2_q_bias[w2_b1 + m]);
                 }
@@ -1395,6 +1421,7 @@ void nc_f32_reduce_add_avx512_impl(float* dst, const float* base, size_t stride,
 float nc_mxfp4_dot_q8_1_avx512_vnni_impl(const uint8_t*, const uint8_t*, const NcCpuActQ8_1*, int) noexcept { return 0.0f; }
 void nc_mxfp4_tile_1tok_avx512_vnni_impl(const uint8_t*, size_t, const uint8_t*, size_t, const NcCpuActQ8_1*, int, int, float*) noexcept {}
 void nc_mxfp4_tile_multi_tok_avx512_vnni_impl(const uint8_t*, size_t, const uint8_t*, size_t, const NcCpuActQ8_1* const*, int, int, int, float*) noexcept {}
+int nc_mxfp4_expert_fused_chunk_cap() noexcept { return 64; }
 size_t nc_mxfp4_expert_fused_scratch_bytes(int, int) noexcept { return 64u; }
 void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t,
                                             const NcCpuActQ8_1*, size_t, const int*, const float*, int, int, int, float, float*, void*, size_t) noexcept {}
@@ -1451,6 +1478,7 @@ void nc_quant_f32_to_q8_1_avx512_impl(const float*, NcCpuActQ8_1*, int) noexcept
 float nc_mxfp4_dot_q8_1_avx512_vnni_impl(const uint8_t*, const uint8_t*, const NcCpuActQ8_1*, int) noexcept { return 0.0f; }
 void nc_mxfp4_tile_1tok_avx512_vnni_impl(const uint8_t*, size_t, const uint8_t*, size_t, const NcCpuActQ8_1*, int, int, float*) noexcept {}
 void nc_mxfp4_tile_multi_tok_avx512_vnni_impl(const uint8_t*, size_t, const uint8_t*, size_t, const NcCpuActQ8_1* const*, int, int, int, float*) noexcept {}
+int nc_mxfp4_expert_fused_chunk_cap() noexcept { return 64; }
 size_t nc_mxfp4_expert_fused_scratch_bytes(int, int) noexcept { return 64u; }
 void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t,
                                             const NcCpuActQ8_1*, size_t, const int*, const float*, int, int, int, float, float*, void*, size_t) noexcept {}

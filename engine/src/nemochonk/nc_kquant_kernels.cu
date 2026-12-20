@@ -423,6 +423,120 @@ __device__ __forceinline__ void warp_dot_q8_0(const uint8_t* const (&wr)[R], int
     }
 }
 
+// Fixed-K software-pipelined planar Q8_0 (NB_CONST in {24, 48, 96, 128} -> K in {768, 1536, 3072, 4096}):
+// Eliminates dynamic loop bounds & double-buffers next 16-block weight load across current DP4A instructions!
+template <int NC, int R, int NB_CONST, bool ExactM = false>
+__device__ __forceinline__ void warp_dot_q8_0_planar_fixed(const uint8_t* const (&qr)[R],
+                                                           const __half* const (&dr)[R],
+                                                           const uint8_t* xb, size_t cs,
+                                                           int nc, int lane, float (&acc)[R][NC]) {
+    constexpr int K_CONST = NB_CONST * 32;
+    const int bl = lane >> 1;
+    const int hf = lane & 1;
+
+    if constexpr ((NB_CONST % 16) == 0) {
+        constexpr int ITERS = NB_CONST / 16;
+        int4 w4_cur[R];
+        float dw_cur[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            dw_cur[r] = __half2float(__ldg(dr[r] + bl));
+            w4_cur[r] = __ldg(reinterpret_cast<const int4*>(qr[r] + (size_t)32 * bl + (size_t)16 * hf));
+        }
+        #pragma unroll 1
+        for (int it = 0; it < ITERS; ++it) {
+            const int b = it * 16 + bl;
+            int4 w4_nxt[R];
+            float dw_nxt[R];
+            if (it + 1 < ITERS) {
+                const int bn = b + 16;
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    dw_nxt[r] = __half2float(__ldg(dr[r] + bn));
+                    w4_nxt[r] = __ldg(reinterpret_cast<const int4*>(qr[r] + (size_t)32 * bn + (size_t)16 * hf));
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (ExactM || j < nc) {
+                    const uint8_t* xc = xb + (size_t)j * cs;
+                    const float da = __ldg(reinterpret_cast<const float*>(xc + K_CONST + 4 * b));
+                    const int4 a4 = __ldg(reinterpret_cast<const int4*>(xc + 32 * b + 16 * hf));
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        int isum = STRATA_DP4A(w4_cur[r].x, a4.x, 0);
+                        isum = STRATA_DP4A(w4_cur[r].y, a4.y, isum);
+                        isum = STRATA_DP4A(w4_cur[r].z, a4.z, isum);
+                        isum = STRATA_DP4A(w4_cur[r].w, a4.w, isum);
+                        acc[r][j] = fmaf((float)isum, dw_cur[r] * da, acc[r][j]);
+                    }
+                }
+            }
+            if (it + 1 < ITERS) {
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    w4_cur[r] = w4_nxt[r];
+                    dw_cur[r] = dw_nxt[r];
+                }
+            }
+        }
+    } else {
+        // K=768 (NB=24): full first 16-block step (unconditional) + 8-block tail
+        {
+            const int b = bl;
+            int4 w4[R];
+            float dw[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                dw[r] = __half2float(__ldg(dr[r] + b));
+                w4[r] = __ldg(reinterpret_cast<const int4*>(qr[r] + (size_t)32 * b + (size_t)16 * hf));
+            }
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (ExactM || j < nc) {
+                    const uint8_t* xc = xb + (size_t)j * cs;
+                    const float da = __ldg(reinterpret_cast<const float*>(xc + K_CONST + 4 * b));
+                    const int4 a4 = __ldg(reinterpret_cast<const int4*>(xc + 32 * b + 16 * hf));
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        int isum = STRATA_DP4A(w4[r].x, a4.x, 0);
+                        isum = STRATA_DP4A(w4[r].y, a4.y, isum);
+                        isum = STRATA_DP4A(w4[r].z, a4.z, isum);
+                        isum = STRATA_DP4A(w4[r].w, a4.w, isum);
+                        acc[r][j] = fmaf((float)isum, dw[r] * da, acc[r][j]);
+                    }
+                }
+            }
+        }
+        if (bl < (NB_CONST - 16)) {
+            const int b = 16 + bl;
+            int4 w4[R];
+            float dw[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                dw[r] = __half2float(__ldg(dr[r] + b));
+                w4[r] = __ldg(reinterpret_cast<const int4*>(qr[r] + (size_t)32 * b + (size_t)16 * hf));
+            }
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (ExactM || j < nc) {
+                    const uint8_t* xc = xb + (size_t)j * cs;
+                    const float da = __ldg(reinterpret_cast<const float*>(xc + K_CONST + 4 * b));
+                    const int4 a4 = __ldg(reinterpret_cast<const int4*>(xc + 32 * b + 16 * hf));
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        int isum = STRATA_DP4A(w4[r].x, a4.x, 0);
+                        isum = STRATA_DP4A(w4[r].y, a4.y, isum);
+                        isum = STRATA_DP4A(w4[r].z, a4.z, isum);
+                        isum = STRATA_DP4A(w4[r].w, a4.w, isum);
+                        acc[r][j] = fmaf((float)isum, dw[r] * da, acc[r][j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Planar 16B-aligned Q8_0 (0 extra bytes: int8 qs[N*K] followed by fp16 d[N*(K/32)]):
 // Replaces 9 unaligned 16-bit loads/lane with 1 coalesced int4 load + 1 coalesced fp16 load!
 template <int NC, int R, bool Smem = false, bool ExactM = false>
@@ -1278,7 +1392,7 @@ k_kquant_gemv(const uint8_t* __restrict__ W,
     }
 }
 
-template <int NC, int R, typename OutT, int WPB = 4, bool ExactM = false>
+template <int NC, int R, typename OutT, int WPB = 4, bool ExactM = false, int NB_CONST = 0>
 __global__ void __launch_bounds__(WPB * 32, 4)
 k_q8_0_planar_gemv(const uint8_t* __restrict__ W,
                    const uint8_t* __restrict__ act_img,
@@ -1289,7 +1403,7 @@ k_q8_0_planar_gemv(const uint8_t* __restrict__ W,
     const int row0    = (blockIdx.x * WPB + warp_id) * R;
     if (row0 >= N) return;
 
-    const int nb = K >> 5;
+    const int nb = (NB_CONST > 0) ? NB_CONST : (K >> 5);
     const size_t rb = (size_t)nb * 34u;
     const uint8_t* qr[R];
     const __half*  dr[R];
@@ -1297,7 +1411,7 @@ k_q8_0_planar_gemv(const uint8_t* __restrict__ W,
     for (int r = 0; r < R; ++r) {
         const int rr = (row0 + r < N) ? (row0 + r) : (N - 1);
         qr[r] = W + (size_t)rr * rb;
-        dr[r] = reinterpret_cast<const __half*>(qr[r] + (size_t)K);
+        dr[r] = reinterpret_cast<const __half*>(qr[r] + (size_t)((NB_CONST > 0) ? (NB_CONST * 32) : K));
     }
 
     float acc[R][NC];
@@ -1306,7 +1420,11 @@ k_q8_0_planar_gemv(const uint8_t* __restrict__ W,
         #pragma unroll
         for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
 
-    warp_dot_q8_0_planar<NC, R, false, ExactM>(qr, dr, nb, act_img, col_bytes, K, M, lane, acc);
+    if constexpr (NB_CONST > 0) {
+        warp_dot_q8_0_planar_fixed<NC, R, NB_CONST, ExactM>(qr, dr, act_img, col_bytes, M, lane, acc);
+    } else {
+        warp_dot_q8_0_planar<NC, R, false, ExactM>(qr, dr, nb, act_img, col_bytes, K, M, lane, acc);
+    }
 
     #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -1955,19 +2073,37 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
     }
 }
 
+static bool nc_q8_fixedk_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("STRATA_NC_Q8_FIXEDK");
+        if (!v || !v[0]) return false; // opt-in: original planar already hits 916-927 GB/s and beats fixed-K at M=4
+        return v[0] != '0';
+    }();
+    return on;
+}
+
 template <typename OutT>
 void launch_q8_0_planar_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
                                int M, int N, int K, cudaStream_t stream) {
     const size_t cs = nc_act_img_col_bytes(K);
-    auto dispatch_exact = [&](auto nc_tag) {
+    const bool use_fk = nc_q8_fixedk_enabled();
+    auto dispatch_exact_k = [&](auto nc_tag, auto nb_tag) {
         constexpr int NC = decltype(nc_tag)::value;
+        constexpr int NB = decltype(nb_tag)::value;
         if (N >= 1536) {
-            k_q8_0_planar_gemv<NC, 2, OutT, 4, true><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, NC, N, K, cs);
+            k_q8_0_planar_gemv<NC, 2, OutT, 4, true, NB><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, NC, N, K, cs);
         } else if (N >= 384) {
-            k_q8_0_planar_gemv<NC, 2, OutT, 2, true><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, NC, N, K, cs);
+            k_q8_0_planar_gemv<NC, 2, OutT, 2, true, NB><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, NC, N, K, cs);
         } else {
-            k_q8_0_planar_gemv<NC, 1, OutT, 2, true><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, NC, N, K, cs);
+            k_q8_0_planar_gemv<NC, 1, OutT, 2, true, NB><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, NC, N, K, cs);
         }
+    };
+    auto dispatch_exact = [&](auto nc_tag) {
+        if (use_fk && K == 3072)      dispatch_exact_k(nc_tag, std::integral_constant<int, 96>{});
+        else if (use_fk && K == 4096) dispatch_exact_k(nc_tag, std::integral_constant<int, 128>{});
+        else if (use_fk && K == 1536) dispatch_exact_k(nc_tag, std::integral_constant<int, 48>{});
+        else if (use_fk && K == 768)  dispatch_exact_k(nc_tag, std::integral_constant<int, 24>{});
+        else                          dispatch_exact_k(nc_tag, std::integral_constant<int, 0>{});
     };
     if (M == 1)      dispatch_exact(std::integral_constant<int, 1>{});
     else if (M == 2) dispatch_exact(std::integral_constant<int, 2>{});
@@ -1975,11 +2111,11 @@ void launch_q8_0_planar_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C
     else if (M == 4) dispatch_exact(std::integral_constant<int, 4>{});
     else {
         if (N >= 1536) {
-            k_q8_0_planar_gemv<6, 2, OutT, 4, false><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, M, N, K, cs);
+            k_q8_0_planar_gemv<6, 2, OutT, 4, false, 0><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, M, N, K, cs);
         } else if (N >= 384) {
-            k_q8_0_planar_gemv<6, 2, OutT, 2, false><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
+            k_q8_0_planar_gemv<6, 2, OutT, 2, false, 0><<<(N + 3) / 4, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
         } else {
-            k_q8_0_planar_gemv<6, 1, OutT, 2, false><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
+            k_q8_0_planar_gemv<6, 1, OutT, 2, false, 0><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, M, N, K, cs);
         }
     }
 }
@@ -1999,11 +2135,36 @@ void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t tot
     }
 }
 
+thread_local char g_kq_last_err[256] = {};
+thread_local bool g_kq_has_err = false;
+
+static void nc_kquant_set_error(const char* fn, size_t have, size_t need, const void* ptr) noexcept {
+    std::snprintf(g_kq_last_err, sizeof(g_kq_last_err),
+                  "%s scratch undersized (have=%zu need=%zu ptr=%p)", fn, have, need, ptr);
+    g_kq_has_err = true;
+    std::fprintf(stderr, "[nc] ERROR: %s\n", g_kq_last_err);
+}
+
 }  // namespace
 
 // ============================================================================
 // Public Host Dispatch API
 // ============================================================================
+
+void nc_kquant_clear_error() noexcept {
+    g_kq_has_err = false;
+    g_kq_last_err[0] = '\0';
+}
+
+bool nc_kquant_take_last_error(char* buf, size_t buf_sz) noexcept {
+    if (!g_kq_has_err) return false;
+    if (buf && buf_sz > 0) {
+        std::snprintf(buf, buf_sz, "%s", g_kq_last_err);
+    }
+    g_kq_has_err = false;
+    g_kq_last_err[0] = '\0';
+    return true;
+}
 
 void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
                               int M, int K, cudaStream_t stream) {
@@ -2133,8 +2294,7 @@ void nc_kquant_linear(cublasHandle_t handle,
         ? (size_t)N * (size_t)K
         : ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N));
     if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
-        std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear scratch undersized (have=%zu need=%zu ptr=%p)\n",
-                     scratch_elems, need, (const void*)deq_scratch);
+        nc_kquant_set_error("nc_kquant_linear", scratch_elems, need, (const void*)deq_scratch);
         return;
     }
     float alpha = 1.0f, beta = 0.0f;
@@ -2263,8 +2423,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         ? (size_t)N * (size_t)K
         : ((size_t)N * (size_t)K + (size_t)M * (size_t)K);
     if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
-        std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear_f32 scratch undersized (have=%zu need=%zu ptr=%p)\n",
-                     scratch_elems, need, (const void*)deq_scratch);
+        nc_kquant_set_error("nc_kquant_linear_f32", scratch_elems, need, (const void*)deq_scratch);
         return;
     }
     float alpha = 1.0f, beta = 0.0f;
