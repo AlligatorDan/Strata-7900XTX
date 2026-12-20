@@ -5337,6 +5337,35 @@ static bool test_phase8_kernels() {
                     (valid_before && inv_after) ? "PASS/CHECK" : "FAIL", (int)valid_before, (int)inv_after);
     }
 
+    // 5) Bounded MTP KV ring self-contained snapshot survives ring wrap & MTP overwrite, but still invalidates on trunk divergence
+    {
+        struct RingCp {
+            int pos = 0;
+            int mtp_pos = 0;
+            int mtp_ring_rows = 0;
+            std::vector<int> tokens;
+            std::vector<int> mtp_tokens;
+        };
+        NcPrefixKvTracker pkv;
+        std::vector<RingCp> cps;
+        int toks[5] = {10, 20, 30, 40, 50};
+        pkv.on_trunk_write(0, toks, 5, cps);
+        RingCp cp{5, 4, 4, {10, 20, 30, 40, 50}, {}};
+        cps.push_back(cp);
+        pkv.on_mtp_ring_invalidate(cps);
+        const bool survives_wrap = (cps.size() == 1 && cps[0].mtp_pos == 4 && pkv.checkpoint_valid(cps[0], true));
+        int alt_mtp = 99;
+        pkv.on_mtp_write(1, &alt_mtp, 1, false, cps);
+        const bool survives_mtp_ow = (cps.size() == 1 && pkv.checkpoint_valid(cps[0], true));
+        int alt_trunk = 777;
+        pkv.on_trunk_write(2, &alt_trunk, 1, cps);
+        const bool inv_on_trunk_div = cps.empty();
+        const bool sub_ok = survives_wrap && survives_mtp_ow && inv_on_trunk_div;
+        if (!sub_ok) ok = false;
+        std::printf("[%s] Phase 9B Bounded MTP ring checkpoint preservation: wrap=%d mtp_ow=%d trunk_inv=%d\n",
+                    sub_ok ? "PASS/CHECK" : "FAIL", (int)survives_wrap, (int)survives_mtp_ow, (int)inv_on_trunk_div);
+    }
+
     return ok;
 }
 

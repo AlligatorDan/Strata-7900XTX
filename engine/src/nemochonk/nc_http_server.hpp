@@ -993,6 +993,7 @@ private:
         bool prefill_done = false;
         bool slot_done = false;
         bool sys_cp_pending = false;
+        int sys_cp_pos = 0;
         bool had_concurrent_batch = false;
         int prefill_off = 0;
         std::vector<int> split_points;
@@ -1609,14 +1610,34 @@ private:
                     sl.split_points.clear();
                     sl.split_idx = 0;
                     sl.sys_cp_pending = false;
-                    // Checkpoint 1: end of system prompt ([/SYSTEM_PROMPT]) for instant cross-slot cloning
+                    sl.sys_cp_pos = 0;
+                    // Checkpoint 0: end of tool definitions ([/AVAILABLE_TOOLS]) for cross-subagent prefix sharing
+                    // even when per-subagent system prompts diverge later inside [SYSTEM_PROMPT].
+                    int tools_end = 0;
+                    for (int i = cache_n; i < n - 1; ++i) {
+                        if (job.prompt_ids[(size_t)i] == TekkenTokenizer::ID_AVAIL_TOOLS_END) { tools_end = i + 1; break; }
+                    }
+                    // Checkpoint 1: end of system prompt ([/SYSTEM_PROMPT]) for instant cross-slot/subagent reuse
                     int sys_pos = 0;
                     for (int i = cache_n; i < n - 1; ++i) {
                         if (job.prompt_ids[(size_t)i] == TekkenTokenizer::ID_SYS_END) { sys_pos = i + 1; break; }
                     }
-                    if (sys_pos > cache_n && sys_pos < n) {
+                    if (tools_end > cache_n && tools_end < n && tools_end >= 256 &&
+                        (sys_pos == 0 || tools_end + 64 < sys_pos)) {
+                        sl.split_points.push_back(tools_end);
+                    }
+                    // Optional chunk-aligned mid-system checkpoint (zero extra chunk splits!) when system prompt is large
+                    const int pf_chunk = std::max(1, eng_.max_chunk());
+                    const int sys_base = sl.split_points.empty() ? cache_n : sl.split_points.back();
+                    if (sys_pos > sys_base + pf_chunk + 256 && sys_pos < n) {
+                        const int mid_cp = sys_base + pf_chunk;
+                        if (mid_cp < sys_pos - 256) sl.split_points.push_back(mid_cp);
+                    }
+                    if (sys_pos > cache_n && sys_pos < n &&
+                        (sl.split_points.empty() || sys_pos > sl.split_points.back())) {
                         sl.split_points.push_back(sys_pos);
                         sl.sys_cp_pending = true;
+                        sl.sys_cp_pos = sys_pos;
                     }
                     // Checkpoint 2: last turn boundary (EOS or [/INST]) for multi-turn reuse.
                     // For non-trivial prompts (n >= 64), include [/INST] right before trailing [THINK][/THINK]
@@ -1666,7 +1687,7 @@ private:
                     sl.prefill_off += take;
                     if (sl.prefill_off == next_split) {
                         eng_.save_prefix_checkpoint_slot(pf_slot);
-                        if (sl.split_idx == 0) sl.sys_cp_pending = false;
+                        if (sl.sys_cp_pending && sl.prefill_off >= sl.sys_cp_pos) sl.sys_cp_pending = false;
                         sl.split_idx++;
                     }
                 } else {

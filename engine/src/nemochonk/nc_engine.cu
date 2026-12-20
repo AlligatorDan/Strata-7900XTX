@@ -1591,10 +1591,15 @@ struct NcEngine::Impl {
     struct PrefixCheckpoint {
         int pos = 0;
         int mtp_pos = 0;
+        int mtp_ring_rows = 0; // >0 => self-contained snapshot of bounded MTP KV ring [0..mtp_ring_rows)
         std::vector<int> tokens;
         std::vector<int> mtp_tokens;
         std::vector<GdpLayerSnap> gdp;
         std::vector<uint16_t> saved_last_h;
+        std::vector<uint8_t> mtp_ring_k;
+        std::vector<uint8_t> mtp_ring_v;
+        std::vector<uint8_t> mtp_ring_ik;
+        std::vector<uint8_t> mtp_ring_isc;
     };
     // ---- Elastic VRAM helpers (per-GPU VMM KV <-> MoE expert borrowing) ----
     static int64_t kv_chunks_for_bytes(int tokens, size_t row_bytes, uint64_t gran) {
@@ -2496,7 +2501,7 @@ struct NcEngine::Impl {
         }
     }
 
-    static constexpr size_t kMaxCheckpoints = 4;
+    static constexpr size_t kMaxCheckpoints = 12;
     std::vector<std::vector<PrefixCheckpoint>> slot_checkpoints;
     std::vector<NcPrefixKvTracker> slot_prefix_kv;
     std::vector<PrefixCheckpoint>& checkpoints_of(int slot) { return slot_checkpoints[(size_t)slot]; }
@@ -7947,13 +7952,15 @@ bool NcEngine::save_prefix_checkpoint_slot(int slot) {
         if (t < 0 || pkv.kv_tokens[(size_t)i] != t) return false; // physical KV must match active tokens
     }
     const bool use_mtp = (slot == 0 && impl_->mtp.loaded);
-    const bool mtp_ok_now = use_mtp && (impl_->mtp.pos >= 0 && impl_->mtp.pos <= (int)pkv.mtp_kv_tokens.size());
+    const bool use_mtp_ring = use_mtp && (impl_->mtp.cache.ring_window > 0);
+    const bool mtp_ok_now = use_mtp && (impl_->mtp.pos >= 0) &&
+                            (use_mtp_ring || impl_->mtp.pos <= (int)pkv.mtp_kv_tokens.size());
 
     Impl::PrefixCheckpoint cp;
     cp.pos = pos;
     cp.mtp_pos = use_mtp ? (mtp_ok_now ? impl_->mtp.pos : -1) : 0;
     cp.tokens = act_toks;
-    if (mtp_ok_now && cp.mtp_pos > 0) {
+    if (mtp_ok_now && cp.mtp_pos > 0 && !use_mtp_ring) {
         cp.mtp_tokens.assign(pkv.mtp_kv_tokens.begin(), pkv.mtp_kv_tokens.begin() + cp.mtp_pos);
     }
 
@@ -7986,6 +7993,27 @@ bool NcEngine::save_prefix_checkpoint_slot(int slot) {
         cp.saved_last_h.resize((size_t)cfg_.dim);
         NC_CUDA_CHECK(cudaMemcpyAsync(cp.saved_last_h.data(), gl.d_saved_last_h,
                                       (size_t)cfg_.dim * 2, cudaMemcpyDeviceToHost, gl.stream));
+        if (use_mtp_ring && mtp_ok_now && cp.mtp_pos > 0) {
+            const auto& mdc = impl_->mtp.cache;
+            const int rows = std::min(cp.mtp_pos, mdc.ring_window);
+            const size_t kv_row_b  = nc_kv_row_bytes(cfg_.head_dim, mdc.kv_type);
+            const size_t idx_row_b = (mdc.idx_kv_type == NcIdxKvType::Q8_0)
+                ? (size_t)cfg_.dsa_head_dim
+                : ((size_t)cfg_.dsa_head_dim * sizeof(__nv_bfloat16));
+            const size_t idx_sc_b  = (mdc.idx_kv_type == NcIdxKvType::Q8_0 && mdc.idx_k_scale != nullptr)
+                ? ((size_t)(cfg_.dsa_head_dim / 32) * sizeof(__half)) : 0u;
+            cp.mtp_ring_rows = rows;
+            cp.mtp_ring_k.resize((size_t)rows * kv_row_b);
+            cp.mtp_ring_v.resize((size_t)rows * kv_row_b);
+            cp.mtp_ring_ik.resize((size_t)rows * idx_row_b);
+            NC_CUDA_CHECK(cudaMemcpyAsync(cp.mtp_ring_k.data(),  mdc.k_cache,     cp.mtp_ring_k.size(),  cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(cp.mtp_ring_v.data(),  mdc.v_cache,     cp.mtp_ring_v.size(),  cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(cp.mtp_ring_ik.data(), mdc.idx_k_cache, cp.mtp_ring_ik.size(), cudaMemcpyDeviceToHost, gl.stream));
+            if (idx_sc_b > 0) {
+                cp.mtp_ring_isc.resize((size_t)rows * idx_sc_b);
+                NC_CUDA_CHECK(cudaMemcpyAsync(cp.mtp_ring_isc.data(), mdc.idx_k_scale, cp.mtp_ring_isc.size(), cudaMemcpyDeviceToHost, gl.stream));
+            }
+        }
     }
 
     for (auto& g : impl_->gpus) {
@@ -8025,6 +8053,7 @@ int NcEngine::reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, 
     const auto& pkv = impl_->prefix_kv_of(slot);
     const auto& cps = impl_->checkpoints_of(slot);
     const bool use_mtp = (slot == 0 && impl_->mtp.loaded);
+    const bool use_mtp_ring = use_mtp && (impl_->mtp.cache.ring_window > 0);
 
     // Fast path: exact append onto active KV + GDP state (zero copy, zero rollback).
     // If slot 0 has mtp.pos < 0 (desynced by prior batch/clone), trunk KV is STILL valid and reusable
@@ -8032,7 +8061,7 @@ int NcEngine::reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, 
     if (cur_p > 0 && cur_p <= max_match &&
         (int)act_toks.size() == cur_p &&
         (int)pkv.kv_tokens.size() >= cur_p &&
-        (!use_mtp || impl_->mtp.pos < 0 || impl_->mtp.pos <= (int)pkv.mtp_kv_tokens.size())) {
+        (!use_mtp || impl_->mtp.pos < 0 || use_mtp_ring || impl_->mtp.pos <= (int)pkv.mtp_kv_tokens.size())) {
         bool match = true;
         for (int i = 0; i < cur_p; ++i) {
             if (act_toks[(size_t)i] < 0 ||
@@ -8096,11 +8125,23 @@ int NcEngine::reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, 
         if (!cuda_chk(cudaMemcpyAsync(gs.ssm,    snap.ssm.data(),    s_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
     }
 
-    if (slot == 0 && !best->saved_last_h.empty()) {
+    if (slot == 0) {
         auto& gl = impl_->gpus.back();
-        if (!cuda_chk(cudaSetDevice(gl.dev_id))) return -1;
-        if (!cuda_chk(cudaMemcpyAsync(gl.d_saved_last_h, best->saved_last_h.data(),
-                                      (size_t)cfg_.dim * 2, cudaMemcpyHostToDevice, gl.stream))) return -1;
+        if (!best->saved_last_h.empty()) {
+            if (!cuda_chk(cudaSetDevice(gl.dev_id))) return -1;
+            if (!cuda_chk(cudaMemcpyAsync(gl.d_saved_last_h, best->saved_last_h.data(),
+                                          (size_t)cfg_.dim * 2, cudaMemcpyHostToDevice, gl.stream))) return -1;
+        }
+        if (use_mtp_ring && best_has_valid_mtp && best->mtp_ring_rows > 0) {
+            const auto& mdc = impl_->mtp.cache;
+            if (!cuda_chk(cudaSetDevice(gl.dev_id))) return -1;
+            if (!cuda_chk(cudaMemcpyAsync(mdc.k_cache,     best->mtp_ring_k.data(),  best->mtp_ring_k.size(),  cudaMemcpyHostToDevice, gl.stream))) return -1;
+            if (!cuda_chk(cudaMemcpyAsync(mdc.v_cache,     best->mtp_ring_v.data(),  best->mtp_ring_v.size(),  cudaMemcpyHostToDevice, gl.stream))) return -1;
+            if (!cuda_chk(cudaMemcpyAsync(mdc.idx_k_cache, best->mtp_ring_ik.data(), best->mtp_ring_ik.size(), cudaMemcpyHostToDevice, gl.stream))) return -1;
+            if (!best->mtp_ring_isc.empty() && mdc.idx_k_scale != nullptr) {
+                if (!cuda_chk(cudaMemcpyAsync(mdc.idx_k_scale, best->mtp_ring_isc.data(), best->mtp_ring_isc.size(), cudaMemcpyHostToDevice, gl.stream))) return -1;
+            }
+        }
     }
 
     for (auto& g : impl_->gpus) {

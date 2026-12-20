@@ -225,6 +225,20 @@ struct NcPrefixKvTracker {
         }
     }
 
+    template <typename T, typename = void>
+    struct HasMtpRingSnap : std::false_type {};
+    template <typename T>
+    struct HasMtpRingSnap<T, std::void_t<decltype(std::declval<const T&>().mtp_ring_rows)>> : std::true_type {};
+
+    template <typename Checkpoint>
+    static bool cp_has_mtp_ring_snap(const Checkpoint& cp) noexcept {
+        if constexpr (HasMtpRingSnap<Checkpoint>::value) {
+            return cp.mtp_ring_rows > 0;
+        } else {
+            return false;
+        }
+    }
+
     template <typename CheckpointVec>
     void on_mtp_write(int mtp_write_pos, const int* tok_ids, int T, bool is_speculative_draft,
                       CheckpointVec& checkpoints) {
@@ -254,6 +268,7 @@ struct NcPrefixKvTracker {
 
         checkpoints.erase(
             std::remove_if(checkpoints.begin(), checkpoints.end(), [&](const auto& c) {
+                if (cp_has_mtp_ring_snap(c)) return false; // self-contained bounded MTP KV ring snapshot
                 if (c.mtp_pos <= mtp_write_pos) return false;
                 if (diverged) return true;
                 const size_t chk_end = std::min(w1, (size_t)c.mtp_pos);
@@ -273,12 +288,13 @@ struct NcPrefixKvTracker {
         }
     }
 
-    // Invalidate all MTP-side prefix checkpoint validity when a bounded MTP KV ring wraps or skips
-    // older prefill tokens (trunk KV checkpoints remain 100% intact and reusable!).
+    // Invalidate live MTP-KV-backed checkpoints when a bounded MTP KV ring wraps or skips
+    // older prefill tokens (self-contained MTP ring snapshots and trunk KV checkpoints remain 100% valid!).
     template <typename CheckpointVec>
     void on_mtp_ring_invalidate(CheckpointVec& checkpoints) {
         mtp_kv_tokens.clear();
         for (auto& c : checkpoints) {
+            if (cp_has_mtp_ring_snap(c)) continue;
             c.mtp_pos = -1;
             c.mtp_tokens.clear();
         }
@@ -292,7 +308,9 @@ struct NcPrefixKvTracker {
             if (cp.tokens[(size_t)i] < 0 || kv_tokens[(size_t)i] != cp.tokens[(size_t)i]) return false;
         }
         if (mtp_loaded) {
-            if (cp.mtp_pos < 0 || (int)cp.mtp_tokens.size() != cp.mtp_pos) return false;
+            if (cp.mtp_pos < 0) return false;
+            if (cp_has_mtp_ring_snap(cp)) return true; // self-contained bounded MTP KV ring snapshot
+            if ((int)cp.mtp_tokens.size() != cp.mtp_pos) return false;
             if ((int)mtp_kv_tokens.size() < cp.mtp_pos) return false;
             if (!std::equal(cp.mtp_tokens.begin(), cp.mtp_tokens.end(), mtp_kv_tokens.begin())) return false;
         }
