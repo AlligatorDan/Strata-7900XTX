@@ -8215,8 +8215,9 @@ int NcEngine::find_best_free_slot_prefix_match(const int* token_ids, int prompt_
         const auto& at = slot_active_tokens_[(size_t)s];
         const auto& pkv = impl_->prefix_kv_of(s);
         const bool use_mtp = (s == 0 && impl_->mtp.loaded);
+        const bool use_mtp_ring = use_mtp && (impl_->mtp.cache.ring_window > 0);
         if (sp > 0 && sp <= max_match && (int)at.size() == sp && (int)pkv.kv_tokens.size() >= sp &&
-            (!use_mtp || impl_->mtp.pos < 0 || impl_->mtp.pos <= (int)pkv.mtp_kv_tokens.size())) {
+            (!use_mtp || impl_->mtp.pos < 0 || use_mtp_ring || impl_->mtp.pos <= (int)pkv.mtp_kv_tokens.size())) {
             bool match = true;
             for (int i = 0; i < sp; ++i) {
                 if (at[(size_t)i] < 0 || at[(size_t)i] != token_ids[i] || pkv.kv_tokens[(size_t)i] != token_ids[i]) {

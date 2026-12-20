@@ -1136,14 +1136,31 @@ private:
                     } else {
                         // Non-clobbering prefix-aware admission:
                         // 1) Exact live continuation (mlen == slot_pos): assign directly (zero copy, zero rewind).
-                        // 2) Shorter checkpoint match (mlen < slot_pos): preserve that idle chat's long context by
-                        //    choosing an empty free slot (or LRU non-matching slot) and cloning the prefix into it!
-                        // 3) No match: prefer empty slot 0 if MTP is loaded (so solo chats get MTP), else empty, else LRU.
+                        // 2) Deep same-conversation checkpoint rewind (e.g. OpenCode/OpenAI client stripped prior
+                        //    [THINK]...[/THINK] block so mlen matches past [/SYSTEM_PROMPT], or >=75% of a
+                        //    system-less slot): reclaim match_slot in place instead of cloning onto another slot!
+                        // 3) Shorter shared tools/system prefix (mlen <= [/SYSTEM_PROMPT]): preserve that idle
+                        //    chat's long context by picking an empty (or LRU) slot and cloning the prefix into it.
+                        // 4) No match: prefer empty slot 0 if MTP is loaded (so solo chats get MTP), else empty, else LRU.
                         int match_slot = -1;
                         bool exact_live = false;
                         const int mlen = eng_.find_best_free_slot_prefix_match(
                             job->prompt_ids.data(), (int)job->prompt_ids.size(), slot_busy, match_slot, &exact_live);
-                        if (mlen > 0 && exact_live && match_slot >= 0 && !slot_busy[match_slot]) {
+                        int sys_end_pos = 0;
+                        const int p_sz = (int)job->prompt_ids.size();
+                        for (int pi = 0; pi < p_sz - 1; ++pi) {
+                            if (job->prompt_ids[(size_t)pi] == TekkenTokenizer::ID_SYS_END) {
+                                sys_end_pos = pi + 1;
+                                break;
+                            }
+                        }
+                        const int match_slot_pos = (match_slot >= 0) ? eng_.slot_pos(match_slot) : 0;
+                        const bool same_conv_rewind =
+                            (mlen > 0 && match_slot >= 0 && !slot_busy[match_slot]) &&
+                            (exact_live ||
+                             (sys_end_pos > 0 && mlen > sys_end_pos) ||
+                             (sys_end_pos == 0 && mlen >= 256 && mlen * 4 >= match_slot_pos * 3));
+                        if (same_conv_rewind) {
                             chosen = match_slot;
                         } else {
                             // Prefer empty free slot (preferring slot 0 if MTP loaded & no prefix match), else oldest LRU.
@@ -1661,12 +1678,13 @@ private:
                     sl.prefill_started = true;
                 }
 
-                // Safe-bounded prefill slice: <=64-token slices interleaved every 4 decode steps when n_dec > 0
-                // (keeping P50 ITL ~26 ms and P95 ITL ~165 ms), full max_chunk when solo prefilling.
+                // Safe-bounded prefill slice: <=512-token slices (~150 ms at 2.6-3.0K tok/s) interleaved every 4
+                // decode steps when n_dec > 0 (avoids tiny 64-tok arena borrow/refill churn while keeping ITL smooth),
+                // full max_chunk when solo prefilling.
                 const int full_chunk = std::max(1, eng_.max_chunk());
-                const int hi = std::min(full_chunk, 64);
-                const int lo = std::min(32, hi);
-                const int budget_toks = std::clamp((int)std::lround(ewma_pp_tps_ * 0.100), lo, hi);
+                const int hi = std::min(full_chunk, 512);
+                const int lo = std::min(64, hi);
+                const int budget_toks = std::clamp((int)std::lround(ewma_pp_tps_ * 0.150), lo, hi);
                 const int slice_max = (n_dec > 0) ? budget_toks : full_chunk;
                 while (sl.split_idx < sl.split_points.size() && sl.split_points[sl.split_idx] <= sl.prefill_off) {
                     sl.split_idx++;
