@@ -1039,6 +1039,8 @@ int main(int argc, char** argv) {
                 bool s4_ok = eng.forward_tokens_slot(0, short4.data(), 4, true, &lg_s4, &id_s4, err) &&
                              eng.mtp_valid_for_slot0();
                 for (float v : lg_s4) if (!std::isfinite(v)) { s4_ok = false; break; }
+                // Release slot 0's KV page before running slot 1 so both run with identical VRAM arena budget
+                eng.invalidate_slot(0);
                 // Compare against slot 1 (no MTP) on the identical 4-token prompt
                 eng.invalidate_slot(1);
                 std::vector<float> lg_s4_ref;

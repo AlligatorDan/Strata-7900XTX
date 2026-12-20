@@ -6658,6 +6658,200 @@ static bool test_phase9b3_fused_decode() {
     return ok;
 }
 
+static bool test_phase9b4_paged_dsa() {
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+    bool ok = true;
+
+    const int n_heads = 16;
+    const int head_dim = 256;
+    const int idx_heads = 8;
+    const int idx_dim = 128;
+    const int topk = 64;
+    const int n_pages = 3;
+    const int total_toks = 8220; // crosses 4096 and 8192 page boundaries!
+
+    std::mt19937 rng(98401);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    std::vector<uint16_t> h_k((size_t)total_toks * head_dim);
+    std::vector<uint16_t> h_v((size_t)total_toks * head_dim);
+    std::vector<uint16_t> h_ik((size_t)total_toks * idx_dim);
+    for (auto& x : h_k) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_v) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_ik) x = f32_to_bf16(dist(rng));
+
+    const int max_T = 32;
+    std::vector<uint16_t> h_q((size_t)max_T * n_heads * head_dim);
+    std::vector<uint16_t> h_qi((size_t)max_T * idx_heads * idx_dim);
+    std::vector<uint16_t> h_wi((size_t)max_T * idx_heads);
+    for (auto& x : h_q) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_qi) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_wi) x = f32_to_bf16(0.5f + 0.5f * dist(rng));
+
+    __nv_bfloat16 *d_k = nullptr, *d_v = nullptr, *d_ik = nullptr;
+    __nv_bfloat16 *d_q = nullptr, *d_qi = nullptr, *d_wi = nullptr;
+    __nv_bfloat16 *d_out_ref = nullptr, *d_out_pg = nullptr;
+    float *d_scores = nullptr, *d_split_o = nullptr, *d_split_ml = nullptr;
+    int32_t *d_tk_ref = nullptr, *d_tk_pg = nullptr;
+    uint32_t *d_tk_scr = nullptr;
+    const size_t tk_stride = nc_dsa_topk_scratch_row_u32(total_toks + 64);
+
+    cudaMalloc(&d_k,  h_k.size() * 2);
+    cudaMalloc(&d_v,  h_v.size() * 2);
+    cudaMalloc(&d_ik, h_ik.size() * 2);
+    cudaMalloc(&d_q,  h_q.size() * 2);
+    cudaMalloc(&d_qi, h_qi.size() * 2);
+    cudaMalloc(&d_wi, h_wi.size() * 2);
+    cudaMalloc(&d_out_ref, h_q.size() * 2);
+    cudaMalloc(&d_out_pg,  h_q.size() * 2);
+    cudaMalloc(&d_scores,  (size_t)max_T * (size_t)(total_toks + 64) * sizeof(float));
+    cudaMalloc(&d_split_o, (size_t)64 * n_heads * head_dim * sizeof(float));
+    cudaMalloc(&d_split_ml,(size_t)64 * n_heads * 2 * sizeof(float));
+    cudaMalloc(&d_tk_ref,  (size_t)max_T * topk * sizeof(int32_t));
+    cudaMalloc(&d_tk_pg,   (size_t)max_T * topk * sizeof(int32_t));
+    cudaMalloc(&d_tk_scr,  (size_t)8 * tk_stride * sizeof(uint32_t));
+
+    cudaMemcpy(d_k,  h_k.data(),  h_k.size() * 2,  cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v,  h_v.data(),  h_v.size() * 2,  cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ik, h_ik.data(), h_ik.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_q,  h_q.data(),  h_q.size() * 2,  cudaMemcpyHostToDevice);
+    cudaMemcpy(d_qi, h_qi.data(), h_qi.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wi, h_wi.data(), h_wi.size() * 2, cudaMemcpyHostToDevice);
+
+    const NcKvType kv_types[3] = {NcKvType::BF16, NcKvType::Q8_0, NcKvType::Q4_0};
+    const NcIdxKvType ikv_types[2] = {NcIdxKvType::BF16, NcIdxKvType::Q8_0};
+    int combos_bad = 0;
+
+    for (NcKvType kvt : kv_types) {
+        for (NcIdxKvType ikvt : ikv_types) {
+            const size_t kv_row_b  = nc_kv_row_bytes(head_dim, kvt);
+            const size_t ik_row_b  = (ikvt == NcIdxKvType::Q8_0) ? (size_t)idx_dim : ((size_t)idx_dim * 2u);
+            const size_t isc_row_b = (ikvt == NcIdxKvType::Q8_0) ? ((size_t)(idx_dim / 32) * 2u) : 0u;
+
+            // Contiguous reference caches
+            uint8_t *d_kc = nullptr, *d_vc = nullptr, *d_ikc = nullptr;
+            __half  *d_isc = nullptr;
+            cudaMalloc(&d_kc,  (size_t)total_toks * kv_row_b);
+            cudaMalloc(&d_vc,  (size_t)total_toks * kv_row_b);
+            cudaMalloc(&d_ikc, (size_t)total_toks * ik_row_b);
+            if (isc_row_b > 0) cudaMalloc(&d_isc, (size_t)total_toks * isc_row_b);
+
+            // Paged caches: page 0 = VRAM, page 1 = mapped host overflow (!), page 2 = non-contiguous VRAM!
+            size_t off_v = 0, off_ik = 0, off_isc = 0, page_b = 0;
+            nc_dsa_compute_page_layout(head_dim, idx_dim, kvt, ikvt, off_v, off_ik, off_isc, page_b);
+            uint8_t *d_pg0 = nullptr, *d_pg2 = nullptr;
+            uint8_t *h_pg1 = nullptr, *d_pg1 = nullptr;
+            cudaMalloc(&d_pg0, page_b);
+            cudaMalloc(&d_pg2, page_b);
+            cudaHostAlloc((void**)&h_pg1, page_b, cudaHostAllocPortable | cudaHostAllocMapped);
+            cudaHostGetDevicePointer((void**)&d_pg1, h_pg1, 0);
+            uint8_t* h_ptrs[n_pages] = {d_pg0, d_pg1, d_pg2};
+            uint8_t** d_ptrs = nullptr;
+            cudaMalloc(&d_ptrs, (size_t)n_pages * sizeof(uint8_t*));
+            cudaMemcpy(d_ptrs, h_ptrs, (size_t)n_pages * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+            NcDsaPageLayout pl{d_ptrs, off_v, off_ik, off_isc};
+
+            // Append in chunks that straddle BOTH 4096 and 8192 boundaries!
+            const int splits[] = {0, 4090, 4106, 8188, total_toks - 3};
+            for (int si = 0; si < 4; ++si) {
+                const int p0 = splits[si], len = splits[si + 1] - p0;
+                nc_kv_cache_append(d_k + (size_t)p0 * head_dim, d_v + (size_t)p0 * head_dim,
+                                   d_kc, d_vc, p0, len, head_dim, stream, kvt);
+                nc_idx_k_cache_append(d_ik + (size_t)p0 * idx_dim, d_ikc, p0, len, idx_dim, stream, d_isc, ikvt);
+                nc_kv_cache_append(d_k + (size_t)p0 * head_dim, d_v + (size_t)p0 * head_dim,
+                                   nullptr, nullptr, p0, len, head_dim, stream, kvt, pl);
+                nc_idx_k_cache_append(d_ik + (size_t)p0 * idx_dim, nullptr, p0, len, idx_dim, stream, nullptr, ikvt, pl);
+            }
+
+            // Test solo indexer + MQA across T=1 (vec + mqa16 split32), T=4 (vec_mq + mqa16 split16), T=32 (TC WMMA + WMMA MQA!)
+            const int test_Ts[3] = {1, 4, 32};
+            for (int ti = 0; ti < 3; ++ti) {
+                const int T = test_Ts[ti];
+                const int pos_start = (total_toks - 3) - T;
+                nc_dsa_indexer_topk(d_qi, d_wi, d_ikc, d_scores, d_tk_ref, pos_start, T, idx_heads, idx_dim, topk,
+                                    stream, d_tk_scr, true, tk_stride, d_isc, ikvt, 6);
+                nc_mqa_attention(d_q, d_kc, d_vc, d_tk_ref, topk, d_out_ref, d_split_o, d_split_ml,
+                                 pos_start, T, n_heads, head_dim, stream, nullptr, kvt);
+
+                nc_dsa_indexer_topk(d_qi, d_wi, nullptr, d_scores, d_tk_pg, pos_start, T, idx_heads, idx_dim, topk,
+                                    stream, d_tk_scr, true, tk_stride, nullptr, ikvt, 6, pl);
+                nc_mqa_attention(d_q, nullptr, nullptr, d_tk_pg, topk, d_out_pg, d_split_o, d_split_ml,
+                                 pos_start, T, n_heads, head_dim, stream, nullptr, kvt, pl);
+                cudaStreamSynchronize(stream);
+
+                std::vector<int32_t> tkr((size_t)T * topk), tkp((size_t)T * topk);
+                std::vector<uint16_t> orf((size_t)T * n_heads * head_dim), opg((size_t)T * n_heads * head_dim);
+                cudaMemcpy(tkr.data(), d_tk_ref, tkr.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(tkp.data(), d_tk_pg,  tkp.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(orf.data(), d_out_ref, orf.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(opg.data(), d_out_pg,  opg.size() * 2, cudaMemcpyDeviceToHost);
+                if (std::memcmp(tkr.data(), tkp.data(), tkr.size() * 4) != 0 ||
+                    std::memcmp(orf.data(), opg.data(), orf.size() * 2) != 0) {
+                    ++combos_bad;
+                    std::printf("[FAIL] Phase 9B.4 solo paged DSA mismatch (kv=%s idx=%s T=%d)\n",
+                                nc_kv_type_name(kvt), nc_idx_kv_type_name(ikvt), T);
+                }
+            }
+
+            // Test batched append + indexer + MQA at B=3 slots crossing page boundaries (4095, 4096, 8217)!
+            {
+                const int B = 3;
+                const int bpos[3] = {4095, 4096, total_toks - 3};
+                NcDsaBatchArgs a_ref{}, a_pg{};
+                a_pg.off_v = off_v; a_pg.off_ik = off_ik; a_pg.off_isc = off_isc;
+                for (int b = 0; b < B; ++b) {
+                    a_ref.k_cache[b] = d_kc; a_ref.v_cache[b] = d_vc;
+                    a_ref.idx_k_cache[b] = d_ikc; a_ref.idx_k_scale[b] = d_isc;
+                    a_ref.pos[b] = bpos[b];
+                    a_pg.page_ptrs[b] = d_ptrs;
+                    a_pg.pos[b] = bpos[b];
+                }
+                nc_dsa_kv_idx_append_batch(d_k, d_v, d_ik, a_ref, B, head_dim, idx_dim, stream, kvt, ikvt);
+                nc_dsa_indexer_topk_batch(d_qi, d_wi, a_ref, B, d_scores, d_tk_ref, idx_heads, idx_dim, topk,
+                                          stream, d_tk_scr, tk_stride, ikvt);
+                nc_mqa_attention_batch(d_q, a_ref, B, d_tk_ref, topk, d_out_ref, d_split_o, d_split_ml,
+                                       n_heads, head_dim, stream, nullptr, kvt);
+
+                nc_dsa_kv_idx_append_batch(d_k, d_v, d_ik, a_pg, B, head_dim, idx_dim, stream, kvt, ikvt);
+                nc_dsa_indexer_topk_batch(d_qi, d_wi, a_pg, B, d_scores, d_tk_pg, idx_heads, idx_dim, topk,
+                                          stream, d_tk_scr, tk_stride, ikvt);
+                nc_mqa_attention_batch(d_q, a_pg, B, d_tk_pg, topk, d_out_pg, d_split_o, d_split_ml,
+                                       n_heads, head_dim, stream, nullptr, kvt);
+                cudaStreamSynchronize(stream);
+
+                std::vector<int32_t> tkr((size_t)B * topk), tkp((size_t)B * topk);
+                std::vector<uint16_t> orf((size_t)B * n_heads * head_dim), opg((size_t)B * n_heads * head_dim);
+                cudaMemcpy(tkr.data(), d_tk_ref, tkr.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(tkp.data(), d_tk_pg,  tkp.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(orf.data(), d_out_ref, orf.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(opg.data(), d_out_pg,  opg.size() * 2, cudaMemcpyDeviceToHost);
+                if (std::memcmp(tkr.data(), tkp.data(), tkr.size() * 4) != 0 ||
+                    std::memcmp(orf.data(), opg.data(), orf.size() * 2) != 0) {
+                    ++combos_bad;
+                    std::printf("[FAIL] Phase 9B.4 batch paged DSA mismatch (kv=%s idx=%s B=3)\n",
+                                nc_kv_type_name(kvt), nc_idx_kv_type_name(ikvt));
+                }
+            }
+
+            cudaFree(d_ptrs); cudaFree(d_pg0); cudaFree(d_pg2); cudaFreeHost(h_pg1);
+            cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_ikc); if (d_isc) cudaFree(d_isc);
+        }
+    }
+
+    if (combos_bad != 0) ok = false;
+    std::printf("[%s] Phase 9B.4 4K-paged DSA (6 kv x idx_kv formats, mixed VRAM+mapped-host pages, T=1/4/32 + B=3): %d mismatch(es) (0 byte diff)\n",
+                combos_bad == 0 ? "PASS" : "FAIL", combos_bad);
+
+    cudaFree(d_k); cudaFree(d_v); cudaFree(d_ik);
+    cudaFree(d_q); cudaFree(d_qi); cudaFree(d_wi);
+    cudaFree(d_out_ref); cudaFree(d_out_pg);
+    cudaFree(d_scores); cudaFree(d_split_o); cudaFree(d_split_ml);
+    cudaFree(d_tk_ref); cudaFree(d_tk_pg); cudaFree(d_tk_scr);
+    cudaStreamDestroy(stream);
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -6732,6 +6926,7 @@ int main(int argc, char** argv) {
     run_t(test_phase9b1_kernels);
     run_t(test_phase9b2_mailbox);
     run_t(test_phase9b3_fused_decode);
+    run_t(test_phase9b4_paged_dsa);
     std::printf("[SUMMARY] passed=%d failed=%d skipped=%d (total=%d)\n",
                 n_pass, n_fail, n_skip, n_pass + n_fail + n_skip);
     std::printf("ALL UNIT TESTS: %s\n", (n_fail == 0) ? "PASS" : "FAIL");

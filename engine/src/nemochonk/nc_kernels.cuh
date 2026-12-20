@@ -392,23 +392,60 @@ inline size_t nc_dsa_topk_scratch_row_u32(int max_kv) noexcept {
     return (raw + 3u) & ~size_t(3u);
 }
 
+// 4K-token 1-pointer paged DSA KV layout (for unified Logical VRAM Arena):
+// Each page stores [K | V | idx_k | idx_k_scale] for 4096 tokens at fixed 256B-aligned offsets.
+// When page_ptrs == nullptr, every DSA kernel executes the exact contiguous legacy path (0 overhead).
+struct NcDsaPageLayout {
+    static constexpr int PAGE_SHIFT = 12;
+    static constexpr int PAGE_TOKS  = 1 << PAGE_SHIFT; // 4096
+    static constexpr int PAGE_MASK  = PAGE_TOKS - 1;
+    uint8_t* const* page_ptrs = nullptr;
+    size_t          off_v     = 0;
+    size_t          off_ik    = 0;
+    size_t          off_isc   = 0;
+};
+
+inline void nc_dsa_compute_page_layout(int head_dim, int idx_dim, NcKvType kv_type, NcIdxKvType idx_kv_type,
+                                       size_t& off_v, size_t& off_ik, size_t& off_isc, size_t& page_bytes) noexcept {
+    auto align256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
+    const size_t k_b   = align256((size_t)NcDsaPageLayout::PAGE_TOKS * nc_kv_row_bytes(head_dim, kv_type));
+    const size_t v_b   = k_b;
+    const size_t ik_b  = align256((size_t)NcDsaPageLayout::PAGE_TOKS *
+                                  ((idx_kv_type == NcIdxKvType::Q8_0)
+                                       ? (size_t)idx_dim
+                                       : ((size_t)idx_dim * sizeof(uint16_t))));
+    const size_t isc_b = (idx_kv_type == NcIdxKvType::Q8_0)
+        ? align256((size_t)NcDsaPageLayout::PAGE_TOKS * (size_t)(idx_dim >> 5) * sizeof(uint16_t))
+        : 0u;
+    off_v      = k_b;
+    off_ik     = off_v + v_b;
+    off_isc    = off_ik + ik_b;
+    page_bytes = off_isc + isc_b;
+}
+
 struct NcDsaBatchArgs {
-    void*    k_cache[6];
-    void*    v_cache[6];
-    void*    idx_k_cache[6];
-    __half*  idx_k_scale[6];
-    int32_t  pos[6];
+    void*           k_cache[6]     = {};
+    void*           v_cache[6]     = {};
+    void*           idx_k_cache[6] = {};
+    __half*         idx_k_scale[6] = {};
+    uint8_t* const* page_ptrs[6]   = {};
+    size_t          off_v          = 0;
+    size_t          off_ik         = 0;
+    size_t          off_isc        = 0;
+    int32_t         pos[6]         = {};
 };
 
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* k_cache, void* v_cache,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
-                        NcKvType kv_type = NcKvType::BF16);
+                        NcKvType kv_type = NcKvType::BF16,
+                        NcDsaPageLayout page_layout = {});
 
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, void* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream,
                            __half* idx_k_scale = nullptr,
-                           NcIdxKvType idx_kv_type = NcIdxKvType::BF16);
+                           NcIdxKvType idx_kv_type = NcIdxKvType::BF16,
+                           NcDsaPageLayout page_layout = {});
 
 void nc_dsa_kv_idx_append_batch(const __nv_bfloat16* k, const __nv_bfloat16* v,
                                 const __nv_bfloat16* k_idx,
@@ -439,7 +476,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          bool use_tc = false, size_t topk_scratch_stride = 0,
                          const __half* idx_k_scale = nullptr,
                          NcIdxKvType idx_kv_type = NcIdxKvType::BF16,
-                         int topk_scratch_slots = 0);
+                         int topk_scratch_slots = 0,
+                         NcDsaPageLayout page_layout = {});
 
 void nc_dsa_indexer_topk_batch(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                const NcDsaBatchArgs& args, int B,
@@ -457,7 +495,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       int pos_start, int T, int n_heads, int head_dim,
                       cudaStream_t stream,
                       uint8_t* out_act_q8 = nullptr,
-                      NcKvType kv_type = NcKvType::BF16);
+                      NcKvType kv_type = NcKvType::BF16,
+                      NcDsaPageLayout page_layout = {});
 
 void nc_mqa_attention_batch(const __nv_bfloat16* q,
                             const NcDsaBatchArgs& args, int B,
