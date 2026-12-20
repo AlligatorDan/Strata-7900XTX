@@ -8334,25 +8334,29 @@ __global__ void __launch_bounds__(256, 2) k_moe_mb_wait_and_rmsnorm(
             uint64_t iters = 0;
             constexpr uint64_t kMaxSpinIters = 100000000ULL;
             while ((int32_t)(nc_ld_acquire_sys_u32(&d_resp->resp_seq) - step_seq) < 0) {
-                if (d_ctrl != nullptr && nc_ld_acquire_sys_u32(&d_ctrl->abort_flag) != 0u) {
-                    s_aborted = 1;
-                    break;
-                }
-                if (timeout_ns > 0ULL) {
-                    const uint64_t now = nc_globaltimer_ns();
-                    if ((now >= t0 && (now - t0) >= timeout_ns) || (++iters >= kMaxSpinIters)) {
-                        if (d_ctrl != nullptr) {
-                            nc_st_release_sys_u32(&d_ctrl->timed_out_layer, (uint32_t)(layer_idx + 1));
-                            nc_st_release_sys_u32(&d_ctrl->abort_flag, 1u);
-                        }
+                ++iters;
+                if ((iters & 63ULL) == 0ULL) {
+                    if (d_ctrl != nullptr && nc_ld_acquire_sys_u32(&d_ctrl->abort_flag) != 0u) {
                         s_aborted = 1;
                         break;
+                    }
+                    if (timeout_ns > 0ULL) {
+                        const uint64_t now = nc_globaltimer_ns();
+                        if ((now >= t0 && (now - t0) >= timeout_ns) || (iters >= kMaxSpinIters)) {
+                            if (d_ctrl != nullptr) {
+                                nc_st_release_sys_u32(&d_ctrl->timed_out_layer, (uint32_t)(layer_idx + 1));
+                                nc_st_release_sys_u32(&d_ctrl->abort_flag, 1u);
+                            }
+                            s_aborted = 1;
+                            break;
+                        }
                     }
                 }
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
                 __nanosleep(64);
 #elif defined(__HIP_DEVICE_COMPILE__)
-                __builtin_amdgcn_s_sleep(1);
+                if (t == 0) __builtin_amdgcn_s_sleep(1);
+                else        __builtin_amdgcn_s_sleep(2);
 #endif
             }
         }

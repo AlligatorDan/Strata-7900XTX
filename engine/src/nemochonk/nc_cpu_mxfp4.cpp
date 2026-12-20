@@ -1392,11 +1392,17 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         constexpr int TILE = 64;
         const int tiles_per_grp = (I + TILE - 1) / TILE;
         const int total_work = n_groups * tiles_per_grp;
+        const int w_batch = (total_work >= active_threads_ * 8) ? 4 : ((total_work >= active_threads_ * 4) ? 2 : 1);
         std::vector<strata::quant::sk::BlockQ8_1_G64> qx_grp;
         std::vector<float> sk_tile_out;
+        int w_cur = 0, w_end = 0;
         while (true) {
-            int w = next_work_.fetch_add(1, std::memory_order_relaxed);
-            if (w >= total_work) break;
+            if (w_cur >= w_end) {
+                w_cur = next_work_.fetch_add(w_batch, std::memory_order_relaxed);
+                if (w_cur >= total_work) break;
+                w_end = std::min(w_cur + w_batch, total_work);
+            }
+            const int w = w_cur++;
             int g_i = w / tiles_per_grp;
             int r0  = (w % tiles_per_grp) * TILE;
             int r1  = std::min(r0 + TILE, I);
@@ -1691,10 +1697,16 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         std::vector<strata::quant::sk::BlockQ8_1_G64> qi_tmp;
         std::vector<float> sk_tile_out;
         int cached_sk_grp = -1;
+        const int w_batch = (total_work >= active_threads_ * 4) ? 2 : 1;
+        int w_cur = 0, w_end = 0;
 
         while (true) {
-            int w = next_work_.fetch_add(1, std::memory_order_relaxed);
-            if (w >= total_work) break;
+            if (w_cur >= w_end) {
+                w_cur = next_work_.fetch_add(w_batch, std::memory_order_relaxed);
+                if (w_cur >= total_work) break;
+                w_end = std::min(w_cur + w_batch, total_work);
+            }
+            const int w = w_cur++;
             int g_i = w / tiles_per_grp;
             int r0  = (w % tiles_per_grp) * TILE;
             int r1  = std::min(r0 + TILE, H);

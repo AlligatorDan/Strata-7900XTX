@@ -129,10 +129,10 @@ private:
     bool pin_enabled_ = false;
     std::vector<int> pin_cpus_;
     std::vector<std::thread> workers_;
-    std::atomic<bool> stop_{false};
-    std::atomic<uint64_t> epoch_{0};
-    std::atomic<uint64_t> smt_epoch_{0};
-    std::atomic<int> done_count_{0};
+    alignas(64) std::atomic<bool> stop_{false};
+    alignas(64) std::atomic<uint64_t> epoch_{0};
+    alignas(64) std::atomic<uint64_t> smt_epoch_{0};
+    alignas(64) std::atomic<int> done_count_{0};
     std::atomic<int> sleeping_workers_{0};
     std::atomic<int> smt_sleeping_{0};
     std::mutex worker_mu_;
@@ -170,8 +170,8 @@ private:
     std::vector<uint8_t> tls_fused_scratch_;
     size_t tls_fused_stride_ = 0;
     bool use_fused_vnni_ = false;
-    std::atomic<int> phase_{0};
-    std::atomic<int> next_work_{0};
+    alignas(64) std::atomic<int> phase_{0};
+    alignas(64) std::atomic<int> next_work_{0};
     bool profile_timing_ = false;
     double last_compute_ms_ = 0.0;
     double last_merge_ms_ = 0.0;

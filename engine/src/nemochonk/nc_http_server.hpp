@@ -1322,10 +1322,10 @@ private:
                 }
             }
 
-            // 4. Advance ONE bounded prefill chunk on pf_slot with decode-first cadence pacing!
-            // When active decode streams exist, short prompts (<=64 remaining tokens) finish promptly without waiting,
-            // while long prefills run bounded <=64-token slices every 4 decode steps so P50 ITL stays ~26 ms and
-            // P95 ITL stays ~165 ms while still completing the long prefill in parallel.
+            // 4. Advance ONE bounded prefill chunk on pf_slot with adaptive cadence pacing!
+            // Short follow-ups (<=4K) stay responsive (<=512 tok every 4 decode steps); large prefills (>4K, e.g.
+            // multi-agent cold startups or 35K tool reads) use 2048-4096 tok slices every 8-16 decode steps so
+            // prefill stays near ~2,000-2,600 tok/s instead of collapsing 10x from tiny borrow/refill slices!
             bool run_pf_now = (pf_slot >= 0 && slots_[(size_t)pf_slot].job &&
                                !slots_[(size_t)pf_slot].job->cancelled.load(std::memory_order_acquire) &&
                                !stop_flag_.load(std::memory_order_acquire));
@@ -1333,7 +1333,8 @@ private:
                 const auto& psl = slots_[(size_t)pf_slot];
                 const int pf_rem = std::max(0, (int)psl.job->prompt_ids.size() - psl.prefill_off);
                 const bool urgent = (!psl.prefill_started) || psl.sys_cp_pending || (pf_rem <= 64);
-                if (!urgent && dec_steps_since_pf_ < 4) {
+                const int dec_cadence = (pf_rem >= 16384) ? 16 : (pf_rem > 4096 ? 8 : 4);
+                if (!urgent && dec_steps_since_pf_ < dec_cadence) {
                     dec_steps_since_pf_++;
                     run_pf_now = false;
                 } else {
@@ -1678,14 +1679,24 @@ private:
                     sl.prefill_started = true;
                 }
 
-                // Safe-bounded prefill slice: <=512-token slices (~150 ms at 2.6-3.0K tok/s) interleaved every 4
-                // decode steps when n_dec > 0 (avoids tiny 64-tok arena borrow/refill churn while keeping ITL smooth),
-                // full max_chunk when solo prefilling.
+                // Adaptive prefill slice when n_dec > 0:
+                // - Short follow-ups (rem <= 4K): <=512 tok (~150 ms) for smooth ITL
+                // - Medium/long prefills (rem > 4K): 2048..4096 tok so prefill runs at ~2.3-2.7K tok/s
+                //   with 4x-8x fewer Logical VRAM Arena borrow/burst-refill cycles!
                 const int full_chunk = std::max(1, eng_.max_chunk());
-                const int hi = std::min(full_chunk, 512);
-                const int lo = std::min(64, hi);
-                const int budget_toks = std::clamp((int)std::lround(ewma_pp_tps_ * 0.150), lo, hi);
-                const int slice_max = (n_dec > 0) ? budget_toks : full_chunk;
+                const int pf_rem_now = std::max(0, n - sl.prefill_off);
+                int slice_max = full_chunk;
+                if (n_dec > 0) {
+                    if (pf_rem_now >= 16384) {
+                        slice_max = std::min(full_chunk, 4096);
+                    } else if (pf_rem_now > 4096) {
+                        slice_max = std::min(full_chunk, 2048);
+                    } else {
+                        const int hi = std::min(full_chunk, 512);
+                        const int lo = std::min(64, hi);
+                        slice_max = std::clamp((int)std::lround(ewma_pp_tps_ * 0.150), lo, hi);
+                    }
+                }
                 while (sl.split_idx < sl.split_points.size() && sl.split_points[sl.split_idx] <= sl.prefill_off) {
                     sl.split_idx++;
                 }

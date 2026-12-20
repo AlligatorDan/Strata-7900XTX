@@ -216,8 +216,10 @@ struct MoeLayerWeights {
     std::vector<int> slot_to_expert;
     std::vector<uint64_t> slot_last_use;
     std::vector<uint32_t> expert_hits;
+    std::vector<uint32_t> prompt_hits;     // per-prefill routing hits for pre-emptive decode warming
     std::vector<uint64_t> profile_hits;
     std::vector<uint64_t> eprof_seed_hits; // read-only .eprof historical counts for hot-victim protection
+    uint64_t eprof_max_seed = 0;           // per-layer max(eprof_seed_hits) for normalized 0..32 cold-start prior
     uint64_t lru_clock = 0;
 
     // Async g.copy_stream LRU promotion state (zero g.stream stall; batches up to 6 hot experts/prefill chunk!)
@@ -657,6 +659,17 @@ static int nc_arena_max_vram_bundles_override() {
     return val;
 }
 
+// Phase 10A pre-emptive prefill-to-decode working-set warming (STRATA_NC_PREFILL_WARM: 0=off, >0=max experts swapped at prefill end)
+static int nc_prefill_warm_max() {
+    static const int val = []() {
+        const char* v = std::getenv("STRATA_NC_PREFILL_WARM");
+        if (!v || !v[0]) return 0; // opt-in until A/B proven faster
+        const int n = std::atoi(v);
+        return std::clamp(n, 0, 256);
+    }();
+    return val;
+}
+
 struct GpuCtx {
     static constexpr int PROMO_RING    = 8;
     static constexpr int TASK_PKT_RING = 64;
@@ -822,6 +835,7 @@ struct GpuCtx {
     static constexpr int CAND_MAX        = 1024;
     static constexpr int CAND_ID_STRIDE  = 1088; // 1024 candidates + 64 argmax scratch
     static constexpr int MAX_BATCH_SLOTS = 6;
+    static constexpr int CAND_BATCH_CAP  = 8;    // supports both B<=6 batching & VT<=8 speculative verify sampling
     float*         d_logits = nullptr;
     int32_t*       d_argmax_id = nullptr;
     float*         d_argmax_val = nullptr;
@@ -1028,6 +1042,7 @@ struct GpuCtx {
     int           arena_host_overflow_bundles = 0;
     bool          arena_prefill_borrowed = false;
     size_t        arena_prefill_base = 0;
+    int           arena_prefill_T_last = 0;
     size_t        prefill_scratch_bytes = 0;
     int           prefill_Tmax = 0;
     int           prefill_Tmix = 0;
@@ -1877,6 +1892,13 @@ struct NcEngine::Impl {
             for (int i = 0; i < n_claimed; ++i) if (claimed[i] == sl) return true;
             return false;
         };
+        auto hist_score = [&](int e) -> uint64_t {
+            const uint64_t seed = ((size_t)e < m.eprof_seed_hits.size()) ? m.eprof_seed_hits[(size_t)e] : 0u;
+            const uint64_t prior = (m.eprof_max_seed > 0u) ? ((seed * 32u) / m.eprof_max_seed) : 0u;
+            const uint64_t live = ((size_t)e < m.profile_hits.size()) ? m.profile_hits[(size_t)e] : 0u;
+            return prior + live;
+        };
+        const uint64_t cand_score = hist_score(cand) + (uint64_t)m.expert_hits[(size_t)cand];
         int victim_slot = -1;
         uint64_t best_ts = UINT64_MAX;
         if (!g.arena_active) {
@@ -1887,10 +1909,10 @@ struct NcEngine::Impl {
                 }
                 const int ve = m.slot_to_expert[(size_t)sl];
                 if (ve >= 0 && m.slot_last_use[(size_t)sl] <= safe_ts_cap && m.slot_last_use[(size_t)sl] < best_ts) {
+                    const uint64_t ve_score = hist_score(ve);
                     const bool protect_hot_victim =
-                        (is_prefill && m.profile_hits[(size_t)ve] > m.profile_hits[(size_t)cand] + (uint64_t)m.expert_hits[(size_t)cand]) ||
-                        (!is_prefill && m.lru_clock <= m.slot_last_use[(size_t)sl] + 128u &&
-                         m.profile_hits[(size_t)ve] > m.profile_hits[(size_t)cand] + (uint64_t)m.expert_hits[(size_t)cand]);
+                        (is_prefill && ve_score > cand_score) ||
+                        (!is_prefill && m.lru_clock <= m.slot_last_use[(size_t)sl] + 128u && ve_score > cand_score);
                     if (protect_hot_victim) continue;
                     best_ts = m.slot_last_use[(size_t)sl];
                     victim_slot = sl;
@@ -1904,10 +1926,10 @@ struct NcEngine::Impl {
             if (ve < 0) { victim_slot = sl; break; }
             const uint64_t lru = g.arena_slot_lru[(size_t)sl];
             if (lru <= safe_ts_cap && lru < best_ts) {
+                const uint64_t ve_score = hist_score(ve);
                 const bool protect_hot_victim =
-                    (is_prefill && m.profile_hits[(size_t)ve] > m.profile_hits[(size_t)cand] + (uint64_t)m.expert_hits[(size_t)cand]) ||
-                    (!is_prefill && m.lru_clock <= lru + 128u &&
-                     m.profile_hits[(size_t)ve] > m.profile_hits[(size_t)cand] + (uint64_t)m.expert_hits[(size_t)cand]);
+                    (is_prefill && ve_score > cand_score) ||
+                    (!is_prefill && m.lru_clock <= lru + 128u && ve_score > cand_score);
                 if (protect_hot_victim) continue;
                 best_ts = lru;
                 victim_slot = sl;
@@ -2376,11 +2398,105 @@ struct NcEngine::Impl {
             arena_shrink_experts_to(g, new_lim, cfg.num_experts);
         }
         g.arena_prefill_base     = pbase;
+        g.arena_prefill_T_last   = T_req;
         g.arena_prefill_borrowed = true;
+        if (T_req >= 256 && nc_prefill_warm_max() > 0) {
+            for (MoeLayerWeights* mp : g.arena_moes) {
+                if (mp->prompt_hits.size() != (size_t)cfg.num_experts) mp->prompt_hits.assign((size_t)cfg.num_experts, 0u);
+                else std::fill(mp->prompt_hits.begin(), mp->prompt_hits.end(), 0u);
+            }
+        }
         GpuCtx::ScratchPtrSet ps{};
         arena_layout_prefill_scratch(g.d_arena + pbase, ps, g, cfg, max_ctx, T_req, kv_req);
         g.apply_scratch(ps);
         return true;
+    }
+
+    void arena_warm_from_prompt(GpuCtx& g, int E, int max_swaps) {
+        if (!g.arena_active || max_swaps <= 0 || g.arena_exp_limit <= 0) return;
+        struct WarmCand { uint32_t hits; int mi; int e; };
+        std::vector<WarmCand> cands;
+        cands.reserve(256);
+        const uint32_t min_hits = (g.arena_prefill_T_last >= 2048) ? 32u : 12u;
+        for (size_t mi = 0; mi < g.arena_moes.size(); ++mi) {
+            MoeLayerWeights* m = g.arena_moes[mi];
+            if (m->prompt_hits.size() != (size_t)E || m->arena_gslots.empty()) continue;
+            for (int e = 0; e < E; ++e) {
+                if (m->expert_to_slot[(size_t)e] < 0 && m->prompt_hits[(size_t)e] >= min_hits &&
+                    m->slices[(size_t)e].fmt == ExpertFmt::MXFP4 && m->host_w1_p(e) != nullptr) {
+                    cands.push_back({m->prompt_hits[(size_t)e], (int)mi, e});
+                }
+            }
+        }
+        if (cands.empty()) return;
+        std::sort(cands.begin(), cands.end(), [](const WarmCand& a, const WarmCand& b) {
+            return a.hits > b.hits;
+        });
+
+        cudaSetDevice(g.dev_id);
+        std::vector<NcSlotUpdateBatch> batches(g.arena_moes.size(), NcSlotUpdateBatch{});
+        auto flush_batch = [&](size_t mi) {
+            if (batches[mi].count > 0 && g.arena_moes[mi]->d_expert_to_slot != nullptr) {
+                nc_update_slot_table_batch(g.arena_moes[mi]->d_expert_to_slot, E, batches[mi], g.stream);
+            }
+            batches[mi].count = 0;
+        };
+
+        int swapped = 0;
+        const int gslot_floor = g.arena_exp_limit / 2;
+        for (const auto& c : cands) {
+            if (swapped >= max_swaps) break;
+            MoeLayerWeights* m = g.arena_moes[(size_t)c.mi];
+            if (m->expert_to_slot[(size_t)c.e] >= 0) continue;
+            int best_sl = -1;
+            uint32_t best_vh = UINT32_MAX;
+            for (int sl : m->arena_gslots) {
+                if (sl < gslot_floor || sl >= g.arena_exp_limit) continue;
+                const int ve = (int)g.arena_slot_exp[(size_t)sl];
+                if (ve < 0 || ve >= E) continue;
+                const uint32_t vh = m->prompt_hits[(size_t)ve];
+                if (vh * 2u >= c.hits) continue;
+                if (vh < best_vh || (vh == best_vh && sl > best_sl)) {
+                    best_vh = vh;
+                    best_sl = sl;
+                }
+            }
+            if (best_sl < 0) continue;
+            int ri = -1;
+            for (int i = 0; i < GpuCtx::ARENA_REFILL_RING; ++i) {
+                if (!g.arena_refill[i].in_flight && g.arena_refill[i].h_buf != nullptr) { ri = i; break; }
+            }
+            if (ri < 0) {
+                cudaStreamSynchronize(g.copy_stream);
+                for (int i = 0; i < GpuCtx::ARENA_REFILL_RING; ++i) g.arena_refill[i].in_flight = false;
+                ri = 0;
+            }
+            const int old_e = (int)g.arena_slot_exp[(size_t)best_sl];
+            if (old_e >= 0 && old_e < E && m->expert_to_slot[(size_t)old_e] == best_sl) {
+                m->expert_to_slot[(size_t)old_e] = -1;
+                auto& ub = batches[(size_t)c.mi];
+                ub.expert[ub.count] = old_e; ub.slot[ub.count] = -1; ub.count++;
+                if (ub.count == NcSlotUpdateBatch::MAX_UPDATES) flush_batch((size_t)c.mi);
+            }
+            auto& op = g.arena_refill[ri];
+            std::memcpy(op.h_buf, m->host_w1_p(c.e), g.arena_slot_stride);
+            cudaMemcpyAsync(g.d_arena + (size_t)best_sl * g.arena_slot_stride,
+                            op.h_buf, g.arena_slot_stride, cudaMemcpyHostToDevice, g.copy_stream);
+            cudaEventRecord(op.ev, g.copy_stream);
+            op.in_flight = true;
+            m->expert_to_slot[(size_t)c.e] = best_sl;
+            g.arena_slot_exp[(size_t)best_sl] = (int16_t)c.e;
+            g.arena_slot_lru[(size_t)best_sl] = ++m->lru_clock;
+            auto& ub = batches[(size_t)c.mi];
+            ub.expert[ub.count] = c.e; ub.slot[ub.count] = best_sl; ub.count++;
+            if (ub.count == NcSlotUpdateBatch::MAX_UPDATES) flush_batch((size_t)c.mi);
+            swapped++;
+        }
+        if (swapped > 0) {
+            cudaStreamSynchronize(g.copy_stream);
+            for (int i = 0; i < GpuCtx::ARENA_REFILL_RING; ++i) g.arena_refill[i].in_flight = false;
+            for (size_t mi = 0; mi < batches.size(); ++mi) flush_batch(mi);
+        }
     }
 
     void arena_release_prefill_scratch(const NcConfig& cfg) {
@@ -2404,6 +2520,11 @@ struct NcEngine::Impl {
         } else {
             arena_step_refill(g, cfg.num_experts, nc_arena_refill_step(), /*blocking_burst=*/false);
         }
+        const int warm_max = nc_prefill_warm_max();
+        if (warm_max > 0 && g.arena_prefill_T_last >= 256) {
+            arena_warm_from_prompt(g, cfg.num_experts, warm_max);
+        }
+        g.arena_prefill_T_last = 0;
     }
 
     static void drain_elastic_gpu(GpuCtx& g) {
@@ -2943,10 +3064,13 @@ struct NcEngine::Impl {
         }
         if (hot_counts) {
             m.eprof_seed_hits.assign(hot_counts, hot_counts + E);
+            m.eprof_max_seed = 0;
+            for (int e = 0; e < E; ++e) if (hot_counts[e] > m.eprof_max_seed) m.eprof_max_seed = hot_counts[e];
             std::stable_sort(mxfp4_ids.begin(), mxfp4_ids.end(),
                              [hot_counts](int a, int b) { return hot_counts[a] > hot_counts[b]; });
         } else {
             m.eprof_seed_hits.assign((size_t)E, 0);
+            m.eprof_max_seed = 0;
         }
 
         m.vram_slots = std::min(slots, (int)mxfp4_ids.size());
@@ -3536,10 +3660,13 @@ struct NcEngine::Impl {
         std::iota(exp_order.begin(), exp_order.end(), 0);
         if (hot_counts) {
             m.eprof_seed_hits.assign(hot_counts, hot_counts + E);
+            m.eprof_max_seed = 0;
+            for (int e = 0; e < E; ++e) if (hot_counts[e] > m.eprof_max_seed) m.eprof_max_seed = hot_counts[e];
             std::stable_sort(exp_order.begin(), exp_order.end(),
                              [hot_counts](int a, int b) { return hot_counts[a] > hot_counts[b]; });
         } else {
             m.eprof_seed_hits.assign((size_t)E, 0);
+            m.eprof_max_seed = 0;
         }
         m.vram_slots = std::min(slots, E);
         m.slot_to_expert.assign((size_t)m.vram_slots, -1);
@@ -4974,6 +5101,7 @@ struct NcEngine::Impl {
                     float wt = h_twts[t * K + k];
                     stats.total_expert_lookups++;
                     if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
+                    if (T >= 256 && (size_t)e < m.prompt_hits.size()) m.prompt_hits[(size_t)e]++;
                     int slot = m.expert_to_slot[(size_t)e];
                     if (slot >= 0) {
                         stats.vram_expert_hits++;
@@ -5125,6 +5253,7 @@ struct NcEngine::Impl {
                     float wt = h_twts[t * K + k];
                     stats.total_expert_lookups++;
                     if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
+                    if (T >= 256 && (size_t)e < m.prompt_hits.size()) m.prompt_hits[(size_t)e]++;
                     int slot = m.expert_to_slot[(size_t)e];
                     int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                                 ? m.peer_expert_to_slot[(size_t)e] : -1;
@@ -6978,13 +7107,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)8 * cfg_.vocab_size, err))) return false;
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(256, err))) return false;
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(256, err))) return false;
-        if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(GpuCtx::MAX_BATCH_SLOTS, err))) return false;
-        if (!(gl.d_cand_val     = gl.dev_alloc<float>((size_t)GpuCtx::MAX_BATCH_SLOTS * GpuCtx::CAND_MAX, err))) return false;
-        if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>((size_t)GpuCtx::MAX_BATCH_SLOTS * GpuCtx::CAND_ID_STRIDE, err))) return false;
+        if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(GpuCtx::CAND_BATCH_CAP, err))) return false;
+        if (!(gl.d_cand_val     = gl.dev_alloc<float>((size_t)GpuCtx::CAND_BATCH_CAP * GpuCtx::CAND_MAX, err))) return false;
+        if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>((size_t)GpuCtx::CAND_BATCH_CAP * GpuCtx::CAND_ID_STRIDE, err))) return false;
         placement_.scratch_gib[(size_t)(n_gpus - 1)] += (double)(gl.tracked_alloc_bytes - tr_out_sc0) / (1024.0 * 1024.0 * 1024.0);
-        NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_cnt, (size_t)GpuCtx::MAX_BATCH_SLOTS * sizeof(int32_t)));
-        NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_val, (size_t)GpuCtx::MAX_BATCH_SLOTS * GpuCtx::CAND_MAX * sizeof(float)));
-        NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_id,  (size_t)GpuCtx::MAX_BATCH_SLOTS * GpuCtx::CAND_ID_STRIDE * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_cnt, (size_t)GpuCtx::CAND_BATCH_CAP * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_val, (size_t)GpuCtx::CAND_BATCH_CAP * GpuCtx::CAND_MAX * sizeof(float)));
+        NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_id,  (size_t)GpuCtx::CAND_BATCH_CAP * GpuCtx::CAND_ID_STRIDE * sizeof(int32_t)));
 
         const bool embedded_mtp = cfg_.gguf_mtp_block >= 0 && opts.mtp_dir.empty();
         const bool use_gguf_mtp = impl_->has_mtp_gguf || embedded_mtp;
@@ -8027,7 +8156,8 @@ bool NcEngine::save_prefix_checkpoint_slot(int slot) {
             return true;
         }
     }
-    if (cps.size() >= Impl::kMaxCheckpoints) {
+    const size_t max_cps = std::max<size_t>(4u, Impl::kMaxCheckpoints / (size_t)std::max(1, opts_.parallel_slots));
+    while (cps.size() >= max_cps) {
         cps.erase(cps.begin());
     }
     cps.push_back(std::move(cp));
@@ -10304,11 +10434,58 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         }
     } else {
         impl_->prof.end_gpu(sp_vlm, gl.stream);
-        // GPU-filtered speculative sampling (#10363): filters each verify row on-device into pinned candidate
-        // buffers lazily (a rejected draft skips rows behind it), falling back to full-row + partial_sort on overflow.
+        // Phase 10A batched GPU-filtered speculative sampling: filter ALL Vlen<=8 verify rows in ONE single
+        // GPU batch + ONE pinned D2H copy + ONE cudaStreamSynchronize (eliminates up to Vlen-1 WDDM syncs/step!).
         const int V = cfg_.vocab_size;
+        constexpr int MAX_CAND = GpuCtx::CAND_MAX;
+        const bool have_min_p = (sp->min_p > 0.0f && sp->min_p < 1.0f);
+        const bool probe_topk = (!have_min_p && sp->top_k > 0 && sp->top_k <= MAX_CAND);
+        const bool batch_gpu_flt = (sp->temp > 0.0f) && nc_gpu_filter_enabled() &&
+                                   (have_min_p || probe_topk) && (Vlen <= GpuCtx::CAND_BATCH_CAP);
+        if (batch_gpu_flt) {
+            const float eff_min_p = have_min_p ? sp->min_p : 1e-5f;
+            for (int r = 0; r < Vlen; ++r) {
+                stats_.sample_filter_calls++;
+                nc_filter_logits_f32(gl.d_logits + (size_t)r * V, V, sp->temp, eff_min_p,
+                                     gl.d_argmax_val + r,
+                                     gl.d_cand_cnt + r,
+                                     gl.d_cand_val + (size_t)r * MAX_CAND,
+                                     gl.d_cand_id  + (size_t)r * GpuCtx::CAND_ID_STRIDE,
+                                     MAX_CAND, gl.stream);
+            }
+            NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_cnt, gl.d_cand_cnt, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_val, gl.d_cand_val, (size_t)Vlen * MAX_CAND * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_id,  gl.d_cand_id,  (size_t)Vlen * GpuCtx::CAND_ID_STRIDE * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        }
         std::string dist_err;
         auto target_dist = [&](int i, NcSamplingDist& d_out) -> bool {
+            if (batch_gpu_flt && i >= 0 && i < Vlen) {
+                const int32_t cnt = gl.h_cand_cnt[i];
+                const bool cnt_ok = have_min_p ? (cnt > 0 && cnt <= MAX_CAND)
+                                               : (cnt >= sp->top_k && cnt <= MAX_CAND);
+                if (cnt_ok) {
+                    stats_.sample_filter_cands_sum += (uint64_t)cnt;
+                    std::vector<std::pair<float, int>> cands;
+                    cands.reserve((size_t)cnt);
+                    const float*   rval = gl.h_cand_val + (size_t)i * MAX_CAND;
+                    const int32_t* rid  = gl.h_cand_id  + (size_t)i * GpuCtx::CAND_ID_STRIDE;
+                    for (int k = 0; k < cnt; ++k) cands.push_back({rval[k], rid[k]});
+                    nc_sampling_dist_from_cands(cands, *sp, d_out);
+                    return true;
+                }
+                stats_.sample_filter_overflows++;
+                stats_.sample_full_vocab_fallbacks++;
+                impl_->h_spec_logits.resize((size_t)V);
+                if (cudaMemcpyAsync(impl_->h_spec_logits.data(), gl.d_logits + (size_t)i * V,
+                                    (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream) != cudaSuccess ||
+                    cudaStreamSynchronize(gl.stream) != cudaSuccess) {
+                    dist_err = "CUDA full-vocab fallback copy failed";
+                    return false;
+                }
+                nc_sampling_dist(impl_->h_spec_logits.data(), V, *sp, d_out);
+                return true;
+            }
             return build_device_sampling_dist(gl, gl.d_logits + (size_t)i * V, V, *sp, d_out,
                                               stats_, dist_err, &impl_->h_spec_logits);
         };
@@ -10337,56 +10514,6 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         stats_.mtp_drafted += (uint64_t)draft_ids.size();
         stats_.mtp_accepted += (uint64_t)accepted;
         stats_.mtp_steps += 1;
-        if (opts_.mtp_adaptive && depth > 1 && !draft_ids.empty()) {
-            if (nc_mtp_cost_adaptive_enabled()) {
-                const int D = (int)draft_ids.size();
-                const double step_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - step_wall0).count();
-                if (D >= 1 && D <= 7 && step_ms > 0.05 && step_ms < 5000.0) {
-                    impl_->mtp_step_ms[D] = (impl_->mtp_step_ms[D] <= 0.0)
-                                            ? step_ms
-                                            : (0.85 * impl_->mtp_step_ms[D] + 0.15 * step_ms);
-                }
-                // Update conditional acceptance EMA only for draft positions actually reached (0..min(accepted, D-1)).
-                const int reached = std::min(accepted, D - 1);
-                for (int k = 0; k <= reached && k < 7; ++k) {
-                    const double hit = (k < accepted) ? 1.0 : 0.0;
-                    impl_->mtp_pos_acc[k] = 0.85 * impl_->mtp_pos_acc[k] + 0.15 * hit;
-                }
-                impl_->mtp_cost_steps++;
-                const double base_ms = (impl_->mtp_step_ms[1] > 0.0) ? impl_->mtp_step_ms[1] : step_ms;
-                int best_d = 1;
-                double best_tps = 0.0;
-                double surv = 1.0;
-                double exp_tok = 1.0;
-                for (int d = 1; d <= depth && d <= 7; ++d) {
-                    surv *= impl_->mtp_pos_acc[d - 1];
-                    exp_tok += surv;
-                    const double est_ms = (impl_->mtp_step_ms[d] > 0.0)
-                                          ? impl_->mtp_step_ms[d]
-                                          : (base_ms * (1.0 + 0.28 * (double)(d - 1)));
-                    const double tps = exp_tok / std::max(0.1, est_ms);
-                    if (tps > best_tps) { best_tps = tps; best_d = d; }
-                }
-                if (impl_->mtp_pos_acc[0] < 0.15 && stats_.cpu_expert_misses > 0) {
-                    impl_->mtp_eff_depth = 0;
-                } else {
-                    impl_->mtp_eff_depth = best_d;
-                }
-            } else {
-                const double step_acc = (double)accepted / (double)draft_ids.size();
-                impl_->mtp_accept_ema = 0.80 * impl_->mtp_accept_ema + 0.20 * step_acc;
-                if (impl_->mtp_accept_ema >= 0.65) {
-                    impl_->mtp_eff_depth = depth;
-                } else if (impl_->mtp_accept_ema >= 0.45) {
-                    impl_->mtp_eff_depth = std::min(depth, 2);
-                } else if (impl_->mtp_accept_ema >= 0.25) {
-                    impl_->mtp_eff_depth = 1;
-                } else {
-                    impl_->mtp_eff_depth = (stats_.cpu_expert_misses > 0) ? 0 : 1;
-                }
-            }
-        }
     }
 
     // Commit any accepted speculative MTP draft rows from bounded-ring overflow area [W..W+5] into ring [0..W-1]
@@ -10457,6 +10584,57 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             if (m.pos >= 0 && m.pos < opts_.max_ctx && accepted > 0) {
                 impl_->run_mtp_step(gl, cfg_, draft_ids.back(), gl.d_final_h + (size_t)(accepted - 1) * H,
                                     nullptr, false, 0, stats_);
+            }
+        }
+    }
+    // Phase 10A: update adaptive MTP depth controller AFTER ring commit, rollback, and catch-up
+    // so step_ms reflects the full speculative step work (including bonus MTP catch-up).
+    if (!used_lookup && opts_.mtp_adaptive && depth > 1 && !draft_ids.empty()) {
+        if (nc_mtp_cost_adaptive_enabled()) {
+            const int D = (int)draft_ids.size();
+            const double step_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - step_wall0).count();
+            if (D >= 1 && D <= 7 && step_ms > 0.05 && step_ms < 5000.0) {
+                impl_->mtp_step_ms[D] = (impl_->mtp_step_ms[D] <= 0.0)
+                                        ? step_ms
+                                        : (0.85 * impl_->mtp_step_ms[D] + 0.15 * step_ms);
+            }
+            const int reached = std::min(accepted, D - 1);
+            for (int k = 0; k <= reached && k < 7; ++k) {
+                const double hit = (k < accepted) ? 1.0 : 0.0;
+                impl_->mtp_pos_acc[k] = 0.85 * impl_->mtp_pos_acc[k] + 0.15 * hit;
+            }
+            impl_->mtp_cost_steps++;
+            const double base_ms = (impl_->mtp_step_ms[1] > 0.0) ? impl_->mtp_step_ms[1] : step_ms;
+            int best_d = 1;
+            double best_tps = 0.0;
+            double surv = 1.0;
+            double exp_tok = 1.0;
+            for (int d = 1; d <= depth && d <= 7; ++d) {
+                surv *= impl_->mtp_pos_acc[d - 1];
+                exp_tok += surv;
+                const double est_ms = (impl_->mtp_step_ms[d] > 0.0)
+                                      ? impl_->mtp_step_ms[d]
+                                      : (base_ms * (1.0 + 0.28 * (double)(d - 1)));
+                const double tps = exp_tok / std::max(0.1, est_ms);
+                if (tps > best_tps) { best_tps = tps; best_d = d; }
+            }
+            if (impl_->mtp_pos_acc[0] < 0.15 && stats_.cpu_expert_misses > 0) {
+                impl_->mtp_eff_depth = 0;
+            } else {
+                impl_->mtp_eff_depth = best_d;
+            }
+        } else {
+            const double step_acc = (double)accepted / (double)draft_ids.size();
+            impl_->mtp_accept_ema = 0.80 * impl_->mtp_accept_ema + 0.20 * step_acc;
+            if (impl_->mtp_accept_ema >= 0.65) {
+                impl_->mtp_eff_depth = depth;
+            } else if (impl_->mtp_accept_ema >= 0.45) {
+                impl_->mtp_eff_depth = std::min(depth, 2);
+            } else if (impl_->mtp_accept_ema >= 0.25) {
+                impl_->mtp_eff_depth = 1;
+            } else {
+                impl_->mtp_eff_depth = (stats_.cpu_expert_misses > 0) ? 0 : 1;
             }
         }
     }
