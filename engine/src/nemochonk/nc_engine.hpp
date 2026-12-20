@@ -379,8 +379,23 @@ public:
     int find_best_free_slot_prefix_match(const int* token_ids, int prompt_len, const bool* slot_busy,
                                          int& out_slot, bool* out_exact_live = nullptr) const;
 
-    // True iff MTP head is loaded and slot-0 MTP KV cache is currently synchronized (mtp.pos >= 0).
+    // True iff MTP head is loaded.
+    bool mtp_loaded() const;
+    // Slot index that currently owns the MTP KV cache (0..num_slots()-1), or -1 if MTP is not loaded.
+    int  mtp_owner_slot() const;
+    // True iff MTP head is loaded, owned by `slot`, and synchronized (mtp.pos >= 0).
+    bool mtp_valid_for_slot(int slot) const;
+    // True iff MTP head is loaded, owned by slot 0, and synchronized (mtp.pos >= 0).
     bool mtp_valid_for_slot0() const;
+    // Zero-cost dynamic Solo-MTP handoff to `slot`: if `slot` already owns synchronized MTP, keeps
+    // its warm KV ring; otherwise transfers ownership to `slot` with a clean local NoPE ring (pos=0).
+    bool claim_mtp_for_slot(int slot);
+
+    // Defer Logical VRAM Arena H2D expert refill across consecutive solo prefill slices (n_dec == 0).
+    // Always restores dec_scratch immediately between calls (zero KV-page overlap); call
+    // release_prefill_scratch_now() (or run any decode step) to burst-refill evicted slots once.
+    void set_defer_prefill_release(bool defer);
+    void release_prefill_scratch_now();
 
     // Clone live or checkpointed GDP+DSA prefix [0..prefix_len) from src_slot into dst_slot via GPU D2D copy.
     bool clone_slot_prefix(int dst_slot, int src_slot, int prefix_len, std::string& err);
@@ -455,12 +470,15 @@ public:
     // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,
     // and appends all accepted tokens (plus bonus token) to `out_tokens`.
     bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
+    bool step_mtp_greedy_slot(int slot, int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
 
     // Same draft + verify step for temperature > 0: each draft is accepted with its probability under the target
     // distribution `sp` and the first rejected one is resampled (nc_sampling.hpp), so out_tokens is distributed exactly
     // as plain sampling with the same parameters. Draws from `rng`.
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
                          std::vector<int>& out_tokens, std::string& err);
+    bool step_mtp_sample_slot(int slot, int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
+                              std::vector<int>& out_tokens, std::string& err);
 
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }
@@ -473,7 +491,7 @@ public:
     int max_chunk() const { return opts_.max_chunk; }
 
 private:
-    bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
+    bool step_mtp_impl(int slot, int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                        std::vector<int>& out_tokens, std::string& err);
     bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
                             bool need_full_logits,

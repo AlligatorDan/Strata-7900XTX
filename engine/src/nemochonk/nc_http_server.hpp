@@ -1005,12 +1005,13 @@ private:
         std::chrono::steady_clock::time_point pp_t0{};
         uint64_t stat_lookups_0 = 0;
         uint64_t stat_hits_0 = 0;
-        uint64_t stat_mtp_acc_0 = 0;
-        uint64_t stat_mtp_drf_0 = 0;
+        uint64_t mtp_acc = 0;
+        uint64_t mtp_drf = 0;
     };
 
     void cancel_slot(int s) {
         auto& sl = slots_[(size_t)s];
+        eng_.release_prefill_scratch_now();
         // Client cancelled cleanly between completed chunks: preserve valid partial KV progress & checkpoint!
         if (eng_.slot_pos(s) >= 16) {
             eng_.save_prefix_checkpoint_slot(s);
@@ -1028,6 +1029,7 @@ private:
 
     void fail_slot(int s, const std::string& err) {
         auto& sl = slots_[(size_t)s];
+        eng_.release_prefill_scratch_now();
         // Destructively invalidate engine slot state (wipes checkpoints + KV tracker) on failure!
         eng_.invalidate_slot(s);
         if (!sl.job) return;
@@ -1054,8 +1056,8 @@ private:
         const uint64_t d_look = (st.total_expert_lookups >= sl.stat_lookups_0) ? (st.total_expert_lookups - sl.stat_lookups_0) : 0;
         const uint64_t tot_hits = st.vram_expert_hits + st.peer_expert_hits;
         const uint64_t d_hits = (tot_hits >= sl.stat_hits_0) ? (tot_hits - sl.stat_hits_0) : 0;
-        const uint64_t d_macc = (st.mtp_accepted >= sl.stat_mtp_acc_0) ? (st.mtp_accepted - sl.stat_mtp_acc_0) : 0;
-        const uint64_t d_mdrf = (st.mtp_drafted >= sl.stat_mtp_drf_0) ? (st.mtp_drafted - sl.stat_mtp_drf_0) : 0;
+        const uint64_t d_macc = sl.mtp_acc;
+        const uint64_t d_mdrf = sl.mtp_drf;
         auto done_job = sl.job;
         {
             std::lock_guard<std::mutex> jlk(done_job->mu);
@@ -1250,19 +1252,30 @@ private:
 
             // 3. Execute ONE batched decode step across all decode-ready slots
             if (n_dec > 0) {
+                eng_.release_prefill_scratch_now();
                 std::string err;
-                const bool solo_slot0_mtp =
-                    (n_dec == 1 && dec_slots[0] == 0 && pf_slot < 0 &&
-                     (eng_.mtp_valid_for_slot0() || opts_.lookup_min_match > 0) &&
-                     (slots_[0].job->sp.temp <= 0.0f || opts_.mtp_sample));
-                if (solo_slot0_mtp) {
-                    auto& sl = slots_[0];
+                const int solo_s = (n_dec == 1) ? dec_slots[0] : -1;
+                if (solo_s >= 0 && eng_.mtp_loaded() && !eng_.mtp_valid_for_slot(solo_s)) {
+                    // Phase 11: dynamic any-slot Solo-MTP handoff (works both solo and while a peer prefills!)
+                    eng_.claim_mtp_for_slot(solo_s);
+                }
+                const bool solo_mtp =
+                    (solo_s >= 0 &&
+                     (eng_.mtp_valid_for_slot(solo_s) || opts_.lookup_min_match > 0) &&
+                     (slots_[(size_t)solo_s].job->sp.temp <= 0.0f || opts_.mtp_sample));
+                if (solo_mtp) {
+                    auto& sl = slots_[(size_t)solo_s];
                     std::vector<int> step_toks;
+                    const uint64_t ma0 = eng_.stats().mtp_accepted;
+                    const uint64_t md0 = eng_.stats().mtp_drafted;
                     const bool ok = (sl.job->sp.temp <= 0.0f)
-                        ? eng_.step_mtp_greedy(sl.cur_tok, opts_.mtp_depth, step_toks, err)
-                        : eng_.step_mtp_sample(sl.cur_tok, opts_.mtp_depth, sl.job->sp, sl.rng, step_toks, err);
+                        ? eng_.step_mtp_greedy_slot(solo_s, sl.cur_tok, opts_.mtp_depth, step_toks, err)
+                        : eng_.step_mtp_sample_slot(solo_s, sl.cur_tok, opts_.mtp_depth, sl.job->sp, sl.rng, step_toks, err);
+                    const auto& st_after = eng_.stats();
+                    if (st_after.mtp_accepted >= ma0) sl.mtp_acc += (st_after.mtp_accepted - ma0);
+                    if (st_after.mtp_drafted  >= md0) sl.mtp_drf += (st_after.mtp_drafted  - md0);
                     if (!ok) {
-                        fail_slot(0, err);
+                        fail_slot(solo_s, err);
                     } else if (!step_toks.empty()) {
                         std::vector<int> emit_toks;
                         emit_toks.reserve(step_toks.size());
@@ -1276,7 +1289,7 @@ private:
                             }
                         }
                         if (sl.slot_done) {
-                            finish_slot(0, emit_toks.data(), (int)emit_toks.size());
+                            finish_slot(solo_s, emit_toks.data(), (int)emit_toks.size());
                         } else {
                             {
                                 std::lock_guard<std::mutex> jlk(sl.job->mu);
@@ -1333,7 +1346,7 @@ private:
                 const auto& psl = slots_[(size_t)pf_slot];
                 const int pf_rem = std::max(0, (int)psl.job->prompt_ids.size() - psl.prefill_off);
                 const bool urgent = (!psl.prefill_started) || psl.sys_cp_pending || (pf_rem <= 64);
-                const int dec_cadence = (pf_rem >= 16384) ? 16 : (pf_rem > 4096 ? 8 : 4);
+                const int dec_cadence = (pf_rem >= 16384) ? 16 : (pf_rem > 1024 ? 8 : 4);
                 if (!urgent && dec_steps_since_pf_ < dec_cadence) {
                     dec_steps_since_pf_++;
                     run_pf_now = false;
@@ -1491,8 +1504,10 @@ private:
                                 while (cp_idx < cp_splits.size() && cp_splits[cp_idx] <= pos) ++cp_idx;
                                 const int next_cp = (cp_idx < cp_splits.size() && cp_splits[cp_idx] <= to) ? cp_splits[cp_idx] : to;
                                 const int step_end = std::min(next_cp, pos + pf_step_cap);
+                                eng_.set_defer_prefill_release(n_dec == 0);
                                 if (!eng_.forward_tokens_slot(pf_slot, canonical_ids.data() + pos, step_end - pos,
                                                               false, nullptr, nullptr, err)) {
+                                    eng_.release_prefill_scratch_now();
                                     return false;
                                 }
                                 pos = step_end;
@@ -1521,6 +1536,7 @@ private:
                             }
                             const int skip = cur - sp.pos_start;
                             const int take = sp.n_tokens - skip;
+                            eng_.set_defer_prefill_release(n_dec == 0);
                             img_ok = eng_.forward_embeddings_bf16_slot(
                                 pf_slot,
                                 sp.emb->bf16.data() + (size_t)skip * (size_t)H_dim,
@@ -1550,6 +1566,7 @@ private:
                                         was_cancelled = true;
                                         img_ok = false;
                                     } else {
+                                        eng_.set_defer_prefill_release(false);
                                         img_ok = eng_.forward_and_sample_slot(
                                             pf_slot, canonical_ids.data() + cur, total_n - cur,
                                             job.sp.temp, job.sp.top_p, job.sp.min_p, job.sp.top_k,
@@ -1561,6 +1578,7 @@ private:
                     }
 
                     if (!img_ok) {
+                        eng_.release_prefill_scratch_now();
                         if (was_cancelled) cancel_slot(pf_slot);
                         else fail_slot(pf_slot, err);
                         continue;
@@ -1570,8 +1588,8 @@ private:
                     const auto& st = eng_.stats();
                     sl.stat_lookups_0 = st.total_expert_lookups;
                     sl.stat_hits_0 = st.vram_expert_hits + st.peer_expert_hits;
-                    sl.stat_mtp_acc_0 = st.mtp_accepted;
-                    sl.stat_mtp_drf_0 = st.mtp_drafted;
+                    sl.mtp_acc = 0;
+                    sl.mtp_drf = 0;
                     sl.prefill_off = n;
                     sl.prefill_done = true;
                     sl.cur_tok = first_tok;
@@ -1624,6 +1642,11 @@ private:
                         std::lock_guard<std::mutex> jlk(job.mu);
                         job.cache_n = cache_n;
                     }
+                    // When no peer is actively decoding, claim Solo-MTP on pf_slot before prefill so
+                    // run_mtp_batch warms up the last <=4K tokens of this prompt into the MTP KV ring!
+                    if (n_dec == 0 && eng_.mtp_loaded() && !eng_.mtp_valid_for_slot(pf_slot)) {
+                        eng_.claim_mtp_for_slot(pf_slot);
+                    }
                     sl.prefill_off = cache_n;
                     sl.split_points.clear();
                     sl.split_idx = 0;
@@ -1657,12 +1680,13 @@ private:
                         sl.sys_cp_pending = true;
                         sl.sys_cp_pos = sys_pos;
                     }
-                    // Checkpoint 2: last turn boundary (EOS or [/INST]) for multi-turn reuse.
-                    // For non-trivial prompts (n >= 64), include [/INST] right before trailing [THINK][/THINK]
-                    // so reasoning_effort="none" Turn 2 reuses 99.9%+ of Turn 1; skip for tiny prompts (n < 64)
-                    // to avoid splitting short chat prompts into two slices.
+                    // Checkpoint 2: last turn boundary (EOS, [/INST], or [/TOOL_RESULTS]) for multi-turn reuse.
+                    // Only split right before trailing tokens when the prompt ends with [THINK][/THINK]
+                    // (reasoning_effort="none"); otherwise the post-prefill checkpoint at `n` already sits
+                    // right on the turn boundary, avoiding a redundant 1-token tail split + extra 24 MB D2H copy!
                     int turn_pos = 0;
-                    const int turn_hi = (n >= 64) ? (n - 2) : (n - 16);
+                    const bool ends_empty_think = (n >= 2 && job.prompt_ids.back() == TekkenTokenizer::ID_THINK_END);
+                    const int turn_hi = ends_empty_think ? (n - 2) : (n - 16);
                     for (int i = turn_hi; i > cache_n; --i) {
                         const int tid = job.prompt_ids[(size_t)i];
                         if (tid == TekkenTokenizer::ID_EOS ||
@@ -1679,22 +1703,20 @@ private:
                     sl.prefill_started = true;
                 }
 
-                // Adaptive prefill slice when n_dec > 0:
-                // - Short follow-ups (rem <= 4K): <=512 tok (~150 ms) for smooth ITL
-                // - Medium/long prefills (rem > 4K): 2048..4096 tok so prefill runs at ~2.3-2.7K tok/s
-                //   with 4x-8x fewer Logical VRAM Arena borrow/burst-refill cycles!
+                // Phase 11 adaptive prefill slice when n_dec > 0:
+                // Avoids the Phase 10 EWMA death spiral that collapsed <=4K tool-result turns to 64-tok slices
+                // (28+ arena borrow/refill cycles per turn!). Instead, run <=1024 in one shot, 1025..16383 in
+                // 2048-tok slices, and >=16384 in 4096-tok slices.
                 const int full_chunk = std::max(1, eng_.max_chunk());
                 const int pf_rem_now = std::max(0, n - sl.prefill_off);
                 int slice_max = full_chunk;
                 if (n_dec > 0) {
                     if (pf_rem_now >= 16384) {
                         slice_max = std::min(full_chunk, 4096);
-                    } else if (pf_rem_now > 4096) {
+                    } else if (pf_rem_now > 1024) {
                         slice_max = std::min(full_chunk, 2048);
                     } else {
-                        const int hi = std::min(full_chunk, 512);
-                        const int lo = std::min(64, hi);
-                        slice_max = std::clamp((int)std::lround(ewma_pp_tps_ * 0.150), lo, hi);
+                        slice_max = std::min(full_chunk, 1024);
                     }
                 }
                 while (sl.split_idx < sl.split_points.size() && sl.split_points[sl.split_idx] <= sl.prefill_off) {
@@ -1704,13 +1726,15 @@ private:
                 const auto chunk_t0 = std::chrono::steady_clock::now();
                 if (next_split > sl.prefill_off && next_split < n) {
                     const int take = std::min(next_split - sl.prefill_off, slice_max);
+                    // Defer blocking arena expert refill between consecutive solo prefill slices (n_dec == 0)
+                    eng_.set_defer_prefill_release(n_dec == 0);
                     if (!eng_.forward_tokens_slot(pf_slot, job.prompt_ids.data() + sl.prefill_off, take,
                                                   false, nullptr, nullptr, err)) {
                         fail_slot(pf_slot, err);
                         continue;
                     }
                     const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - chunk_t0).count();
-                    if (take >= 32 && dt_s > 1e-4) {
+                    if (take >= 512 && dt_s > 1e-4) {
                         ewma_pp_tps_ = 0.7 * ewma_pp_tps_ + 0.3 * std::clamp((double)take / dt_s, 200.0, 4000.0);
                     }
                     sl.prefill_off += take;
@@ -1722,18 +1746,20 @@ private:
                 } else {
                     const int rem = n - sl.prefill_off;
                     if (rem > slice_max) {
+                        eng_.set_defer_prefill_release(n_dec == 0);
                         if (!eng_.forward_tokens_slot(pf_slot, job.prompt_ids.data() + sl.prefill_off, slice_max,
                                                       false, nullptr, nullptr, err)) {
                             fail_slot(pf_slot, err);
                             continue;
                         }
                         const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - chunk_t0).count();
-                        if (slice_max >= 32 && dt_s > 1e-4) {
+                        if (slice_max >= 512 && dt_s > 1e-4) {
                             ewma_pp_tps_ = 0.7 * ewma_pp_tps_ + 0.3 * std::clamp((double)slice_max / dt_s, 200.0, 4000.0);
                         }
                         sl.prefill_off += slice_max;
                     } else {
                         int first_tok = 0;
+                        eng_.set_defer_prefill_release(false);
                         if (!eng_.forward_and_sample_slot(pf_slot, job.prompt_ids.data() + sl.prefill_off, rem,
                                                           job.sp.temp, job.sp.top_p, job.sp.min_p, job.sp.top_k,
                                                           sl.rng(), &first_tok, err)) {
@@ -1745,8 +1771,8 @@ private:
                         const auto& st = eng_.stats();
                         sl.stat_lookups_0 = st.total_expert_lookups;
                         sl.stat_hits_0 = st.vram_expert_hits + st.peer_expert_hits;
-                        sl.stat_mtp_acc_0 = st.mtp_accepted;
-                        sl.stat_mtp_drf_0 = st.mtp_drafted;
+                        sl.mtp_acc = 0;
+                        sl.mtp_drf = 0;
                         sl.prefill_off = n;
                         sl.prefill_done = true;
                         sl.cur_tok = first_tok;

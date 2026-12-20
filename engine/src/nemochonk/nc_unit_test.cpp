@@ -5250,9 +5250,10 @@ static bool test_phase8_kernels() {
                     bad_mask, wsum, cos_s, max_diff);
     }
 
-    // 2) Batched argmax (B=4, V=262144) vs per-row nc_argmax_f32
-    {
-        const int B = 4, V = 262144;
+    // 2) Batched argmax (B=4 and B=8, V=262144) vs expected + sentinel guard (Phase 11: B=8 needs 33*8=264 <= 512)
+    for (int B : {4, 8}) {
+        const int V = 262144;
+        constexpr int kBuf = 512;
         std::vector<float> h_lg((size_t)B * V);
         std::vector<int32_t> expected(B);
         for (int b = 0; b < B; ++b) {
@@ -5264,19 +5265,28 @@ static bool test_phase8_kernels() {
         float *d_lg = nullptr, *d_val = nullptr;
         int32_t *d_id = nullptr;
         cudaMalloc(&d_lg, h_lg.size() * 4);
-        cudaMalloc(&d_id, 256 * sizeof(int32_t));
-        cudaMalloc(&d_val, 256 * sizeof(float));
+        cudaMalloc(&d_id, kBuf * sizeof(int32_t));
+        cudaMalloc(&d_val, kBuf * sizeof(float));
+        std::vector<int32_t> init_id(kBuf, 0x5A5A5A5A);
+        std::vector<float>   init_val(kBuf, -777.0f);
+        cudaMemcpy(d_id, init_id.data(), kBuf * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_val, init_val.data(), kBuf * sizeof(float), cudaMemcpyHostToDevice);
         cudaMemcpy(d_lg, h_lg.data(), h_lg.size() * 4, cudaMemcpyHostToDevice);
         nc_argmax_f32_batched(d_lg, V, B, d_id, d_val, nullptr);
         cudaDeviceSynchronize();
-        std::vector<int32_t> got(B);
-        cudaMemcpy(got.data(), d_id, B * sizeof(int32_t), cudaMemcpyDeviceToHost);
-        int bad = 0;
-        for (int b = 0; b < B; ++b) if (got[b] != expected[b]) bad++;
-        if (bad != 0) ok = false;
+        std::vector<int32_t> got_id(kBuf);
+        std::vector<float>   got_val(kBuf);
+        cudaMemcpy(got_id.data(), d_id, kBuf * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(got_val.data(), d_val, kBuf * sizeof(float), cudaMemcpyDeviceToHost);
+        int bad = 0, oob = 0;
+        for (int b = 0; b < B; ++b) if (got_id[b] != expected[b]) bad++;
+        for (int i = 33 * B; i < kBuf; ++i) {
+            if (got_id[i] != 0x5A5A5A5A || got_val[i] != -777.0f) oob++;
+        }
+        if (bad != 0 || oob != 0) ok = false;
         cudaFree(d_lg); cudaFree(d_id); cudaFree(d_val);
-        std::printf("[%s] Phase 8 nc_argmax_f32_batched (B=%d V=%d): bad=%d\n",
-                    bad == 0 ? "PASS/CHECK" : "FAIL", B, V, bad);
+        std::printf("[%s] Phase 8/11 nc_argmax_f32_batched (B=%d V=%d buf=%d): bad=%d oob=%d\n",
+                    (bad == 0 && oob == 0) ? "PASS/CHECK" : "FAIL", B, V, kBuf, bad, oob);
     }
 
     // 3) Prefill MQA-16 (T=16 >= 8 -> exercises RDNA3 WMMA MQA FlashAttention on gfx1100!) BF16 + Q8_0 parity

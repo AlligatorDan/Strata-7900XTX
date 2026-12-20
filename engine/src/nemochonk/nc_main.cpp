@@ -1054,6 +1054,95 @@ int main(int argc, char** argv) {
                 clone_ok = clone_ok && s4_ok;
                 std::printf("[VERIFY-MTP-SHORT4] fresh T=4 slot0(MTP) vs slot1(no-MTP): tok=%d==%d max_diff=%.6g -> %s\n",
                             id_s4, id_s4_ref, s4_diff, s4_ok ? "PASS" : "FAIL");
+
+                // Phase 11 VERIFY-MTP-HANDOFF: verify dynamic any-slot Solo-MTP handoff after B=2 batching!
+                // Prefills identical 2048-tok prompt on Slot 1 and Slot 2, runs 2 batched decode steps so
+                // saved_last_h[1] comes from forward_batch_slots, hands MTP to Slot 1 (fresh NoPE ring pos=0),
+                // generates 32 tokens with step_mtp_greedy_slot(1) vs non-MTP Slot 2, then re-hands MTP to Slot 2!
+                if (opts.parallel_slots >= 3) {
+                    eng.invalidate_slot(0);
+                    eng.invalidate_slot(1);
+                    eng.invalidate_slot(2);
+                    std::vector<int> hp = slice_prompt(2048, 7777);
+                    int h_t1 = 0, h_t2 = 0;
+                    bool ho_ok = eng.forward_tokens_slot(1, hp.data(), (int)hp.size(), false, nullptr, &h_t1, err) &&
+                                 eng.forward_tokens_slot(2, hp.data(), (int)hp.size(), false, nullptr, &h_t2, err);
+                    for (int bs = 0; bs < 2 && ho_ok; ++bs) {
+                        int bs_slots[2] = {1, 2};
+                        int bs_in[2]    = {h_t1, h_t2};
+                        int bs_out[2]   = {0, 0};
+                        ho_ok = eng.forward_batch_slots(bs_slots, bs_in, 2, bs_out, err);
+                        h_t1 = bs_out[0];
+                        h_t2 = bs_out[1];
+                    }
+                    // Dynamically claim MTP for Slot 1 (cold NoPE ring handoff!)
+                    ho_ok = ho_ok && eng.claim_mtp_for_slot(1) &&
+                            eng.mtp_owner_slot() == 1 && eng.mtp_valid_for_slot(1) && !eng.mtp_valid_for_slot0();
+                    std::vector<int> s1_toks;
+                    const uint64_t ma0 = eng.stats().mtp_accepted;
+                    const uint64_t md0 = eng.stats().mtp_drafted;
+                    const uint64_t la0 = eng.stats().lookup_accepted;
+                    const uint64_t ld0 = eng.stats().lookup_drafted;
+                    const auto th0 = std::chrono::steady_clock::now();
+                    int c1 = h_t1;
+                    constexpr int kHoToks = 64;
+                    while (ho_ok && (int)s1_toks.size() < kHoToks) {
+                        std::vector<int> st;
+                        ho_ok = eng.step_mtp_greedy_slot(1, c1, std::max(1, opts.mtp_depth), st, err) && !st.empty();
+                        for (int tk : st) {
+                            s1_toks.push_back(tk);
+                            c1 = tk;
+                        }
+                    }
+                    const double ho_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - th0).count();
+                    const uint64_t d_ma = eng.stats().mtp_accepted - ma0;
+                    const uint64_t d_md = eng.stats().mtp_drafted  - md0;
+                    const uint64_t d_la = eng.stats().lookup_accepted - la0;
+                    const uint64_t d_ld = eng.stats().lookup_drafted  - ld0;
+                    // Teacher-force Slot 1's exact accepted tokens through Slot 2 (untouched during Slot 1's rollbacks!)
+                    // AND verify final-state logits match between Slot 1 and Slot 2 after all rollbacks!
+                    int ho_match = 0;
+                    int c2 = h_t1;
+                    for (size_t i = 0; ho_ok && i < s1_toks.size(); ++i) {
+                        int nxt = 0;
+                        ho_ok = eng.forward_tokens_slot(2, &c2, 1, false, nullptr, &nxt, err);
+                        if (nxt == s1_toks[i]) ho_match++;
+                        c2 = s1_toks[i];
+                    }
+                    // Advance both Slot 1 and Slot 2 by the final accepted token `c1` and compare full FP32 logits!
+                    std::vector<float> lg_ho1, lg_ho2;
+                    int id_ho1 = 0, id_ho2 = 0;
+                    ho_ok = ho_ok &&
+                            (eng.slot_pos(1) == eng.slot_pos(2)) &&
+                            eng.forward_tokens_slot(1, &c1, 1, true, &lg_ho1, &id_ho1, err) &&
+                            eng.forward_tokens_slot(2, &c2, 1, true, &lg_ho2, &id_ho2, err);
+                    double ho_dot = 0.0, ho_n1 = 0.0, ho_n2 = 0.0;
+                    for (size_t i = 0; i < lg_ho1.size() && i < lg_ho2.size(); ++i) {
+                        ho_dot += (double)lg_ho1[i] * (double)lg_ho2[i];
+                        ho_n1  += (double)lg_ho1[i] * (double)lg_ho1[i];
+                        ho_n2  += (double)lg_ho2[i] * (double)lg_ho2[i];
+                    }
+                    const double ho_cos = (ho_n1 > 0.0 && ho_n2 > 0.0) ? (ho_dot / std::sqrt(ho_n1 * ho_n2)) : 0.0;
+                    // Also verify second handoff Slot 1 -> Slot 2 works cleanly
+                    std::vector<int> s2_mtp;
+                    bool ho2_ok = ho_ok && eng.claim_mtp_for_slot(2) &&
+                                  eng.mtp_owner_slot() == 2 && eng.mtp_valid_for_slot(2) &&
+                                  !eng.mtp_valid_for_slot(1) &&
+                                  eng.step_mtp_greedy_slot(2, id_ho2, 1, s2_mtp, err) && !s2_mtp.empty();
+                    // Restore MTP owner cleanly to slot 0 for subsequent VERIFY-SNAP check
+                    eng.claim_mtp_for_slot(0);
+                    const double ho_acc = (d_md > 0) ? (100.0 * (double)d_ma / (double)d_md) : 0.0;
+                    const double ho_tps = (ho_s > 1e-6) ? ((double)s1_toks.size() / ho_s) : 0.0;
+                    const int n_ho = (int)s1_toks.size();
+                    const bool ho_pass = ho_ok && ho2_ok && ((d_md + d_ld) > 0) &&
+                                         (ho_cos >= 0.990) && (id_ho1 == id_ho2) && (ho_match >= (n_ho * 7) / 8);
+                    clone_ok = clone_ok && ho_pass;
+                    std::printf("[VERIFY-MTP-HANDOFF] B=2->slot1 claim+%dtok+slot2: init_eq=%d tf_match=%d/%d post_cos=%.7f post_tok=%d==%d mtp=%llu/%llu (%.1f%%) lookup=%llu/%llu tg=%.2f tok/s -> %s\n",
+                                n_ho, (int)(h_t1 == h_t2), ho_match, n_ho, ho_cos, id_ho1, id_ho2,
+                                (unsigned long long)d_ma, (unsigned long long)d_md, ho_acc,
+                                (unsigned long long)d_la, (unsigned long long)d_ld, ho_tps,
+                                ho_pass ? "PASS" : "FAIL");
+                }
             }
         }
 
