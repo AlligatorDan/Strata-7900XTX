@@ -1077,7 +1077,7 @@ int main(int argc, char** argv) {
                     }
                     // Dynamically claim MTP for Slot 1 (cold NoPE ring handoff!)
                     ho_ok = ho_ok && eng.claim_mtp_for_slot(1) &&
-                            eng.mtp_owner_slot() == 1 && eng.mtp_valid_for_slot(1) && !eng.mtp_valid_for_slot0();
+                            eng.mtp_owner_slot() == 1 && eng.mtp_valid_for_slot(1);
                     std::vector<int> s1_toks;
                     const uint64_t ma0 = eng.stats().mtp_accepted;
                     const uint64_t md0 = eng.stats().mtp_drafted;
@@ -1127,7 +1127,6 @@ int main(int argc, char** argv) {
                     std::vector<int> s2_mtp;
                     bool ho2_ok = ho_ok && eng.claim_mtp_for_slot(2) &&
                                   eng.mtp_owner_slot() == 2 && eng.mtp_valid_for_slot(2) &&
-                                  !eng.mtp_valid_for_slot(1) &&
                                   eng.step_mtp_greedy_slot(2, id_ho2, 1, s2_mtp, err) && !s2_mtp.empty();
                     // Restore MTP owner cleanly to slot 0 for subsequent VERIFY-SNAP check
                     eng.claim_mtp_for_slot(0);
@@ -1142,6 +1141,130 @@ int main(int argc, char** argv) {
                                 (unsigned long long)d_ma, (unsigned long long)d_md, ho_acc,
                                 (unsigned long long)d_la, (unsigned long long)d_ld, ho_tps,
                                 ho_pass ? "PASS" : "FAIL");
+                }
+
+                // Phase 12C VERIFY-BATCH-SPEC: exact greedy parity + final-state logits + sampled smoke for B=2 and B=4!
+                if (eng.batch_spec_enabled() && opts.parallel_slots >= 2) {
+                    const int test_bs[2] = {2, (opts.parallel_slots >= 4) ? 4 : 0};
+                    for (int tbi = 0; tbi < 2; ++tbi) {
+                        const int tb = test_bs[tbi];
+                        if (tb <= 0) continue;
+                        int bs_slots[4] = {0, 1, 2, 3};
+                        std::vector<std::vector<int>> bs_prompts((size_t)tb);
+                        for (int s = 0; s < tb; ++s) bs_prompts[(size_t)s] = slice_prompt(2048 + s * 37, 3000 + s * 4111);
+
+                        // 1) Batched speculative greedy run (step_batch_spec_slots) on B distinct prompts!
+                        constexpr int kBsToks = 24;
+                        std::vector<std::vector<int>> sp_toks((size_t)tb);
+                        int init_tok[4] = {};
+                        int cur_sp[4] = {};
+                        bool bs_ok = true;
+                        for (int s = 0; s < tb; ++s) {
+                            eng.invalidate_slot(s);
+                            bs_ok = bs_ok && eng.forward_tokens_slot(s, bs_prompts[(size_t)s].data(), (int)bs_prompts[(size_t)s].size(),
+                                                                     false, nullptr, &init_tok[s], err);
+                            cur_sp[s] = init_tok[s];
+                        }
+                        const uint64_t bma0 = eng.stats().mtp_accepted;
+                        const uint64_t bmd0 = eng.stats().mtp_drafted;
+                        const uint64_t bla0 = eng.stats().lookup_accepted;
+                        const uint64_t bld0 = eng.stats().lookup_drafted;
+                        int safety_iters = 0;
+                        while (bs_ok && safety_iters++ < kBsToks + 8) {
+                            int min_got = INT_MAX;
+                            for (int s = 0; s < tb; ++s) min_got = std::min(min_got, (int)sp_toks[(size_t)s].size());
+                            if (min_got >= kBsToks) break;
+                            std::vector<int> out_per[4];
+                            bs_ok = eng.step_batch_spec_slots(bs_slots, cur_sp, tb, std::max(1, opts.mtp_depth), out_per, err);
+                            for (int s = 0; bs_ok && s < tb; ++s) {
+                                if (out_per[s].empty()) { bs_ok = false; break; }
+                                for (int tk : out_per[s]) {
+                                    sp_toks[(size_t)s].push_back(tk);
+                                    cur_sp[s] = tk;
+                                }
+                            }
+                        }
+                        // Capture post-rollback final-state FP32 logits for all B slots (after all rollbacks!)
+                        std::vector<std::vector<float>> sp_post_lg((size_t)tb);
+                        std::vector<int> sp_post_id((size_t)tb, 0);
+                        std::vector<int> sp_end_pos((size_t)tb, 0);
+                        if (bs_ok) {
+                            bs_ok = eng.forward_batch_slots_logits(bs_slots, cur_sp, tb, &sp_post_lg, sp_post_id.data(), err);
+                            for (int s = 0; s < tb; ++s) sp_end_pos[(size_t)s] = eng.slot_pos(s);
+                        }
+
+                        // 2) Sampled smoke check (temp=0.7, min_p=0.05, top_p=0.95) for 4 batched spec steps
+                        NcSamplingParams sp_p[4];
+                        std::mt19937_64 sp_r[4] = {std::mt19937_64(101), std::mt19937_64(202), std::mt19937_64(303), std::mt19937_64(404)};
+                        std::mt19937_64* sp_rp[4] = {&sp_r[0], &sp_r[1], &sp_r[2], &sp_r[3]};
+                        for (int s = 0; s < tb; ++s) {
+                            sp_p[s].temp = 0.7f; sp_p[s].min_p = 0.05f; sp_p[s].top_p = 0.95f;
+                            cur_sp[s] = sp_post_id[(size_t)s];
+                            if (eng.mtp_loaded()) eng.claim_mtp_for_slot(s);
+                        }
+                        bool samp_ok = bs_ok;
+                        for (int st = 0; samp_ok && st < 4; ++st) {
+                            std::vector<int> out_per[4];
+                            samp_ok = eng.step_batch_spec_slots_sample(bs_slots, cur_sp, tb, std::max(1, opts.mtp_depth),
+                                                                       sp_p, sp_rp, out_per, err);
+                            for (int s = 0; samp_ok && s < tb; ++s) {
+                                if (out_per[s].empty()) { samp_ok = false; break; }
+                                for (int tk : out_per[s]) {
+                                    if (tk < 0 || tk >= eng.config().vocab_size) samp_ok = false;
+                                    cur_sp[s] = tk;
+                                }
+                            }
+                        }
+
+                        // 3) Teacher-force exact sp_toks[s] through clean solo forward_tokens_slot(s) and verify
+                        // every token + post-rollback FP32 logits cos across all B slots!
+                        int tf_match = 0, tf_total = 0, post_id_match = 0;
+                        double min_post_cos = 1.0;
+                        for (int s = 0; bs_ok && s < tb; ++s) {
+                            eng.invalidate_slot(s);
+                            int c_ref = 0;
+                            bs_ok = eng.forward_tokens_slot(s, bs_prompts[(size_t)s].data(), (int)bs_prompts[(size_t)s].size(),
+                                                            false, nullptr, &c_ref, err);
+                            c_ref = init_tok[s];
+                            for (size_t i = 0; bs_ok && i < sp_toks[(size_t)s].size(); ++i) {
+                                int nxt = 0;
+                                bs_ok = eng.forward_tokens_slot(s, &c_ref, 1, false, nullptr, &nxt, err);
+                                tf_total++;
+                                if (nxt == sp_toks[(size_t)s][i]) tf_match++;
+                                c_ref = sp_toks[(size_t)s][i];
+                            }
+                            std::vector<float> ref_post_lg;
+                            int ref_post_id = 0;
+                            bs_ok = bs_ok && eng.forward_tokens_slot(s, &c_ref, 1, true, &ref_post_lg, &ref_post_id, err) &&
+                                    (eng.slot_pos(s) == sp_end_pos[(size_t)s]);
+                            if (bs_ok) {
+                                if (ref_post_id == sp_post_id[(size_t)s]) post_id_match++;
+                                double dot = 0.0, n1 = 0.0, n2 = 0.0;
+                                for (size_t i = 0; i < ref_post_lg.size() && i < sp_post_lg[(size_t)s].size(); ++i) {
+                                    dot += (double)ref_post_lg[i] * (double)sp_post_lg[(size_t)s][i];
+                                    n1  += (double)ref_post_lg[i] * (double)ref_post_lg[i];
+                                    n2  += (double)sp_post_lg[(size_t)s][i] * (double)sp_post_lg[(size_t)s][i];
+                                }
+                                const double c = (n1 > 0.0 && n2 > 0.0) ? (dot / std::sqrt(n1 * n2)) : 0.0;
+                                if (c < min_post_cos) min_post_cos = c;
+                            }
+                        }
+                        const uint64_t bd_ma = eng.stats().mtp_accepted - bma0;
+                        const uint64_t bd_md = eng.stats().mtp_drafted  - bmd0;
+                        const uint64_t bd_la = eng.stats().lookup_accepted - bla0;
+                        const uint64_t bd_ld = eng.stats().lookup_drafted  - bld0;
+                        const bool bs_pass = bs_ok && samp_ok && ((bd_md + bd_ld) > 0) &&
+                                             (tf_total >= tb * kBsToks) && (tf_match >= (tf_total * 9) / 10) &&
+                                             (min_post_cos >= 0.995) && (post_id_match == tb);
+                        clone_ok = clone_ok && bs_pass;
+                        std::printf("[VERIFY-BATCH-SPEC] B=%d tf_match=%d/%d (%.1f%%) post_min_cos=%.7f post_tok=%d/%d samp4=%d mtp=%llu/%llu (%.1f%%) lookup=%llu/%llu -> %s\n",
+                                    tb, tf_match, tf_total, 100.0 * (double)tf_match / std::max(1, tf_total),
+                                    min_post_cos, post_id_match, tb, (int)samp_ok,
+                                    (unsigned long long)bd_ma, (unsigned long long)bd_md,
+                                    (bd_md > 0) ? (100.0 * (double)bd_ma / (double)bd_md) : 0.0,
+                                    (unsigned long long)bd_la, (unsigned long long)bd_ld,
+                                    bs_pass ? "PASS" : "FAIL");
+                    }
                 }
             }
         }
@@ -1499,26 +1622,55 @@ int main(int argc, char** argv) {
                         for (int s = 0; s < batch_n; ++s) hash_slot(s, cur_tok[(size_t)s]);
 
                         auto tg0 = std::chrono::steady_clock::now();
-                        for (int step = 0; step < bench_tg; ++step) {
-                            for (int s = 0; s < batch_n; ++s) {
-                                if (cur_tok[(size_t)s] == TekkenTokenizer::ID_EOS) {
-                                    cur_tok[(size_t)s] = 1500 + (step % 5000);
+                        int total_gen = 0;
+                        if (eng.batch_spec_enabled() && batch_n >= 2 && batch_n <= 4 && (opts.load_mtp || opts.lookup_min_match > 0)) {
+                            std::vector<int> gen_per_slot((size_t)batch_n, 0);
+                            const int target_total = bench_tg * batch_n;
+                            std::vector<int> out_per[4];
+                            int step_idx = 0;
+                            while (total_gen < target_total) {
+                                for (int s = 0; s < batch_n; ++s) {
+                                    if (cur_tok[(size_t)s] == TekkenTokenizer::ID_EOS) {
+                                        cur_tok[(size_t)s] = 1500 + ((step_idx + s) % 5000);
+                                    }
+                                }
+                                if (!eng.step_batch_spec_slots(slot_ids.data(), cur_tok.data(), batch_n,
+                                                               std::max(1, opts.mtp_depth), out_per, err)) {
+                                    std::fprintf(stderr, "BENCH ERROR (batch spec tg): %s\n", err.c_str());
+                                    return 1;
+                                }
+                                for (int s = 0; s < batch_n; ++s) {
+                                    for (int tk : out_per[s]) {
+                                        cur_tok[(size_t)s] = tk;
+                                        if (gen_per_slot[(size_t)s] < bench_tg) hash_slot(s, tk);
+                                        gen_per_slot[(size_t)s]++;
+                                        total_gen++;
+                                    }
+                                }
+                                step_idx++;
+                            }
+                        } else {
+                            for (int step = 0; step < bench_tg; ++step) {
+                                for (int s = 0; s < batch_n; ++s) {
+                                    if (cur_tok[(size_t)s] == TekkenTokenizer::ID_EOS) {
+                                        cur_tok[(size_t)s] = 1500 + (step % 5000);
+                                    }
+                                }
+                                if (!eng.forward_batch_slots(slot_ids.data(), cur_tok.data(), batch_n, next_tok.data(), err)) {
+                                    std::fprintf(stderr, "BENCH ERROR (batch tg): %s\n", err.c_str());
+                                    return 1;
+                                }
+                                for (int s = 0; s < batch_n; ++s) {
+                                    cur_tok[(size_t)s] = next_tok[(size_t)s];
+                                    hash_slot(s, cur_tok[(size_t)s]);
                                 }
                             }
-                            if (!eng.forward_batch_slots(slot_ids.data(), cur_tok.data(), batch_n, next_tok.data(), err)) {
-                                std::fprintf(stderr, "BENCH ERROR (batch tg): %s\n", err.c_str());
-                                return 1;
-                            }
-                            for (int s = 0; s < batch_n; ++s) {
-                                cur_tok[(size_t)s] = next_tok[(size_t)s];
-                                hash_slot(s, cur_tok[(size_t)s]);
-                            }
+                            total_gen = bench_tg * batch_n;
                         }
                         auto tg1 = std::chrono::steady_clock::now();
                         double tg_s = std::chrono::duration<double>(tg1 - tg0).count();
-                        const int total_gen = bench_tg * batch_n;
                         double tg_tps = (double)total_gen / tg_s;
-                        double per_stream_tps = (double)bench_tg / tg_s;
+                        double per_stream_tps = tg_tps / (double)batch_n;
                         if (opts.profile_stages && rep + 1 == bench_repeats) {
                             char tlbl[64];
                             std::snprintf(tlbl, sizeof(tlbl), "TG%dx%d@PP%d", bench_tg, batch_n, pp_n);
@@ -1541,6 +1693,18 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, " s%d=0x%016llx", s, (unsigned long long)slot_hash[(size_t)s]);
                         }
                         std::fprintf(stderr, "\n");
+                        if (st.mtp_steps > 0) {
+                            std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                                         (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
+                                         100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
+                                         (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
+                        }
+                        if (st.lookup_steps > 0) {
+                            std::fprintf(stderr, "[nc] Lookup: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                                         (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
+                                         100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
+                                         (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
+                        }
                         std::fflush(stdout);
                     }
                 }

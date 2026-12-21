@@ -269,23 +269,29 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
 
 struct NcGdpBatchPtrs {
-    __nv_bfloat16* q_st[6];
-    __nv_bfloat16* k_st[6];
-    __nv_bfloat16* v_st[6];
-    float*         ssm[6];
+    __nv_bfloat16* q_st[6] = {};
+    __nv_bfloat16* k_st[6] = {};
+    __nv_bfloat16* v_st[6] = {};
+    float*         ssm[6]  = {};
+    __nv_bfloat16* q_hist[6] = {};
+    __nv_bfloat16* k_hist[6] = {};
+    __nv_bfloat16* v_hist[6] = {};
+    float*         ssm_hist[6] = {};
 };
 
 void nc_gdp_conv1d_silu_qkv_batch(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, const __nv_bfloat16* q_w, int dq,
                                   const __nv_bfloat16* k_in, __nv_bfloat16* k_out, const __nv_bfloat16* k_w, int dk,
                                   const __nv_bfloat16* v_in, __nv_bfloat16* v_out, const __nv_bfloat16* v_w, int dv,
-                                  const NcGdpBatchPtrs& ptrs, int B, cudaStream_t stream);
+                                  const NcGdpBatchPtrs& ptrs, int B, cudaStream_t stream,
+                                  int V = 1, bool record_hist = false);
 
 void nc_gdp_recurrence_batch(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                              const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
                              const float* A_log, const float* dt_bias,
                              const NcGdpBatchPtrs& ptrs, __nv_bfloat16* out,
                              int B, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound,
-                             cudaStream_t stream, bool neg_exp_a_prebaked = false, bool hh_outer = false);
+                             cudaStream_t stream, bool neg_exp_a_prebaked = false, bool hh_outer = false,
+                             int V = 1, bool record_hist = false);
 
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads);
 bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes,
@@ -433,15 +439,15 @@ inline void nc_dsa_compute_page_layout(int head_dim, int idx_dim, NcKvType kv_ty
 }
 
 struct NcDsaBatchArgs {
-    void*           k_cache[6]     = {};
-    void*           v_cache[6]     = {};
-    void*           idx_k_cache[6] = {};
-    __half*         idx_k_scale[6] = {};
-    uint8_t* const* page_ptrs[6]   = {};
+    void*           k_cache[8]     = {};
+    void*           v_cache[8]     = {};
+    void*           idx_k_cache[8] = {};
+    __half*         idx_k_scale[8] = {};
+    uint8_t* const* page_ptrs[8]   = {};
     size_t          off_v          = 0;
     size_t          off_ik         = 0;
     size_t          off_isc        = 0;
-    int32_t         pos[6]         = {};
+    int32_t         pos[8]         = {};
 };
 
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
@@ -534,7 +540,7 @@ void nc_mxfp4_experts_gpu_from_slots(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int K, int E, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream, int T = 1);
 
 struct NcMxfp4BatchedArgs {
     static constexpr int MAX_TASKS = 16;

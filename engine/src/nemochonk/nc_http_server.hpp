@@ -1386,6 +1386,76 @@ private:
                             sl.job->cv.notify_one();
                         }
                     }
+                } else if (n_dec >= 2 && n_dec <= 4 && eng_.batch_spec_enabled() &&
+                           [&]() {
+                               for (int b = 0; b < n_dec; ++b) {
+                                   if (slots_[(size_t)dec_slots[b]].job->sp.temp > 0.0f && !opts_.mtp_sample) return false;
+                               }
+                               return true;
+                           }()) {
+                    // Phase 12C: Batched B=2..4 speculative decoding (per-slot Suffix Lookup + batched GPU-only MTP)
+                    int in_toks[4] = {};
+                    NcSamplingParams sp_arr[4] = {};
+                    std::mt19937_64* rng_ptrs[4] = {};
+                    std::vector<int> step_toks[4];
+                    for (int b = 0; b < n_dec; ++b) {
+                        const int s = dec_slots[b];
+                        auto& sl = slots_[(size_t)s];
+                        sl.had_concurrent_batch = true;
+                        if (eng_.mtp_loaded() && !eng_.mtp_valid_for_slot(s)) {
+                            eng_.claim_mtp_for_slot(s);
+                        }
+                        in_toks[b]  = sl.cur_tok;
+                        sp_arr[b]   = sl.job->sp;
+                        rng_ptrs[b] = &sl.rng;
+                    }
+                    const uint64_t ma0 = eng_.stats().mtp_accepted;
+                    const uint64_t md0 = eng_.stats().mtp_drafted;
+                    const auto dec_t0 = std::chrono::steady_clock::now();
+                    const bool ok = eng_.step_batch_spec_slots_sample(dec_slots, in_toks, n_dec, opts_.mtp_depth,
+                                                                      sp_arr, rng_ptrs, step_toks, err);
+                    const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dec_t0).count();
+                    const auto& st_after = eng_.stats();
+                    const uint64_t d_ma = (st_after.mtp_accepted >= ma0) ? (st_after.mtp_accepted - ma0) : 0;
+                    const uint64_t d_md = (st_after.mtp_drafted  >= md0) ? (st_after.mtp_drafted  - md0) : 0;
+                    if (!ok) {
+                        for (int b = 0; b < n_dec; ++b) fail_slot(dec_slots[b], err);
+                    } else {
+                        int total_emitted = 0;
+                        for (int b = 0; b < n_dec; ++b) {
+                            auto& sl = slots_[(size_t)dec_slots[b]];
+                            if (d_md > 0) {
+                                sl.mtp_drf += d_md / (uint64_t)n_dec;
+                                sl.mtp_acc += (uint64_t)std::max<int>(0, (int)step_toks[b].size() - 1);
+                            }
+                            if (step_toks[b].empty()) continue;
+                            std::vector<int> emit_toks;
+                            emit_toks.reserve(step_toks[b].size());
+                            for (int tid : step_toks[b]) {
+                                emit_toks.push_back(tid);
+                                sl.cur_tok = tid;
+                                sl.gen_emitted++;
+                                if (tid == TekkenTokenizer::ID_EOS || sl.gen_emitted >= sl.job->max_tokens) {
+                                    sl.slot_done = true;
+                                    break;
+                                }
+                            }
+                            total_emitted += (int)emit_toks.size();
+                            if (sl.slot_done) {
+                                finish_slot(dec_slots[b], emit_toks.data(), (int)emit_toks.size());
+                            } else {
+                                {
+                                    std::lock_guard<std::mutex> jlk(sl.job->mu);
+                                    for (int tid : emit_toks) sl.job->token_queue.push_back(tid);
+                                }
+                                sl.job->cv.notify_one();
+                            }
+                        }
+                        if (total_emitted > 0) {
+                            record_decode_step(n_dec, total_emitted, dec_ms);
+                        }
+                        (void)d_ma;
+                    }
                 } else {
                     int in_toks[6] = {};
                     NcSamplingParams sp_arr[6] = {};

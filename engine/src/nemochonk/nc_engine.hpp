@@ -435,6 +435,15 @@ public:
                                     std::vector<std::vector<float>>* out_logits,
                                     int* out_greedy_ids, std::string& err);
 
+    // Phase 12C: Multi-slot batched speculative decoding (per-slot Suffix Lookup + batched GPU-only MTP)
+    // across B=2..4 concurrent active slots (T_tot = B*(1+d) <= 8 inside the single-submission decode mailbox).
+    bool batch_spec_enabled() const;
+    bool step_batch_spec_slots(const int* slot_ids, const int* last_tokens, int B, int depth,
+                               std::vector<int>* out_tokens_per_slot, std::string& err);
+    bool step_batch_spec_slots_sample(const int* slot_ids, const int* last_tokens, int B, int depth,
+                                      const NcSamplingParams* params, std::mt19937_64** rngs,
+                                      std::vector<int>* out_tokens_per_slot, std::string& err);
+
     // GPU-side sampling path (eliminates 1 MiB/token D2H logits copy when temp > 0).
     bool forward_and_sample(const int* token_ids, int T,
                             float temp, float top_p, float min_p, int top_k,
@@ -504,6 +513,11 @@ private:
                                   const NcSamplingParams* params, const uint64_t* seeds,
                                   std::vector<std::vector<float>>* out_logits,
                                   int* out_ids, std::string& err);
+    bool forward_batch_verify_impl(const int* slot_ids, const int* positions, const int* verify_tokens,
+                                   int B, int V, std::string& err);
+    bool step_batch_spec_impl(const int* slot_ids, const int* last_tokens, int B, int depth,
+                              const NcSamplingParams* params, std::mt19937_64** rngs,
+                              std::vector<int>* out_tokens_per_slot, std::string& err);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
