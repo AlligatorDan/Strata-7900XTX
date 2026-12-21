@@ -2233,12 +2233,21 @@ struct NcEngine::Impl {
             }
             // Pop next valid evicted (moe_idx, expert) not already resident or in-flight
             int mi = -1, e = -1;
+            const int mtp_cap = nc_mtp_arena_max_slots();
+            const int mtp_mi  = (int)g.arena_moes.size() - 1;
             while (!g.arena_evicted_stack.empty()) {
                 auto ev = g.arena_evicted_stack.back();
                 g.arena_evicted_stack.pop_back();
                 if (ev.moe_idx < 0 || ev.moe_idx >= (int)g.arena_moes.size() || ev.expert < 0 || ev.expert >= E) continue;
                 MoeLayerWeights* m = g.arena_moes[(size_t)ev.moe_idx];
                 if (m->expert_to_slot[(size_t)ev.expert] >= 0) continue;
+                if (mtp_cap > 0 && mtp.loaded && ev.moe_idx == mtp_mi && m == &mtp.moe) {
+                    int in_fl_mtp = 0;
+                    for (int j = 0; j < GpuCtx::ARENA_REFILL_RING; ++j) {
+                        if (g.arena_refill[j].in_flight && g.arena_refill[j].moe_idx == mtp_mi) ++in_fl_mtp;
+                    }
+                    if ((int)m->arena_gslots.size() + in_fl_mtp >= mtp_cap) continue;
+                }
                 bool dup = false;
                 for (int j = 0; j < GpuCtx::ARENA_REFILL_RING; ++j) {
                     if (g.arena_refill[j].in_flight && g.arena_refill[j].moe_idx == ev.moe_idx && g.arena_refill[j].expert == ev.expert) {
@@ -6717,6 +6726,10 @@ void NcEngine::print_stage_profile(const char* label) const {
     if (impl_) impl_->prof.print(label);
 }
 
+void NcEngine::pin_host_thread() const noexcept {
+    if (impl_ && impl_->cpu_pool) impl_->cpu_pool->pin_current_thread_as_host();
+}
+
 void NcEngine::unload() {
     if (!impl_) return;
     if (!opts_.freeze_eprof && !impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
@@ -8479,6 +8492,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                      100.0 * (total_vram_exp + total_peer_exp) / total_moe_exp,
                      total_peer_exp, placement_.expert_ram_gib);
     }
+    pin_host_thread();
     return true;
 }
 
@@ -11594,7 +11608,8 @@ bool NcEngine::step_batch_spec_impl(const int* slot_ids, const int* last_tokens,
 
     const int hist_v_cap = impl_->gdp_hist_slots / B;
     const int t_v_cap    = std::min(8, opts_.max_chunk) / B;
-    int max_d = std::min({std::max(0, depth), hist_v_cap - 1, t_v_cap - 1, min_rem_ctx});
+    const int req_d      = (mode == 3) ? std::max(depth, opts_.lookup_max_t) : std::max(0, depth);
+    int max_d = std::min({req_d, hist_v_cap - 1, t_v_cap - 1, min_rem_ctx});
     if (mode == 1 || mode == 2) {
         // Measured on RX 7900 XTX + 64 GB/s DDR5: d=1 strictly outperforms d=2 at B=2..4
         max_d = std::min(max_d, 1);
@@ -11938,7 +11953,7 @@ bool NcEngine::step_batch_spec_impl(const int* slot_ids, const int* last_tokens,
         stats_.mtp_steps    += (uint64_t)B;
         const double mean_acc = (double)sum_acc / (double)(B * d);
         impl_->batch_spec_acc_ema[B] = 0.80 * impl_->batch_spec_acc_ema[B] + 0.20 * mean_acc;
-        // Hardware-measured DDR5 break-even for T=2B batched spec: >=0.60 at B=2, >=0.62 at B=3..4.
+        // Hardware-measured DDR5 break-even for T=2B batched spec: >=0.58 at B=2, >=0.62 at B=3..4.
         // When below break-even (CPU misses present), cool down for 24 zero-overhead non-spec steps before re-probing.
         const double break_even = (B == 2) ? 0.58 : 0.62;
         if (mode == 1 && impl_->batch_spec_acc_ema[B] < break_even && stats_.cpu_expert_misses > 0) {

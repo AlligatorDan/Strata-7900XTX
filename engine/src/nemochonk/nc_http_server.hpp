@@ -1120,13 +1120,13 @@ private:
         std::fflush(stderr);
     }
 
-    void finish_slot(int s, const int* final_toks = nullptr, int n_final_toks = 0) {
+    void finish_slot(int s, const int* final_toks = nullptr, int n_final_toks = 0, bool allow_checkpoint = true) {
         auto& sl = slots_[(size_t)s];
         if (!sl.job) return;
         const auto now = std::chrono::steady_clock::now();
         if (!sl.prefill_done) {
             eng_.release_prefill_scratch_now();
-        } else if (sl.gen_emitted > 0 && eng_.slot_pos(s) >= 16) {
+        } else if (allow_checkpoint && sl.gen_emitted > 0 && eng_.slot_pos(s) >= 16) {
             eng_.save_prefix_checkpoint_slot(s);
         }
         slot_lru_ts_[(size_t)s] = ++lru_clock_;
@@ -1166,6 +1166,7 @@ private:
     }
 
     void run_loop() {
+        eng_.pin_host_thread();
         const auto& pl = eng_.placement();
         for (;;) {
             if (stop_flag_.load(std::memory_order_acquire)) break;
@@ -1377,7 +1378,8 @@ private:
                         }
                         record_decode_step(0, (int)emit_toks.size(), dec_ms);
                         if (sl.slot_done) {
-                            finish_slot(solo_s, emit_toks.data(), (int)emit_toks.size());
+                            const bool exact_end = (emit_toks.size() == step_toks.size());
+                            finish_slot(solo_s, emit_toks.data(), (int)emit_toks.size(), exact_end);
                         } else {
                             {
                                 std::lock_guard<std::mutex> jlk(sl.job->mu);
@@ -1442,7 +1444,8 @@ private:
                             }
                             total_emitted += (int)emit_toks.size();
                             if (sl.slot_done) {
-                                finish_slot(dec_slots[b], emit_toks.data(), (int)emit_toks.size());
+                                const bool exact_end = (emit_toks.size() == step_toks[b].size());
+                                finish_slot(dec_slots[b], emit_toks.data(), (int)emit_toks.size(), exact_end);
                             } else {
                                 {
                                     std::lock_guard<std::mutex> jlk(sl.job->mu);

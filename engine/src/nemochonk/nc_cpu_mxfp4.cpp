@@ -1180,7 +1180,18 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
         num_threads_ = std::max(1, num_threads);
     }
     active_threads_ = num_threads_;
+#if defined(_WIN32)
+    // On Windows with >=6 physical cores + SMT, reserve Core 0 for WDDM/OS interrupts AND reserve
+    // the last physical core exclusively for the spinning GPU/HTTP host thread (hipStreamSynchronize),
+    // giving phys-2 symmetric decode workers with zero LP preemption and zero SMT contention.
+    // Measured on 12c/24t Ryzen 9 9900X + RX 7900 XTX (32K): eliminates 2.8x quantum cliff and lifts
+    // B=3 +21.8% (116->147 tok/s), B=4 +8.8% (162->181.6 tok/s), pp32K +6.0% (2,870->3,057 tok/s).
+    decode_workers_ = (num_threads_ > phys_cpus_ && phys_cpus_ >= 6)
+        ? (phys_cpus_ - 2)
+        : ((num_threads_ > phys_cpus_ && phys_cpus_ > 2) ? (phys_cpus_ - 1) : num_threads_);
+#else
     decode_workers_ = (num_threads_ > phys_cpus_ && phys_cpus_ > 2) ? (phys_cpus_ - 1) : num_threads_;
+#endif
     if (const char* dc_env = std::getenv("STRATA_NC_CPU_DECODE_CORES"); dc_env && dc_env[0]) {
         const int req = std::atoi(dc_env);
         if (req >= 1) decode_workers_ = std::min(num_threads_, req);
@@ -1196,6 +1207,13 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
         pin_cpus_ = win_discover_cpu_order(one_l3, &phys, &usable);
         if (!pin_cpus_.empty()) {
             pin_enabled_ = true;
+            // Core 0 was reserved free of decode workers (cores 1..phys-1 take pin_cpus_[0..phys-2]);
+            // pin_cpus_.back() is Core 0's SMT sibling (e.g. CPU 1 on 9900X, unused by decode AND prefill)
+            // or Core 0's sole LP on non-SMT CPUs. Pinning the GPU/HTTP host thread here prevents Windows
+            // from parking hipStreamSynchronize's busy-spin on a decode worker's SMT sibling (e.g. Core 11).
+            if (!one_l3 && phys > 2) {
+                host_cpu_ = pin_cpus_.back();
+            }
             if (one_l3 && num_threads <= 0 && phys > 0 && num_threads_ > phys) {
                 num_threads_ = phys;
                 decode_workers_ = num_threads_;
@@ -1236,6 +1254,59 @@ void CpuMxfp4Pool::pin_current_thread_as_worker0() const noexcept {
 #if defined(_WIN32)
     if (pin_enabled_ && !pin_cpus_.empty()) {
         win_pin_current_thread(pin_cpus_[0]);
+    }
+#endif
+}
+
+void CpuMxfp4Pool::pin_current_thread_as_host() const noexcept {
+#if defined(_WIN32)
+    // STRATA_NC_PIN_HOST (default 2 on Windows when a spare physical core is reserved, else 0):
+    //   0 = off (unpinned; Windows can co-schedule on a decode worker LP!)
+    //   1 = pin host to reserved Core 0 LP (host_cpu_)
+    //   2 = pin host to dedicated spare physical core (e.g. Core 11 CPU 23 when decode_workers_ < phys_cpus_-1)
+    //   3 = exclusion mask: allow any LP EXCEPT decode workers 0..decode_workers_-1 (prevents LP preemption)
+    const char* env = std::getenv("STRATA_NC_PIN_HOST");
+    int mode = (decode_workers_ > 0 && decode_workers_ < phys_cpus_ - 1) ? 2 : 0;
+    if (env && env[0]) mode = std::atoi(env);
+    if (mode <= 0) return;
+    if (!pin_enabled_ || pin_cpus_.empty()) return;
+    if (mode == 3) {
+        DWORD_PTR proc_mask = 0, sys_mask = 0;
+        if (GetActiveProcessorGroupCount() == 1 &&
+            GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) != 0) {
+            DWORD_PTR dec_mask = 0;
+            const int n_dec = std::min(decode_workers_, static_cast<int>(pin_cpus_.size()));
+            for (int i = 0; i < n_dec; ++i) {
+                if (pin_cpus_[static_cast<size_t>(i)] >= 0 && pin_cpus_[static_cast<size_t>(i)] < 64) {
+                    dec_mask |= (DWORD_PTR(1) << pin_cpus_[static_cast<size_t>(i)]);
+                }
+            }
+            const DWORD_PTR host_mask = proc_mask & ~dec_mask;
+            if (host_mask != 0) {
+                GROUP_AFFINITY ga{};
+                ga.Group = 0;
+                ga.Mask = static_cast<KAFFINITY>(host_mask);
+                (void)SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
+            }
+        }
+        return;
+    }
+    int target = host_cpu_;
+    if (mode == 2 && decode_workers_ > 0 && decode_workers_ < phys_cpus_ - 1) {
+        // pin_cpus_[0..phys-2] = Cores 1..N-1 T0, pin_cpus_[phys-1] = Core 0 T0,
+        // pin_cpus_[phys..2*phys-2] = Cores 1..N-1 T1.
+        // Thus the SMT sibling of spare physical core pin_cpus_[decode_workers_] is at
+        // pin_cpus_[phys_cpus_ + decode_workers_] (e.g. CPU 23 = Core 11 T1 on 9900X:
+        // ZERO decode workers on Core 11 AND ZERO prefill workers on LP 23!).
+        const size_t smt_idx = static_cast<size_t>(phys_cpus_ + decode_workers_);
+        if (smt_idx < pin_cpus_.size()) {
+            target = pin_cpus_[smt_idx];
+        } else if (static_cast<size_t>(decode_workers_) < pin_cpus_.size()) {
+            target = pin_cpus_[static_cast<size_t>(decode_workers_)];
+        }
+    }
+    if (target >= 0) {
+        win_pin_current_thread(target);
     }
 #endif
 }

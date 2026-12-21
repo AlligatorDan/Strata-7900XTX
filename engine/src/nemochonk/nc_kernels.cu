@@ -9600,6 +9600,7 @@ __global__ void k_copy_rows_bf16(const __nv_bfloat16* __restrict__ src_base,
 void nc_copy_rows_bf16(const __nv_bfloat16* src_base, __nv_bfloat16* dst_base,
                        NcCopyRows8 map, int count, int H, cudaStream_t stream) {
     if (count <= 0 || H <= 0) return;
+    if (count > 8) count = 8;
     k_copy_rows_bf16<<<count, 256, 0, stream>>>(src_base, dst_base, map, H);
 }
 

@@ -93,6 +93,8 @@ public:
     Mxfp4IsaMode isa_mode() const { return mxfp4_mode_; }
     bool pinned() const { return pin_enabled_; }
     void pin_current_thread_as_worker0() const noexcept;
+    void pin_current_thread_as_host() const noexcept;
+    int  host_pin_cpu() const noexcept { return host_cpu_; }
     void set_profile_timing(bool on) { profile_timing_ = on; }
     void set_dirty_merge_override(int mode) { dirty_merge_override_ = mode; } // -1=env/auto, 0=off, 1=on
     bool last_used_dirty_merge() const { return use_dirty_tls_; }
@@ -127,6 +129,7 @@ private:
     bool use_avx2_ = false;
     Mxfp4IsaMode mxfp4_mode_ = Mxfp4IsaMode::Fallback;
     bool pin_enabled_ = false;
+    int host_cpu_ = -1;
     std::vector<int> pin_cpus_;
     std::vector<std::thread> workers_;
     alignas(64) std::atomic<bool> stop_{false};

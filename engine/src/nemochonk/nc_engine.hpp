@@ -495,6 +495,7 @@ public:
     void reset_stats() { stats_.reset(); }
     void reset_stage_profile();
     void print_stage_profile(const char* label) const;
+    void pin_host_thread() const noexcept;
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }
