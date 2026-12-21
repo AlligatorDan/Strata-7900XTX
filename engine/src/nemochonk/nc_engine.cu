@@ -612,6 +612,29 @@ static int nc_decode_mailbox_kick() {
     return val;
 }
 
+// Cap MTP MoE layer's Logical VRAM Arena slot share (STRATA_NC_MTP_ARENA_MAX: default 64, 0=uncapped;
+// reclaims ~160 VRAM slots from MTP back to the 28 trunk MoE layers while keeping GPU-only MTP acceptance identical).
+static int nc_mtp_arena_max_slots() {
+    static const int val = []() {
+        const char* v = std::getenv("STRATA_NC_MTP_ARENA_MAX");
+        if (!v || !v[0]) return 64;
+        const int n = std::atoi(v);
+        return (n > 0) ? n : 0;
+    }();
+    return val;
+}
+
+// Paced batched decode LRU promotion (STRATA_NC_BATCH_PROMOTE: default 1 = promote_thresh*B, 0=off, 2=promote_thresh).
+static int nc_batch_promote_mode() {
+    static const int val = []() {
+        const char* v = std::getenv("STRATA_NC_BATCH_PROMOTE");
+        if (!v || !v[0]) return 1;
+        const int n = std::atoi(v);
+        return (n > 0) ? n : 0;
+    }();
+    return val;
+}
+
 static uint64_t nc_decode_mailbox_timeout_ns() {
     static const uint64_t val = []() {
         const char* v = std::getenv("STRATA_NC_MB_TIMEOUT_MS");
@@ -858,6 +881,7 @@ struct GpuCtx {
     int32_t*       d_cand_cnt = nullptr;
     float*         d_cand_val = nullptr;
     int32_t*       d_cand_id = nullptr;
+    int32_t*       h_argmax_id = nullptr;
     int32_t*       h_cand_cnt = nullptr;
     float*         h_cand_val = nullptr;
     int32_t*       h_cand_id = nullptr;
@@ -1180,6 +1204,7 @@ struct GpuCtx {
         free_host(h_task_pkt);
         free_host(h_grp_pkt);
         free_host(h_router_d2h);
+        free_host(h_argmax_id);
         free_host(h_cand_cnt);
         free_host(h_cand_val);
         free_host(h_cand_id);
@@ -7204,6 +7229,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_cand_val     = gl.dev_alloc<float>((size_t)GpuCtx::CAND_BATCH_CAP * GpuCtx::CAND_MAX, err))) return false;
         if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>((size_t)GpuCtx::CAND_BATCH_CAP * GpuCtx::CAND_ID_STRIDE, err))) return false;
         placement_.scratch_gib[(size_t)(n_gpus - 1)] += (double)(gl.tracked_alloc_bytes - tr_out_sc0) / (1024.0 * 1024.0 * 1024.0);
+        NC_CUDA_CHECK(cudaMallocHost(&gl.h_argmax_id, (size_t)16 * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_cnt, (size_t)GpuCtx::CAND_BATCH_CAP * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_val, (size_t)GpuCtx::CAND_BATCH_CAP * GpuCtx::CAND_MAX * sizeof(float)));
         NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_id,  (size_t)GpuCtx::CAND_BATCH_CAP * GpuCtx::CAND_ID_STRIDE * sizeof(int32_t)));
@@ -7744,13 +7770,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             std::vector<GlobalCand> tail_cands;
             floor_cands.reserve(M * (size_t)floor_per_layer);
             tail_cands.reserve(M * (size_t)E);
+            const int mtp_cap = nc_mtp_arena_max_slots();
             for (size_t li = 0; li < M; ++li) {
                 const auto& ord = exp_orders[li];
-                const int fl = std::min((int)ord.size(), floor_per_layer);
+                const bool is_mtp_li = (impl_->mtp.loaded && gpu_moes[li].second == cfg_.num_moe_layers);
+                const int lim_ord = (is_mtp_li && mtp_cap > 0) ? std::min((int)ord.size(), mtp_cap) : (int)ord.size();
+                const int fl = std::min(lim_ord, floor_per_layer);
                 for (int k = 0; k < fl; ++k) {
                     floor_cands.push_back({norm_scores[li][(size_t)k], (int)li, ord[(size_t)k], k});
                 }
-                for (int k = fl; k < (int)ord.size(); ++k) {
+                for (int k = fl; k < lim_ord; ++k) {
                     tail_cands.push_back({norm_scores[li][(size_t)k], (int)li, ord[(size_t)k], k});
                 }
             }
@@ -7801,23 +7830,29 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                          (size_t)cnt * eb0, cudaMemcpyHostToDevice));
             }
             int mn_sl = E, mx_sl = 0;
+            int mtp_sl = -1;
             for (size_t li = 0; li < M; ++li) {
                 MoeLayerWeights* mp = gpu_moes[li].first;
                 mp->vram_slots = (int)mp->arena_gslots.size();
-                mn_sl = std::min(mn_sl, mp->vram_slots);
-                mx_sl = std::max(mx_sl, mp->vram_slots);
+                if (impl_->mtp.loaded && gpu_moes[li].second == cfg_.num_moe_layers) {
+                    mtp_sl = mp->vram_slots;
+                } else {
+                    mn_sl = std::min(mn_sl, mp->vram_slots);
+                    mx_sl = std::max(mx_sl, mp->vram_slots);
+                }
                 NC_CUDA_CHECK(cudaMemcpy(mp->d_expert_to_slot, mp->expert_to_slot.data(),
                                          (size_t)E * sizeof(int32_t), cudaMemcpyHostToDevice));
             }
+            if (mn_sl > mx_sl) mn_sl = mx_sl;
             total_vram_exp = init_slots;
             placement_.vram_slots_per_moe[0] = (M > 0) ? (init_slots / (int)M) : 0;
             placement_.expert_vram_gib[0]    = (double)((size_t)init_slots * eb0) / (1024.0 * 1024.0 * 1024.0);
             placement_.vram_arena_active     = true;
             placement_.vram_arena_gib        = (double)arena_bytes / (1024.0 * 1024.0 * 1024.0);
             if (!opts.quiet) {
-                std::fprintf(stderr, "[nc]   GPU %d: Logical VRAM Arena active (%.2f GiB single pool | %d/%d experts [min=%d avg=%d max=%d/MoE] | prefill_borrow=%.2f GiB | kv_bundle=%.2f MiB max_vram_bundles=%d)\n",
+                std::fprintf(stderr, "[nc]   GPU %d: Logical VRAM Arena active (%.2f GiB single pool | %d/%d experts [trunk=%d..%d avg=%d mtp=%d] | prefill_borrow=%.2f GiB | kv_bundle=%.2f MiB max_vram_bundles=%d)\n",
                              g.dev_id, placement_.vram_arena_gib,
-                             init_slots, total_moe_exp, mn_sl, placement_.vram_slots_per_moe[0], mx_sl,
+                             init_slots, total_moe_exp, mn_sl, mx_sl, placement_.vram_slots_per_moe[0], mtp_sl,
                              (double)g.prefill_scratch_bytes / (1024.0 * 1024.0 * 1024.0),
                              (double)bundle_b / (1024.0 * 1024.0),
                              g.arena_max_vram_bundles());
@@ -9358,10 +9393,9 @@ bool build_device_sampling_dist(GpuCtx& gl, const float* d_logits_row, int V,
                                 std::vector<float>* fallback_buf = nullptr) {
     if (sp.temp <= 0.0f) {
         nc_argmax_f32(d_logits_row, V, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
-        int32_t pred = 0;
-        NC_CUDA_CHECK(cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_argmax_id, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        out_d.ids.assign(1, pred);
+        out_d.ids.assign(1, gl.h_argmax_id[0]);
         out_d.w.assign(1, 1.0);
         out_d.total = 1.0;
         out_d.greedy = true;
@@ -9419,19 +9453,17 @@ bool sample_device_logits_row(GpuCtx& gl, const float* d_logits_row, int V,
                               int* out_id, NcStats& stats, std::string& err) {
     if (sp.temp <= 0.0f) {
         nc_argmax_f32(d_logits_row, V, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
-        int32_t pred = 0;
-        NC_CUDA_CHECK(cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_argmax_id, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        *out_id = pred;
+        *out_id = gl.h_argmax_id[0];
         return true;
     }
     if (sp.top_p >= 1.0f && sp.top_k <= 0) {
         nc_sample_gumbel_f32(d_logits_row, V, sp.temp, sp.min_p, rng_seed,
                              gl.d_argmax_id, gl.d_argmax_val, gl.stream);
-        int32_t pred = 0;
-        NC_CUDA_CHECK(cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_argmax_id, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        *out_id = pred;
+        *out_id = gl.h_argmax_id[0];
         return true;
     }
 
@@ -9554,13 +9586,18 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
     const bool dec_q8 = impl_->is_gguf;
     const bool fuse_wr = nc_fuse_wideres_enabled();
     impl_->decode_promos_this_step = 0;
+    impl_->promo_layer_seen = 0;
+    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + 1) % std::max(1, cfg_.num_moe_layers);
+    const int bp_mode = nc_batch_promote_mode();
+    const int batch_promo_thresh = (opts_.promote_thresh > 0 && bp_mode > 0)
+        ? ((bp_mode == 1) ? (opts_.promote_thresh * B) : opts_.promote_thresh) : 0;
 
     struct MbGuard {
         NcEngine::Impl* p;
         ~MbGuard() { if (p && p->mb_in_flight) p->abort_decode_mailbox(); }
     } mb_guard{impl_.get()};
     const bool use_mb = impl_->can_use_decode_mailbox(cfg_, opts_, B, false);
-    const uint32_t mb_seq = use_mb ? impl_->arm_decode_mailbox(cfg_, B, 0) : 0u;
+    const uint32_t mb_seq = use_mb ? impl_->arm_decode_mailbox(cfg_, B, batch_promo_thresh) : 0u;
     int mb_moe_idx = 0;
 
     for (int gi = 0; gi < n_gpus; ++gi) {
@@ -9662,9 +9699,8 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
                 if (use_mb) {
                     impl_->queue_moe_routed_mailbox(g, bw.moe, cfg_, g.d_routed_out, B, mb_moe_idx++, mb_seq);
                 } else {
-                    // Auto-disable dynamic LRU promotion in B>=2 batched decode (multi-stream churn regressed B=4 by 11.4%).
                     impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, B,
-                                                 opts_.shortcut_overlap, 0,
+                                                 opts_.shortcut_overlap, batch_promo_thresh,
                                                  stats_, moe_plan);
                     impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, B, stats_, moe_plan);
                 }
@@ -9699,44 +9735,56 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
     bool any_gpu_id = false;
     bool any_filter = false;
     const bool gpu_flt_on = nc_gpu_filter_enabled();
+    bool all_greedy = true;
     for (int b = 0; b < B; ++b) {
-        const float* d_row = gl.d_logits + (size_t)b * cfg_.vocab_size;
         const NcSamplingParams sp = params ? params[b] : NcSamplingParams{};
-        if (out_logits != nullptr || sp.temp <= 0.0f) {
-            nc_argmax_f32(d_row, cfg_.vocab_size, gl.d_argmax_id + b, gl.d_argmax_val + b, gl.stream);
-            any_gpu_id = true;
-        } else if (sp.top_p >= 1.0f && sp.top_k <= 0) {
-            nc_sample_gumbel_f32(d_row, cfg_.vocab_size, sp.temp, sp.min_p, seeds ? seeds[b] : (42ULL + (uint64_t)b),
-                                 gl.d_argmax_id + b, gl.d_argmax_val + b, gl.stream);
-            any_gpu_id = true;
-        } else if (gpu_flt_on && sp.min_p > 0.0f && sp.min_p < 1.0f) {
-            // Queue GPU candidate filter right in the main stream so ALL B filtered rows complete in ONE sync!
-            stats_.sample_filter_calls++;
-            nc_filter_logits_f32(d_row, cfg_.vocab_size, sp.temp, sp.min_p,
-                                 gl.d_argmax_val + b, gl.d_cand_cnt + b,
-                                 gl.d_cand_val + (size_t)b * GpuCtx::CAND_MAX,
-                                 gl.d_cand_id + (size_t)b * GpuCtx::CAND_ID_STRIDE,
-                                 GpuCtx::CAND_MAX, gl.stream);
-            need_filter[b] = true;
-            any_filter = true;
-        } else {
-            // Disabled min_p (<=0) or STRATA_NC_GPU_FILTER=0: exact full-vocab host sampling (zero silent truncation!).
-            need_full_cpu_sample[b] = true;
+        if (out_logits == nullptr && sp.temp > 0.0f) { all_greedy = false; break; }
+    }
+    if (all_greedy) {
+        nc_argmax_f32_batched(gl.d_logits, cfg_.vocab_size, B, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+        any_gpu_id = true;
+    } else {
+        for (int b = 0; b < B; ++b) {
+            const float* d_row = gl.d_logits + (size_t)b * cfg_.vocab_size;
+            const NcSamplingParams sp = params ? params[b] : NcSamplingParams{};
+            if (out_logits != nullptr || sp.temp <= 0.0f) {
+                nc_argmax_f32(d_row, cfg_.vocab_size, gl.d_argmax_id + b, gl.d_argmax_val + b, gl.stream);
+                any_gpu_id = true;
+            } else if (sp.top_p >= 1.0f && sp.top_k <= 0) {
+                nc_sample_gumbel_f32(d_row, cfg_.vocab_size, sp.temp, sp.min_p, seeds ? seeds[b] : (42ULL + (uint64_t)b),
+                                     gl.d_argmax_id + b, gl.d_argmax_val + b, gl.stream);
+                any_gpu_id = true;
+            } else if (gpu_flt_on && sp.min_p > 0.0f && sp.min_p < 1.0f) {
+                // Queue GPU candidate filter right in the main stream so ALL B filtered rows complete in ONE sync!
+                stats_.sample_filter_calls++;
+                nc_filter_logits_f32(d_row, cfg_.vocab_size, sp.temp, sp.min_p,
+                                     gl.d_argmax_val + b, gl.d_cand_cnt + b,
+                                     gl.d_cand_val + (size_t)b * GpuCtx::CAND_MAX,
+                                     gl.d_cand_id + (size_t)b * GpuCtx::CAND_ID_STRIDE,
+                                     GpuCtx::CAND_MAX, gl.stream);
+                need_filter[b] = true;
+                any_filter = true;
+            } else {
+                // Disabled min_p (<=0) or STRATA_NC_GPU_FILTER=0: exact full-vocab host sampling (zero silent truncation!).
+                need_full_cpu_sample[b] = true;
+            }
         }
     }
     impl_->prof.end_gpu(sp_lm, gl.stream);
 
     int32_t sampled_ids[6] = {};
+    NcCopyRows8 save_map{};
     for (int b = 0; b < B; ++b) {
         const int s = slot_ids[b];
         impl_->prefix_kv_of(s).on_trunk_write(positions[b], token_ids + b, 1, impl_->checkpoints_of(s));
-        // Save final normalized hidden state for EVERY slot so any slot can seamlessly claim Solo-MTP when solo!
-        NC_CUDA_CHECK(cudaMemcpyAsync(impl_->saved_last_h_of(gl, s, H), gl.d_final_h + (size_t)b * H,
-                                      (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream));
+        save_map.src_row[b] = b;
+        save_map.dst_row[b] = s;
         if (impl_->mtp.loaded && s == impl_->mtp.owner_slot) {
             impl_->mtp.pos = -1; // mark owner's MTP KV desynced until claimed, reset, or restored
         }
     }
+    // Save final normalized hidden states for all B slots in ONE compute launch (0 D2D SDMA queue switches!).
+    nc_copy_rows_bf16(gl.d_final_h, gl.d_saved_last_h, save_map, B, H, gl.stream);
     if (out_logits) {
         out_logits->resize((size_t)B);
         for (int b = 0; b < B; ++b) {
@@ -9748,7 +9796,7 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
         }
     }
     if (any_gpu_id) {
-        NC_CUDA_CHECK(cudaMemcpyAsync(sampled_ids, gl.d_argmax_id, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_argmax_id, gl.d_argmax_id, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
     }
     if (any_filter) {
         NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_cnt, gl.d_cand_cnt, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
@@ -9766,6 +9814,9 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
         }
     }
     NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+    if (any_gpu_id) {
+        for (int b = 0; b < B; ++b) sampled_ids[b] = gl.h_argmax_id[b];
+    }
     if (use_mb && !impl_->finish_decode_mailbox_step(stats_, err)) return false;
 
     // Consolidate any rare GPU-filter overflow rows into a single extra sync (at most 1 sync even if multiple overflow).
@@ -10281,7 +10332,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
         // Always save last trunk hidden state of this chunk for EVERY slot (enables dynamic Solo-MTP handoff!)
         const __nv_bfloat16* last_h = gl.d_final_h + (size_t)(chunk - 1) * H;
-        cudaMemcpyAsync(impl_->saved_last_h_of(gl, active_slot, H), last_h, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
+        NcCopyRows8 save1{};
+        save1.src_row[0] = chunk - 1;
+        save1.dst_row[0] = active_slot;
+        nc_copy_rows_bf16(gl.d_final_h, gl.d_saved_last_h, save1, 1, H, gl.stream);
 
         done += chunk;
         auto& act_slot_toks = slot_active_tokens_[(size_t)active_slot];
@@ -10324,8 +10378,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     *out_greedy_id = best;
                 }
             } else if (out_greedy_id) {
-                NC_CUDA_CHECK(cudaMemcpyAsync(out_greedy_id, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_argmax_id, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                *out_greedy_id = gl.h_argmax_id[0];
                 did_sync = true;
             } else if (sync_on_no_out) {
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
@@ -10543,10 +10598,10 @@ bool NcEngine::step_mtp_impl(int slot, int last_token, int depth, const NcSampli
             nc_linear_f32(gl.cublas, gl.d_final_h, draft_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, draft_lm_q8, gl.d_act_q8, gl.fp8_deq_elems);
             nc_argmax_f32(gl.d_logits, draft_w.N, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
             impl_->prof.end_gpu(sp_dlm, gl.stream);
-            int pred = 0;
-            cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+            cudaMemcpyAsync(gl.h_argmax_id, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             cudaStreamSynchronize(gl.stream);
             if (impl_->prof.enabled) impl_->prof.drain_gpu();
+            const int pred = gl.h_argmax_id[0];
             draft_ids.push_back(pred);
             cur_tok = pred;
         }
@@ -10584,8 +10639,9 @@ bool NcEngine::step_mtp_impl(int slot, int last_token, int depth, const NcSampli
         nc_argmax_f32_batched(gl.d_logits, cfg_.vocab_size, Vlen, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
         impl_->prof.end_gpu(sp_vlm, gl.stream);
         std::vector<int> target_ids((size_t)Vlen);
-        cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+        cudaMemcpyAsync(gl.h_argmax_id, gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
         cudaStreamSynchronize(gl.stream);
+        for (int vi = 0; vi < Vlen; ++vi) target_ids[(size_t)vi] = gl.h_argmax_id[vi];
         if (impl_->mb_in_flight && !impl_->finish_decode_mailbox_step(stats_, err)) return false;
         if (impl_->prof.enabled) impl_->prof.drain_gpu();
 

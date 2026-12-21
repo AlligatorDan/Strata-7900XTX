@@ -755,4 +755,12 @@ void nc_moe_mb_wait_and_rmsnorm(const float* d_latent_accum,
                                 const float* d_w2_part = nullptr,
                                 const NcMailTokHot* d_tok_hot = nullptr);
 
+// Single-launch compute-queue BF16 row gather/scatter (eliminates D2D SDMA queue switches on WDDM)
+struct NcCopyRows8 {
+    int32_t src_row[8] = {};
+    int32_t dst_row[8] = {};
+};
+void nc_copy_rows_bf16(const __nv_bfloat16* src_base, __nv_bfloat16* dst_base,
+                       NcCopyRows8 map, int count, int H, cudaStream_t stream);
+
 }  // namespace strata::nemochonk

@@ -9329,4 +9329,26 @@ void nc_moe_mb_wait_and_rmsnorm(const float* d_latent_accum,
         timeout_ns, d_w2_part, d_tok_hot);
 }
 
+__global__ void k_copy_rows_bf16(const __nv_bfloat16* __restrict__ src_base,
+                                 __nv_bfloat16* __restrict__ dst_base,
+                                 NcCopyRows8 map, int H) {
+    const int bi = blockIdx.x;
+    const __nv_bfloat16* s = src_base + (size_t)map.src_row[bi] * (size_t)H;
+    __nv_bfloat16* d       = dst_base + (size_t)map.dst_row[bi] * (size_t)H;
+    if ((H & 7) == 0 && (((uintptr_t)s | (uintptr_t)d) & 15u) == 0u) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(s);
+        uint4* d4       = reinterpret_cast<uint4*>(d);
+        const int n4    = H >> 3;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
+    } else {
+        for (int i = threadIdx.x; i < H; i += blockDim.x) d[i] = s[i];
+    }
+}
+
+void nc_copy_rows_bf16(const __nv_bfloat16* src_base, __nv_bfloat16* dst_base,
+                       NcCopyRows8 map, int count, int H, cudaStream_t stream) {
+    if (count <= 0 || H <= 0) return;
+    k_copy_rows_bf16<<<count, 256, 0, stream>>>(src_base, dst_base, map, H);
+}
+
 }  // namespace strata::nemochonk

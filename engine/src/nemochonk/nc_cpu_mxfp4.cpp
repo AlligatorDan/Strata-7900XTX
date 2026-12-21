@@ -1326,6 +1326,12 @@ void CpuMxfp4Pool::worker_loop(int tid) {
     }
 #endif
     const bool is_smt = (tid >= decode_workers_);
+    static const int kDecodeSpinIters = []() {
+        const char* v = std::getenv("STRATA_NC_CPU_DECODE_SPIN");
+        if (!v || !v[0]) return 2000;
+        const int n = std::atoi(v);
+        return (n > 0) ? n : 2000;
+    }();
     auto& my_epoch    = is_smt ? smt_epoch_    : epoch_;
     auto& my_sleeping = is_smt ? smt_sleeping_ : sleeping_workers_;
     auto& my_mu       = is_smt ? smt_mu_       : worker_mu_;
@@ -1335,7 +1341,7 @@ void CpuMxfp4Pool::worker_loop(int tid) {
         uint64_t cur = my_epoch.load(std::memory_order_acquire);
         if (cur == seen) {
             bool woke = false;
-            const int spin_iters = is_smt ? 200 : 2000;
+            const int spin_iters = is_smt ? 200 : kDecodeSpinIters;
             for (int spin = 0; spin < spin_iters; ++spin) {
                 cur = my_epoch.load(std::memory_order_acquire);
                 if (cur != seen) { woke = true; break; }
