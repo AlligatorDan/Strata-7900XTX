@@ -94,11 +94,32 @@ public:
     }
     bool poll_control(std::string& out) {
         std::lock_guard<std::mutex> lk(m_);
+        while (!q_.empty() && (q_.front() == "BYIELD" || q_.front().rfind("BYIELD ", 0) == 0)) {
+            q_.pop_front();
+        }
         if (q_.empty()) return false;
         if (q_.front() != "STOP") return false;
         out = std::move(q_.front());
         q_.pop_front();
         return true;
+    }
+    void drain_async_batch_ctl(std::vector<int>& out_bstop_slots) {
+        std::lock_guard<std::mutex> lk(m_);
+        for (auto it = q_.begin(); it != q_.end();) {
+            if (*it == "BYIELD" || it->rfind("BYIELD ", 0) == 0) {
+                it = q_.erase(it);
+            } else if (it->rfind("BSTOP ", 0) == 0) {
+                const char* p = it->c_str() + 6;
+                char* endp = nullptr;
+                const long v = std::strtol(p, &endp, 10);
+                if (endp != p && *endp == '\0' && v >= 0 && v < 1024) {
+                    out_bstop_slots.push_back(static_cast<int>(v));
+                }
+                it = q_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
 private:
@@ -600,6 +621,11 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             }
             continue;
         }
+        if (line == "BYIELD" || line.rfind("BYIELD ", 0) == 0) {
+            // Silently ignore BYIELD (#656): interleaved prefill already yields decode steps every chunk;
+            // never emit an unsolicited ERR on stdout (which desynchronizes server.py's control queue).
+            continue;
+        }
         if (line.rfind("BSTOP ", 0) == 0) {
             int slot = -1;
             const auto f = split_ws(line);
@@ -647,6 +673,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 auto on_slice = [&](int done_toks, int total_toks, double elapsed_ms) {
                     std::printf("PP %d %d %.1f\n", done_toks, total_toks, elapsed_ms);
                     std::fflush(stdout);
+                    std::vector<int> stops;
+                    in->drain_async_batch_ctl(stops);
+                    for (int s : stops) cancel_slot(s, "cancel");
                     if (!interleave_prefill || engine.batch_active_count() <= 0) return;
                     const int rem = std::max(0, total_toks - done_toks);
                     const int n_dec = (interleave_steps_override > 0)
