@@ -7812,6 +7812,14 @@ __global__ void __launch_bounds__(512) k_dflash_conv_q8_1(
             }
         }
     }
+    if (out_f32 != nullptr) {
+        for (int c = (n_blks << 5) + tid; c < H; c += 512) {
+            const int g = c >> 4;
+            const float a = (__ldg(bk_cur + c) + __ldg(delta_b + g)) * x[row_off + c];
+            const float p = is_block_start ? 0.0f : ((__ldg(bk_prev + c) + __ldg(delta_b + 416 + g)) * x[row_off - H + c]);
+            out_f32[row_off + c] = a + p;
+        }
+    }
 }
 
 inline void launch_dflash_conv_q8_1(

@@ -531,6 +531,39 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         st = BatchSlotState{};
     };
 
+    auto emit_batch_steps = [&](const std::vector<BatchSlotStep>& steps) {
+        for (const auto& step : steps) {
+            if (step.slot < 0 || step.slot >= n_slots) continue;
+            auto& st = slots[static_cast<size_t>(step.slot)];
+            std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
+            st.generated = (step.generated > 0) ? step.generated : (st.generated + 1);
+            const bool is_eos = !st.ignore_eos &&
+                                (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
+            if (step.finished || is_eos) {
+                const char* reason = is_eos ? "stop"
+                                   : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
+                if (!step.finished && is_eos) {
+                    engine.batch_cancel(step.slot);
+                }
+                const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(st.start_tp);
+                std::printf("BDONE %d %d %s %.1f\n", step.slot, st.generated, reason, dms);
+                st = BatchSlotState{};
+            }
+        }
+        if (!steps.empty()) std::fflush(stdout);
+    };
+
+#if defined(STRATA_GLIMMER_HIP)
+    const bool interleave_prefill = []() {
+        const char* e = std::getenv("GLIMMER_INTERLEAVE_PREFILL");
+        return !(e && e[0] == '0');
+    }();
+    const int interleave_steps_override = []() {
+        const char* e = std::getenv("GLIMMER_INTERLEAVE_STEPS");
+        return (e && *e) ? std::max(0, std::atoi(e)) : 0;
+    }();
+#endif
+
     while (true) {
         const bool batch_busy = (engine.batch_active_count() > 0);
         bool have_line = false;
@@ -539,25 +572,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             if (!have_line) {
                 std::vector<BatchSlotStep> steps;
                 const bool stepped = engine.batch_step(steps);
-                for (const auto& step : steps) {
-                    if (step.slot < 0 || step.slot >= n_slots) continue;
-                    auto& st = slots[static_cast<size_t>(step.slot)];
-                    std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
-                    st.generated = (step.generated > 0) ? step.generated : (st.generated + 1);
-                    const bool is_eos = !st.ignore_eos &&
-                                        (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
-                    if (step.finished || is_eos) {
-                        const char* reason = is_eos ? "stop"
-                                           : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
-                        if (!step.finished && is_eos) {
-                            engine.batch_cancel(step.slot);
-                        }
-                        const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(st.start_tp);
-                        std::printf("BDONE %d %d %s %.1f\n", step.slot, st.generated, reason, dms);
-                        st = BatchSlotState{};
-                    }
-                }
-                if (!steps.empty()) std::fflush(stdout);
+                emit_batch_steps(steps);
                 if (!stepped && engine.batch_active_count() == 0 && eof_seen) return 0;
                 if (!stepped) {
                     // Safety exit if engine cannot advance while EOF was already received.
@@ -628,8 +643,28 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 double prompt_ms = 0.0;
                 int reused = 0;
                 std::string berr;
+#if defined(STRATA_GLIMMER_HIP)
+                auto on_slice = [&](int done_toks, int total_toks, double elapsed_ms) {
+                    std::printf("PP %d %d %.1f\n", done_toks, total_toks, elapsed_ms);
+                    std::fflush(stdout);
+                    if (!interleave_prefill || engine.batch_active_count() <= 0) return;
+                    const int rem = std::max(0, total_toks - done_toks);
+                    const int n_dec = (interleave_steps_override > 0)
+                                          ? interleave_steps_override
+                                          : ((rem <= 4096) ? 4 : ((rem <= 16384) ? 3 : 2));
+                    std::vector<BatchSlotStep> steps;
+                    for (int di = 0; di < n_dec && engine.batch_active_count() > 0; ++di) {
+                        steps.clear();
+                        if (!engine.batch_step(steps)) break;
+                        emit_batch_steps(steps);
+                    }
+                };
+                const bool admitted = engine.batch_admit(
+                    r.slot, r.ids, r.max_new, r.smp, first_tok, done, prompt_ms, reused, berr, on_slice);
+#else
                 const bool admitted = engine.batch_admit(
                     r.slot, r.ids, r.max_new, r.smp, first_tok, done, prompt_ms, reused, berr);
+#endif
                 if (!admitted) {
                     const std::string msg = berr.empty() ? "slot rejected" : berr;
                     std::fprintf(stderr, "[glimmer] BGEN slot %d rejected: %s\n", r.slot, msg.c_str());

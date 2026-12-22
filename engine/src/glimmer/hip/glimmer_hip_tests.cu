@@ -1092,6 +1092,60 @@ void test_hip_batched_dflash_kernels() {
     std::printf("[PASS] test_hip_batched_dflash_kernels (B=4 conv/slice 0-ULP + GQA-4 split < 1e-5)\n");
 }
 
+void test_hip_dflash_conv_tail_parity() {
+    // Verify k_dflash_conv_q8_1 handles non-multiple-of-32 H (e.g. H=50) tail elements into out_f32 exactly.
+    const int rows = 4;
+    const int H = 50;
+    const int block_m = 2;
+    std::vector<float> h_x(rows * H), h_delta(rows * 1664, 0.0f), h_base(4 * H, 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < H; ++c) h_x[r * H + c] = 0.03f * float((r * 17 + c * 5) % 23 - 11);
+        for (int g = 0; g < 4; ++g) {
+            h_delta[r * 1664 + g] = 0.1f * float(g + 1);
+            h_delta[r * 1664 + 416 + g] = -0.05f * float(g + 1);
+        }
+    }
+    for (int c = 0; c < H; ++c) {
+        h_base[c] = 0.7f + 0.01f * float(c % 7);
+        h_base[H + c] = -0.25f + 0.005f * float(c % 5);
+    }
+    float *d_x = nullptr, *d_delta = nullptr, *d_base = nullptr, *d_out = nullptr;
+    if (hipMalloc(&d_x, h_x.size() * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_delta, h_delta.size() * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_base, h_base.size() * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_out, h_x.size() * sizeof(float)) != hipSuccess) {
+        throw std::runtime_error("hipMalloc failed in test_hip_dflash_conv_tail_parity");
+    }
+    (void)hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_delta, h_delta.data(), h_delta.size() * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_base, h_base.data(), h_base.size() * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemset(d_out, 0, h_x.size() * sizeof(float));
+
+    strata::glimmer::kernels::launch_dflash_conv_q8_1(
+        d_x, d_delta, d_base, d_out, nullptr, rows, H, 0, nullptr, block_m);
+    (void)hipDeviceSynchronize();
+
+    std::vector<float> h_out(rows * H, 0.0f);
+    (void)hipMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), hipMemcpyDeviceToHost);
+    (void)hipFree(d_x); (void)hipFree(d_delta); (void)hipFree(d_base); (void)hipFree(d_out);
+
+    float max_err = 0.0f;
+    for (int r = 0; r < rows; ++r) {
+        const bool is_start = (r % block_m == 0);
+        for (int c = 0; c < H; ++c) {
+            const int g = c >> 4;
+            const float a = (h_base[c] + h_delta[r * 1664 + g]) * h_x[r * H + c];
+            const float p = is_start ? 0.0f : ((h_base[H + c] + h_delta[r * 1664 + 416 + g]) * h_x[(r - 1) * H + c]);
+            const float err = std::fabs(h_out[r * H + c] - (a + p));
+            if (err > max_err) max_err = err;
+        }
+    }
+    if (max_err > 1e-6f) {
+        throw std::runtime_error("dflash conv tail max_err=" + std::to_string(max_err));
+    }
+    std::printf("[PASS] test_hip_dflash_conv_tail_parity (H=50, block_m=2, max_err=%.2e)\n", max_err);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1121,6 +1175,7 @@ int main(int argc, char** argv) {
         {"test_hip_paged_wmma_nvfp4_q8_parity", true, &test_hip_paged_wmma_nvfp4_q8_parity},
         {"test_hip_verify_batch_spec_gpu", true, &test_hip_verify_batch_spec_gpu},
         {"test_hip_batched_dflash_kernels", true, &test_hip_batched_dflash_kernels},
+        {"test_hip_dflash_conv_tail_parity", true, &test_hip_dflash_conv_tail_parity},
     };
 
     int ran = 0, failed = 0, skipped = 0;

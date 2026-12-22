@@ -358,7 +358,14 @@ struct SharedKvPageCore {
                 return false;
             }
         }
-        // Increment source refs first so self-overlapping shares never hit 0.
+        if (from_slot == to_slot) {
+            // Self-share: keep [0 .. n_pages_out - 1] intact in place and release only tail pages!
+            release_from(to_slot, n_pages_out, defer_fence);
+            ++prefix_share_calls;
+            prefix_shared_pages += static_cast<uint64_t>(n_pages_out);
+            return true;
+        }
+        // Increment source refs first so distinct slots never hit 0 before copy.
         for (int64_t p = 0; p < n_pages_out; ++p) {
             ++refcount[static_cast<size_t>(from_pt[p])];
         }

@@ -183,6 +183,15 @@ public:
                      bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
                      std::string& out_err);
 
+#if defined(STRATA_GLIMMER_HIP)
+    // HIP-only overload supporting interleaved prefill slices (yields to active decoding slots between chunks).
+    bool batch_admit(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
+                     const SampleOptions& opts, int32_t& out_first_token,
+                     bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
+                     std::string& out_err,
+                     const std::function<void(int done, int total, double elapsed_ms)>& on_prefill_slice);
+#endif
+
     // Run ONE single-stream batched decode step across all currently active slots (1..64) using bucketed CUDA Graphs.
     // Appends emitted token / finish status per active slot into out_steps.
     bool batch_step(std::vector<BatchSlotStep>& out_steps);
