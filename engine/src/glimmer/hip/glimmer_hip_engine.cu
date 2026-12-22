@@ -2382,8 +2382,26 @@ struct GlimmerEngine::Impl {
         // 4. Prefill T > 16: 32 MiB (2 x 16 MiB) Double-Buffered Tiled Unpack + GEMM!
         const float nvfp4_s = (qt == 40) ? mat.nvfp4_scale : 1.0f;
 
-        // 4a. RDNA3 / RDNA3.5 / RDNA4 BF16 Wave32 WMMA tiled prefill (zero rocBLAS!).
+        // 4a. RDNA3 / RDNA3.5 / RDNA4 Wave32 WMMA prefill (zero rocBLAS!):
+        //     Phase G2 fused on-the-fly dequant-to-LDS 128x128/128x256 BK=64 swizzled FP16 WMMA
+        //     eliminates the global BF16 weight panel write+read round-trip on RP_Q4/RP_Q3/RP_Q2/IQ4_XS/K-quants/Q8_0!
         if (w.has_wmma) {
+            static const int fused_pf_mode = []() {
+                const char* e = std::getenv("GLIMMER_PREFILL_FUSED_WMMA");
+                if (!e || !*e) return 2; // 2=auto: fused for T=64..128 (1 M-tile), tiled+L3 128x128 for T>128
+                return std::atoi(e);
+            }();
+            const bool want_fused_pf = (fused_pf_mode == 1) || (fused_pf_mode == 2 && T <= 128);
+            if (want_fused_pf && T >= 64 && hip_wmma::supports_prefill_fused_f16(qt, K)) {
+                if (w.x_f16_fmt != ActBufFormat::Fp16) {
+                    kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
+                    w.x_f16_fmt = ActBufFormat::Fp16;
+                    w.q8_1_valid = false;
+                }
+                if (hip_wmma::dispatch_prefill_fused_f16(qt, mat.d_ptr, w.x_f16, y_f32, K, N, T, nvfp4_s, w.stream)) {
+                    return;
+                }
+            }
             auto* x_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
             if (w.x_f16_fmt != ActBufFormat::Bf16) {
                 kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, x_bf16, T * K);
@@ -4865,13 +4883,28 @@ struct GlimmerEngine::Impl {
                                              : ((B <= 16) ? kv_splits_t16 : 16);
                 const int num_sp = std::min(max_sp_fit, want_sp);
                 if (num_sp >= 1) {
-                    attn_done = hip_fa::launch_paged_flash_split_wmma(
-                        static_cast<int>(lfmt), w.q, ck, cv,
-                        w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                        w.d_group_slots, w.d_group_pos0, w.d_group_row0, w.d_group_len,
-                        w.d_page_tables, max_pages_per_slot, 64,
-                        n_attn_groups, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                        sw_win, swa_cap, attn_scale, num_sp, w.stream, num_sp);
+                    static const bool use_shared_page_attn = []() {
+                        const char* e = std::getenv("GLIMMER_SHARED_PAGE_ATTN");
+                        return !(e && e[0] == '0');
+                    }();
+                    if (!is_local && use_shared_page_attn && n_attn_groups >= 2 && B <= 16) {
+                        attn_done = hip_fa::launch_paged_flash_split_allrows_wmma(
+                            static_cast<int>(lfmt), w.q, ck, cv,
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            d_sids, d_spos,
+                            w.d_page_tables, max_pages_per_slot, 64,
+                            B, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                            attn_scale, num_sp, w.stream, num_sp);
+                    }
+                    if (!attn_done) {
+                        attn_done = hip_fa::launch_paged_flash_split_wmma(
+                            static_cast<int>(lfmt), w.q, ck, cv,
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_group_slots, w.d_group_pos0, w.d_group_row0, w.d_group_len,
+                            w.d_page_tables, max_pages_per_slot, 64,
+                            n_attn_groups, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                            sw_win, swa_cap, attn_scale, num_sp, w.stream, num_sp);
+                    }
                     if (attn_done) {
                         kernels::launch_gqa_split_reduce(
                             w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,

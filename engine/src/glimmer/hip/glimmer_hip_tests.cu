@@ -1146,6 +1146,283 @@ void test_hip_dflash_conv_tail_parity() {
     std::printf("[PASS] test_hip_dflash_conv_tail_parity (H=50, block_m=2, max_err=%.2e)\n", max_err);
 }
 
+void test_hip_prefill_fused_wmma_parity() {
+    // Verify Phase G2 fused on-the-fly dequant-to-LDS 128x128/128x256 prefill WMMA against
+    // existing glimmer_dequant_tile_fp16 + exact FP32 dot product across all supported formats!
+    if (!strata::glimmer::hip_wmma::device_has_wmma()) {
+        std::printf("[SKIP] test_hip_prefill_fused_wmma_parity (no WMMA)\n");
+        return;
+    }
+    const int T = 144;
+    const int K = 512;
+    const int N = 272;
+    std::vector<float> h_x_f32(T * K);
+    std::vector<__half> h_x_f16(T * K);
+    for (int i = 0; i < T * K; ++i) {
+        const float v = 0.04f * float(((i * 37 + 13) % 41) - 20);
+        h_x_f32[i] = v;
+        h_x_f16[i] = __float2half(v);
+    }
+
+    __half* d_x = nullptr;
+    __half* d_w_f16 = nullptr;
+    float* d_y = nullptr;
+    float* d_y_ref = nullptr;
+    if (hipMalloc(&d_x, h_x_f16.size() * sizeof(__half)) != hipSuccess ||
+        hipMalloc(&d_w_f16, static_cast<size_t>(N) * K * sizeof(__half)) != hipSuccess ||
+        hipMalloc(&d_y, static_cast<size_t>(T) * N * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_y_ref, static_cast<size_t>(T) * N * sizeof(float)) != hipSuccess) {
+        throw std::runtime_error("hipMalloc failed in test_hip_prefill_fused_wmma_parity");
+    }
+    (void)hipMemcpy(d_x, h_x_f16.data(), h_x_f16.size() * sizeof(__half), hipMemcpyHostToDevice);
+
+    // Check RP_Q4_IQ3S (52), RP_Q4_IQ3XXS (53), RP_Q3 (51), RP_Q2 (50), IQ4_XS (23), Q4_K (12), Q5_K (13), Q6_K (14), Q8_0 (8)
+    const int qtypes[] = {52, 53, 51, 50, 23, 12, 13, 14, 8};
+    auto row_bytes_of = [](int q, int k) -> size_t {
+        switch (q) {
+            case 8:  return static_cast<size_t>(k / 32) * 34u;
+            case 12: return static_cast<size_t>(k / 256) * 144u;
+            case 13: return static_cast<size_t>(k / 256) * 176u;
+            case 14: return static_cast<size_t>(k / 256) * 210u;
+            case 23: return static_cast<size_t>(k / 256) * 136u;
+            case 50: return static_cast<size_t>(k / 256) * 80u;
+            case 51: return static_cast<size_t>(k / 256) * 108u;
+            case 52:
+            case 53: return static_cast<size_t>(k / 256) * 136u;
+            default: return 0u;
+        }
+    };
+    double worst_rel = 0.0;
+    for (int qt : qtypes) {
+        const size_t rb = row_bytes_of(qt, K);
+        if (rb == 0) throw std::runtime_error("row bytes 0 for qt=" + std::to_string(qt));
+        std::vector<uint8_t> h_w(static_cast<size_t>(N) * rb);
+        uint32_t rng = 0x12345678u ^ static_cast<uint32_t>(qt * 2654435761u);
+        for (size_t i = 0; i < h_w.size(); ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            h_w[i] = static_cast<uint8_t>(rng >> 24);
+        }
+        // Keep FP16 block scales clean, finite, small (~0.05) so FP16 dequant never overflows/NaNs!
+        const uint16_t clean_d = __half_as_ushort(__float2half(0.03125f));
+        const uint16_t clean_dm = __half_as_ushort(__float2half(0.015625f));
+        const int blocks_per_row = (qt == 8) ? (K / 32) : (K / 256);
+        const size_t bbytes = rb / static_cast<size_t>(blocks_per_row);
+        for (int r = 0; r < N; ++r) {
+            for (int b = 0; b < blocks_per_row; ++b) {
+                uint8_t* p = h_w.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * bbytes;
+                if (qt == 52 || qt == 53) { std::memcpy(p + 132, &clean_d, 2); }
+                else if (qt == 51)        { std::memcpy(p + 104, &clean_d, 2); }
+                else if (qt == 50)        { std::memcpy(p + 76,  &clean_d, 2); }
+                else if (qt == 14)        { std::memcpy(p + 208, &clean_d, 2); }
+                else if (qt == 12 || qt == 13) { std::memcpy(p + 0, &clean_d, 2); std::memcpy(p + 2, &clean_dm, 2); }
+                else                      { std::memcpy(p + 0, &clean_d, 2); }
+            }
+        }
+        uint8_t* d_w = nullptr;
+        if (hipMalloc(&d_w, h_w.size()) != hipSuccess) throw std::runtime_error("hipMalloc d_w failed");
+        (void)hipMemcpy(d_w, h_w.data(), h_w.size(), hipMemcpyHostToDevice);
+
+        // Reference: dequant to FP16 + dense FP16 WMMA (128x128)
+        if (!strata::glimmer::glimmer_dequant_tile_fp16(qt, d_w, d_w_f16, 0, N, K, nullptr)) {
+            throw std::runtime_error("dequant_tile_fp16 failed qt=" + std::to_string(qt));
+        }
+        if (!strata::glimmer::hip_wmma::gemm_f16(d_x, d_w_f16, d_y_ref, T, N, K, N, 1.0f, nullptr, true)) {
+            throw std::runtime_error("gemm_f16 ref failed qt=" + std::to_string(qt));
+        }
+        if (!strata::glimmer::hip_wmma::dispatch_prefill_fused_f16(qt, d_w, d_x, d_y, K, N, T, 1.0f, nullptr)) {
+            throw std::runtime_error("dispatch_prefill_fused_f16 failed qt=" + std::to_string(qt));
+        }
+        (void)hipDeviceSynchronize();
+
+        std::vector<float> h_y(static_cast<size_t>(T) * N), h_ref(static_cast<size_t>(T) * N);
+        (void)hipMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_ref.data(), d_y_ref, h_ref.size() * sizeof(float), hipMemcpyDeviceToHost);
+
+        auto check_err = [&](const char* tag) {
+            double max_abs = 0.0, max_ref = 1e-6;
+            for (size_t i = 0; i < h_y.size(); ++i) {
+                if (!std::isfinite(h_y[i])) throw std::runtime_error(std::string("non-finite ") + tag + " qt=" + std::to_string(qt));
+                max_abs = std::max(max_abs, static_cast<double>(std::fabs(h_y[i] - h_ref[i])));
+                max_ref = std::max(max_ref, static_cast<double>(std::fabs(h_ref[i])));
+            }
+            const double rel = max_abs / max_ref;
+            worst_rel = std::max(worst_rel, rel);
+            if (rel > 2e-3) {
+                throw std::runtime_error(std::string(tag) + " parity failed qt=" + std::to_string(qt) +
+                                         " rel=" + std::to_string(rel) + " abs=" + std::to_string(max_abs));
+            }
+        };
+        check_err("fused_prefill_bn128");
+        if (qt == 52) {
+            // Also verify BN=256 template with non-multiple N=272 tail (256 + 16)!
+            (void)hipMemset(d_y, 0, h_y.size() * sizeof(float));
+            const int g_m = (T + 127) / 128;
+            const int g_n = (N + 255) / 256;
+            dim3 grid(g_m * g_n, 1, 1);
+            hipLaunchKernelGGL((strata::glimmer::hip_wmma::detail::k_hip_wmma_prefill_kq<52, 256>),
+                               grid, dim3(256), 0, nullptr,
+                               d_x, static_cast<const uint8_t*>(d_w), d_y, T, N, K, N, 1.0f);
+            (void)hipDeviceSynchronize();
+            (void)hipMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), hipMemcpyDeviceToHost);
+            check_err("fused_prefill_bn256");
+        }
+        (void)hipFree(d_w);
+    }
+    (void)hipFree(d_x); (void)hipFree(d_w_f16); (void)hipFree(d_y); (void)hipFree(d_y_ref);
+    std::printf("[PASS] test_hip_prefill_fused_wmma_parity (9 qtypes incl. RP_Q4/Q3/Q2/IQ4_XS/K/Q8_0, worst_rel=%.2e)\n", worst_rel);
+}
+
+void test_hip_shared_page_attn_parity() {
+    // Verify Phase G2:
+    //  (1) k_hip_paged_flash_split_allrows_wmma (B=4 slots x 4 rows = 16 rows with shared prefix + diverged tail)
+    //      matches k_hip_paged_flash_split_wmma across Q4_1, Q8_0, NVFP4!
+    //  (2) k_hip_paged_flash_prefill_gqa16_wmma_w16 (W16 path) matches W4 path!
+    if (!strata::glimmer::hip_wmma::device_has_wmma()) {
+        std::printf("[SKIP] test_hip_shared_page_attn_parity (no WMMA)\n");
+        return;
+    }
+    const int n_head = 32, n_kv = 2, D = 128, page_size = 64;
+    const int max_pages = 32;
+    const int total_phys_pages = 20; // pages 0..3 shared by all 4 slots; 4..7, 8..11, 12..15, 16..19 distinct!
+    const int B = 16;                // 4 slots x 4 rows
+    const int num_splits = 8;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    std::vector<int32_t> h_pt(4 * max_pages, -1);
+    for (int s = 0; s < 4; ++s) {
+        for (int p = 0; p < 4; ++p) h_pt[s * max_pages + p] = p;              // 256 shared prefix tokens!
+        h_pt[s * max_pages + 4] = 4 + s;                                      // diverged page 4 (tokens 256..319)
+    }
+    std::vector<int32_t> h_sids(B), h_spos(B), h_gslots(4), h_gpos0(4), h_grow0(4), h_glen(4);
+    for (int s = 0; s < 4; ++s) {
+        const int p0 = 260 + s * 7; // crosses shared->diverged boundary, different per-slot lengths!
+        h_gslots[s] = s; h_gpos0[s] = p0; h_grow0[s] = s * 4; h_glen[s] = 4;
+        for (int r = 0; r < 4; ++r) {
+            h_sids[s * 4 + r] = s;
+            h_spos[s * 4 + r] = p0 + r;
+        }
+    }
+
+    std::vector<float> h_q(B * n_head * D), h_gate(B * n_head * D);
+    for (size_t i = 0; i < h_q.size(); ++i) {
+        h_q[i] = 0.08f * float(((i * 29 + 7) % 31) - 15);
+        h_gate[i] = 0.05f * float(((i * 17 + 3) % 23) - 11);
+    }
+
+    int32_t *d_pt = nullptr, *d_sids = nullptr, *d_spos = nullptr;
+    int32_t *d_gslots = nullptr, *d_gpos0 = nullptr, *d_grow0 = nullptr, *d_glen = nullptr;
+    float *d_q = nullptr, *d_gate = nullptr, *d_o1 = nullptr, *d_o2 = nullptr;
+    float *d_po = nullptr, *d_pm = nullptr, *d_pl = nullptr;
+    (void)hipMalloc(&d_pt, h_pt.size() * sizeof(int32_t));
+    (void)hipMalloc(&d_sids, B * sizeof(int32_t));
+    (void)hipMalloc(&d_spos, B * sizeof(int32_t));
+    (void)hipMalloc(&d_gslots, 4 * sizeof(int32_t));
+    (void)hipMalloc(&d_gpos0, 4 * sizeof(int32_t));
+    (void)hipMalloc(&d_grow0, 4 * sizeof(int32_t));
+    (void)hipMalloc(&d_glen, 4 * sizeof(int32_t));
+    (void)hipMalloc(&d_q, h_q.size() * sizeof(float));
+    (void)hipMalloc(&d_gate, h_gate.size() * sizeof(float));
+    (void)hipMalloc(&d_o1, h_q.size() * sizeof(float));
+    (void)hipMalloc(&d_o2, h_q.size() * sizeof(float));
+    (void)hipMalloc(&d_po, static_cast<size_t>(B) * n_head * num_splits * D * sizeof(float));
+    (void)hipMalloc(&d_pm, static_cast<size_t>(B) * n_head * num_splits * sizeof(float));
+    (void)hipMalloc(&d_pl, static_cast<size_t>(B) * n_head * num_splits * sizeof(float));
+    (void)hipMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_sids, h_sids.data(), B * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_spos, h_spos.data(), B * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_gslots, h_gslots.data(), 4 * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_gpos0, h_gpos0.data(), 4 * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_grow0, h_grow0.data(), 4 * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_glen, h_glen.data(), 4 * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float), hipMemcpyHostToDevice);
+
+    const int kv_fmts[] = {4, 1, 5}; // Q4_1, Q8_0, NVFP4
+    float worst_err = 0.0f;
+    for (int fmt : kv_fmts) {
+        const size_t rb = (fmt == 4) ? 160u : ((fmt == 1) ? 272u : 144u);
+        const size_t pool_bytes = static_cast<size_t>(total_phys_pages) * page_size * rb;
+        std::vector<uint8_t> hk(pool_bytes), hv(pool_bytes);
+        uint32_t rng = 0x9E3779B9u ^ static_cast<uint32_t>(fmt * 131u);
+        for (size_t i = 0; i < pool_bytes; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            hk[i] = static_cast<uint8_t>(rng >> 24);
+            rng = rng * 1664525u + 1013904223u;
+            hv[i] = static_cast<uint8_t>(rng >> 24);
+        }
+        // Sanitize block scales so all decoded KV entries are finite & well-scaled!
+        const uint16_t sc16 = __half_as_ushort(__float2half(0.0625f));
+        const uint16_t mn16 = __half_as_ushort(__float2half(-0.5f));
+        for (int tok = 0; tok < total_phys_pages * page_size; ++tok) {
+            uint8_t* rk = hk.data() + static_cast<size_t>(tok) * rb;
+            uint8_t* rv = hv.data() + static_cast<size_t>(tok) * rb;
+            if (fmt == 4) {
+                for (int g = 0; g < 8; ++g) {
+                    std::memcpy(rk + g * 20, &sc16, 2); std::memcpy(rk + g * 20 + 2, &mn16, 2);
+                    std::memcpy(rv + g * 20, &sc16, 2); std::memcpy(rv + g * 20 + 2, &mn16, 2);
+                }
+            } else if (fmt == 1) {
+                for (int g = 0; g < 8; ++g) {
+                    std::memcpy(rk + 256 + g * 2, &sc16, 2);
+                    std::memcpy(rv + 256 + g * 2, &sc16, 2);
+                }
+            } else {
+                for (int g = 0; g < 16; ++g) { rk[g * 9] = 0x38u; rv[g * 9] = 0x38u; }
+            }
+        }
+        uint8_t *dk = nullptr, *dv = nullptr;
+        (void)hipMalloc(&dk, pool_bytes); (void)hipMalloc(&dv, pool_bytes);
+        (void)hipMemcpy(dk, hk.data(), pool_bytes, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dv, hv.data(), pool_bytes, hipMemcpyHostToDevice);
+
+        // Reference: per-group paged split WMMA
+        strata::glimmer::hip_fa::launch_paged_flash_split_wmma(
+            fmt, d_q, dk, dv, d_po, d_pm, d_pl, d_gslots, d_gpos0, d_grow0, d_glen,
+            d_pt, max_pages, page_size, 4, n_head, n_kv, D, 0, 0, scale, num_splits, nullptr, num_splits);
+        strata::glimmer::kernels::launch_gqa_split_reduce(
+            d_po, d_pm, d_pl, d_o1, B, n_head, D, num_splits, num_splits, nullptr, nullptr, nullptr, nullptr, d_gate);
+
+        // Candidate: cross-slot shared-page W16 split WMMA
+        strata::glimmer::hip_fa::launch_paged_flash_split_allrows_wmma(
+            fmt, d_q, dk, dv, d_po, d_pm, d_pl, d_sids, d_spos,
+            d_pt, max_pages, page_size, B, n_head, n_kv, D, scale, num_splits, nullptr, num_splits);
+        strata::glimmer::kernels::launch_gqa_split_reduce(
+            d_po, d_pm, d_pl, d_o2, B, n_head, D, num_splits, num_splits, nullptr, nullptr, nullptr, nullptr, d_gate);
+        (void)hipDeviceSynchronize();
+
+        std::vector<float> ho1(h_q.size()), ho2(h_q.size());
+        (void)hipMemcpy(ho1.data(), d_o1, ho1.size() * sizeof(float), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(ho2.data(), d_o2, ho2.size() * sizeof(float), hipMemcpyDeviceToHost);
+        for (size_t i = 0; i < ho1.size(); ++i) {
+            if (!std::isfinite(ho2[i])) throw std::runtime_error("non-finite shared-page attn fmt=" + std::to_string(fmt));
+            worst_err = std::max(worst_err, std::fabs(ho1[i] - ho2[i]));
+        }
+
+        // Also test W16 prefill kernel directly against W4 prefill kernel on slot 0 (T=16, pos0=240 -> crosses page 3..4)
+        strata::glimmer::hip_fa::detail::k_hip_paged_flash_prefill_gqa16_wmma<4, false><<<dim3(4, n_kv), 128>>>(
+            d_q, dk, dv, d_gate, d_o1, 0, 240, d_pt, max_pages, page_size, 16, n_head, n_kv, 0, 0, -1, scale);
+        strata::glimmer::hip_fa::detail::k_hip_paged_flash_prefill_gqa16_wmma_w16<4><<<dim3(1, n_kv), 512>>>(
+            d_q, dk, dv, d_gate, d_o2, 0, 240, d_pt, max_pages, page_size, 16, n_head, n_kv, scale);
+        if (fmt == 4) {
+            (void)hipDeviceSynchronize();
+            (void)hipMemcpy(ho1.data(), d_o1, ho1.size() * sizeof(float), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(ho2.data(), d_o2, ho2.size() * sizeof(float), hipMemcpyDeviceToHost);
+            for (size_t i = 0; i < ho1.size(); ++i) {
+                worst_err = std::max(worst_err, std::fabs(ho1[i] - ho2[i]));
+            }
+        }
+        (void)hipFree(dk); (void)hipFree(dv);
+    }
+    (void)hipFree(d_pt); (void)hipFree(d_sids); (void)hipFree(d_spos);
+    (void)hipFree(d_gslots); (void)hipFree(d_gpos0); (void)hipFree(d_grow0); (void)hipFree(d_glen);
+    (void)hipFree(d_q); (void)hipFree(d_gate); (void)hipFree(d_o1); (void)hipFree(d_o2);
+    (void)hipFree(d_po); (void)hipFree(d_pm); (void)hipFree(d_pl);
+    if (worst_err > 1e-4f) {
+        throw std::runtime_error("shared-page / W16 attn mismatch worst_err=" + std::to_string(worst_err));
+    }
+    std::printf("[PASS] test_hip_shared_page_attn_parity (Q4_1+Q8_0+NVFP4 allrows + W16 prefill, worst_err=%.2e)\n", worst_err);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1176,6 +1453,8 @@ int main(int argc, char** argv) {
         {"test_hip_verify_batch_spec_gpu", true, &test_hip_verify_batch_spec_gpu},
         {"test_hip_batched_dflash_kernels", true, &test_hip_batched_dflash_kernels},
         {"test_hip_dflash_conv_tail_parity", true, &test_hip_dflash_conv_tail_parity},
+        {"test_hip_prefill_fused_wmma_parity", true, &test_hip_prefill_fused_wmma_parity},
+        {"test_hip_shared_page_attn_parity", true, &test_hip_shared_page_attn_parity},
     };
 
     int ran = 0, failed = 0, skipped = 0;
