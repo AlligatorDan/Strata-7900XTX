@@ -956,12 +956,15 @@ struct GpuCtx {
     float*         h_cand_val = nullptr;
     int32_t*       h_cand_id = nullptr;
 
-    // Zero-extra-VRAM ping-pong PCIe staging ring for heavy prefill cold experts (reuses d_fp8_deq during finish_moe_routed!)
-    static constexpr int COLD_STAGE_RING = 2;
+    // Phase 13B: 4-deep async PCIe staging ring for heavy prefill cold experts.
+    // When Logical VRAM Arena is active, d_cold_stage is a dedicated transient slice inside prefill scratch
+    // (separate from d_fp8_deq!), letting copy_stream overlap H2D with ALL mixer + shared FFN + resident MoE!
+    static constexpr int COLD_STAGE_RING = 4;
     int             cold_stage_cap = 0;
     size_t          cold_stage_eb_bytes = 0;
     size_t          cold_stage_max_tasks = 0;
     size_t          cold_stage_max_groups = 0;
+    uint8_t*        d_cold_stage = nullptr;
     uint8_t*        h_cold_stage[COLD_STAGE_RING] = {};
     GpuExpertGroup* d_staged_groups[COLD_STAGE_RING] = {};
     GpuExpertGroup* h_staged_groups[COLD_STAGE_RING] = {};
@@ -973,6 +976,7 @@ struct GpuCtx {
     cudaEvent_t     ev_cold_h2d[COLD_STAGE_RING] = {};
     cudaEvent_t     ev_cold_gpu_done[COLD_STAGE_RING] = {};
     bool            cold_h2d_pending[COLD_STAGE_RING] = {};
+    bool            cold_gpu_pending[COLD_STAGE_RING] = {};
 
     // Elastic VRAM (--elastic): per-GPU VMM expert pool & DSA KV tracking
     NcVmmRange elastic_exp_vmm;
@@ -1049,6 +1053,7 @@ struct GpuCtx {
         uint8_t*        d_moe_inter_q8  = nullptr;
         __nv_bfloat16*  d_fp8_deq       = nullptr;
         size_t          fp8_deq_elems   = 0;
+        uint8_t*        d_cold_stage    = nullptr;
         GpuExpertGroup* d_staged_groups[COLD_STAGE_RING] = {};
         int32_t*        d_staged_tok[COLD_STAGE_RING]    = {};
         float*          d_staged_wt[COLD_STAGE_RING]     = {};
@@ -1081,6 +1086,7 @@ struct GpuCtx {
         dst.d_task_tok = d_task_tok; dst.d_task_wt = d_task_wt; dst.d_groups = d_groups;
         dst.d_moe_lat_q8 = d_moe_lat_q8; dst.d_moe_glat_q8 = d_moe_glat_q8; dst.d_moe_inter_q8 = d_moe_inter_q8;
         dst.d_fp8_deq = d_fp8_deq; dst.fp8_deq_elems = fp8_deq_elems;
+        dst.d_cold_stage = d_cold_stage;
         for (int i = 0; i < COLD_STAGE_RING; ++i) {
             dst.d_staged_groups[i] = d_staged_groups[i];
             dst.d_staged_tok[i]    = d_staged_tok[i];
@@ -1115,6 +1121,7 @@ struct GpuCtx {
         d_task_tok = src.d_task_tok; d_task_wt = src.d_task_wt; d_groups = src.d_groups;
         d_moe_lat_q8 = src.d_moe_lat_q8; d_moe_glat_q8 = src.d_moe_glat_q8; d_moe_inter_q8 = src.d_moe_inter_q8;
         d_fp8_deq = src.d_fp8_deq; fp8_deq_elems = src.fp8_deq_elems;
+        d_cold_stage = src.d_cold_stage;
         for (int i = 0; i < COLD_STAGE_RING; ++i) {
             d_staged_groups[i] = src.d_staged_groups[i];
             d_staged_tok[i]    = src.d_staged_tok[i];
@@ -1247,7 +1254,9 @@ struct GpuCtx {
             if (h_staged_wt[i])      { cudaFreeHost(h_staged_wt[i]); h_staged_wt[i] = nullptr; }
             d_staged_groups[i] = nullptr; d_staged_tok[i] = nullptr; d_staged_wt[i] = nullptr;
             cold_h2d_pending[i] = false;
+            cold_gpu_pending[i] = false;
         }
+        d_cold_stage = nullptr;
         if (ev_deq_free) { cudaEventDestroy(ev_deq_free); ev_deq_free = nullptr; }
         cold_stage_cap = 0;
         cold_stage_eb_bytes = 0;
@@ -1989,6 +1998,9 @@ struct NcEngine::Impl {
             out.fp8_deq_elems = g.prefill_fp8_deq_elems;
         }
         if (g.cold_stage_cap > 0 && g.cold_stage_max_tasks > 0) {
+            if (Tmax >= 256 && g.cold_stage_eb_bytes > 0) {
+                alloc_t(out.d_cold_stage, (size_t)GpuCtx::COLD_STAGE_RING * (size_t)g.cold_stage_cap * g.cold_stage_eb_bytes);
+            }
             const size_t stg_tasks = std::min<size_t>((size_t)Tmax * (size_t)K, g.cold_stage_max_tasks);
             for (int ri = 0; ri < GpuCtx::COLD_STAGE_RING; ++ri) {
                 alloc_t(out.d_staged_groups[ri], stg_tasks);
@@ -2693,6 +2705,9 @@ struct NcEngine::Impl {
                 arena_warm_from_prompt(g, cfg.num_experts, warm_max);
             }
             g.arena_prefill_T_last = 0;
+        } else if (!g.arena_free_slots.empty() || !g.arena_evicted_stack.empty()) {
+            // Drain any in-flight or remaining async refills on step_mtp_impl & post-KV-growth steps!
+            arena_step_refill(g, cfg.num_experts, nc_arena_refill_step(), /*blocking_burst=*/false);
         }
     }
 
@@ -2710,6 +2725,9 @@ struct NcEngine::Impl {
         if (g.ev_arena_prefill_done != nullptr) {
             cudaEventRecord(g.ev_arena_prefill_done, g.stream);
             cudaStreamWaitEvent(g.copy_stream, g.ev_arena_prefill_done, 0);
+        }
+        for (int ri = 0; ri < GpuCtx::COLD_STAGE_RING; ++ri) {
+            g.cold_gpu_pending[ri] = false;
         }
         if (defer_prefill_release && !force_refill) {
             return;
@@ -5660,13 +5678,15 @@ struct NcEngine::Impl {
             // Pre-decide CPU vs PCIe-staged GPU split across all non-empty cold experts for this layer
             const int cold_min = nc_prefill_gpu_cold_min();
             const bool dyn_split = nc_prefill_dynamic_split_enabled();
+            const bool stage_buf_ok = (g.d_cold_stage != nullptr) ||
+                (g.d_fp8_deq != nullptr &&
+                 g.fp8_deq_elems * sizeof(__nv_bfloat16) >= (size_t)(GpuCtx::COLD_STAGE_RING * g.cold_stage_cap) * m.eb.total());
             const bool stage_capable =
                 ((dyn_split || cold_min > 0) && T >= 256 &&
                  !m.is_kquant && !peer.active() && !m.slices.empty() &&
                  g.cold_stage_cap >= 2 && m.eb.total() > 0 &&
                  m.eb.total() <= g.cold_stage_eb_bytes &&
-                 g.d_fp8_deq != nullptr &&
-                 g.fp8_deq_elems * sizeof(__nv_bfloat16) >= (size_t)(2 * g.cold_stage_cap) * m.eb.total() &&
+                 stage_buf_ok &&
                  g.h_cold_stage[0] != nullptr);
             std::vector<uint8_t> cold_stage_mask;
             if (stage_capable && dyn_split) {
@@ -6003,9 +6023,9 @@ struct NcEngine::Impl {
 
         const int sp_gpu_exp = (plan.n_gpu_tasks > 0 || !plan.staged_exps.empty())
                                ? prof.begin_gpu(ProfStage::MoeGpuExp, g.dev_id, g.stream) : -1;
-        if (!plan.staged_exps.empty()) {
-            // d_fp8_deq is idle after queue_moe_shared until up_proj: let copy_stream stage heavy cold experts
-            // into d_fp8_deq while resident GPU experts AND the CPU pool execute in parallel!
+        if (!plan.staged_exps.empty() && g.d_cold_stage == nullptr) {
+            // Non-arena fallback: d_fp8_deq is idle after queue_moe_shared until up_proj; wait on ev_deq_free.
+            // Arena path uses dedicated g.d_cold_stage so copy_stream overlaps ALL mixer + shared + resident MoE!
             cudaEventRecord(g.ev_deq_free, g.stream);
             cudaStreamWaitEvent(g.copy_stream, g.ev_deq_free, 0);
         }
@@ -6116,9 +6136,12 @@ struct NcEngine::Impl {
 #endif
             const size_t max_st_tasks = (g.cold_stage_max_tasks > 0) ? g.cold_stage_max_tasks : (size_t)INT_MAX;
             const size_t max_st_grps  = (g.cold_stage_max_groups > 0) ? g.cold_stage_max_groups : (size_t)INT_MAX;
+            uint8_t* const d_stage_root = (g.d_cold_stage != nullptr)
+                ? g.d_cold_stage
+                : reinterpret_cast<uint8_t*>(g.d_fp8_deq);
             const int n_st = (int)plan.staged_exps.size();
             for (int base = 0, batch_idx = 0; base < n_st; ++batch_idx) {
-                const int hb = batch_idx & 1;
+                const int hb = batch_idx % GpuCtx::COLD_STAGE_RING;
                 int cnt_e = 0;
                 size_t b_toks = 0, b_grps = 0;
                 while (base + cnt_e < n_st && cnt_e < cap) {
@@ -6132,15 +6155,12 @@ struct NcEngine::Impl {
                     ++cnt_e;
                 }
                 if (cnt_e <= 0) break;
-                if (batch_idx >= 2) {
-                    cudaEventSynchronize(g.ev_cold_gpu_done[hb]);
-                }
                 if (g.cold_h2d_pending[hb]) {
                     cudaEventSynchronize(g.ev_cold_h2d[hb]);
                     g.cold_h2d_pending[hb] = false;
                 }
                 uint8_t* h_half = g.h_cold_stage[hb];
-                uint8_t* d_half = reinterpret_cast<uint8_t*>(g.d_fp8_deq) + (size_t)hb * (size_t)cap * eb_tot;
+                uint8_t* d_half = d_stage_root + (size_t)hb * (size_t)cap * eb_tot;
                 GpuExpertGroup* dst_grps = g.h_staged_groups[hb];
                 int32_t* dst_toks = g.h_staged_tok[hb];
                 float* dst_wts = g.h_staged_wt[hb];
@@ -6221,6 +6241,11 @@ struct NcEngine::Impl {
                     }
                 }
 
+                if (g.cold_gpu_pending[hb]) {
+                    // GPU-side stream wait (zero host stall!): copy_stream waits until previous WMMA batch on hb finishes!
+                    cudaStreamWaitEvent(g.copy_stream, g.ev_cold_gpu_done[hb], 0);
+                    g.cold_gpu_pending[hb] = false;
+                }
                 cudaMemcpyAsync(d_half, h_half, (size_t)cnt_e * eb_tot, cudaMemcpyHostToDevice, g.copy_stream);
                 if (m.w2_colmajor && !m.gpu_w2_colmajor) {
                     for (int si = 0; si < cnt_e; ++si) {
@@ -6273,6 +6298,7 @@ struct NcEngine::Impl {
                     }
                 }
                 cudaEventRecord(g.ev_cold_gpu_done[hb], g.stream);
+                g.cold_gpu_pending[hb] = true;
                 if (nc_wddm_kick_enabled()) (void)cudaStreamQuery(g.stream);
                 base += cnt_e;
             }
@@ -7964,9 +7990,15 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
         const bool want_cold_stage = (nc_prefill_gpu_cold_min() > 0 || nc_prefill_dynamic_split_enabled());
         const size_t deq_elems_for_stage = use_vram_arena ? g.prefill_fp8_deq_elems : g.fp8_deq_elems;
-        if (want_cold_stage && Tmax >= 256 && impl_->max_eb_total > 0 && deq_elems_for_stage > 0) {
+        if (want_cold_stage && Tmax >= 256 && impl_->max_eb_total > 0 && (use_vram_arena || deq_elems_for_stage > 0)) {
             const size_t deq_bytes = deq_elems_for_stage * sizeof(__nv_bfloat16);
-            const int half_cap = std::min(12, (int)(deq_bytes / (2u * impl_->max_eb_total)));
+            int half_cap = use_vram_arena
+                ? 8
+                : std::min(8, (int)(deq_bytes / ((size_t)GpuCtx::COLD_STAGE_RING * impl_->max_eb_total)));
+            if (const char* v = std::getenv("STRATA_NC_COLD_STAGE_SLOTS"); v && v[0]) {
+                const int ov = std::atoi(v);
+                if (ov >= 2 && ov <= 16) half_cap = ov;
+            }
             if (half_cap >= 2) {
                 g.cold_stage_cap = half_cap;
                 g.cold_stage_eb_bytes = impl_->max_eb_total;
@@ -7989,15 +8021,17 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_cold_h2d[ri], cudaEventDisableTiming));
                     NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_cold_gpu_done[ri], cudaEventDisableTiming));
                     g.cold_h2d_pending[ri] = false;
+                    g.cold_gpu_pending[ri] = false;
                 }
                 if (!opts.quiet) {
+                    const char* where = use_vram_arena ? "dedicated arena ring" : "d_fp8_deq";
                     if (nc_prefill_dynamic_split_enabled()) {
                         const auto sp = nc_prefill_split_params();
-                        std::fprintf(stderr, "[nc]   GPU %d: prefill cold-expert PCIe staging active (2x%d slots in d_fp8_deq, dynamic split pcie=%.0fus read=%.0fus tok=%.2fus base=%.2fus/t min_c=%d)\n",
-                                     g.dev_id, half_cap, sp.t_pcie_us, sp.t_cpu_read_us, sp.t_cpu_tok_us, sp.t_gpu_base_per_tok, sp.min_gpu_toks);
+                        std::fprintf(stderr, "[nc]   GPU %d: prefill cold-expert PCIe staging active (%dx%d slots in %s, dynamic split pcie=%.0fus read=%.0fus tok=%.2fus base=%.2fus/t min_c=%d)\n",
+                                     g.dev_id, GpuCtx::COLD_STAGE_RING, half_cap, where, sp.t_pcie_us, sp.t_cpu_read_us, sp.t_cpu_tok_us, sp.t_gpu_base_per_tok, sp.min_gpu_toks);
                     } else {
-                        std::fprintf(stderr, "[nc]   GPU %d: prefill cold-expert PCIe staging active (2x%d slots in d_fp8_deq, thresh>=%d tok)\n",
-                                     g.dev_id, half_cap, nc_prefill_gpu_cold_min());
+                        std::fprintf(stderr, "[nc]   GPU %d: prefill cold-expert PCIe staging active (%dx%d slots in %s, thresh>=%d tok)\n",
+                                     g.dev_id, GpuCtx::COLD_STAGE_RING, half_cap, where, nc_prefill_gpu_cold_min());
                     }
                 }
             }
