@@ -1,9 +1,9 @@
 // src/spec/suffix_drafter.cpp - see include/strata/spec/suffix_drafter.hpp.
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata/spec/draft_copy.hpp"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -958,6 +958,9 @@ struct SuffixDrafter::ShadowState {
     size_t diff_reply_indexed_to = 0;
     ShadowSam reply_json_sam;
     ShadowSam reply_diff_sam;
+    std::unique_ptr<DraftCopyEngine> draft_copy;
+    int auto_digit0 = -1;
+    bool auto_digit0_checked = false;
 
     void reset_session() {
         prompt_len = 0;
@@ -977,6 +980,7 @@ struct SuffixDrafter::ShadowState {
         diff_reply_indexed_to = 0;
         reply_json_sam.clear();
         reply_diff_sam.clear();
+        if (draft_copy) draft_copy->reset_session();
     }
 
     size_t num_chunks(size_t n_avail, bool v3) const {
@@ -1228,6 +1232,8 @@ float sam_calibrate_step_prob(int match_len, uint32_t c_step, uint32_t c_step_to
 }
 
 // Compact O(1)-amortized 128K Incremental Suffix Automaton (<= 270,336 states, ~14-20 MiB total).
+// Stores 1 outgoing edge inline per state (avoiding hash-table probes on ~85% of states) and spills
+// multi-branch states into a flat open-addressed hash table with per-state adjacency links.
 struct SuffixDrafter::SamEngine {
     static constexpr uint32_t kNoPos = std::numeric_limits<uint32_t>::max();
     static constexpr int kMaxOnlinePropHops = 64;
@@ -1242,14 +1248,14 @@ struct SuffixDrafter::SamEngine {
         uint32_t last_end   = kNoPos;
         uint32_t prev_end   = kNoPos;
         uint32_t occ_count  = 0;
-    };
+    };  // 32 bytes
 
     struct Edge {
         int32_t state           = -1;
         int32_t tok             = 0;
         int32_t next            = -1;
         int32_t next_from_state = -1;
-    };
+    };  // 16 bytes
 
     std::vector<State> states_;
     std::vector<Edge> edges_;
@@ -1453,6 +1459,7 @@ struct SuffixDrafter::SamEngine {
         }
         const bool bulk = (take >= 64);
         if (bulk) {
+            // Pre-size overflow edge hash table to avoid repeated rehashes during 128K prompt ingest.
             size_t want_edges = 1u << 14;
             while (want_edges < final_n * 2) want_edges <<= 1;
             if (want_edges > (1u << 20)) want_edges = (1u << 20);
@@ -1506,6 +1513,7 @@ struct SuffixDrafter::SamEngine {
         stats_dirty_ = false;
     }
 
+    // Sum outgoing transition counts of state `st` (O(1) fast path when state has only 1 outgoing edge).
     uint32_t state_outgoing_total(int32_t st) const {
         const State& s = states_[(size_t) st];
         if (s.edge0_next < 0) return 0;
@@ -1528,6 +1536,8 @@ struct SuffixDrafter::SamEngine {
         int32_t v = 0;
         int match_len = 0;
         if (n_extra == 0 && N == hist.size()) {
+            // Exact O(1) root longest-suffix lookup: last_.link is provably the longest proper suffix
+            // of hist[0..N-1] that occurs at least once strictly before N-1!
             v = states_[(size_t) last_].link;
             match_len = (v > 0) ? states_[(size_t) v].len : 0;
         } else {
@@ -1563,9 +1573,9 @@ struct SuffixDrafter::SamEngine {
             int32_t  tok = -1;
             int32_t  target = -1;
             uint32_t count = 0;
-            uint32_t eff_count = 0;
-            uint32_t last_end = 0;
-            uint32_t src_pos = 0;
+            uint32_t eff_count = 0;  // recency-weighted Dirichlet count (4x <=4K, 2x <=16K, 1x >16K)
+            uint32_t last_end = 0;   // position of tok in hist (end of suffix+tok)
+            uint32_t src_pos = 0;    // emission start position in hist
         };
         RawBr top[SamProposal::kMaxBranches];
         int n_top = 0;
@@ -1583,6 +1593,10 @@ struct SuffixDrafter::SamEngine {
             const uint32_t end_before = (sw.last_end > 0) ? (sw.last_end - 1u) : 0u;
             if (end_before > max_end_pos) max_end_pos = end_before;
 
+            // Recency-weighted Dirichlet count: weight <=4K by 4x, <=16K by 2x, >16K by 1x.
+            // For shorter L <= 6 code/prose matches, cap stale (>16K) single-branch weight at 3 so
+            // recent local <=4K continuations are never out-voted or diluted by stale 64K-128K repeats,
+            // while keeping full 128K global reach for L >= 7 exact spans!
             const uint32_t dist = (cur_hist_len > sw.last_end) ? (cur_hist_len - sw.last_end) : 0u;
             const uint32_t rw = (dist <= 4096u) ? 4u : ((dist <= 16384u) ? 2u : 1u);
             const uint32_t base_cnt = (match_len <= 6 && dist > 16384u) ? std::min<uint32_t>(cnt, 3u) : cnt;
@@ -1595,6 +1609,7 @@ struct SuffixDrafter::SamEngine {
             }
 
             RawBr cand{tok, target, cnt, eff_cnt, sw.last_end, emit_pos};
+            // Sort by (eff_count DESC, last_end DESC) so recent local & high-frequency continuations win top-3.
             auto better = [](const RawBr& a, const RawBr& b) {
                 if (a.eff_count != b.eff_count) return a.eff_count > b.eff_count;
                 return a.last_end > b.last_end;
@@ -1664,6 +1679,7 @@ struct SuffixDrafter::SamEngine {
                     if (nx > 0) {
                         const State& sc = states_[(size_t) cur_s];
                         if (sc.head_edge < 0) {
+                            // Unique outgoing continuation in SAM -> deterministic 100% empirical branch ratio!
                             c_step = std::max<uint32_t>(1u, states_[(size_t) nx].occ_count);
                             c_tot = c_step;
                         } else {
@@ -1687,7 +1703,8 @@ struct SuffixDrafter::SamEngine {
 namespace {
 int g_sfx_v2_default = 1;   // set_v2_default (the engines, at start)
 int g_sfx_v3_default = 0;   // opt-in Stage 3A default (STRATA_SUFFIX_V3=1 or nv8211 via set_v3_default)
-int g_sfx_sam_default = 0;  // opt-in 128K Incremental SAM (STRATA_SUFFIX_SAM=1)
+int g_sfx_sam_default = 0;  // set_sam_default (off by default; enabled under STRATA_R9700_Q4=1 on R9700)
+int g_sfx_draft_copy_default = 0;   // opt-in STRATA_DRAFT_COPY=1 (always default-off)
 }
 
 void SuffixDrafter::set_v2_default(bool on) { g_sfx_v2_default = on ? 1 : 0; }
@@ -1707,7 +1724,7 @@ bool SuffixDrafter::v3_default() {
 void SuffixDrafter::set_sam_default(bool on) { g_sfx_sam_default = on ? 1 : 0; }
 
 bool SuffixDrafter::sam_default() {
-    if (const char* e = std::getenv("STRATA_SUFFIX_SAM"); e != nullptr && e[0] != '\0') return e[0] != '0';
+    if (const char* e = std::getenv("STRATA_R9700_Q4_SAM"); e != nullptr && e[0] != '\0') return e[0] != '0';
     return g_sfx_sam_default != 0;
 }
 
@@ -1725,26 +1742,24 @@ void SuffixDrafter::set_sam_mode(bool on) {
             table_.assign(cap, Slot{});
             if (v2_) table6_.assign(cap, Slot{});
             mask_ = cap - 1;
-        } else {
-            std::fill(table_.begin(), table_.end(), Slot{});
-            if (v2_) {
-                if (table6_.size() != table_.size()) table6_.assign(table_.size(), Slot{});
-                else std::fill(table6_.begin(), table6_.end(), Slot{});
-            }
-        }
-        for (size_t end = 0; end < hist_.size(); ++end) {
-            if (end >= 2) {
-                if (Slot* s = find_slot(table_, key3_at(end), true)) {
-                    for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
-                    s->pos[0] = (uint32_t) end;
-                    if (s->n < ways_) ++s->n;
+            touched3_.clear();
+            touched6_.clear();
+            dense3_ = false;
+            dense6_ = false;
+            for (size_t end = 0; end < hist_.size(); ++end) {
+                if (end >= 2) {
+                    if (Slot* s = find_slot(table_, key3_at(end), true, &touched3_, &dense3_)) {
+                        for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
+                        s->pos[0] = (uint32_t) end;
+                        if (s->n < ways_) ++s->n;
+                    }
                 }
-            }
-            if (v2_ && end >= 5) {
-                if (Slot* s6 = find_slot(table6_, key6_at(end), true)) {
-                    for (int w = WAYS - 1; w > 0; --w) s6->pos[w] = s6->pos[w - 1];
-                    s6->pos[0] = (uint32_t) end;
-                    if (s6->n < WAYS) ++s6->n;
+                if (v2_ && end >= 5) {
+                    if (Slot* s6 = find_slot(table6_, key6_at(end), true, &touched6_, &dense6_)) {
+                        for (int w = WAYS - 1; w > 0; --w) s6->pos[w] = s6->pos[w - 1];
+                        s6->pos[0] = (uint32_t) end;
+                        if (s6->n < WAYS) ++s6->n;
+                    }
                 }
             }
         }
@@ -1759,18 +1774,24 @@ size_t SuffixDrafter::sam_memory_bytes() const {
     return sam_ ? sam_->memory_bytes() : 0;
 }
 
+void SuffixDrafter::set_draft_copy_default(bool on) { g_sfx_draft_copy_default = on ? 1 : 0; }
+
+bool SuffixDrafter::draft_copy_default() {
+    const bool fallback=g_sfx_draft_copy_default!=0;
+    if(auto* active=execution::PolicyBinding::current())return active->spec.copy.value_or(fallback);
+    // Legacy CPU-only callers can change their environment without creating an engine.
+    return parse_draft_copy_override(std::getenv("STRATA_DRAFT_COPY"),fallback);
+}
+
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)), capacity_tokens_(capacity_tokens) {
     v2_ = v2_default();
     v3_ = v3_default();
+    draft_copy_ = draft_copy_default();
     ways_ = v2_ ? WAYS : 4;
     sam_mode_ = sam_default();
     if (sam_mode_) {
         sam_ = std::make_unique<SamEngine>();
-        static std::atomic<bool> sam_logged{false};
-        if (!sam_logged.exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr, "strata suffix: 128K incremental suffix automaton active (STRATA_SUFFIX_SAM=1)\n");
-        }
     } else {
         size_t cap = 1;
         while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
@@ -1778,14 +1799,14 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
         if (v2_) table6_.assign(cap, Slot{});                 // the released index has no 6-gram table
         mask_ = cap - 1;
     }
-    hist_.reserve(sam_mode_ ? std::min<size_t>(capacity_tokens, kSamMaxTokens + 4096) : capacity_tokens);
+    hist_.reserve(std::min<size_t>(capacity_tokens, kSamMaxTokens + 4096));
 }
 
 void SuffixDrafter::configure_from_env() {
     if (const char* c = std::getenv("STRATA_SUFFIX_CONS"); c != nullptr && c[0] != '\0') cons_single_ = std::max(0, std::atoi(c));
     if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') digit0_ = std::atoi(d);
     v3_ = v3_default();
-    set_sam_mode(sam_default());
+    draft_copy_ = draft_copy_default();
 }
 
 SuffixDrafter::~SuffixDrafter() = default;
@@ -1794,6 +1815,8 @@ SuffixDrafter& SuffixDrafter::operator=(SuffixDrafter&&) noexcept = default;
 
 void SuffixDrafter::set_shadow_codec(ShadowCodec codec) {
     if (!shadow_) shadow_ = std::make_unique<ShadowState>();
+    shadow_->auto_digit0 = -1;
+    shadow_->auto_digit0_checked = false;
     shadow_->codec = codec;
 }
 
@@ -1825,31 +1848,32 @@ void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
     if (src == 3) shadow_->json_silence.observe(proposed, accepted, v3_);
     else if (src == 4) shadow_->diff_silence.observe(proposed, accepted, v3_);
     else if (src == 5) shadow_->line_silence.observe(proposed, accepted, v3_);
+    else if ((src == kSourceDraftCopySchema || src == kSourceDraftCopySource) && shadow_->draft_copy) {
+        shadow_->draft_copy->observe(proposed, accepted);
+    }
 }
 
 void SuffixDrafter::reset() {
-    // Only append() fills slots, one per n-gram of the history, so a short history clears just those slots: the
-    // tables are sized for the whole context (the next power of two >= 2x the capacity, 48-byte slots since #8211
-    // widened Slot to 8 ways: 48 MiB per table at a 256K context), and serve resets the drafter on every request.
-    // The slots are found first and zeroed after, because zeroing one would end the probe of a key behind it.
-    const size_t n = hist_.size();
+    hist_.clear();
     if (!table_.empty()) {
-        if (n * 16 < table_.size()) {
-            std::vector<Slot*> used;
-            used.reserve(n * 2);
-            for (size_t end = 2; end < n; ++end) {
-                if (Slot* s = find_slot(table_, key3_at(end), false)) used.push_back(s);
-                if (v2_ && end >= 5)
-                    if (Slot* s6 = find_slot(table6_, key6_at(end), false)) used.push_back(s6);
-            }
-            for (Slot* s : used) *s = Slot{};
+        if (!dense3_ && touched3_.size() < table_.size() / 8) {
+            for (uint32_t idx : touched3_) table_[idx] = Slot{};
         } else {
             std::fill(table_.begin(), table_.end(), Slot{});
-            if (!table6_.empty()) std::fill(table6_.begin(), table6_.end(), Slot{});
         }
     }
+    touched3_.clear();
+    dense3_ = false;
+    if (!table6_.empty()) {
+        if (!dense6_ && touched6_.size() < table6_.size() / 8) {
+            for (uint32_t idx : touched6_) table6_[idx] = Slot{};
+        } else {
+            std::fill(table6_.begin(), table6_.end(), Slot{});
+        }
+    }
+    touched6_.clear();
+    dense6_ = false;
     if (sam_) sam_->reset();
-    hist_.clear();
     last_match_ = 0;
     last_source_ = 0;
     last_hit_end_ = 0;
@@ -1874,13 +1898,24 @@ uint64_t SuffixDrafter::key6_at(size_t end) const {
     return h | 1ull;
 }
 
-SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& tab, uint64_t key, bool insert) {
+SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& tab, uint64_t key, bool insert,
+                                              std::vector<uint32_t>* touched, bool* dense) {
     for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
         Slot& s = tab[i];
         if (s.key == key) return &s;
         if (s.key == 0) {
             if (!insert) return nullptr;
             s.key = key;
+            if (touched != nullptr && dense != nullptr && !*dense) {
+                // Switch to dense std::fill above 1/8 load: 48-byte random scatter writes overtake streaming memset around ~15-18%.
+                // Table index fits in uint32_t (Slot::pos[] is already uint32_t).
+                if (touched->size() < tab.size() / 8) {
+                    touched->push_back(static_cast<uint32_t>(i));
+                } else {
+                    *dense = true;
+                    touched->clear();
+                }
+            }
             return &s;
         }
     }
@@ -1900,14 +1935,14 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
         if (end >= 2) {
-            if (Slot* s = find_slot(table_, key3_at(end), true)) {
+            if (Slot* s = find_slot(table_, key3_at(end), true, &touched3_, &dense3_)) {
                 for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
                 s->pos[0] = (uint32_t) end;
                 if (s->n < ways_) ++s->n;
             }
         }
         if (v2_ && end >= 5) {
-            if (Slot* s6 = find_slot(table6_, key6_at(end), true)) {
+            if (Slot* s6 = find_slot(table6_, key6_at(end), true, &touched6_, &dense6_)) {
                 for (int w = WAYS - 1; w > 0; --w) s6->pos[w] = s6->pos[w - 1];
                 s6->pos[0] = (uint32_t) end;
                 if (s6->n < WAYS) ++s6->n;
@@ -2088,16 +2123,32 @@ int SuffixDrafter::propose_consensus(int max_k, int32_t* out) {
 
 int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, bool tick_silence) {
     last_source_ = 0;
+    int eff_digit0 = digit0_;
+    const bool dc_eligible = draft_copy_ && tick_silence && hist_.size() == committed_len &&
+                             shadow_ && shadow_->codec.encode != nullptr && shadow_->prompt_len > 0 &&
+                             committed_len > shadow_->prompt_len;
+    if (dc_eligible) {
+        if (!shadow_->draft_copy) shadow_->draft_copy = std::make_unique<DraftCopyEngine>();
+        const bool digit_cue = shadow_->draft_copy->scan_reply_tokens(
+            hist_, shadow_->prompt_len, committed_len, shadow_->codec);
+        if (eff_digit0 < 0) {
+            if (!shadow_->auto_digit0_checked && digit_cue) {
+                shadow_->auto_digit0_checked = true;
+                shadow_->auto_digit0 = DraftCopyEngine::detect_digit0(shadow_->codec);
+            }
+            eff_digit0 = shadow_->auto_digit0;
+        }
+    }
     int nn = 0;
     int32_t nb_stack[64];
     std::vector<int32_t> nb_dyn;
     int32_t* nb = nb_stack;
-    if (digit0_ >= 0 && max_k > 0) {
+    if (eff_digit0 >= 0 && max_k > 0) {
         if (max_k > 64) {
             nb_dyn.resize((size_t) max_k);
             nb = nb_dyn.data();
         }
-        nn = numeric_progression_draft(hist_, digit0_, max_k, nb);
+        nn = numeric_progression_draft(hist_, eff_digit0, max_k, nb);
     }
     const int nl = cons_single_ > 0 ? propose_consensus(max_k, out) : propose_plain(max_k, out);
     if (nn > 0 && nn >= nl) {
@@ -2150,81 +2201,107 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
         want_diff = d_probe.triggered;
     }
     const bool want_line = v3_;
-    if (!want_json && !want_diff && !want_line) return nl;
+    const bool want_dc = dc_eligible && shadow_->draft_copy && shadow_->draft_copy->json_armed();
+    if (!want_json && !want_diff && !want_line && !want_dc) return nl;
 
-    const size_t n_avail = std::min(shadow_->prompt_len, hist_.size());
-    const size_t n_chunks = shadow_->num_chunks(n_avail, v3_);
-    int best_src = 0;
-    ShadowSam::Match best_m{};
-    const ShadowSam* best_sam = nullptr;
+    int cur_k = nl;
+    if (want_json || want_diff || want_line) {
+        const size_t n_avail = std::min(shadow_->prompt_len, hist_.size());
+        const size_t n_chunks = shadow_->num_chunks(n_avail, v3_);
+        int best_src = 0;
+        ShadowSam::Match best_m{};
+        const ShadowSam* best_sam = nullptr;
 
-    auto consider = [&](const ShadowSam& sam, int src) {
-        if (sam.empty()) return;
-        const ShadowSam::Match m = sam.match(hist_, min_match_, max_match_);
-        if (m.len > best_m.len) {
-            best_m = m;
-            best_src = src;
-            best_sam = &sam;
-        }
-    };
-
-    const bool json_silenced = want_json && (tick_silence ? shadow_->json_silence.check_and_tick() : shadow_->json_silence.is_silenced());
-    if (want_json && !json_silenced) {
-        if (v3_) {
-            shadow_->ensure_reply_json_built(hist_);
-            consider(shadow_->reply_json_sam, 3);
-        }
-        // Reverse-chunked lazy lookup: build chunk 0 first, lazily decode/build earlier 32K chunks only on miss.
-        for (size_t c = 0; c < n_chunks; ++c) {
-            const bool already = shadow_->chunks[c].json_built;
-            if (!already) {
-                if (c > 0 && best_src == 3 && best_m.len >= min_match_) break;
-                shadow_->ensure_json_chunk_built(hist_, c, v3_);
+        auto consider = [&](const ShadowSam& sam, int src) {
+            if (sam.empty()) return;
+            const ShadowSam::Match m = sam.match(hist_, min_match_, max_match_);
+            if (m.len > best_m.len) {
+                best_m = m;
+                best_src = src;
+                best_sam = &sam;
             }
-            consider(shadow_->chunks[c].json_sam, 3);
-        }
-    }
-    const bool diff_silenced = want_diff && (tick_silence ? shadow_->diff_silence.check_and_tick() : shadow_->diff_silence.is_silenced());
-    if (want_diff && !diff_silenced) {
-        if (v3_) {
-            shadow_->ensure_reply_diff_built(hist_);
-            consider(shadow_->reply_diff_sam, 4);
-        }
-        for (size_t c = 0; c < n_chunks; ++c) {
-            const bool already = shadow_->chunks[c].diff_built;
-            if (!already) {
-                if (c > 0 && best_src == 4 && best_m.len >= min_match_) break;
-                shadow_->ensure_diff_chunk_built(hist_, c, v3_);
+        };
+
+        const bool json_silenced = want_json && (tick_silence ? shadow_->json_silence.check_and_tick() : shadow_->json_silence.is_silenced());
+        if (want_json && !json_silenced) {
+            if (v3_) {
+                shadow_->ensure_reply_json_built(hist_);
+                consider(shadow_->reply_json_sam, 3);
             }
-            consider(shadow_->chunks[c].diff_sam, 4);
-        }
-    }
-    const bool line_silenced = want_line && (tick_silence ? shadow_->line_silence.check_and_tick() : shadow_->line_silence.is_silenced());
-    if (want_line && !line_silenced) {
-        for (size_t c = 0; c < n_chunks; ++c) {
-            if (!shadow_->ensure_chunk_line_checked(hist_, c)) continue;
-            const bool already = shadow_->chunks[c].line_built;
-            if (!already) {
-                if (c > 0 && best_src == 5 && best_m.len >= min_match_) break;
-                shadow_->ensure_line_chunk_built(hist_, c);
+            // Reverse-chunked lazy lookup: build chunk 0 first, lazily decode/build earlier 32K chunks only on miss.
+            for (size_t c = 0; c < n_chunks; ++c) {
+                const bool already = shadow_->chunks[c].json_built;
+                if (!already) {
+                    if (c > 0 && best_src == 3 && best_m.len >= min_match_) break;
+                    shadow_->ensure_json_chunk_built(hist_, c, v3_);
+                }
+                consider(shadow_->chunks[c].json_sam, 3);
             }
-            consider(shadow_->chunks[c].line_sam, 5);
+        }
+        const bool diff_silenced = want_diff && (tick_silence ? shadow_->diff_silence.check_and_tick() : shadow_->diff_silence.is_silenced());
+        if (want_diff && !diff_silenced) {
+            if (v3_) {
+                shadow_->ensure_reply_diff_built(hist_);
+                consider(shadow_->reply_diff_sam, 4);
+            }
+            for (size_t c = 0; c < n_chunks; ++c) {
+                const bool already = shadow_->chunks[c].diff_built;
+                if (!already) {
+                    if (c > 0 && best_src == 4 && best_m.len >= min_match_) break;
+                    shadow_->ensure_diff_chunk_built(hist_, c, v3_);
+                }
+                consider(shadow_->chunks[c].diff_sam, 4);
+            }
+        }
+        const bool line_silenced = want_line && (tick_silence ? shadow_->line_silence.check_and_tick() : shadow_->line_silence.is_silenced());
+        if (want_line && !line_silenced) {
+            for (size_t c = 0; c < n_chunks; ++c) {
+                if (!shadow_->ensure_chunk_line_checked(hist_, c)) continue;
+                const bool already = shadow_->chunks[c].line_built;
+                if (!already) {
+                    if (c > 0 && best_src == 5 && best_m.len >= min_match_) break;
+                    shadow_->ensure_line_chunk_built(hist_, c);
+                }
+                consider(shadow_->chunks[c].line_sam, 5);
+            }
+        }
+
+        // Shadow beats raw ONLY when raw missed or shadow strictly exceeds raw_match (raw wins ties!).
+        if (best_src != 0 && best_sam != nullptr && (nl == 0 || best_m.len > last_match_)) {
+            const int sk = best_sam->emit(best_m.cont_pos, max_k, out);
+            if (sk > 0) {
+                last_match_ = best_m.len;
+                last_source_ = best_src;
+                cur_k = sk;
+            }
         }
     }
 
-    // Shadow beats raw ONLY when raw missed or shadow strictly exceeds raw_match (raw wins ties!).
-    if (best_src != 0 && best_sam != nullptr && (nl == 0 || best_m.len > last_match_)) {
-        const int sk = best_sam->emit(best_m.cont_pos, max_k, out);
-        if (sk > 0) {
-            last_match_ = best_m.len;
-            last_source_ = best_src;
-            return sk;
+    if (want_dc) {
+        int32_t dc_stack[64];
+        std::vector<int32_t> dc_dyn;
+        int32_t* dc_buf = dc_stack;
+        if (max_k > 64) {
+            dc_dyn.resize((size_t) max_k);
+            dc_buf = dc_dyn.data();
+        }
+        int dc_src = 0, dc_match = 0;
+        const int dc_k = shadow_->draft_copy->propose(
+            hist_, shadow_->prompt_len, committed_len, shadow_->codec, max_k, dc_buf, dc_src, dc_match);
+        const bool take_dc = dc_k > 0 && (cur_k == 0 ||
+            (last_source_ == 1 && dc_k >= 2 && (last_match_ < 12 || dc_k > cur_k)) ||
+            (last_source_ >= 3 && last_source_ <= 5 && dc_k > cur_k));
+        if (take_dc) {
+            std::copy(dc_buf, dc_buf + dc_k, out);
+            last_match_ = dc_match;
+            last_source_ = dc_src;
+            return dc_k;
         }
     }
-    return nl;
+    return cur_k;
 }
 
-bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_k, SamProposal& out, bool tick_silence) {
+bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_k, SamProposal& out) {
     out = {};
     last_match_ = 0;
     last_source_ = 0;
@@ -2232,17 +2309,17 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
     const int k_cap = std::min(max_k, SamBranch::kMaxCont);
 
     if (!sam_mode_ || !sam_) {
+        // Fallback when sam_mode_ is off: wrap legacy single-chain propose/propose_after into a 1-branch SamProposal.
         int32_t tmp[SamBranch::kMaxCont];
-        int mlen = 0, msrc = 0;
         const int k = (n_extra > 0 && extra != nullptr)
-            ? propose_after(extra, n_extra, k_cap, tmp, &mlen, &msrc)
+            ? propose_after(extra, n_extra, k_cap, tmp)
             : propose(k_cap, tmp);
         if (k <= 0) return false;
-        out.match_len = (n_extra > 0 && extra != nullptr) ? mlen : last_match_;
+        out.match_len = last_match_;
         out.occ_count = 1;
         out.most_recent_end_pos = (uint32_t) last_hit_end_;
         out.hist_len = (uint32_t) (hist_.size() + (size_t) std::max(0, n_extra));
-        out.source = (n_extra > 0 && extra != nullptr) ? msrc : last_source_;
+        out.source = last_source_;
         out.n_branches = 1;
         SamBranch& b0 = out.branches[0];
         b0.next_tok = tmp[0];
@@ -2259,9 +2336,14 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
         return true;
     }
 
+    // 1) Query O(1)-amortized 128K Incremental Suffix Automaton (zero history mutation!).
     bool ok = sam_->query(hist_, extra, n_extra, min_match_, k_cap, out);
     if (ok && cons_single_ > 0) {
-        if ((out.n_branches == 1 && out.match_len < cons_single_) || out.n_branches >= 2) {
+        // Honor optional consensus mode when configured via STRATA_SUFFIX_CONS.
+        if (out.n_branches == 1 && out.match_len < cons_single_) {
+            out = {};
+            ok = false;
+        } else if (out.n_branches >= 2) {
             out = {};
             ok = false;
         }
@@ -2271,6 +2353,7 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
         last_source_ = 1;
     }
 
+    // 2) Optional numeric progression drafter (only when digit0_ >= 0 and n_extra == 0).
     if (digit0_ >= 0 && n_extra == 0) {
         int32_t nb[16];
         const int nn = numeric_progression_draft(hist_, digit0_, std::min(k_cap, 16), nb);
@@ -2297,13 +2380,14 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
         }
     }
 
-    // Lazy JSON/diff/line ShadowSam fallback (reuses local chunked ShadowState)
+    // 3) Lazy JSON/diff ShadowSam fallback (when codec bound & raw match < 12).
     const int cur_k = ok ? out.branches[0].cont_len : 0;
     if ((!ok || cur_k < k_cap || out.match_len < 12) &&
         shadow_ && shadow_->codec.encode != nullptr && shadow_->prompt_len > 0 &&
         hist_.size() + (size_t) std::max(0, n_extra) > shadow_->prompt_len) {
         const size_t n0 = hist_.size();
         if (n_extra > 0 && extra != nullptr) hist_.insert(hist_.end(), extra, extra + n_extra);
+
         if (!shadow_->prompt_tail_checked && shadow_->prompt_len > 0) {
             shadow_->prompt_tail_checked = true;
             const size_t pend = std::min(shadow_->prompt_len, hist_.size());
@@ -2313,7 +2397,7 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
         if (shadow_->cue_scanned < shadow_->prompt_len) shadow_->cue_scanned = shadow_->prompt_len;
         const size_t scan_lim = std::min(n0, hist_.size());
         while (shadow_->cue_scanned < scan_lim) {
-            shadow_->scan_token(hist_[shadow_->cue_scanned], shadow_->json_cue, shadow_->diff_cue, v3_ ? &shadow_->think_cue : nullptr);
+            shadow_->scan_token(hist_[shadow_->cue_scanned], shadow_->json_cue, shadow_->diff_cue);
             ++shadow_->cue_scanned;
         }
         bool want_json = shadow_->json_cue.triggered;
@@ -2328,19 +2412,21 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
             want_json = j_probe.triggered;
             want_diff = d_probe.triggered;
         }
-        const size_t n_avail = std::min(shadow_->prompt_len, hist_.size());
-        const size_t n_chunks = shadow_->num_chunks(n_avail, v3_);
         int best_src = 0;
         ShadowSam::Match best_m{};
         const ShadowSam* best_sam = nullptr;
-        auto consider = [&](const ShadowSam& sam, int src) {
+        auto consider = [&](const ShadowSam& sam, int src) {   // HEAD's chunked shadow index (reply + 32K chunks)
             if (sam.empty()) return;
             const ShadowSam::Match m = sam.match(hist_, min_match_, max_match_);
             if (m.len > best_m.len) { best_m = m; best_src = src; best_sam = &sam; }
         };
-        const bool json_sil = want_json && (tick_silence ? shadow_->json_silence.check_and_tick() : shadow_->json_silence.is_silenced());
-        if (want_json && !json_sil) {
-            if (v3_) { shadow_->ensure_reply_json_built(hist_); consider(shadow_->reply_json_sam, 3); }
+        const size_t n_avail = std::min(shadow_->prompt_len, hist_.size());
+        const size_t n_chunks = shadow_->num_chunks(n_avail, v3_);
+        if (want_json && !shadow_->json_silence.check_and_tick()) {
+            if (v3_) {
+                shadow_->ensure_reply_json_built(hist_);
+                consider(shadow_->reply_json_sam, 3);
+            }
             for (size_t c = 0; c < n_chunks; ++c) {
                 if (!shadow_->chunks[c].json_built) {
                     if (c > 0 && best_src == 3 && best_m.len >= min_match_) break;
@@ -2349,9 +2435,11 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
                 consider(shadow_->chunks[c].json_sam, 3);
             }
         }
-        const bool diff_sil = want_diff && (tick_silence ? shadow_->diff_silence.check_and_tick() : shadow_->diff_silence.is_silenced());
-        if (want_diff && !diff_sil) {
-            if (v3_) { shadow_->ensure_reply_diff_built(hist_); consider(shadow_->reply_diff_sam, 4); }
+        if (want_diff && !shadow_->diff_silence.check_and_tick()) {
+            if (v3_) {
+                shadow_->ensure_reply_diff_built(hist_);
+                consider(shadow_->reply_diff_sam, 4);
+            }
             for (size_t c = 0; c < n_chunks; ++c) {
                 if (!shadow_->chunks[c].diff_built) {
                     if (c > 0 && best_src == 4 && best_m.len >= min_match_) break;
@@ -2360,21 +2448,10 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
                 consider(shadow_->chunks[c].diff_sam, 4);
             }
         }
-        const bool want_line = v3_;
-        const bool line_sil = want_line && (tick_silence ? shadow_->line_silence.check_and_tick() : shadow_->line_silence.is_silenced());
-        if (want_line && !line_sil) {
-            for (size_t c = 0; c < n_chunks; ++c) {
-                if (!shadow_->ensure_chunk_line_checked(hist_, c)) continue;
-                if (!shadow_->chunks[c].line_built) {
-                    if (c > 0 && best_src == 5 && best_m.len >= min_match_) break;
-                    shadow_->ensure_line_chunk_built(hist_, c);
-                }
-                consider(shadow_->chunks[c].line_sam, 5);
-            }
-        }
-        if (best_src != 0 && best_sam != nullptr && (!ok || best_m.len > out.match_len)) {
+        if (best_sam != nullptr && (!ok || best_m.len > out.match_len)) {
+            const ShadowSam& sam = *best_sam;
             int32_t sbuf_sh[SamBranch::kMaxCont];
-            const int sk = best_sam->emit(best_m.cont_pos, k_cap, sbuf_sh);
+            const int sk = sam.emit(best_m.cont_pos, k_cap, sbuf_sh);
             if (sk > 0) {
                 out = {};
                 out.match_len = best_m.len;
@@ -2400,20 +2477,17 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
         }
         if (n_extra > 0 && extra != nullptr) hist_.resize(n0);
     }
+
     return ok && out.n_branches > 0;
 }
 
 bool SuffixDrafter::propose_sam(int max_k, SamProposal& out) {
-    return propose_sam_impl(nullptr, 0, max_k, out, /*tick_silence=*/true);
+    return propose_sam_impl(nullptr, 0, max_k, out);
 }
 
 bool SuffixDrafter::propose_after_sam(const int32_t* extra, int n_extra, int max_k, SamProposal& out) {
     if (n_extra <= 0 || extra == nullptr) return propose_sam(max_k, out);
-    const int prev_match = last_match_, prev_source = last_source_;
-    const bool ok = propose_sam_impl(extra, n_extra, max_k, out, /*tick_silence=*/false);
-    last_match_ = prev_match;
-    last_source_ = prev_source;
-    return ok;
+    return propose_sam_impl(extra, n_extra, max_k, out);
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {
@@ -2429,18 +2503,12 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
 
 int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out,
                                  int* match_out, int* src_out) {
-    if (sam_mode_) {
+    if (sam_mode_) {   // opt-in 128K Incremental SAM (STRATA_R9700_Q4=1 on R9700); off: the code below, unchanged
+        if (match_out != nullptr) *match_out = last_match_;
+        if (src_out != nullptr) *src_out = last_source_;
+        if (n_extra <= 0) return propose(max_k, out);
         SamProposal prop;
-        const bool ok = (n_extra > 0 && extra != nullptr)
-            ? propose_after_sam(extra, n_extra, max_k, prop)
-            : propose_sam(max_k, prop);
-        if (!ok || prop.n_branches <= 0) {
-            if (match_out != nullptr) *match_out = 0;
-            if (src_out != nullptr) *src_out = 0;
-            return 0;
-        }
-        if (match_out != nullptr) *match_out = prop.match_len;
-        if (src_out != nullptr) *src_out = prop.source;
+        if (!propose_after_sam(extra, n_extra, max_k, prop) || prop.n_branches <= 0) return 0;
         const int k = std::min(max_k, prop.branches[0].cont_len);
         for (int i = 0; i < k; ++i) out[i] = prop.branches[0].cont_toks[i];
         return k;

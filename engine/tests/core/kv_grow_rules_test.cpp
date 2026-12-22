@@ -44,12 +44,6 @@ int main() {
         CHECK(t >= c && t <= 131072 && t % 8192 == 0);
     }
     for (int64_t c = 1; c <= 100000; c += 991) CHECK(kv_grow_target(c, 8192, 100000) >= c);
-    // kvg_trim move-undo guard: strictly larger tail slot + fitting occupant only (uniform layers & downgrades skipped)
-    CHECK(kv_trim_should_undo_move(1073152, 1253376, 1073152));   // small L00 expert in large L39 tail slot -> undo
-    CHECK(!kv_trim_should_undo_move(1073152, 1073152, 1073152));  // uniform-layer slots -> no D2D copy needed
-    CHECK(!kv_trim_should_undo_move(1253376, 1122304, 1073152));  // multi-cycle downgrade (src > dst) -> keep tail open
-    CHECK(!kv_trim_should_undo_move(1073152, 1253376, 1122304));  // occupant too large for src_room -> refuse
-    CHECK(!kv_trim_should_undo_move(1073152, 1253376, 0));        // zero-byte blob -> refuse
 
     // kv_ensure_pick_cold_victim: skip smaller-layer cold.back() corks on heterogeneous packs instead of HoL blocking
     {
@@ -99,26 +93,6 @@ int main() {
     CHECK(kv_lend_min_first(128, true, 1200, 1800) == 1800);   // grown elastic K/V: clamp at kvg_top
     CHECK(kv_lend_min_first(128, true, 32, 64) == 128);        // never relax below lend_keep floor
 
-    // new VRAM above the reserve first: whole chunks of what is free past it, none when the flag is off or nothing is past it
-    constexpr uint64_t MiB = 1ull << 20, G = 2 * MiB;
-    CHECK(kv_grow_vram_room(true, 7566 * MiB, 1536 * MiB, G) == 3015);   // RTX 3090 Ti, IQ3_S, 262K q4_0 at start
-    CHECK(kv_grow_vram_room(false, 7566 * MiB, 1536 * MiB, G) == 0);
-    CHECK(kv_grow_vram_room(true, 1536 * MiB, 1536 * MiB, G) == 0);
-    CHECK(kv_grow_vram_room(true, 1000 * MiB, 1536 * MiB, G) == 0);
-    CHECK(kv_grow_vram_room(true, 1537 * MiB, 1536 * MiB, G) == 0);       // less than one chunk past the reserve
-    CHECK(kv_grow_vram_room(true, 1538 * MiB, 1536 * MiB, G) == 1);
-    CHECK(kv_grow_vram_room(true, 8 * MiB, 0, 0) == 0);
-    // the cache gives only what spare chunks and new VRAM do not cover
-    CHECK(kv_grow_from_cache(600, 0, 3015) == 0);
-    CHECK(kv_grow_from_cache(600, 0, 0) == 600);                          // flag off: the old order
-    CHECK(kv_grow_from_cache(600, 100, 450) == 50);
-    CHECK(kv_grow_from_cache(600, 700, 0) == 0);
-    CHECK(kv_grow_from_cache(0, 0, 0) == 0);
-    for (int64_t need = 0; need <= 4096; need += 37)
-        for (int64_t room = 0; room <= 4096; room += 101) {
-            const int64_t c = kv_grow_from_cache(need, 0, room);
-            CHECK(c >= 0 && c <= need && c + room >= need);
-        }
     if (failed) {
         std::fprintf(stderr, "kv_grow_rules_test: %d failed\n", failed);
         return 1;

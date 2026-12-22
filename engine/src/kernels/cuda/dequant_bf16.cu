@@ -17,7 +17,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -291,9 +290,6 @@ bool dequant_wide_on() {
     static const int env = [] { const char* v = std::getenv("STRATA_DEQUANT_WIDE"); return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (g_dequant_wide >= 0) return g_dequant_wide != 0;
     if (env >= 0) return env != 0;
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    return true;   // RDNA3/4: 4-thread-per-block 16B coalesced stores for Q4_K / Q5_K / Q6_K / IQ4_XS (bitwise equal)
-#else
     // 0 unknown, 1 no, 2 yes: sm_61 (measured on a Tesla P40), sm_86 (RTX 3060 / A4000, 0.1.45: short-prompt TTFT -12..-17%,
     // bitwise) and sm_80 (CMP 170HX: a 3,259-token prompt 857 -> 792 ms of GPU time, prompts +4-7%, bitwise)
     static int per_dev[64];
@@ -303,12 +299,13 @@ bool dequant_wide_on() {
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-        // sm_80 is the 0.2.7 addition (#3779): STRATA_DEFAULTS=026 gives it the per-group kernels again, as 0.2.6 had
+        // sm_80 is the 0.2.7 addition (#3779); sm_121 (GB10) measured ~72 ms faster on 4K IQ3_S dense projections,
+        // bitwise (dequant_wide_parity: 360/360 OK).  STRATA_DEFAULTS=026 / STRATA_SM121_PERF=0 / STRATA_DEQUANT_WIDE=0 turn it off.
         per_dev[dev] = (major == 6 && minor == 1) || (major == 8 && minor == 6) ||
-                       (major == 8 && minor == 0 && strata::sm80_default_on(nullptr, strata::qwen_defaults_026())) ? 2 : 1;
+                       (major == 8 && minor == 0 && strata::sm80_default_on(nullptr, strata::qwen_defaults_026())) ||
+                       (strata::is_sm121(major, minor) && strata::sm121_series() && !strata::qwen_defaults_026()) ? 2 : 1;
     }
     return per_dev[dev] == 2;
-#endif
 }
 
 // ---- STRATA_DQ_FAST=1 (opt-in; from android-imdad's fork, commit caa9b00115) ----------------------------------------
@@ -345,11 +342,7 @@ __global__ void __launch_bounds__(256) dequant_q6k_warp_kernel(const uint8_t* __
         put(v, 0, d * sc * (float) (q0 - 32));
         put(v, 1, d * sc * (float) (q1 - 32));
         uint16_t h[2];
-#if defined(__HIPCC__) && defined(_WIN32)
-        __builtin_memcpy(h, v, 4);
-#else
-        std::memcpy(h, v, 4);
-#endif
+        memcpy(h, v, 4);
         packed[i / 2] = (uint32_t) h[0] | ((uint32_t) h[1] << 16);
     }
     *reinterpret_cast<uint4*>(out + r * ld + bi * 256 + gi * 32 + l0) = make_uint4(packed[0], packed[1], packed[2], packed[3]);
@@ -382,11 +375,7 @@ __global__ void __launch_bounds__(256) dequant_iq4xs_warp_kernel(const uint8_t* 
         put(v, 0, dl * (float) kv_iq4nl[q0]);
         put(v, 1, dl * (float) kv_iq4nl[q1]);
         uint16_t h[2];
-#if defined(__HIPCC__) && defined(_WIN32)
-        __builtin_memcpy(h, v, 4);
-#else
-        std::memcpy(h, v, 4);
-#endif
+        memcpy(h, v, 4);
         packed[i / 2] = (uint32_t) h[0] | ((uint32_t) h[1] << 16);
     }
     *reinterpret_cast<uint4*>(out + r * ld + bi * 256 + ib * 32 + l0) = make_uint4(packed[0], packed[1], packed[2], packed[3]);
@@ -402,13 +391,12 @@ bool dq_fast() {
 // bytes (a thread per block wrote 2-byte values 64 bytes apart: ~110 GB/s, a quarter of a prompt projection's time)
 template <typename T>
 __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
-                                    int64_t groups_per_row, int64_t ld, T* __restrict__ out) {
-    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t gpr = (uint32_t) groups_per_row;
-    const uint32_t g = i >> 2, r = g / gpr, gi = g - r * gpr;
-    if (r >= (uint32_t) rows) return;
+                                    int64_t groups_per_row, T* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * groups_per_row * 4) return;
+    const int64_t g = i >> 2, r = g / groups_per_row, gi = g % groups_per_row;
     const int piece = (int) (i & 3);
-    const uint8_t* b = blocks + (row0 + (int64_t) r) * row_bytes + (int64_t) gi * 34;
+    const uint8_t* b = blocks + (row0 + r) * row_bytes + gi * 34;
     const float d = h2f(b);
     const uint16_t* q = (const uint16_t*) (b + 2 + 8 * piece);   // blocks are 2-byte aligned
     __align__(16) T v[8];
@@ -418,7 +406,7 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
         put(v, 2 * k, (float) (int8_t) (w & 0xFF) * d);
         put(v, 2 * k + 1, (float) (int8_t) (w >> 8) * d);
     }
-    uint4* o = (uint4*) (out + (int64_t) r * ld + (int64_t) gi * 32 + 8 * piece);
+    uint4* o = (uint4*) (out + g * 32 + 8 * piece);
 #pragma unroll
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
@@ -427,34 +415,12 @@ template <typename T, bool VEC_OUT>
 __global__ void dequant_q8_0_packed_kernel(const int8_t* __restrict__ qs, const __half* __restrict__ dpl,
                                            int64_t row0, int64_t rows, int64_t cols, int64_t groups_per_row,
                                            int64_t ld, T* __restrict__ out) {
-    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t gpr = (uint32_t) groups_per_row;
-    const uint32_t g = i >> 2, r = g / gpr, gi = g - r * gpr;
-    if (r >= (uint32_t) rows) return;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * groups_per_row * 4) return;
+    const int64_t g = i >> 2, r = g / groups_per_row, gi = g % groups_per_row;
     const int piece = (int) (i & 3);
-    const int64_t gr = row0 + (int64_t) r;
-    const uint8_t* qp = reinterpret_cast<const uint8_t*>(qs + gr * cols + (int64_t) gi * 32 + 8 * piece);
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if constexpr (std::is_same_v<T, H16> && VEC_OUT) {
-        if (((reinterpret_cast<uintptr_t>(qs) | (size_t) cols) & 7u) == 0) {
-            typedef _Float16 dq_h2 __attribute__((ext_vector_type(2)));
-            const _Float16 dh = __builtin_bit_cast(_Float16, __half_as_ushort(dpl[gr * groups_per_row + gi]));
-            const dq_h2 d2 = {dh, dh};
-            const dq_h2 off = {(_Float16) -1152.0f, (_Float16) -1152.0f};
-            const uint2 qw = *reinterpret_cast<const uint2*>(qp);
-            const uint32_t u0 = qw.x ^ 0x80808080u, u1 = qw.y ^ 0x80808080u;
-            const dq_h2 h0 = (__builtin_bit_cast(dq_h2, __builtin_amdgcn_perm(0x64646464u, u0, 0x07010700u)) + off) * d2;
-            const dq_h2 h1 = (__builtin_bit_cast(dq_h2, __builtin_amdgcn_perm(0x64646464u, u0, 0x07030702u)) + off) * d2;
-            const dq_h2 h2 = (__builtin_bit_cast(dq_h2, __builtin_amdgcn_perm(0x64646464u, u1, 0x07010700u)) + off) * d2;
-            const dq_h2 h3 = (__builtin_bit_cast(dq_h2, __builtin_amdgcn_perm(0x64646464u, u1, 0x07030702u)) + off) * d2;
-            *reinterpret_cast<uint4*>(out + (int64_t) r * ld + (int64_t) gi * 32 + 8 * piece) = make_uint4(
-                __builtin_bit_cast(uint32_t, h0), __builtin_bit_cast(uint32_t, h1),
-                __builtin_bit_cast(uint32_t, h2), __builtin_bit_cast(uint32_t, h3));
-            return;
-        }
-    }
-#endif
-    const float d = __half2float(dpl[gr * groups_per_row + gi]);
+    const float d = __half2float(dpl[(row0 + r) * groups_per_row + gi]);
+    const uint8_t* qp = reinterpret_cast<const uint8_t*>(qs + (row0 + r) * cols + gi * 32 + 8 * piece);
     __align__(16) T v[8];
     if (((reinterpret_cast<uintptr_t>(qs) | (size_t) cols) & 7u) == 0) {
         const int2 qw = *reinterpret_cast<const int2*>(qp);
@@ -467,7 +433,7 @@ __global__ void dequant_q8_0_packed_kernel(const int8_t* __restrict__ qs, const 
 #pragma unroll
         for (int k = 0; k < 8; ++k) put(v, k, (float) (int8_t) qp[k] * d);
     }
-    T* dst = out + (int64_t) r * ld + (int64_t) gi * 32 + 8 * piece;
+    T* dst = out + r * ld + gi * 32 + 8 * piece;
     if constexpr (VEC_OUT) {
         uint4* o = reinterpret_cast<uint4*>(dst);
 #pragma unroll
@@ -532,10 +498,9 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
             return;
         }
     }
-    if (type == 8 && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
-        (reinterpret_cast<uintptr_t>(out) & 15) == 0 && (((size_t) ld * sizeof(T)) % 16) == 0 &&
-        4 * total < (1ll << 31)) {
-        dequant_q8_0_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);
+    if (type == 8 && ld == cols && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
+        (reinterpret_cast<uintptr_t>(out) & 15) == 0) {   // contiguous rows only (the kernel writes out + g * 32)
+        dequant_q8_0_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;

@@ -51,11 +51,6 @@ class ThinkEndQuotes(unittest.TestCase):
         # a stray backtick earlier on the line does not turn the one that quotes the tag into a closing one
         self.check("use `run then `" + END + "` and on\n" + END + "\n\nok", "use `run then `" + END + "` and on\n", "ok")
 
-    def test_a_code_span_that_ends_in_a_space_8249(self):
-        self.check("Replace with `x = 1 `" + END + "answer", "Replace with `x = 1 `", "answer")
-        thought = 'run: `tools.opencode_sync({ command: "init" })`'
-        self.check(thought + END + "Repo created. Re-running init:", thought, "Repo created. Re-running init:")
-
     def test_the_end_after_a_quote_and_a_line_break_still_ends(self):
         self.check('she said "yes"' + END + "\n\nanswer", 'she said "yes"', "answer")
 
@@ -123,6 +118,118 @@ class ThinkEndQuotes(unittest.TestCase):
     def test_no_quote_at_all(self):
         self.check("plan" + END + "answer", "plan", "answer")
         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")
+
+    # PR #10195 (AMV007): a call glued to the tag after a closing backtick
+    CALL = "<tool_call>\n<function=edit>\n<parameter=filePath>\nf.js\n</parameter>\n</function>\n</tool_call>"
+    TOOLS = [{"name": "edit", "parameters": {"properties": {"filePath": {"type": "string"}}}}]
+
+    def run_calls(self, text, step, tools=None, recover=True):
+        p = OutputParser(thinking=True, tools=self.TOOLS if tools is None else tools, stream_tools=True, recover=recover)
+        ev = []
+        for k in range(0, len(text), step):
+            ev += p.feed(text[k:k + step])
+        ev += p.finish("stop")
+        return ev, p
+
+    def test_a_call_glued_to_the_tag_after_a_backtick_ends_the_thinking(self):
+        """The model ended its reasoning with an inline code span and put the call straight after the tag on the same
+        line: ``plan `var p = fract(uv) * TAU - 250.0;`</think><tool_call>...``; the heuristic took the tag for a quote
+        and both edits stayed in the reasoning, so the turn ended with no tool calls at all.  (The PR's own test, unchanged.)"""
+        call = self.CALL
+        tools = self.TOOLS
+        text = "plan `var p = fract(uv) * TAU - 250.0;`" + END + call + call
+        for step in (1, 2, 7, 100000):
+            p = OutputParser(thinking=True, tools=tools, stream_tools=True, recover=True)
+            ev = []
+            for k in range(0, len(text), step):
+                ev += p.feed(text[k:k + step])
+            ev += p.finish("stop")
+            self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["edit", "edit"], step)
+            self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"),
+                             "plan `var p = fract(uv) * TAU - 250.0;`", step)
+            self.assertEqual((p.rescued, p.refused), (0, 0), step)
+
+    def test_the_glued_call_after_other_quotes_and_without_recovery(self):
+        for before in ('She said "go."', "it is 'x'", "a `b`", "the `x = 1;`"):
+            text = "plan " + before + END + self.CALL
+            for step in (1, 2, 7, 100000):
+                for recover in (True, False):
+                    ev, _ = self.run_calls(text, step, recover=recover)
+                    self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["edit"], (before, step, recover))
+                    self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"), "plan " + before, (before, step))
+
+    def test_the_glued_call_after_a_code_fence(self):
+        text = "draft:\n```js\nvar p = 1;\n```" + END + self.CALL
+        for step in (1, 2, 7, 100000):
+            ev, _ = self.run_calls(text, step)
+            self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["edit"], step)
+
+    def test_a_quoted_tag_before_a_tool_call_tag_that_is_text_stays_a_quote(self):
+        # the tag after an opening quote and a `<tool_call>` that no call follows: a quotation of the model's own format, as before the PR
+        text = 'the model writes "' + END + '<tool_call>" and then a block\n' + END + "\n\nanswer"
+        for step in (1, 2, 7, 100000):
+            ev, _ = self.run_calls(text, step)
+            self.assertEqual([e.kind for e in ev if e.kind == "tool_call"], [], step)
+            self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "answer", step)
+
+    def test_a_partial_opener_after_the_tag_is_held_until_it_is_known(self):
+        # the text ends inside `<tool_ca` after a quote: no event for it before the next characters; at the end it is the reasoning text it was
+        p = OutputParser(thinking=True, tools=self.TOOLS, recover=True)
+        ev = p.feed("plan `x`" + END + "<tool_ca")
+        self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"), "plan `x`")
+        self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "")
+
+    def test_without_declared_tools_nothing_changes(self):
+        # An opening quote before `</think><tool_call>` without declared tools stays quoted (#10195 gate);
+        # a closed inline code span (`` `x;` ``) before `</think>` ends the thinking (#8249 / #8084).
+        text = "plan `" + END + "<tool_call>"
+        for step in (1, 7, 100000):
+            self.assertEqual(split(text, step), {"reasoning": "plan `" + END + "<tool_call>", "content": ""}, step)
+
+    def test_fenced_code_block_right_after_think_end_never_swallowed_0238(self):
+        """All 4 repro cases from BUG-QWEN4-THINKING-MODE-SWITCH.md: thinking -> fenced code block must close reasoning."""
+        f3 = "`" * 3
+        code = f3 + "python\ndef f(): pass\n" + f3
+        # Case 1: stray odd backtick on prior thinking line + </think> + newline + ```python
+        self.check("Note: check `foo\n" + END + "\n" + code, "Note: check `foo\n", code)
+        # Case 2a: space before closing backtick + </think>```python
+        self.check("Use `foo `" + END + code, "Use `foo `", code)
+        # Case 2b: double-backtick inline code + </think>```python (and prose)
+        self.check("Use `` `foo` ``" + END + code, "Use `` `foo` ``", code)
+        self.check("Use `` `foo` ``" + END + "Answer.", "Use `` `foo` ``", "Answer.")
+        # Case 3: unclosed code fence in thinking + inline backtick ending in ':' + </think>```python
+        self.check(f3 + "python\n# note `a:`" + END + code, f3 + "python\n# note `a:`", code)
+        # Case 4: unclosed quote before </think> followed by ```python code fence
+        self.check('Output: "' + END + code, 'Output: "', code)
+        for text, reasoning, content in (
+            ("Note: check `foo\n" + END + "\n" + code, "Note: check `foo\n", code),
+            ("Use `foo `" + END + code, "Use `foo `", code),
+            ("Use `` `foo` ``" + END + code, "Use `` `foo` ``", code),
+            (f3 + "python\n# note `a:`" + END + code, f3 + "python\n# note `a:`", code),
+            ('Output: "' + END + code, 'Output: "', code),
+        ):
+            with self.subTest(case=text[:25]):
+                self.check_every_split(text, reasoning, content)
+
+    def test_qwen4_special_think_end_token_fast_path_0238(self):
+        """Dedicated special </think> token (Qwen4 248069) closes reasoning immediately via feed_token(is_special=True),
+        while non-special literal quoted text tokens still stay inside reasoning."""
+        p = OutputParser(thinking=True)
+        ev = []
+        # Literal quoted </think> emitted as ordinary text (is_special=False): stays in reasoning
+        ev += p.feed_token('Quote: "', is_special=False)
+        ev += p.feed_token(END, is_special=False)
+        ev += p.feed_token('" and draft `foo', is_special=False)
+        self.assertEqual(p.state, "reasoning")
+        # Real Qwen4 special token 248069 (is_special=True): closes reasoning even right after ` or "
+        ev += p.feed_token(END, is_special=True)
+        self.assertEqual(p.state, "content")
+        ev += p.feed_token("```python\nprint(1)\n```", is_special=False)
+        ev += p.finish()
+        reasoning = "".join(e.text for e in ev if e.kind == "reasoning")
+        content = "".join(e.text for e in ev if e.kind == "content")
+        self.assertEqual(reasoning, 'Quote: "' + END + '" and draft `foo')
+        self.assertEqual(content, "```python\nprint(1)\n```")
 
 
 if __name__ == "__main__":

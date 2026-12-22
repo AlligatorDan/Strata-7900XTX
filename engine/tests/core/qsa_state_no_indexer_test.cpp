@@ -3,6 +3,8 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/layout.hpp"
+#include "strata/core/slot_kv_vmm.hpp"
+#include "strata/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -27,8 +29,8 @@ int main() {
     for (const int64_t max_cells : {int64_t{131072}, int64_t{262144}, int64_t{1048576}}) {
         const uint64_t expected_saved = (uint64_t) (max_cells / s.idx_block) * (uint64_t) s.idx_dim * sizeof(float);
         for (const int64_t ring : {int64_t{0}, int64_t{-1}, int64_t{4096}}) {
-            const uint64_t with_idx = qsa_state_bytes(g, max_cells, false, ring, true);
-            const uint64_t no_idx = qsa_state_bytes(g, max_cells, false, ring, false);
+            const uint64_t with_idx = qsa_state_bytes(g, max_cells, false, ring, false, true, false, true);
+            const uint64_t no_idx = qsa_state_bytes(g, max_cells, false, ring, false, true, false, false);
             CHECK(with_idx > no_idx);
             CHECK(with_idx - no_idx == expected_saved);
         }
@@ -43,31 +45,34 @@ int main() {
         const int64_t max_cells = 262144;
         const uint64_t expected_saved = (uint64_t) (max_cells / s.idx_block) * (uint64_t) s.idx_dim * sizeof(float);
         for (const int64_t ring : {int64_t{-1}, int64_t{0}}) {
-            const uint64_t with_idx = qsa_state_bytes(g, max_cells, false, ring, true);
-            const uint64_t no_idx = qsa_state_bytes(g, max_cells, false, ring, false);
+            const uint64_t with_idx = qsa_state_bytes(g, max_cells, false, ring, false, true, false, true);
+            const uint64_t no_idx = qsa_state_bytes(g, max_cells, false, ring, false, true, false, false);
             CHECK(with_idx - no_idx == expected_saved);
         }
-        const uint64_t ring_with_idx = qsa_state_bytes(g, max_cells, false, 4096, true);
-        const uint64_t ring_no_idx = qsa_state_bytes(g, max_cells, false, 4096, false);
+        const uint64_t ring_with_idx = qsa_state_bytes(g, max_cells, false, 4096, false, true, false, true);
+        const uint64_t ring_no_idx = qsa_state_bytes(g, max_cells, false, 4096, false, true, false, false);
         CHECK(ring_with_idx == ring_no_idx);
     }
 
-    // 3. GPU init + zero check when a CUDA/HIP device is available.
+    // 3. GPU init + zero check when a CUDA device is available.
     qsa_set_kv_resident(0);
     if (cudaFree(nullptr) == cudaSuccess) {
         const int64_t max_cells = 262144;
-        const uint64_t sb_idx = qsa_state_bytes(g, max_cells, false, 0, true);
-        const uint64_t sb_no_idx = qsa_state_bytes(g, max_cells, false, 0, false);
+        const uint64_t sb_idx = qsa_state_bytes(g, max_cells, false, 0, false, true, false, true);
+        const uint64_t sb_no_idx = qsa_state_bytes(g, max_cells, false, 0, false, true, false, false);
         void* base = nullptr;
         CHECK(cudaMalloc(&base, sb_no_idx) == cudaSuccess);
         QsaState shared_rope{};
         QsaState st;
-        const uint64_t used = qsa_state_init(g, max_cells, base, st, &shared_rope, 0, false);
+        const uint64_t used = qsa_state_init(g, max_cells, base, st, &shared_rope, 0, nullptr, nullptr, -1, false);
         CHECK(used > 0 && used <= sb_no_idx);
         CHECK(st.kv_mode == 0);
         CHECK(st.idx_pooled != nullptr);
         CHECK(st.idx_pooled_rows == 2);
         CHECK(st.idx_pooled_allocation_bytes == (size_t) (2 * s.idx_dim * sizeof(float)));
+        if (vmm_available()) {
+            CHECK(!slot_kv_idx_uses_vmm(st.idx_pooled_rows, s.idx_dim, vmm_granularity()));
+        }
         qsa_state_zero(st, g, nullptr);
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
         if (st.host_step) CHECK(cudaFreeHost(st.host_step) == cudaSuccess);
@@ -78,7 +83,7 @@ int main() {
                     (unsigned long long) used, (unsigned long long) sb_no_idx,
                     (long long) st.idx_pooled_rows);
     } else {
-        std::printf("qsa_state_no_indexer_test: sizing checks passed (no GPU device for init check)\n");
+        std::printf("qsa_state_no_indexer_test: sizing checks passed (no CUDA device for init check)\n");
     }
 
     std::printf("qsa_state_no_indexer_test: %s (%d failures)\n", failed == 0 ? "PASS" : "FAIL", failed);

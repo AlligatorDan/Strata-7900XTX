@@ -7,9 +7,6 @@
 
 namespace strata::kernels {
 struct BitplaneHeadHandle;
-namespace cpu {
-class ExpertPool;
-}
 }
 
 namespace strata::core {
@@ -45,7 +42,7 @@ public:
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
     /// Exact 2-stage bit-plane LM head handle (Q8_0 / Q6_K on sm_80+; nullptr if unavailable or disabled).
     strata::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
-    /// Monotonic generation incremented each time `bitplane_` is (re)allocated; lets callers invalidate captured graphs.
+    /// Monotonic generation incremented each time `bitplane_` is allocated or destroyed; lets callers invalidate captured graphs.
     uint64_t bitplane_gen() const { return bitplane_gen_; }
     /// 50/50 P2P output head split across primary `device()` and `peer_device()` (STRATA_PEER_HEAD_SPLIT=1).
     bool is_split() const { return peer_weights_ != nullptr; }
@@ -58,41 +55,21 @@ public:
     void run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
                           void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0) const;
     void materialize_logits(float* head_logits_dev0, int T, void* stream0) const;
-
-    /// Opt-in L3-resident CPU+GPU parallel Q6_K output head (STRATA_CPU_HEAD_ROWS=N, default 0 = off).
-    bool cpu_split_active() const { return cpu_split_ != nullptr; }
-    bool cpu_split_uses_cpu(int ncols) const;
-    int cpu_split_rows() const;
-    int cpu_split_gpu_rows() const;
-    void set_cpu_pool(strata::kernels::cpu::ExpertPool* pool);
-    void wake_cpu() const;
-    void begin_cpu_scope() const;
-    void end_cpu_scope() const;
-    struct CpuScope {
-        const NativeHead* h = nullptr;
-        bool active = false;
-        explicit CpuScope(const NativeHead* p, int ncols = 1)
-            : h(p), active(p && p->cpu_split_uses_cpu(ncols)) {
-            if (active) h->begin_cpu_scope();
-        }
-        ~CpuScope() { if (active) h->end_cpu_scope(); }
-        CpuScope(const CpuScope&) = delete;
-        CpuScope& operator=(const CpuScope&) = delete;
-    };
-    void run_cpu_split(const void* xq, float* head_logits, int ncols, void* stream) const;
+#ifdef STRATA_RTX30_CUDA
+    /// Lazily build exact bit-plane LM head after expert residency is known (only if >= min_free_bytes VRAM free).
+    bool ensure_bitplane(uint64_t min_free_bytes = 2048ull << 20) const;
+#endif  // STRATA_RTX30_CUDA
 
 private:
-    struct CpuSplitState;
-    CpuSplitState* cpu_split_ = nullptr;
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
+#ifdef STRATA_RTX30_CUDA
+    mutable strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
+#else  // not STRATA_RTX30_CUDA: the base text
     strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
-    uint64_t bitplane_gen_ = 0;
-    void* cached_host_ = nullptr;
-    void* cached_host_dev_ = nullptr;
-    uint64_t cached_host_bytes_ = 0;
-    int cached_host_type_ = -1;
+#endif  // STRATA_RTX30_CUDA
+    mutable uint64_t bitplane_gen_ = 0;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;

@@ -221,31 +221,24 @@ class FastExifOrientation(unittest.TestCase):
         base = jpeg((40, 20), None)
         xmp6 = _xmp_app1(6)
 
-        # (a) XMP-only tiff:Orientation="6": fast probe falls back (None), matching whatever Pillow supports
-        # (Pillow >= 11 reads XMP orientation and rotates upright to (20, 40) PNG; Pillow 10 passes through).
+        # (a) XMP-only tiff:Orientation="6": fast probe falls back (None), normalize rotates upright to (20, 40) PNG.
         xmp_only = _inject_segments(base, xmp6)
         self.assertIsNone(Vision._jpeg_exif_rotated_fast(xmp_only))
-        pillow_xmp = Vision._exif_rotated(xmp_only)
+        self.assertIs(Vision._exif_rotated(xmp_only), True)
         out = Vision.normalize(xmp_only)
-        if pillow_xmp:
-            self.assertEqual(out[:8], b"\x89PNG\r\n\x1a\n")
-            self.assertEqual(Image.open(io.BytesIO(out)).size, (20, 40))
-        else:
-            self.assertIs(out, xmp_only)
+        self.assertEqual(out[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(Image.open(io.BytesIO(out)).size, (20, 40))
 
-        # (b) EXIF without Orientation + XMP tiff:Orientation="6" in both segment orders: falls back & matches Pillow.
+        # (b) EXIF without Orientation + XMP tiff:Orientation="6" in both segment orders: falls back & rotates upright.
         for label, segs in (("xmp_then_exif", xmp6 + _exif_app1("<", None)),
                             ("exif_then_xmp", _exif_app1("<", None) + xmp6)):
             with self.subTest(label=label):
                 data = _inject_segments(base, segs)
                 self.assertIsNone(Vision._jpeg_exif_rotated_fast(data))
-                self.assertIs(Vision._exif_rotated(data), pillow_xmp)
+                self.assertIs(Vision._exif_rotated(data), True)
                 out = Vision.normalize(data)
-                if pillow_xmp:
-                    self.assertEqual(out[:8], b"\x89PNG\r\n\x1a\n")
-                    self.assertEqual(Image.open(io.BytesIO(out)).size, (20, 40))
-                else:
-                    self.assertIs(out, data)
+                self.assertEqual(out[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(Image.open(io.BytesIO(out)).size, (20, 40))
 
         # (c) EXIF Orientation=1 + XMP tiff:Orientation="6": EXIF takes precedence over XMP (matches Pillow).
         for label, segs in (("xmp_then_exif1", xmp6 + _exif_app1("<", 1)),

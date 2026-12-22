@@ -53,16 +53,6 @@ engine's free-memory log before using it on a smaller card. If it cannot run (on
 GPU) the engine says so and batches as usual. RTX PRO 5000 owners measured +31% to +39% total throughput with 2 to 4
 clients on one GPU (a RX R9700 run too).
 
-**Short follow-ups on one GPU (opt-in).** With `--batch-mtp`, set `STRATA_SLOT_READ=1` in the engine's
-`env` to let a slot read the new part of a conversation it still holds. This avoids copying the whole history
-back to the main session and then into the slot again. Look for `slot_read=1` in `INFO` and `reads its
-conversation's next turn in its own windows` in the engine log. The first prompt still takes the usual path.
-
-This needs fixed slot KV (streaming with `--kv-resident` works).
-Pictures, pinned prefixes, logprobs and turns longer than `STRATA_SLOT_READ_MAX` new tokens (default 1024)
-use the usual admission. The slot reads at most two tokens per window. If that is slower than copying the
-history and reading in chunks, lower the limit or unset `STRATA_SLOT_READ`.
-
 **With a layer split** (e.g. `"layer_split": "24"` on two GPUs, `"parallel": 2`, `--spec 4 --mtp ...`) it works the
 same way, with the slot drafters on the **last stage's GPU** (where the solo drafter and the head are): each slot gets a
 drafter that shares the solo drafter's weights and owns only its K/V ring and buffers (the engine logs `--batch-mtp: N
@@ -86,6 +76,8 @@ running in batch windows in the first two arms; the pipelined path of the third 
 | `--batch-mtp`, one group | **89.2** | 3, 60 | 3.3 rows, 34.6 ms, 66-67% of the proposals accepted |
 | no `--batch-mtp`, one serial group | 77.3 | 2, 40 | 2.0 rows, 23.7 ms |
 | no `--batch-mtp`, `--batch-groups` unset (the 0.1.41 default: two pipelined groups of one slot) | 77.7 | 1, 20 | one row per group step |
+
+On SYCL with 2x Arc Pro B70 and all experts in VRAM (Swift 1.5 Flash-Next IQ2_XS, `"layer_split": "26"`, `--batch 2`, `--spec 4`), `--batch-mtp` with `--batch-groups 1` against the pipelined default (`--batch-groups 2`), two greedy requests at once: 102.9 against 84.9 tok/s (prose and code) and 84.1 against 74.7 (maths and an edit), each request's text the same as alone.
 
 That is +15.4% for `--batch-mtp` against serial windows without it (95% bootstrap interval of the ratio of medians
 +12.5% to +17.9%) and +14.8% against the pipelined default; the two arms without it tie. One stream alone decodes the
@@ -210,6 +202,10 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
   read the conversation (140 of 173).
 - **More requests than slots** wait for a free one (`/metrics` -> `live.slots` shows each slot: idle, reading or
   decoding, its tokens and tok/s; `live.running` the requests in flight).
+- **Monitor in-flight work with `live.running`.** A long solo read can report `live.state: "reading"`,
+  `live.running: 1` and `live.outside_slots: 1` while every batch slot is idle. `live.outside_slots` is the
+  in-flight count minus the number of non-idle batch slots, floored at zero. It includes requests on the
+  solo path and ones waiting for a slot.
 - **Each admission** reads the request's prompt through the usual prompt path (prompt cache and conversation
   checkpoints included) and produces its first token there; the state is then copied into the slot. Admissions
   are taken one at a time, and **the slots decode between the prompt's chunks**: after each chunk (`--prefill`,
@@ -224,6 +220,14 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
     (same chunk-size reduction order as a smaller `--prefill` chunk; with `--no-prefill-borrow`, decoding slots stay
     100% GPU-resident with unchanged arithmetic). (Latency-budget prefill sizing follows Perence's compute+BW chunk
     sizing, MIT, and vLLM's chunked-prefill token budget, Apache-2.0.)
+  - **Two-way disjoint CUDA Green Contexts (opt-in, one GPU with `--no-prefill-borrow` + `STRATA_BATCH_CONCURRENT_READ=1`):**
+    `STRATA_GREEN_PREFILL_SMS=N` requests prefill SMs. Unset, empty or nonpositive disables the split.
+    Use `--serve` and set `--batch` to at least 2. The planner rounds up to alignment (at least 8 SMs) and caps the request
+    to leave room for decode. Check the startup log for the actual split. Decode streams and graphs use the rest.
+    `STRATA_GREEN_PREFILL_MIN_TOKENS` sets the minimum concurrent chunk size for the prefill partition (default
+    `512` tokens; zero or negative allows every eligible chunk). This needs CUDA 12.4+ headers and a driver with
+    Green Context support including `cuGreenCtxStreamCreate`. Otherwise the engine uses the default streams.
+    (Two-way disjoint partitioning follows Perence, MIT.)
 - **A long prompt gives way to a short one** (#656's cooperative preemption): when a request with a prompt under
   half as long is waiting, the server sends `BYIELD`; at its next chunk boundary the long read stops, the part read
   so far is copied into a slot, the short request is admitted, and the long one then goes on from its slot with the

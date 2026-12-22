@@ -23,7 +23,7 @@ namespace strata::kernels {
 // (1e-30, 1e-5) already gave the argmax in that test; the floor only keeps 1 / t away from overflow at denormal scale.
 constexpr float kSamplerMinTemperature = 1e-4f;
 
-/// Whether a temperature asks for the argmax (the rule above).  One function for the sampler sites in sampler.cu and the host test
+/// Whether a temperature asks for the argmax (the rule above).  One function for the four sites in sampler.cu and the host test
 /// (sampler_greedy_rule_test); written as `!(t >= floor)` so that a NaN is greedy.
 STRATA_SAMPLER_HD inline bool sampler_temperature_greedy(float t) { return !(t >= kSamplerMinTemperature); }
 
@@ -42,10 +42,7 @@ struct SamplerParams {
     bool greedy = false;
     const float* logit_bias = nullptr; // optional device array [n_vocab], added BEFORE penalties/filters; -inf bans
     bool gumbel = false;         // STRATA_SPEC_GUMBEL=1: Gumbel-max pick keyed by (seed, counter, token id) - see sampler.cu
-    bool use_tree_depths = false; // STRATA_MTP_TREE=1: row t uses counter + ((tree_depths_packed >> (4*t)) & 15)
-    uint64_t tree_depths_packed = 0;
 };
-static_assert(sizeof(SamplerParams) % sizeof(int) == 0, "SamplerParams must be int-aligned for device copy");
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
 //
@@ -61,19 +58,6 @@ static_assert(sizeof(SamplerParams) % sizeof(int) == 0, "SamplerParams must be i
 // A verify window's rows need DIFFERENT histories: row t follows the window's drafts 1..t (`penalty_rows`).
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
-
-/// Opt-in STRATA_SPEC_SAMP_RELAX_*: sampled verification with post-filter typical/ratio-to-top1 support readout.
-/// Writes up to `kSpecRelaxMaxK` accepted post-filter token IDs per row into `relax_out` (`[n_tokens][kSpecRelaxMaxK]`,
-/// `-1` padded), sorted by descending target probability. Returns false if the fast split path cannot run.
-inline constexpr int kSpecRelaxMaxK = 8;
-bool sample_tokens_relax(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                         const SamplerParams& p, int* out, int32_t* relax_out,
-                         float relax_tau, float relax_minp, float relax_eps, float relax_delta, int relax_k,
-                         void* stream);
-/// Greedy argmax + exact post-penalty / post-bias draft logit gap (max_val - draft_val) in one pass (STRATA_SPEC_GREEDY_DELTA).
-void sample_tokens_greedy_gaps(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                               const SamplerParams& p, int* out, const int32_t* tok, const int32_t* tree_parent,
-                               float* out_gaps, void* stream);
 
 // Host descriptors, one per non-greedy row; history and logit_bias are device pointers. Keep the descriptor array
 // alive until stream completion. Returns false without launching if the split path cannot be used.
@@ -109,16 +93,6 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                           void* scratch, int32_t* out_id, float* out_prob, void* stream);
 
-// Top-B distinct children (B in 1..4) for coupled Gumbel-Max / greedy MTP tree drafting.
-// `extra_tok` + `n_extra` + `extra_nodes_packed` (4 bits per ancestor node index, chronological) extend
-// `ring[cap-h..cap)` along the node's own root-to-parent path without copying the ring.
-// Writes B distinct token IDs to `out_ids[0..B-1]` (and optionally mapped `m_out_ids[0..B-1]`) and probabilities to `out_probs`.
-void coupled_draft_topk_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
-                               int id_vocab, const SamplerParams* params, const int32_t* ring, int cap,
-                               const int32_t* extra_tok, int n_extra, uint32_t extra_nodes_packed,
-                               const int32_t* step_rec, void* scratch, int B, bool force_greedy,
-                               int32_t* out_ids, int32_t* m_out_ids, float* out_probs, void* stream);
-
 // ---- PROBABILISTIC DRAFT ACCEPTANCE (include/strata/core/spec_prob.hpp, STRATA_SPEC_PROB=1).  Device pointers.
 // The drafter's last step in this mode: as coupled_draft_sample, but the draft is drawn from the chain's distribution
 // q with the drafter's own Philox stream, and q's (id, probability) list goes to qrows + j * kSpecQStride (the
@@ -127,6 +101,45 @@ void coupled_draft_topk_sample(float* logits, int nv, const int32_t* sub_to_id, 
 void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                        const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                        void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale, void* stream);
+// Optional fused CUDA 12.4+ conditional graph tail for MTP step-end kernels (STRATA_MTP_COND_GRAPH=1).
+// When handle != 0, thread 0 evaluates running cumulative probability (or per-step min_p) against cum_dev[1..2]
+// (optionally loaded from mapped m_gate[0..1] when is_init != 0 && m_gate != nullptr), updates handle via
+// cudaGraphSetConditional, and writes early-stop sentinel -2 to m_out[j + 1] before the single __threadfence_system().
+struct MtpCondTail {
+    const float* m_gate = nullptr;
+    float* cum_dev = nullptr;
+    unsigned long long handle = 0;
+    int is_init = 0;
+};
+// Opt-in 2-kernel fast path (STRATA_MTP_FAST_PROB_SAMPLE=1, CUDA): reads top_k dynamically from *params, applies
+// penalties inline without modifying logits, and fuses R_src -> R_dst + tok_dst + mapped m_out/m_prob publish
+// (plus optional MtpCondTail conditional gate) with a single __threadfence_system().
+// Returns false where unavailable (HIP), so caller falls back to spec_draft_sample.
+bool spec_draft_sample_select(const float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
+                              int id_vocab, const SamplerParams* params, int32_t* ring, int cap, int j,
+                              const int32_t* step_rec, void* scratch, const float* R_src, int64_t R_stride,
+                              const int32_t* row_dev, float* R_dst, int32_t* tok_dst, int32_t* out_id,
+                              float* out_prob, int32_t* qrows, int32_t* m_out, float* m_prob, int gate_pick,
+                              float tscale, void* stream, const MtpCondTail* cond = nullptr);
+// Greedy fused argmax + top-1 softmax probability + optional R_src -> R_dst copy + mapped publish + optional
+// MtpCondTail conditional gate in a single launch (sm_90+ 8-CTA cluster with 32-CTA fallback; bit-exact with
+// mtp_greedy_select_prob). Returns false where unavailable (HIP).
+bool mtp_greedy_select_prob_cond(const float* logits, int n_vocab, const int32_t* dvocab,
+                                 const float* R_src, int64_t R_stride, const int32_t* row_dev,
+                                 float* R_dst, int32_t* out_ids, float* out_probs,
+                                 int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
+                                 void* scratch, const MtpCondTail* cond, void* stream);
+// CUDA 12.4+ conditional graph helper (STRATA_MTP_COND_GRAPH=1): adds a 1-thread kernel node to `graph` depending on
+// `dep_node` that updates running cumulative probability in `cum_dev[0]` from `probs_dev[0]`, sets conditional handle
+// `handle_bits` (0 or 1) using runtime thresholds `(min_p, cum_tau)` from mapped `m_gate[0..1]` (or pre-staged
+// `cum_dev[1..2]` when `m_gate == nullptr`), and writes early-stop sentinel -2 to `m_out[next_j]` if stopping.
+// Returns cudaError_t (0 == cudaSuccess; -1 if unsupported).
+int mtp_cond_add_gate_node(void* graph, void* dep_node, void** out_node, const float* probs_dev, float* cum_dev,
+                           const float* m_gate, int32_t* m_out, int next_j, int is_init,
+                           unsigned long long handle_bits);
+// Stream-capturable variant of mtp_cond_add_gate_node (for cudaStreamBeginCaptureToGraph fallback paths).
+void mtp_cond_launch_gate(const float* probs_dev, float* cum_dev, const float* m_gate, int32_t* m_out,
+                          int next_j, int is_init, unsigned long long handle_bits, void* stream);
 // The verify window's head under rejection sampling: row t (< n_tokens - 1) judges the draft dtok[t] (n_tokens - 1
 // ids, device); rows < n_q have the drafter's list at qbuf + t * kSpecQStride (device), the others are point masses.
 // out[t] = the draft when kept, the residual sample when not, a plain sample on the last row; `p.counter` is the
@@ -169,25 +182,6 @@ inline void penalty_rows(const int32_t* tail, int64_t n_tail, const int32_t* win
         for (int j = 0; j < take; ++j) {
             const int64_t i = avail - take + j;                     // index into (tail, window)
             row[h - take + j] = i < n_tail ? tail[i] : window[i - n_tail];
-        }
-    }
-}
-
-// Tree variant of penalty_rows: row u gets the last h tokens of `tail` followed by the chronological
-// root-to-u path tokens `tok[root], ..., tok[u]` (0-ULP identical to sequential T=1 decode).
-inline void penalty_rows_tree(const int32_t* tail, int64_t n_tail, const int32_t* tok,
-                              const int32_t* parent, int T, int h, int32_t* out) {
-    for (int u = 0; u < T; ++u) {
-        int32_t chain[16];
-        int len = 0;
-        for (int v = u; v >= 0 && len < 16; v = parent[v]) chain[len++] = tok[v];
-        int32_t* row = out + (size_t) u * (size_t) h;
-        const int64_t avail = n_tail + len;
-        const int take = (int) std::min<int64_t>(h, avail);
-        std::fill(row, row + (h - take), -1);
-        for (int j = 0; j < take; ++j) {
-            const int64_t i = avail - take + j;
-            row[h - take + j] = i < n_tail ? tail[i] : chain[len - 1 - (int) (i - n_tail)];
         }
     }
 }

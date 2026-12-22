@@ -1,8 +1,11 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
+import contextlib
+import io
 import threading
 import unittest
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT,
-                          REASONING_WRAP_UP, parse_reasoning_loop_recovery,
+from pathlib import Path
+from serve.frontend import ChatTemplate
+from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT, REASONING_WRAP_UP,
                           reasoning_repeat_coverage, focused_recovery_prompt)
 
 
@@ -117,11 +120,26 @@ class ReasoningLoopRecovery(unittest.TestCase):
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
         service.reasoning_loop_recovery = "stop"
-        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
         self.assertEqual(len(engine.calls), 1)                   # no second pass
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertLess(events[-1][1]['completion_tokens'], 20000)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+        self.assertIn("the thinking repeated the same passages", out.getvalue())
+        self.assertNotIn("reached max tokens while still thinking", out.getvalue())
+
+    def test_single_token_stop_does_not_log_budget_advice(self):
+        service = Service(RecordingEngine(self.tok, ['x' * 1000]), self.tok, None)
+        service.answer_room = False
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(events[-1][1]['finish'], 'length')
+        self.assertLess(events[-1][1]['completion_tokens'], 1000)
+        self.assertIn("the reply repeated one token", out.getvalue())
+        self.assertNotIn("reached max tokens while still thinking", out.getvalue())
 
     def test_stop_mode_ends_a_loop_written_as_one_long_word(self):
         """#1753: the word count never sees the digits, so only the tail's period ends the reply."""
@@ -170,15 +188,23 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(len(engine.calls), 1)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
 
-    def test_missing_native_high_hint_skips_recovery(self):
-        engine = RecordingEngine(self.tok, [self.loop])
+    def test_missing_native_high_hint_wraps_up_the_thinking(self):
+        """#8669: no xhigh sentence to swap: the loop is closed the way the thinking budget closes it (wrap-up and
+        </think>, the prompt itself untouched) and the model answers, instead of thinking on in the loop to the cap."""
+        engine = RecordingEngine(self.tok, [self.loop, 'Short answer.'])
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
         service.reasoning_loop_recovery = True
         ids = self.tok.encode('<|im_start|>user\nTask<|im_end|>\n', parse_special=True)
         events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 1)
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+        self.assertEqual(len(engine.calls), 2)
+        second = engine.calls[1][0]
+        self.assertEqual(second[:len(ids)], ids)
+        self.assertTrue(self.tok.decode(second).endswith(REASONING_WRAP_UP))
+        self.assertLess(events[-1][1]['completion_tokens'], 40000)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertIn('Short answer.', ''.join(e.text for kind, e in events
+                                               if kind == 'event' and e.kind == 'content'))
 
     def test_cancel_during_reasoning_does_not_start_recovery(self):
         engine = RecordingEngine(self.tok, [self.loop, 'Unused'])
@@ -221,201 +247,145 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(engine.calls[1][1], 40000 - len(retained))
         self.assertNotIn('</think>', self.tok.decode(engine.calls[1][0]))
 
-    # Qwen4-35B-A3B's template writes only `Reasoning effort is set to X.`, before the tools block if any
-    def qwen4_ids(self, effort, tools=False, after=''):
-        system = 'Reasoning effort is set to ' + effort + '.' + after + ('\n\n# Tools\n\nYou may call one tool.' if tools else '')
-        return self.tok.encode('<|im_start|>system\n' + system + '<|im_end|>\n<|im_start|>user\nSolve this unchanged task'
-                               '<|im_end|>\n<|im_start|>assistant\n<think>\n', parse_special=True)
+    def qwen4_ids(self, effort, tools=False, after='', extra_system=None):
+        system = (f'Reasoning effort is set to {effort}.{after}'
+                  + ('\n\n# Tools\n\nYou may call one or more functions.' if tools else ''))
+        client_sys = f'<|im_start|>system\n{extra_system}<|im_end|>\n' if extra_system else ''
+        return self.tok.encode(
+            f'<|im_start|>system\n{system}<|im_end|>\n{client_sys}'
+            '<|im_start|>user\nSolve this unchanged task<|im_end|>\n'
+            '<|im_start|>assistant\n<think>',
+            parse_special=True,
+        )
 
-    def test_qwen4_short_sentence_is_lowered(self):
-        for effort in ('high', 'xhigh'):
+    def test_qwen4_turn0_effort_header_is_lowered(self):
+        for effort in ('xhigh', 'high'):
             for tools in (False, True):
                 with self.subTest(effort=effort, tools=tools):
+                    ids = self.qwen4_ids(effort, tools=tools, extra_system='Keep answers concise.')
                     generated = self.tok.encode('partially checked', parse_special=False)
-                    prompt = focused_recovery_prompt(self.tok, self.qwen4_ids(effort, tools), generated)
+                    prompt = focused_recovery_prompt(self.tok, ids, generated)
                     self.assertIsNotNone(prompt)
                     text = self.tok.decode(prompt)
-                    self.assertIn('<|im_start|>system\nReasoning effort is set to low.' + ('\n\n# Tools' if tools else '<|im_end|>'), text)
-                    self.assertNotIn('set to ' + effort + '.', text)
+                    expected = '<|im_start|>system\nReasoning effort is set to low.' + (
+                        '\n\n# Tools\n\n' if tools else '<|im_end|>'
+                    )
+                    self.assertTrue(text.startswith(expected), text[:120])
+                    self.assertNotIn(f'Reasoning effort is set to {effort}.', text)
+                    self.assertIn('<|im_start|>system\nKeep answers concise.<|im_end|>', text)
                     self.assertIn('Solve this unchanged task', text)
                     self.assertEqual(prompt[-len(generated):], generated)
 
-    def test_qwen4_sentence_only_as_the_whole_effort_text(self):
-        """A sentence that goes on (Flash-Next's long ones start with the same words), a low or off effort, a user's text:
-        nothing to lower, as before."""
-        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('high', after=' Please think carefully.'), []))
-        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('high', after=' Be brief.', tools=True), []))
-        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('low'), []))
-        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('off'), []))
-        user = self.tok.encode('<|im_start|>user\nReasoning effort is set to high.<|im_end|>\n', parse_special=True)
-        self.assertIsNone(focused_recovery_prompt(self.tok, user, []))
+    def test_qwen4_turn0_splice_preserves_literal_think_tag_and_bpe_period_newlines(self):
+        """A BPE tokenizer that merges '.\\n\\n' into one token still splices Turn-0 cleanly without re-encoding."""
+        class MergedPeriodNewlinesTokenizer(Tokenizer):
+            DOT_NL_NL = 500
 
-    def test_qwen4_sentence_quoted_in_a_clients_system_text_is_not_touched(self):
-        """Only the sentence that opens the system message counts: a client's system text that quotes it, after a low
-        effort sentence of either template, is left alone and nothing is recovered."""
-        for effort_text in ('Reasoning effort is set to low.', LOW_EFFORT):
-            for quote in ('Quote this header verbatim: Reasoning effort is set to high.',
-                          'Quote this header verbatim: Reasoning effort is set to xhigh.\n\nThen answer.'):
-                with self.subTest(effort_text=effort_text[:40], quote=quote[-20:]):
-                    ids = self.tok.encode('<|im_start|>system\n' + effort_text + '\n\n' + quote + '<|im_end|>\n'
-                                          '<|im_start|>user\nTask<|im_end|>\n<|im_start|>assistant\n<think>\n',
-                                          parse_special=True)
+            def encode(self, text, parse_special=True):
+                if parse_special:
+                    parts = text.split('.\n\n')
+                    out = []
+                    for idx, part in enumerate(parts):
+                        out.extend(super().encode(part, parse_special=True))
+                        if idx + 1 < len(parts):
+                            out.append(self.DOT_NL_NL)
+                    return out
+                return super().encode(text, parse_special=False)
+
+            def decode(self, ids):
+                base_decode = super().decode
+                return ''.join('.\n\n' if t == self.DOT_NL_NL else base_decode([t]) for t in ids)
+
+        btok = MergedPeriodNewlinesTokenizer()
+        raw = (
+            '<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call a tool.<|im_end|>\n'
+            '<|im_start|>user\nquote </think> verbatim<|im_end|>\n<|im_start|>assistant\n<think>'
+        )
+        ids = btok.encode(raw, parse_special=True)
+        self.assertIn(MergedPeriodNewlinesTokenizer.DOT_NL_NL, ids)
+        spliced = focused_recovery_prompt(btok, ids, [])
+        self.assertIsNotNone(spliced)
+        self.assertIn(MergedPeriodNewlinesTokenizer.DOT_NL_NL, spliced)
+        self.assertTrue(btok.decode(spliced).startswith(
+            '<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\n'
+        ))
+        self.assertIn('quote </think> verbatim', btok.decode(spliced))
+
+    def test_qwen4_quoted_text_and_non_headers_are_never_matched(self):
+        """Adversarial negative tests: quoted headers in user or client system text, extended sentences,
+        non-tool trailing text, and low/off efforts must never match."""
+        # Quoted exact Turn-0 header inside a user message after a low Turn-0 header
+        quoted_user = self.tok.encode(
+            '<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n'
+            '<|im_start|>user\nQuote this verbatim: <|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>'
+            '<|im_end|>\n<|im_start|>assistant\n<think>',
+            parse_special=True,
+        )
+        self.assertIsNone(focused_recovery_prompt(self.tok, quoted_user, []))
+
+        # User-only prompt containing the Qwen4 effort sentence
+        user_only = self.tok.encode(
+            '<|im_start|>user\nReasoning effort is set to xhigh.<|im_end|>\n', parse_special=True
+        )
+        self.assertIsNone(focused_recovery_prompt(self.tok, user_only, []))
+
+        # Quoted Qwen4 effort sentence inside client system text after low effort (Flash-Next or Qwen4)
+        for lead in ('Reasoning effort is set to low.', LOW_EFFORT):
+            for quoted in ('Reasoning effort is set to xhigh.', 'Reasoning effort is set to high.'):
+                with self.subTest(lead=lead[:32], quoted=quoted):
+                    ids = self.tok.encode(
+                        f'<|im_start|>system\n{lead}\n\nQuote verbatim: {quoted}<|im_end|>\n'
+                        '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>',
+                        parse_special=True,
+                    )
                     self.assertIsNone(focused_recovery_prompt(self.tok, ids, []))
 
-    def test_qwen4_loop_recovers_once_with_low_effort(self):
-        engine = RecordingEngine(self.tok, [self.loop, 'Verified.\n</think>\nComplete solution.'])
-        service = Service(engine, self.tok, None)
-        service.answer_room = False      # these cases test the loop guards at the cap itself
-        service.reasoning_loop_recovery = "recover"
-        events = list(service.run(self.qwen4_ids('high'), True, [], 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 2)
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
-        self.assertIn('Reasoning effort is set to low.<|im_end|>', self.tok.decode(engine.calls[1][0]))
+        # Client system prompt starting with the sentence followed by non-tool instructions
+        # (e.g., Flash-Next medium effort where the template adds no effort header)
+        client_starts = self.tok.encode(
+            '<|im_start|>system\nReasoning effort is set to xhigh.\n\nFollow these custom rules.<|im_end|>\n'
+            '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n',
+            parse_special=True,
+        )
+        self.assertIsNone(focused_recovery_prompt(self.tok, client_starts, []))
 
-    def test_a_loop_with_nothing_to_lower_is_said_once(self):
-        import contextlib
-        import io
-        engine = RecordingEngine(self.tok, [self.loop])
-        service = Service(engine, self.tok, None)
-        service.answer_room = False      # these cases test the loop guards at the cap itself
-        service.reasoning_loop_recovery = "recover"
-        ids = self.tok.encode('<|im_start|>user\nTask<|im_end|>\n', parse_special=True)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 1)
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
-        self.assertEqual(out.getvalue().count('no effort sentence to lower: going on (reasoning_loop_recovery)'), 1)
+        # Separate Turn-1 system message quoting the header after a Turn-0 low header
+        self.assertIsNone(focused_recovery_prompt(
+            self.tok, self.qwen4_ids('low', extra_system='Reasoning effort is set to xhigh.'), []
+        ))
 
-    def test_wrap_mode_closes_thinking_on_qwen4_header_with_prefix_reuse(self):
-        qwen4_ids = self.tok.encode(
-            '<|im_start|>system\nReasoning effort is set to xhigh.'
-            '<|im_end|>\n<|im_start|>user\nSolve this task<|im_end|>\n'
-            '<|im_start|>assistant\n<think>', parse_special=True)
-        sampler = {'temperature': 1.0, 'top_p': .95, 'top_k': 20, 'presence_penalty': 0.0}
-        engine = RecordingEngine(self.tok, [self.loop, 'Final answer.'])
-        service = Service(engine, self.tok, None)
-        service.answer_room = True       # real default: budget is cleared when loop wrap triggers
-        service.reasoning_loop_recovery = "wrap"
-        events = list(service.run(qwen4_ids, True, [], 40000, sampler, threading.Event()))
-        self.assertEqual(len(engine.calls), 2)
-        self.assertEqual(events[-1][1]['finish'], 'stop')
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
-        self.assertEqual(service.history[-1]['reasoning_recoveries'], 1)
-        self.assertGreaterEqual(service.history[-1]['reasoning_repeat_coverage'], .25)
-        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
-        self.assertEqual(content, 'Final answer.')
-        extra = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
-        self.assertEqual(engine.calls[1][0][:len(qwen4_ids)], qwen4_ids)
-        self.assertEqual(engine.calls[1][0][-len(extra):], extra)
-        self.assertIs(engine.sampling_objects[1], sampler)
-        self.assertEqual(sampler['presence_penalty'], 0.0)
+        # Sentences that continue past the period, and low/off headers
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('high', after=' Please think carefully.'), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('xhigh', after=' Be thorough.', tools=True), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('low'), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('off'), []))
 
-    def test_wrap_mode_allows_tool_call_after_qwen4_high_effort_loop(self):
-        qwen4_ids = self.tok.encode(
-            '<|im_start|>system\nReasoning effort is set to high.'
-            '<|im_end|>\n<|im_start|>user\nRun check<|im_end|>\n'
-            '<|im_start|>assistant\n<think>', parse_special=True)
-        tools = [{'name': 'run_cmd', 'parameters': {'type': 'object', 'properties': {'cmd': {'type': 'string'}}}}]
-        tool_reply = '<tool_call>\n<function=run_cmd>\n<parameter=cmd>\necho ok\n</parameter>\n</function>\n</tool_call>'
-        engine = RecordingEngine(self.tok, [self.loop, tool_reply])
-        service = Service(engine, self.tok, None)
-        service.answer_room = False
-        service.reasoning_loop_recovery = "wrap"
-        events = list(service.run(qwen4_ids, True, tools, 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 2)
-        self.assertEqual(events[-1][1]['finish'], 'stop')
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
-        calls = [e.call for kind, e in events if kind == 'event' and e.kind == 'tool_call']
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0].name, 'run_cmd')
-        self.assertEqual(calls[0].arguments, {'cmd': 'echo ok'})
-
-    def test_wrap_mode_never_fires_on_novel_long_reasoning(self):
-        novel = ' '.join(f'step{i}' for i in range(3500)) + '\n</think>\nDone.'
-        engine = RecordingEngine(self.tok, [novel])
-        service = Service(engine, self.tok, None)
-        service.answer_room = False
-        service.reasoning_loop_recovery = "wrap"
-        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 1)
-        self.assertEqual(events[-1][1]['finish'], 'stop')
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
-        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
-        self.assertEqual(content, 'Done.')
-
-    def test_wrap_mode_handles_periodic_tail_and_respects_max_new(self):
-        periodic = 'Digits: ' + '58747693387' * 3000
-        engine = RecordingEngine(self.tok, [periodic, '42'])
-        service = Service(engine, self.tok, None)
-        service.answer_room = False
-        service.reasoning_loop_recovery = "wrap"
-        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 2)
-        self.assertEqual(events[-1][1]['finish'], 'stop')
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
-        self.assertLess(events[-1][1]['completion_tokens'], 5000)
-        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
-        self.assertEqual(content, '42')
-
-    def test_wrap_mode_stops_cleanly_when_no_room_left_for_wrap_up(self):
-        engine = RecordingEngine(self.tok, [self.loop, 'Unused'])
-        service = Service(engine, self.tok, None)
-        service.answer_room = False
-        service.reasoning_loop_recovery = "wrap"
-        events = list(service.run(self.ids, True, [], 2060, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 1)
-        self.assertEqual(events[-1][1]['finish'], 'length')
-        self.assertLessEqual(events[-1][1]['completion_tokens'], 2060)
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
-
-    def test_wrap_mode_works_with_multimodal_embeddings(self):
-        engine = RecordingEngine(self.tok, [self.loop, 'Image described.'])
-        service = Service(engine, self.tok, None)
-        service.answer_room = False
-        service.reasoning_loop_recovery = "wrap"
-        service.embeddings.path = '/tmp/fake-embeddings.bin'
-        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 2)
-        self.assertEqual(events[-1][1]['finish'], 'stop')
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
-        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
-        self.assertEqual(content, 'Image described.')
-
-    def test_wrap_mode_is_once_and_never_extends_output_limit(self):
-        engine = RecordingEngine(self.tok, [self.loop, self.loop])
-        service = Service(engine, self.tok, None)
-        service.answer_room = False
-        service.reasoning_loop_recovery = "wrap"
-        events = list(service.run(self.ids, True, [], 8192, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 2)
-        self.assertEqual(events[-1][1]['finish'], 'length')
-        self.assertEqual(events[-1][1]['completion_tokens'], 8192)
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
-
-    def test_wrap_mode_cancel_does_not_start_second_pass(self):
-        engine = RecordingEngine(self.tok, [self.loop, 'Unused'])
-        service = Service(engine, self.tok, None)
-        service.answer_room = False
-        service.reasoning_loop_recovery = "wrap"
-        cancel = threading.Event()
-        events = []
-        for event in service.run(self.ids, True, [], 40000, {}, cancel):
-            events.append(event)
-            if event[0] == 'event':
-                cancel.set()
-        self.assertEqual(len(engine.calls), 1)
-        self.assertEqual(events[-1][1]['finish'], 'cancel')
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
-
-    def test_parse_reasoning_loop_recovery_modes(self):
-        self.assertIs(parse_reasoning_loop_recovery(False), False)
-        self.assertEqual(parse_reasoning_loop_recovery(True), 'recover')
-        for mode in ('stop', 'recover', 'wrap'):
-            self.assertEqual(parse_reasoning_loop_recovery(mode), mode)
-        for bad in ('invalid', None, 1, ''):
-            with self.assertRaises(ValueError):
-                parse_reasoning_loop_recovery(bad)
+    def test_qwen4_rendered_template_recovers_in_service_run(self):
+        qwen4_tpl = Path(__file__).resolve().parents[1] / 'tests' / 'data' / 'qwen4' / 'chat_template.jinja'
+        ct = ChatTemplate(qwen4_tpl)
+        tools = [{'type': 'function', 'function': {'name': 'lookup', 'description': 'Look up.',
+                                                   'parameters': {'type': 'object', 'properties': {}}}}]
+        for effort in ('xhigh', 'high'):
+            for use_tools in (False, True):
+                with self.subTest(effort=effort, tools=use_tools):
+                    rendered = ct.render(
+                        [{'role': 'system', 'content': 'Quote: Reasoning effort is set to xhigh.'},
+                         {'role': 'user', 'content': 'Solve this task.'}],
+                        tools=tools if use_tools else None,
+                        reasoning_effort=effort,
+                    )
+                    ids = self.tok.encode(rendered, parse_special=True)
+                    engine = RecordingEngine(self.tok, [self.loop, 'Done.</think>Complete answer.'])
+                    service = Service(engine, self.tok, ct)
+                    service.answer_room = False
+                    service.reasoning_loop_recovery = 'recover'
+                    events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+                    self.assertEqual(len(engine.calls), 2)
+                    self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+                    second = self.tok.decode(engine.calls[1][0])
+                    self.assertTrue(second.startswith('<|im_start|>system\nReasoning effort is set to low.'))
+                    # Client's Turn-1 system message quoting xhigh stays untouched.
+                    self.assertIn('<|im_start|>system\nQuote: Reasoning effort is set to xhigh.<|im_end|>', second)
 
 
 if __name__ == '__main__':

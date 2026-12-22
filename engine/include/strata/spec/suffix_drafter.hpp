@@ -70,7 +70,7 @@ struct SamProposal {
     uint32_t occ_count           = 0;  ///< total occurrences of matched suffix with a continuation
     uint32_t most_recent_end_pos = 0;  ///< most recent end position of matched suffix in history
     uint32_t hist_len            = 0;  ///< history length at query time (for recency computation)
-    int32_t  source              = 0;  ///< 0=none, 1=sam_raw, 2=numeric, 3=json_shadow, 4=diff_shadow, 5=line_shadow
+    int32_t  source              = 0;  ///< 0=none, 1=sam_raw, 2=numeric, 3=json_shadow, 4=diff_shadow
     int32_t  n_branches          = 0;  ///< 0..3 distinct continuation branches, sorted best-first
     SamBranch branches[kMaxBranches];
 };
@@ -103,13 +103,20 @@ public:
     static bool v3_default();
     void set_v3(bool on) { v3_ = on; }
     bool v3_enabled() const { return v3_; }
-    /// Opt-in 128K O(1)-amortized Incremental Suffix Automaton mode (STRATA_SUFFIX_SAM=1, default false).
+
+    /// Opt-in 128K O(1)-amortized Incremental Suffix Automaton mode (default false; enabled under STRATA_R9700_Q4=1 on R9700).
     static void set_sam_default(bool on);
     static bool sam_default();
     void set_sam_mode(bool on);
     bool sam_mode() const { return sam_mode_; }
     size_t sam_state_count() const;
     size_t sam_memory_bytes() const;
+    /// Opt-in causal JSON-schema & source-offset copy proposer (STRATA_DRAFT_COPY=1; unset/0 = off).
+    /// Pure host C++20 (0 B VRAM), lazily armed on JSON structural cues with zero decode/encode calls on prose.
+    static void set_draft_copy_default(bool on);
+    static bool draft_copy_default();
+    void set_draft_copy(bool on) { draft_copy_ = on; }
+    bool draft_copy_enabled() const { return draft_copy_; }
     ~SuffixDrafter();
     SuffixDrafter(SuffixDrafter&&) noexcept;
     SuffixDrafter& operator=(SuffixDrafter&&) noexcept;
@@ -145,16 +152,27 @@ public:
                       int* match_out = nullptr, int* src_out = nullptr);
 
     /// Multi-branch 128K Incremental SAM query at the end of history (falls back cleanly if sam_mode_ is off).
+    /// Returns true iff at least one branch matched (out.n_branches > 0).
     bool propose_sam(int max_k, SamProposal& out);
-    /// Multi-branch 128K Incremental SAM query for history followed by `extra[0..n_extra-1]` without mutating history.
+
+    /// Multi-branch 128K Incremental SAM query for history followed by `extra[0..n_extra-1]` in O(n_extra) time.
+    /// Does not mutate history or SAM state. Returns true iff at least one branch matched.
     bool propose_after_sam(const int32_t* extra, int n_extra, int max_k, SamProposal& out);
 
     /// Length of the match behind the last proposal (0 if none); a numeric proposal reports max_match.
     int last_match() const { return last_match_; }
-    /// 0 = none, 1 = raw suffix lookup, 2 = numeric progression, 3 = json_shadow, 4 = diff_shadow, 5 = line_shadow
+    /// 0 = none, 1 = raw suffix lookup, 2 = numeric progression, 3 = json_shadow, 4 = diff_shadow, 5 = line_shadow,
+    /// 6 = draft_copy_schema, 7 = draft_copy_source
     int last_source() const { return last_source_; }
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
+    /// Total occupied slots across the 3-gram and 6-gram hash tables (diagnostic/test helper).
+    size_t occupied_slots() const {
+        size_t n = 0;
+        for (const Slot& s : table_) if (s.key != 0) ++n;
+        for (const Slot& s : table6_) if (s.key != 0) ++n;
+        return n;
+    }
 
 private:
     struct Slot {
@@ -165,25 +183,31 @@ private:
     struct ShadowState;
     struct SamEngine;
 
-    Slot* find_slot(std::vector<Slot>& tab, uint64_t key, bool insert);
+    Slot* find_slot(std::vector<Slot>& tab, uint64_t key, bool insert,
+                    std::vector<uint32_t>* touched = nullptr, bool* dense = nullptr);
     uint64_t key3_at(size_t end) const;
     uint64_t key6_at(size_t end) const;
     int propose_plain(int max_k, int32_t* out);
     int propose_consensus(int max_k, int32_t* out);
     int propose_impl(size_t committed_len, int max_k, int32_t* out, bool tick_silence);
-    bool propose_sam_impl(const int32_t* extra, int n_extra, int max_k, SamProposal& out, bool tick_silence);
+    bool propose_sam_impl(const int32_t* extra, int n_extra, int max_k, SamProposal& out);
 
     int min_match_, max_match_;
     size_t capacity_tokens_ = 1u << 19;
     bool v2_ = true;                  // the #8211 index (v2_default() when made)
     bool v3_ = false;                 // opt-in Stage 3A generalization (v3_default() when made)
-    bool sam_mode_ = false;           // opt-in 128K Incremental SAM (STRATA_SUFFIX_SAM=1)
+    bool sam_mode_ = false;           // opt-in 128K Incremental SAM (STRATA_R9700_Q4=1)
+    bool draft_copy_ = false;         // opt-in STRATA_DRAFT_COPY=1 causal schema + source-offset proposer
     int ways_ = WAYS;                 // WAYS, or 4 (the released index)
     int cons_single_ = 0;
     int digit0_ = -1;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;         // 3-gram index
     std::vector<Slot> table6_;        // 6-gram index (unique matches in long code files!)
+    std::vector<uint32_t> touched3_;  // occupied indices in table_ while sparse (< 12.5% load) for O(n) reset
+    std::vector<uint32_t> touched6_;  // occupied indices in table6_ while sparse (< 12.5% load) for O(n) reset
+    bool dense3_ = false;
+    bool dense6_ = false;
     size_t mask_ = 0;
     int last_match_ = 0;
     int last_source_ = 0;

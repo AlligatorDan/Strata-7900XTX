@@ -1,4 +1,4 @@
-// The sampler's greedy rule (sampler.hpp sampler_temperature_greedy, src/kernels/cuda/sampler.cu): a temperature
+// The sampler's greedy rule (sampler.hpp sampler_temperature_greedy, the four sites in src/kernels/cuda/sampler.cu): a temperature
 // <= 0, NaN or below kSamplerMinTemperature is the argmax.  The old test `t <= 0` let a NaN through into the sampled path, where
 // `t > 0 ? 1 / t : 0` made inv_t = 0: a uniform draw over the top-k list.  Header-only, CPU, no GPU or model; the GPU side is
 // sampler_parity fixture 1b.

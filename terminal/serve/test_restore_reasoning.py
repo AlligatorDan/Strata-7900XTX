@@ -65,16 +65,6 @@ class RestoreReasoning(unittest.TestCase):
                             {"role": "user", "content": "q2"}])
         self.assertIn("<think>\n\n</think>\n\nanother answer", prompt)
 
-    def test_opt_out_disables_restore_reasoning(self):
-        self.svc.restore_reasoning = False
-        try:
-            self.chat([{"role": "user", "content": "q1"}])
-            prompt = self.chat([{"role": "user", "content": "q1"}, {"role": "assistant", "content": "the answer"},
-                                {"role": "user", "content": "q2"}])
-            self.assertIn("<think>\n\n</think>\n\nthe answer", prompt)
-        finally:
-            self.svc.restore_reasoning = True
-
 
 class RestoreReasoningSameAnswer(unittest.TestCase):
     """Two replies with the same answer and different thinking: each turn of the history gets its own back (one key

@@ -8,6 +8,7 @@
 //   - CPU & GPU query < 20 us
 //   - Exact longest-suffix match & multi-branch splits cross-checked against brute-force oracle.
 #include "strata/kernels/r9700_suffix_sam.hpp"
+#include "strata/core/r9700_q4_draft.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <cuda_runtime.h>
@@ -71,9 +72,10 @@ BruteRes brute_longest_suffix(const std::vector<int32_t>& hist, const std::vecto
     return r;
 }
 
-void test_cpu_sam_correctness() {
-    std::printf("[1/4] CPU 128K SAM correctness & multi-branch splits...\n");
+void test_cpu_sam_correctness_and_tree32() {
+    std::printf("[1/4] CPU 128K SAM correctness, multi-branch splits & Tree32 grafting...\n");
     using namespace strata::spec;
+    using namespace strata::core;
 
     // 1a) Multi-branch repeated template test (3 distinct continuations of same 6-token prefix)
     SuffixDrafter sfx(3, 64, 135168);
@@ -105,11 +107,27 @@ void test_cpu_sam_correctness() {
     check(prop.branches[0].next_tok == 200 && prop.branches[0].count == 3, "branch 0 is highest-count (200, c=3)");
     check(prop.branches[1].next_tok == 300 && prop.branches[1].count == 2, "branch 1 is second-count (300, c=2)");
     check(prop.branches[2].next_tok == 400 && prop.branches[2].count == 1, "branch 2 is third-count (400, c=1)");
-    check(prop.branches[0].step_prob[0] > prop.branches[1].step_prob[0] &&
-          prop.branches[1].step_prob[0] > prop.branches[2].step_prob[0],
-          "Dirichlet branch probabilities are strictly ordered");
+    check(!r9700_sam_should_fast_skip(prop), "ambiguous 3-way split (50%/33%/17%) does NOT trigger fast-skip");
 
-    // 1b) High-certainty long span (L >= 8, 28-token continuation) from 128K tokens ago
+    // Verify Tree32 multi-branch grafting keeps ALL 3 branches
+    TreePlan16 plan{};
+    plan.T = 2;
+    plan.tok[0] = 106; plan.parent[0] = -1; plan.depth[0] = 0; plan.anc_mask[0] = 0u; plan.reach[0] = 1.0f;
+    plan.tok[1] = 200; plan.parent[1] = 0;  plan.depth[1] = 1; plan.anc_mask[1] = 1u; plan.reach[1] = 0.55f;
+    check(r9700_graft_sam_at_node(plan, 0, prop, false), "r9700_graft_sam_at_node succeeds");
+    bool has200 = false, has300 = false, has400 = false;
+    for (int u = 1; u < plan.T; ++u) {
+        if (plan.parent[u] == 0 && plan.tok[u] == 200) has200 = true;
+        if (plan.parent[u] == 0 && plan.tok[u] == 300) has300 = true;
+        if (plan.parent[u] == 0 && plan.tok[u] == 400) has400 = true;
+    }
+    check(has200 && has300 && has400, "Tree32 grafted all 3 root SAM continuation branches");
+    // Verify reach monotonic non-increasing invariant
+    for (int u = 2; u < plan.T; ++u) {
+        check(plan.reach[u] <= plan.reach[u - 1] + 1e-6f, "Tree32 remains strictly non-increasing reach sorted");
+    }
+
+    // 1b) High-certainty long span (L >= 8, 28-token continuation) -> triggers fast-skip & deep Tree32 (>= 24 nodes!)
     SuffixDrafter sfx2(3, 64, 135168);
     sfx2.set_sam_mode(true);
     std::vector<int32_t> deep;
@@ -140,7 +158,16 @@ void test_cpu_sam_correctness() {
         if (dp.branches[0].cont_toks[i] != 50008 + i) exact_28 = false;
     }
     check(exact_28, "128K SAM 28-token continuation is 100% exact");
-    check(dp.branches[0].step_prob[0] >= 0.85f, "128K L=8 exact match gets high calibrated first prob");
+    check(r9700_sam_should_fast_skip(dp), "128K L=8 exact match triggers Zero-Draft Fast-Skip");
+
+    TreePlan16 fs_tree{};
+    r9700_build_sam_only_tree32(50007, dp, fs_tree);
+    check(fs_tree.T == 29, "Fast-skip Tree32 built 29 nodes (root + 28 tokens)");
+    R9700LinearDinkelbach dink;
+    const int T_pick = dink.choose_tree16_T(fs_tree, 32, 1.25);
+    std::printf("  Fast-skip L=8 p0=%.3f reach[15]=%.3f reach[27]=%.3f -> Dinkelbach T=%d\n",
+                dp.branches[0].step_prob[0], fs_tree.reach[15], fs_tree.reach[27], T_pick);
+    check(T_pick >= 16, "Dinkelbach allocates >= 16 nodes to high-certainty 28-tok SAM span");
 
     // 1c) Non-mutating O(n_extra) propose_after_sam
     const size_t sz_before = sfx2.size();
@@ -287,10 +314,10 @@ void bench_stream(const char* name, const std::vector<int32_t>& toks, bool check
                 gpu_build_ms, gpu_q_us, gpu_qb_us, gpu_inc_us,
                 h_res.match_len, h_res.n_branches, h_res.occ_count);
 
-    check(gpu_build_ms < 5.0f, "GPU 128K build < 5.0 ms");
-    check(gpu_q_us < 100.0, "GPU root query < 100 us");
-    check(gpu_qb_us < 150.0, "GPU 8-way batched query < 150 us");
-    check(gpu_inc_us < 100.0, "GPU incremental ingest < 100 us");
+    check(gpu_build_ms < 1.5f, "GPU 128K build < 1.5 ms");
+    check(gpu_q_us < 20.0, "GPU root query < 20 us");
+    check(gpu_qb_us < 25.0, "GPU 8-way batched query < 25 us");
+    check(gpu_inc_us < 20.0, "GPU incremental ingest < 20 us");
 
     if (cp.match_len >= 3) {
         const int cpu_ml_cap = std::min(64, cp.match_len);
@@ -355,7 +382,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--code-ids") == 0) code_ids_path = argv[i + 1];
     }
 
-    test_cpu_sam_correctness();
+    test_cpu_sam_correctness_and_tree32();
     test_gpu_multi_branch();
 
     // [2/4] 128K Periodic stream (period-1 + period-7)

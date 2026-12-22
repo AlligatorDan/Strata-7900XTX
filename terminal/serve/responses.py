@@ -33,8 +33,7 @@ import threading
 import time
 import uuid
 
-from serve.frontend import (Event, WRITTEN_CALLS, _late_system_to_user, _name_tool_results, _parts_of,
-                            cut_arguments, declared_parameters, effort_kwargs, generated_order)
+from serve.frontend import Event, WRITTEN_CALLS, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -353,10 +352,8 @@ def _order_tool_results(messages):
     for m in messages:
         m.pop("_call_id", None)
         for c in m.get("tool_calls") or []:
-            cid = c.pop("_call_id", None)
-            generated_order(c, cid)           # #8394: while the ids are still here
             fn = c.get("function") or {}
-            got = WRITTEN_CALLS.lookup_call(cid, fn.get("name"), fn.get("arguments"))
+            got = WRITTEN_CALLS.lookup_call(c.pop("_call_id", None), fn.get("name"), fn.get("arguments"))
             if got:
                 c["_written"], c["_order"] = got
 
@@ -428,8 +425,9 @@ def request_tools(req: dict):
              if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list)
              for t in item["tools"]]
     _declare_tools(list(given) + extra, "tools", tools, names, skipped)
-    # #4839: tool_choice "none" keeps its tools too: the prompt stays the conversation's cached prefix;
-    # the route reads no calls (parse_tools) and bans the dialect's opener instead of hiding the tools.
+    choice = req.get("tool_choice")
+    if choice == "none":
+        return None, names, skipped
     return tools or None, names, skipped
 
 
@@ -735,19 +733,6 @@ class Assembler:
         self.seq += 1
         return e
 
-    def _flush_text(self) -> None:
-        """Materialize buffered deltas into the open item before reading or closing it."""
-        if not self._chunks or self.item is None:
-            return
-        chunk = "".join(self._chunks)
-        self._chunks.clear()
-        kind = self.item["type"]
-        if kind in ("message", "reasoning"):
-            part = self.item["content"][0]
-            part["text"] = part["text"] + chunk if part["text"] else chunk
-        elif kind == "function_call":
-            self.item["arguments"] = self.item["arguments"] + chunk if self.item["arguments"] else chunk
-
     @staticmethod
     def _clone_part(part: dict) -> dict:
         cloned = dict(part)
@@ -767,6 +752,19 @@ class Assembler:
         if isinstance(cloned.get("arguments"), dict):
             cloned["arguments"] = copy.deepcopy(cloned["arguments"])
         return cloned
+
+    def _flush_text(self) -> None:
+        """Materialize buffered deltas into the open item before reading or closing it."""
+        if not self._chunks or self.item is None:
+            return
+        chunk = "".join(self._chunks)
+        self._chunks.clear()
+        kind = self.item["type"]
+        if kind in ("message", "reasoning"):
+            part = self.item["content"][0]
+            part["text"] = part["text"] + chunk if part["text"] else chunk
+        elif kind == "function_call":
+            self.item["arguments"] = self.item["arguments"] + chunk if self.item["arguments"] else chunk
 
     def snapshot(self) -> dict:
         self._flush_text()

@@ -29,7 +29,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -212,94 +211,19 @@ __global__ void history_batch_snap_kernel(float* history, const float* normalize
     }
 }
 
-bool ple_fuse4_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_PLE_FUSE4");
-        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
-    }();
-    return on;
-}
-
-__global__ void rms_rep_rt_pair_kernel(float* key, const float* __restrict__ norm_key,
-                                       const float* __restrict__ hidden, const float* __restrict__ norm_query,
-                                       float* __restrict__ query_norm, int n_cols, float epsilon) {
-    constexpr int BlockSize = 1024;
-    const int tid = threadIdx.x;
-    const int row = (int) blockIdx.x;
-    const bool second = (blockIdx.y != 0u);
-    const size_t row_offset = size_t(row) * n_cols;
-    const float* in = (second ? hidden : key) + row_offset;
-    float* out = (second ? query_norm : key) + row_offset;
-    const float* gamma = (second ? norm_query : norm_key) + size_t(row % H) * n_cols;
-    float partial = 0.0f;
-    for (int col = tid; col < n_cols; col += BlockSize) {
-        const float value = in[col];
-        partial += value * value;
-    }
-    __shared__ float sums[32];
-    partial = norm_warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    __syncthreads();
-    partial = 0.0f;
-    if (lane < BlockSize / 32) partial = sums[lane];
-    partial = norm_warp_sum(partial);
-    const float mean = partial / n_cols;
-    const float scale = rsqrtf(mean + epsilon);
-    for (int col = tid; col < n_cols; col += BlockSize) out[col] = scale * in[col] * gamma[col];
-}
-
-__global__ void broadcast_rms_rep_rt_kernel(const float* __restrict__ value, const float* __restrict__ gate,
-                                            float* __restrict__ gated, const float* __restrict__ gamma,
-                                            float* __restrict__ output, int n_cols, float epsilon) {
-    constexpr int BlockSize = 1024;
-    constexpr int kMaxIters = (N + BlockSize - 1) / BlockSize;
-    const int tid = threadIdx.x;
-    const int row = (int) blockIdx.x;
-    const int t = row / H;
-    const int h = row % H;
-    const size_t row_offset = size_t(row) * n_cols;
-    const float* val_t = value + size_t(t) * n_cols;
-    float* gated_row = gated + row_offset;
-    float* out_row = output + row_offset;
-    const float* gam_row = gamma + size_t(h) * n_cols;
-    const float g_scalar = gate[row];
-    float gv[kMaxIters];
-    float partial = 0.0f;
-    int iter = 0;
-    for (int col = tid; col < n_cols; col += BlockSize, ++iter) {
-        const float v = __fmul_rn(val_t[col], g_scalar);
-        gated_row[col] = v;
-        gv[iter] = v;
-        partial += v * v;
-    }
-    __shared__ float sums[32];
-    partial = norm_warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    __syncthreads();
-    partial = 0.0f;
-    if (lane < BlockSize / 32) partial = sums[lane];
-    partial = norm_warp_sum(partial);
-    const float mean = partial / n_cols;
-    const float scale = rsqrtf(mean + epsilon);
-    iter = 0;
-    for (int col = tid; col < n_cols; col += BlockSize, ++iter) {
-        out_row[col] = scale * gv[iter] * gam_row[col];
-    }
-}
+constexpr int kPleTreeMaxT = 32;
 
 __device__ __forceinline__ void ple_tree_anc_table(const int32_t* __restrict__ d_parent, int T,
-                                                   int s_anc[kTreeMaxT][kTreeMaxT],
-                                                   int s_depth[kTreeMaxT]) {
-    __shared__ int s_par[kTreeMaxT];
-    __shared__ int s_rev[kTreeMaxT];
+                                                   int s_anc[kPleTreeMaxT][kPleTreeMaxT],
+                                                   int s_depth[kPleTreeMaxT]) {
+    __shared__ int s_par[kPleTreeMaxT];
+    __shared__ int s_rev[kPleTreeMaxT];
     if (threadIdx.x == 0) {
         for (int u = 0; u < T; ++u) s_par[u] = d_parent[u];
         for (int u = 0; u < T; ++u) {
             int len = 0;
             int cur = u;
-            while (cur >= 0 && len < kTreeMaxT) {
+            while (cur >= 0 && len < kPleTreeMaxT) {
                 s_rev[len++] = cur;
                 cur = s_par[cur];
             }
@@ -316,8 +240,8 @@ __global__ void conv_residual_tree_kernel(const float* __restrict__ history,
                                           float* __restrict__ hidden,
                                           const float* __restrict__ gated, int T,
                                           const int32_t* __restrict__ d_parent) {
-    __shared__ int s_anc[kTreeMaxT][kTreeMaxT];
-    __shared__ int s_depth[kTreeMaxT];
+    __shared__ int s_anc[kPleTreeMaxT][kPleTreeMaxT];
+    __shared__ int s_depth[kPleTreeMaxT];
     ple_tree_anc_table(d_parent, T, s_anc, s_depth);
 
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -342,8 +266,8 @@ __global__ void history_tree_snap_kernel(const float* __restrict__ history,
                                          const float* __restrict__ normalized, int T,
                                          const int32_t* __restrict__ d_parent,
                                          float* __restrict__ snap) {
-    __shared__ int s_anc[kTreeMaxT][kTreeMaxT];
-    __shared__ int s_depth[kTreeMaxT];
+    __shared__ int s_anc[kPleTreeMaxT][kPleTreeMaxT];
+    __shared__ int s_depth[kPleTreeMaxT];
     ple_tree_anc_table(d_parent, T, s_anc, s_depth);
 
     const int c = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
@@ -473,17 +397,11 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
-    if (ple_fuse4_on()) {
-        rms_rep_rt_pair_kernel<<<dim3(rows, 2u), 1024, 0, st>>>(key, w.norm_key, hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
-        gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-        broadcast_rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(value, gate, gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
-    } else {
-        rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
-        rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
-        gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-        broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
-        rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
-    }
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
+    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
     conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
     history_batch_snap_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
     launch_check();
@@ -493,7 +411,7 @@ void native_ple_postops_tree_snap(float* key, float* hidden, const float* value,
                                   const float* history, const PleWeights& w,
                                   float* query_norm, float* gated, float* gate,
                                   int T, const int32_t* d_parent, float* snap, void* stream) {
-    if (!stream || T <= 0 || T > kTreeMaxT || !key || !hidden || !value || !history ||
+    if (!stream || T <= 0 || T > kPleTreeMaxT || !key || !hidden || !value || !history ||
         !query_norm || !gated || !gate || !d_parent || !snap) {
         throw std::invalid_argument("native PLE postops tree (snapshots): invalid arguments");
     }
@@ -527,17 +445,11 @@ void native_ple_postops_slot_batch(float* key, float* hidden, const float* value
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
-    if (ple_fuse4_on()) {
-        rms_rep_rt_pair_kernel<<<dim3(rows, 2u), 1024, 0, st>>>(key, w.norm_key, hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
-        gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-        broadcast_rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(value, gate, gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
-    } else {
-        rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
-        rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
-        gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-        broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
-        rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
-    }
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
+    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
     const unsigned slot_blocks = unsigned((size_t(groups) * D + 255) / 256);
     postops_slots_kernel<<<slot_blocks, 256, 0, st>>>(hs, query_norm, w.conv1d_f16, hidden, gated, T, groups, snap);
     launch_check();

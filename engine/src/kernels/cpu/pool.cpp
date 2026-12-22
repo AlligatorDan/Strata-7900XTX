@@ -466,10 +466,12 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         }
 
         for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
-        for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
+        // In Auto mode, prefer physical E-cores (dedicated L1D + AVX2/FMA units) over P-core SMT siblings
+        // to avoid L1D/port contention when worker count exceeds p_cores - 1 (e.g., i7-13700H 6P+8E).
         if (affinity != PoolAffinity::PCores) {
             for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
         }
+        for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
         return topo;
     }
 #else
@@ -637,10 +639,10 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     }
 
     for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
-    for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
     if (affinity != PoolAffinity::PCores) {
         for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
     }
+    for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
     return topo;
 #endif
     return topo;
@@ -796,6 +798,10 @@ const ExpertPool* g_numa_owner = nullptr;
 const NumaSplitPlan& active_numa_split() { return g_numa_plan; }
 
 void ExpertPool::diag(std::FILE* f) const {
+    if (!started_) {
+        std::fprintf(f, "  expert pool: dormant (0 of %d workers started)\n", n_);
+        return;
+    }
     const uint64_t h = head_.load();
     uint32_t batch = (uint32_t) (h >> 32), claimed = (uint32_t) h & 0xffffu, total = (uint32_t) (h >> 16) & 0xffffu,
              done = done_.load();
@@ -862,40 +868,18 @@ void ExpertPool::diag(std::FILE* f) const {
 #endif
 }
 
-#if defined(_WIN32)
-// The CPU's L3 cache domains (one per CCD on AMD Ryzen) as Windows reports them; pick_pool_l3_domain (pool_plan.hpp) chooses.
-static std::vector<L3Domain> l3_domains() {
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
-    if (len == 0) return {};
-    std::vector<char> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) return {};
-    std::vector<L3Domain> doms;
-    for (DWORD off = 0; off < len;) {
-        const auto* e = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
-        if (e->Size == 0 || off + e->Size > len) break;
-        if (e->Relationship == RelationCache && e->Cache.Level == 3) {
-            // (GroupMask is the first group's; no asymmetric-L3 part has an L3 across processor groups)
-            L3Domain d;
-            d.bytes = e->Cache.CacheSize;
-            const GROUP_AFFINITY& g = e->Cache.GroupMask;
-            for (int bit = 0; bit < 64; ++bit)
-                if (g.Mask & (KAFFINITY(1) << bit)) d.lps.push_back((int) g.Group * 64 + bit);
-            doms.push_back(std::move(d));
-        }
-        off += e->Size;
-    }
-    return doms;
-}
-#endif
-
-ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks)
+ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks, bool lazy)
     : tasks_(tasks), host_works_(host_works), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
+    const char* gov_env = std::getenv("STRATA_CPU_GOVERNOR");
+    const bool cpu_gov = gov_env != nullptr && gov_env[0] != '\0' && std::strcmp(gov_env, "0") != 0;
+    cpu_gov_ = cpu_gov;
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
+    else if (cpu_gov)
+        spin_before_sleep_ = std::chrono::microseconds(50);   // opt-in gaming governor: yield quickly between layers
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
     // 0.2.2: with 2 or more NUMA nodes and neither variable set the split is tried by itself, and STRATA_NUMA_POOL=0 turns that
     // off (numa_pool.hpp).  One node: pick_numa_pool says Unchanged and nothing below differs from the pool before the split.
@@ -927,40 +911,6 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
             explicit_cores_ = true;
         }
     }
-#if defined(_WIN32)
-    // Opt-in (STRATA_POOL_ONE_L3=1, default OFF): on an X3D part keep the pool on the V-Cache die's L3 domain
-    // (pick_pool_l3_domain, pool_plan.hpp). Not with --pool-cores, a hybrid (P/E) part, an unknown core layout, or the
-    // host thread on another die (--host-core last). A configured --pool-workers count above that die's cores is cut to them.
-    {
-        const char* e = std::getenv("STRATA_POOL_ONE_L3");
-        const bool one_l3 = e != nullptr && e[0] == '1';
-        if (one_l3 && !explicit_cores_ && !topo_.is_hybrid && topo_.layout_known) {
-            std::vector<int> dom = pick_pool_l3_domain(l3_domains());
-            if (topo_.host_core >= 0 && std::find(dom.begin(), dom.end(), topo_.host_core) == dom.end()) dom.clear();
-            if (!dom.empty()) {
-                std::vector<int> cores, pkgs;
-                for (size_t i = 0; i < topo_.worker_cores.size(); ++i)
-                    if (std::find(dom.begin(), dom.end(), topo_.worker_cores[i]) != dom.end()) {
-                        cores.push_back(topo_.worker_cores[i]);
-                        pkgs.push_back(i < topo_.worker_package.size() ? topo_.worker_package[i] : -1);
-                    }
-                if (!cores.empty() && cores.size() < topo_.worker_cores.size()) {
-                    static std::atomic<bool> told{false};
-                    if (!told.exchange(true))
-                        std::fprintf(stderr, "strata cpu pool: %zu of %zu worker cores share the larger (V-Cache) L3: the pool stays on that CCD "
-                                             "(STRATA_POOL_ONE_L3=1)\n", cores.size(), topo_.worker_cores.size());
-                    topo_.worker_cores = std::move(cores);
-                    topo_.worker_package = std::move(pkgs);
-                    if (n_workers > (int) topo_.worker_cores.size()) {
-                        std::fprintf(stderr, "strata cpu pool: STRATA_POOL_ONE_L3=1: %d workers cut to the %zu cores of that CCD\n",
-                                     n_workers, topo_.worker_cores.size());
-                        n_workers = (int) topo_.worker_cores.size();
-                    }
-                }
-            }
-        }
-    }
-#endif
     // the split needs workers on both nodes: its cores are taken round-robin over the nodes (the packages when a core's node
     // is unknown), so any count under the core count (the default or a configured one) spans them evenly (one node: the order
     // is kept)
@@ -1032,7 +982,6 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     plan_cores_ = wplan.cores;
     plan_logical_ = plan_in.logical;
     if (n_ < 1) n_ = 1;
-    scratch_.resize((size_t) n_);
     dg_w_.reset(new DiagW[(size_t) n_ + 1]);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
@@ -1041,9 +990,6 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     hstate_ms_.store(now_ms());
     g_diag_pool.store(this);
     strata::core::diag_pool_fn().store(&diag_active_pool);
-    split_.resize((size_t) kMaxSplit);
-    split_multi_.resize((size_t) kMaxSplitMulti);
-    dep_.reset(new DepExpert[(size_t) kMaxSplitMulti]);
     // STRATA_POOL_DEP: ON unless "0" (0.1.63: bit-exact, window -2.9%; =0 is the way back to the two-phase batch)
     dep_on_ = [] { const char* v = std::getenv("STRATA_POOL_DEP"); return v == nullptr || v[0] != '0'; }();
     // STRATA_NUMA_SPLIT: decided here, before any worker starts (a worker counts into its slice's `parked` from its
@@ -1102,7 +1048,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
             std::fprintf(stderr, "strata cpu pool: NUMA split off: %s\n", plan.why.c_str());
         }
     }
-    // STRATA_POOL_CCD_LOCAL=1 (opt-in, default OFF): two cacheline-isolated work queues with work-stealing for dual-CCD CPUs.
+    // STRATA_POOL_CCD_LOCAL=1 (opt-in, default OFF): two cacheline-isolated work queues with work-stealing for dual-CCD CPUs (e.g. Ryzen 9 5950X).
     if (numa_n_ == 0 && n_ >= 4) {
         const char* cv = std::getenv("STRATA_POOL_CCD_LOCAL");
         if (cv != nullptr && cv[0] == '1') {
@@ -1146,11 +1092,33 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     }
     g_numa_plan = std::move(plan);
     g_numa_owner = this;
+    if (cpu_gov) {
+        std::fprintf(stderr, "strata cpu pool: CPU governor enabled (BelowNormal workers, %lld us spin cap)\n",
+                     (long long) spin_before_sleep_.count());
+    }
+    if (!lazy) start_workers();
+}
+
+void ExpertPool::ensure_started() {
+    if (!started_) start_workers();
+}
+
+void ExpertPool::start_workers() {
+    if (started_) return;
+    scratch_.resize((size_t) n_);
+    split_.resize((size_t) kMaxSplit);
+    split_multi_.resize((size_t) kMaxSplitMulti);
+    dep_.reset(new DepExpert[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
+    const bool pin = pinned_;
+    const bool cpu_gov = cpu_gov_;
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) topo_.worker_cores.size() ? topo_.worker_cores[(size_t) i] : -1) : -1;
-        threads_.emplace_back([this, i, core] {
+        threads_.emplace_back([this, i, core, cpu_gov] {
             strata::platform::name_this_thread("strata-pool", i);
+#if defined(_WIN32)
+            if (cpu_gov) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
             strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
             // a failed pin only costs locality under the split: the worker keeps the slice it was given
             if (!pin_this_thread(core, i) && core >= 0 && numa_n_ > 0)
@@ -1159,6 +1127,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
             worker(i);
         });
     }
+    started_ = true;
 }
 
 std::string ExpertPool::placement_line() const {
@@ -1200,8 +1169,10 @@ ExpertPool::~ExpertPool() {
     }
     stop_.store(true, std::memory_order_release);
     // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
-    publish();
-    for (auto& t : threads_) t.join();
+    if (started_) {
+        publish();
+        for (auto& t : threads_) t.join();
+    }
 }
 
 void ExpertPool::publish() {
@@ -1502,6 +1473,28 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
     // the native row phases' work for expert `e` of the batch, rows [r0, r1) of its gate/up (mode 5) or down (mode 6)
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
+#if defined(STRATA_HAVE_Q4S)
+    if (nfmt->gu_type == strata::core::kNativeTypeQ4s) {
+        strata::core::Q4sBlobHeader hdr_copy{};
+        const strata::core::Q4sBlobHeader* hdr = mjobs_[e].q4s;
+        const uint8_t* body = mjobs_[e].blob;
+        if (hdr == nullptr) {
+            std::memcpy(&hdr_copy, mjobs_[e].blob, sizeof hdr_copy);
+            hdr = &hdr_copy;
+            body = mjobs_[e].blob + strata::core::kQ4sHeaderBytes;
+        }
+        if (mode_ == 5) {
+            float* ff[MAXT];
+            for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+            q4s_gu_rows(*nfmt, *hdr, body, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+        } else {
+            const void* hq[MAXT];
+            for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+            q4s_down_rows(*nfmt, *hdr, body, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        }
+        return;
+    }
+#endif
     if (mode_ == 5 && q2_native_kernels(nfmt->gu_type)) {
         // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
         thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
@@ -1541,11 +1534,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
         if (id < 0 || id >= n_) return;
         wstate_[(size_t) id].store(id, std::memory_order_relaxed);
-        if (mode_ == 10) {
-            if (!(static_skip_last_ && id == n_ - 1))
-                static_fn_(static_ctx_, static_host_ ? (id + 1) : id, static_total_);
-        }
-        else if (mode_ == 9) prefetch_task(id);
+        if (mode_ == 9) prefetch_task(id);
         else {
             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
             const int r0 = (int) ((int64_t) per * id / n_), r1 = (int) ((int64_t) per * (id + 1) / n_);
@@ -1661,35 +1650,74 @@ void ExpertPool::dep_task(int i) {
     if (i < ngu) {
         const int e = i / dep_k_gu_, p = i % dep_k_gu_;
         const int h = (int) f.n_ff;
-        const int r0 = (int) ((int64_t) h * p / dep_k_gu_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_gu_);
+        auto split4 = [](int rows, int part, int k) -> int {
+            if (part <= 0) return 0;
+            if (part >= k) return rows;
+            int r = (int) ((int64_t) rows * part / k);
+            if ((rows & 3) == 0) r = (r + 2) & ~3;
+            return r;
+        };
+        const int r0 = split4(h, p, dep_k_gu_), r1 = split4(h, p + 1, dep_k_gu_);
         SplitBufMulti& sb = split_multi_[(size_t) e];
         const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+#if defined(STRATA_HAVE_Q4S)
+        if (nfmt->gu_type == strata::core::kNativeTypeQ4s) {
+            strata::core::Q4sBlobHeader hdr_copy{};
+            const strata::core::Q4sBlobHeader* hdr = mjobs_[e].q4s;
+            const uint8_t* body = mjobs_[e].blob;
+            if (hdr == nullptr) {
+                std::memcpy(&hdr_copy, mjobs_[e].blob, sizeof hdr_copy);
+                hdr = &hdr_copy;
+                body = mjobs_[e].blob + strata::core::kQ4sHeaderBytes;
+            }
+            q4s_gu_rows(*nfmt, *hdr, body, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+        } else
+#endif
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
             native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
         else
             native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-        dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
+        // The thread completing this expert's last gate/up task quantizes sb.ff -> sb.hq immediately while
+        // sb.ff is still warm in cache, overlapping quantization with other experts' gate/up tasks and
+        // eliminating the multi-thread CAS/spin stall on down-task entry.
+        if (dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+            dep_[(size_t) e].quant.store(2, std::memory_order_release);
+        }
         return;
     }
     const int j = i - ngu;
     const int e = j / dep_k_dn_, p = j % dep_k_dn_;
     DepExpert& d = dep_[(size_t) e];
-    while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
-    int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
-        d.quant.store(2, std::memory_order_release);
-    } else {
-        while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
-    }
+    while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();   // final gate/up task quantizes and releases quant=2
     const int h = (int) f.n_embd;
-    const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
+    auto split4_dn = [](int rows, int part, int k) -> int {
+        if (part <= 0) return 0;
+        if (part >= k) return rows;
+        int r = (int) ((int64_t) rows * part / k);
+        if ((rows & 3) == 0) r = (r + 2) & ~3;
+        return r;
+    };
+    const int r0 = split4_dn(h, p, dep_k_dn_), r1 = split4_dn(h, p + 1, dep_k_dn_);
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+#if defined(STRATA_HAVE_Q4S)
+    if (nfmt->d_type == strata::core::kNativeTypeQ4s) {
+        strata::core::Q4sBlobHeader hdr_copy{};
+        const strata::core::Q4sBlobHeader* hdr = mjobs_[e].q4s;
+        const uint8_t* body = mjobs_[e].blob;
+        if (hdr == nullptr) {
+            std::memcpy(&hdr_copy, mjobs_[e].blob, sizeof hdr_copy);
+            hdr = &hdr_copy;
+            body = mjobs_[e].blob + strata::core::kQ4sHeaderBytes;
+        }
+        q4s_down_rows(*nfmt, *hdr, body, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+    } else
+#endif
     if (narithmetic_ == NativeArithmetic::WindowInvariant)
         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     else
@@ -1707,32 +1735,8 @@ void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
     run_phase(8, n_tasks);
 }
 
-void ExpertPool::run_static(void (*fn)(void*, int, int), void* ctx, bool include_host, bool caller_takes_last) {
-    if (fn == nullptr) return;
-    if (n_ <= 0) {
-        fn(ctx, 0, 1);
-        return;
-    }
-    wait_parked("before a static phase");
-    static_fn_ = fn;
-    static_ctx_ = ctx;
-    static_host_ = include_host && host_works_;
-    static_skip_last_ = (!static_host_ && caller_takes_last && n_ >= 2);
-    static_total_ = static_host_ ? (n_ + 1) : n_;
-    mode_ = 10;
-    njobs_ = n_;
-    per_worker_ = true;
-    (void) begin_batch(n_);
-    if (static_host_) fn(ctx, 0, static_total_);
-    else if (static_skip_last_) fn(ctx, n_ - 1, static_total_);
-    wait_done(n_);
-    wait_parked("after a static phase");
-    static_skip_last_ = false;
-    per_worker_ = false;
-    mode_ = 0;
-}
-
 void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
+    ensure_started();
     const bool dg = diag_pool_on() && (mode == 5 || mode == 6 || mode == 7);
     const int64_t dg_a = dg ? now_ns() : 0;
     wait_parked("before a phase");
@@ -1782,7 +1786,12 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
 }
 
 int ExpertPool::phase_tasks(int64_t rows) const {
-    return tasks_ == 0 ? 3 * (n_ + (host_works_ ? 1 : 0)) : (int) (std::min)(rows, (int64_t) tasks_);
+    if (tasks_ != 0) return (int) (std::min)(rows, (int64_t) tasks_);
+    const int threads = n_ + (host_works_ ? 1 : 0);
+    // When hybrid E-cores participate (n_ > p_cores - 1), finer task granularity (5x threads vs 3x)
+    // limits tail imbalance from slower E-cores without meaningful atomic overhead.
+    const int mult = (topo_.is_hybrid && n_ > topo_.p_cores - 1) ? 5 : 3;
+    return (int) (std::min)(rows, (int64_t) (mult * threads));
 }
 
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
@@ -1826,6 +1835,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
+    ensure_started();
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
@@ -1872,6 +1882,18 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             dg_quant_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(c - b).count();
         }
     }
+#if defined(STRATA_HAVE_Q4S)
+    if (f.gu_type == strata::core::kNativeTypeQ4s) {
+        for (int e = 0; e < n; ++e) {
+            if (jobs[e].q4s != nullptr) multi_bytes += (int64_t) jobs[e].q4s->body_bytes;
+            else if (jobs[e].blob != nullptr) {
+                strata::core::Q4sBlobHeader hdr{};
+                std::memcpy(&hdr, jobs[e].blob, sizeof hdr);
+                multi_bytes += (int64_t) hdr.body_bytes;
+            }
+        }
+    } else
+#endif
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;
     const auto t_end = std::chrono::steady_clock::now();
@@ -1887,6 +1909,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 
 void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row) {
     if (!static_slices_ || q.router == nullptr || q.nt <= 0 || q.top <= 0 || !q.blob) return;
+    ensure_started();
     wait_parked("before a prefetch");
     pfq_ = q;
     pf_x_.assign(x, x + (size_t) q.nt * (size_t) q.n_embd);
@@ -2012,6 +2035,7 @@ void ExpertPool::prefetch_task(int j) {
 
 void ExpertPool::run(ExpertJob* jobs, int n) {
     if (n <= 0) return;
+    ensure_started();
     if (n_ == 1) {   // no workers: run inline, so a single-core machine still produces a token
         for (int i = 0; i < n; ++i) s2_expert_vnni_q(jobs[i].blob, *jobs[i].act, jobs[i].out, scratch_[0]);
         return;

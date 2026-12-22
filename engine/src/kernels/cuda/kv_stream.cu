@@ -1,12 +1,14 @@
 // src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/core/host_ranges.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cmath>
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -94,9 +96,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
-    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2).  Rows are
-    //    not separated by a barrier, so the only table write here is that CAS and the table is read volatile: a claim
-    //    past n_slots stays -2 until step 4.
+    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
     int lookups = 0;
     for (int q = 0; q < n_q; ++q) {
         const int width = steps[q * kStepCount + kStepWidth];
@@ -105,13 +105,12 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             const int b = qi[i] / page_size;
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
-            const int sl = ((volatile const int32_t*) m.page_table)[b];
+            const int sl = m.page_table[b];
             if (sl >= 0) {
                 m.slot_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                const int k = atomicAdd(&s_nmiss, 1);
-                if (k < m.n_slots) m.miss_block[k] = b;   // miss_block holds n_slots
+                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
             }
         }
     }
@@ -119,7 +118,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int n = (int) m.n_slots, claimed = s_nmiss, need = claimed < n ? claimed : n;
+    const int need = s_nmiss, n = (int) m.n_slots;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
@@ -147,7 +146,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int placed = got < need ? got : need;
     for (int k = threadIdx.x; k < need; k += RT) {
         const int b = m.miss_block[k];
-        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: no free slot left (#7437)
+        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
         if (old >= 0) m.page_table[old] = -1;
@@ -156,24 +155,11 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         m.slot_ref[sl] = 1;
         m.page_table[b] = sl;
     }
-    // 4. overflow: every claim past n_slots is still -2 (step 3 left none of its own); give it back
-    if (claimed > n) {
-        __syncthreads();
-        for (int q = 0; q < n_q; ++q) {
-            const int width = steps[q * kStepCount + kStepWidth];
-            const int32_t* qi = ids + (long long) q * cap;
-            for (int i = threadIdx.x; i < width; i += RT) {
-                const int b = qi[i] / page_size;
-                if (i > 0 && qi[i - 1] / page_size == b) continue;
-                atomicCAS(&m.page_table[b], -2, -1);
-            }
-        }
-    }
     if (threadIdx.x == 0) {
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < claimed) m.ctl[3] += 1;
+        if (placed < need) m.ctl[3] += 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
         c[1] += (unsigned long long) s_lookups;
@@ -259,112 +245,260 @@ __global__ void reset_kernel(KvStreamMap m) {
     if (i0 < kKvCtlInts) m.ctl[i0] = 0;
 }
 
-__global__ void identity_kernel(KvStreamMap m) {
-    const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
-    for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = i < m.n_slots ? (int32_t) i : -1;
-    for (long long i = i0; i < m.n_slots; i += st) {
-        m.slot_block[i] = i < m.n_blocks ? (int32_t) i : -1;
-        m.slot_stamp[i] = -1;
-        m.slot_ref[i] = 0;
-    }
-    if (i0 < kKvCtlInts) m.ctl[i0] = 0;
-}
-
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n_blocks;
          i += (long long) gridDim.x * blockDim.x)
         table[i] = (int32_t) (i % n_slots);
 }
 
-// ---- Opt-in STRATA_CPU_QSA_MISS=1: hybrid RAM-miss CPU offload resolve + kick ----
-// When misses > 0 and miss% <= max_miss_pct and every query's miss count <= kCpuQsaMaxMissPerQ,
-// leave missed blocks unmapped (page_table == -1), set m.ctl[2] = 0 (skipping PCIe copy & VRAM eviction),
-// and publish the missed cell list to CpuQsaMissCtrl so the CPU computes them in parallel with GPU attention.
-// When miss% > max_miss_pct (cold cache / phase shift), fall back to normal CLOCK eviction + PCIe copy.
-__device__ __forceinline__ int resolve_cpu_miss_core(KvStreamMap m, const int32_t* __restrict__ ids,
-                                                     const int32_t* __restrict__ steps, int q_base, int n_q,
-                                                     int cap, int page_size, int max_miss_pct,
-                                                     const int8_t* hk, const int8_t* hv,
-                                                     const uint16_t* hks, const uint16_t* hvs,
-                                                     CpuQsaMissCtrl* ctrl) {
-    __shared__ int s_nmiss, s_lookups, s_cut, s_overflow;
-    __shared__ int s_qmiss[kCpuQsaMaxQ];
+// ================= STRATA_KV_STREAM_FAST=1 (opt-in, 0-ULP bitwise exact) =================
+// Eliminates:
+//   1. STACK:88 local-memory spills in copy_kernel / copy_groups_kernel (via compile-time FlatRuns<N_RUNS>).
+//   2. 4 serial PCIe round-trips per missed block (issues all N_RUNS array loads concurrently in 1 wave).
+//   3. Runtime signed integer divisions (qi[i] / page_size) and 75% idle threads in resolve_body
+//      (via 128-bit int4 vectorized page lookup + pow2 bitshifts + redundant slot_stamp write skip).
+//   4. Undersized grid launches on wide GPUs (scales copy_x from cached SM count, e.g. 170 on RTX 5090).
+
+bool kv_stream_fast_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_KV_STREAM_FAST");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+int kv_stream_sm_count() {
+    static std::atomic<int> sms_of[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return 96;
+    }
+    int v = sms_of[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int s = 96;
+        if (cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || s <= 0) {
+            cudaGetLastError();
+            s = 96;
+        }
+        v = s;
+        sms_of[dev].store(v, std::memory_order_release);
+    }
+    return v;
+}
+
+int pow2_shift(int v) {
+    if (v <= 0 || (v & (v - 1)) != 0) return -1;
+    int sh = 0;
+    while (v > 1) { v >>= 1; ++sh; }
+    return sh;
+}
+
+template <typename T>
+__device__ __forceinline__ T ld_ro(const T* p) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    return __ldcs(p);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ void st_cs_u4(uint4* p, uint4 v) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    __stcs(p, v);
+#else
+    *p = v;
+#endif
+}
+
+template <int N_RUNS>
+struct FlatRuns {
+    const uint8_t* src[N_RUNS];
+    uint8_t* dst[N_RUNS];
+    int len[N_RUNS];
+};
+
+template <int N_RUNS>
+struct KvCopyGroupsFlat {
+    const int32_t* ctl[kKvResolveMaxGroups];
+    const int32_t* miss_block[kKvResolveMaxGroups];
+    const int32_t* miss_slot[kKvResolveMaxGroups];
+    FlatRuns<N_RUNS> runs[kKvResolveMaxGroups];
+    int ng;
+};
+static_assert(sizeof(KvCopyGroupsFlat<4>) <= 2048, "sm_86 4KB kernel param limit");
+
+__device__ __forceinline__ void probe_block_fast(KvStreamMap& m, int b, int epoch, int& s_nmiss) {
+    const int sl = m.page_table[b];
+    if (sl >= 0) {
+        if (m.slot_stamp[sl] != epoch) {
+            m.slot_stamp[sl] = epoch;
+            m.slot_ref[sl] = 1;
+        }
+    } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+        m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+    }
+}
+
+__device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                  const int32_t* __restrict__ steps, int n_q, int cap,
+                                                  int page_shift, int page_size) {
+    __shared__ int s_nmiss, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
-    if (threadIdx.x == 0) {
-        s_nmiss = 0;
-        s_lookups = 0;
-        s_overflow = 0;
-    }
-    if (threadIdx.x < kCpuQsaMaxQ) s_qmiss[threadIdx.x] = 0;
+    if (threadIdx.x == 0) s_nmiss = 0;
     __syncthreads();
 
     int lookups = 0;
-    for (int q = 0; q < n_q; ++q) {
-        const int gq = q_base + q;
-        const int width = steps[q * kStepCount + kStepWidth];
-        const int32_t* qi = ids + (long long) q * cap;
-        for (int i = threadIdx.x; i < width; i += RT) {
-            const int cell = qi[i];
-            const int b = cell / page_size;
-            const bool first_in_blk = (i == 0) || (qi[i - 1] / page_size != b);
-            const int sl = ((volatile const int32_t*) m.page_table)[b];
-            if (sl >= 0) {
-                if (first_in_blk) {
-                    ++lookups;
-                    m.slot_stamp[sl] = epoch;
-                    m.slot_ref[sl] = 1;
-                }
-            } else {
-                if (first_in_blk) {
-                    ++lookups;
-                    if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                        const int k = atomicAdd(&s_nmiss, 1);
-                        if (k < m.n_slots) m.miss_block[k] = b;
+    // Per-row 16-byte alignment peeling enables 128-bit int4 vectorized lookups for ANY cap (including production cap=2051).
+    const bool fast_vec4 = (page_shift == 2) && (((uintptr_t) ids & 3u) == 0);
+    if (fast_vec4) {
+        const int w0 = ld_ro(steps + kStepWidth);
+        bool same_w = (w0 > 0);
+        for (int q = 1; same_w && q < n_q; ++q) {
+            if (ld_ro(steps + q * kStepCount + kStepWidth) != w0) same_w = false;
+        }
+        if (same_w) {
+            const int stride4 = (w0 + 3) >> 2;
+            int s4_shift = -1;
+            if ((stride4 & (stride4 - 1)) == 0) {
+                int t = stride4;
+                s4_shift = 0;
+                while (t > 1) { t >>= 1; ++s4_shift; }
+            }
+            const int s4_mask = stride4 - 1;
+            const int total4 = n_q * stride4;
+            for (int idx = threadIdx.x; idx < total4; idx += RT) {
+                const int q = (s4_shift >= 0) ? (idx >> s4_shift) : (idx / stride4);
+                const int j = (s4_shift >= 0) ? (idx & s4_mask) : (idx - q * stride4);
+                const int32_t* qi = ids + (long long) q * cap;
+                const int head = (int) ((-(reinterpret_cast<uintptr_t>(qi) >> 2)) & 3u);
+                if (j == 0 && head > 0) {
+                    const int hend = head < w0 ? head : w0;
+                    int prev_b = -1;
+                    for (int i = 0; i < hend; ++i) {
+                        const int b = ld_ro(qi + i) >> 2;
+                        if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
                     }
                 }
-                const int pos = atomicAdd(&s_qmiss[q], 1);
-                if (pos < kCpuQsaMaxMissPerQ) ctrl->miss_cells[gq][pos] = cell;
-                else s_overflow = 1;
+                const int base = head + (j << 2);
+                if (base + 3 < w0) {
+                    const int4 v = ld_ro(reinterpret_cast<const int4*>(qi + base));
+                    const int b0 = v.x >> 2, b1 = v.y >> 2, b2 = v.z >> 2, b3 = v.w >> 2;
+                    const int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
+                    if (b0 == b1 && b1 == b2 && b2 == b3) {
+                        if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
+                    } else {
+                        if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
+                        if (b1 != b0)     { ++lookups; probe_block_fast(m, b1, epoch, s_nmiss); }
+                        if (b2 != b1)     { ++lookups; probe_block_fast(m, b2, epoch, s_nmiss); }
+                        if (b3 != b2)     { ++lookups; probe_block_fast(m, b3, epoch, s_nmiss); }
+                    }
+                } else if (base < w0) {
+                    int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
+                    for (int i = base; i < w0; ++i) {
+                        const int b = ld_ro(qi + i) >> 2;
+                        if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                    }
+                }
+            }
+        } else {
+            for (int q = 0; q < n_q; ++q) {
+                const int width = ld_ro(steps + q * kStepCount + kStepWidth);
+                if (width <= 0) continue;
+                const int32_t* qi = ids + (long long) q * cap;
+                const int head = (int) ((-(reinterpret_cast<uintptr_t>(qi) >> 2)) & 3u);
+                const int stride4 = (width + 3) >> 2;
+                for (int j = threadIdx.x; j < stride4; j += RT) {
+                    if (j == 0 && head > 0) {
+                        const int hend = head < width ? head : width;
+                        int prev_b = -1;
+                        for (int i = 0; i < hend; ++i) {
+                            const int b = ld_ro(qi + i) >> 2;
+                            if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                        }
+                    }
+                    const int base = head + (j << 2);
+                    if (base + 3 < width) {
+                        const int4 v = ld_ro(reinterpret_cast<const int4*>(qi + base));
+                        const int b0 = v.x >> 2, b1 = v.y >> 2, b2 = v.z >> 2, b3 = v.w >> 2;
+                        const int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
+                        if (b0 == b1 && b1 == b2 && b2 == b3) {
+                            if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
+                        } else {
+                            if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
+                            if (b1 != b0)     { ++lookups; probe_block_fast(m, b1, epoch, s_nmiss); }
+                            if (b2 != b1)     { ++lookups; probe_block_fast(m, b2, epoch, s_nmiss); }
+                            if (b3 != b2)     { ++lookups; probe_block_fast(m, b3, epoch, s_nmiss); }
+                        }
+                    } else if (base < width) {
+                        int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
+                        for (int i = base; i < width; ++i) {
+                            const int b = ld_ro(qi + i) >> 2;
+                            if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        const bool pow2 = (page_shift >= 0);
+        for (int q = 0; q < n_q; ++q) {
+            const int width = ld_ro(steps + q * kStepCount + kStepWidth);
+            if (width <= 0) continue;
+            const int32_t* qi = ids + (long long) q * cap;
+            for (int i = threadIdx.x; i < width; i += RT) {
+                const int id = ld_ro(qi + i);
+                const int b = pow2 ? (id >> page_shift) : (id / page_size);
+                if (i > 0) {
+                    const int prev = ld_ro(qi + i - 1);
+                    const int pb = pow2 ? (prev >> page_shift) : (prev / page_size);
+                    if (pb == b) continue;
+                }
+                ++lookups;
+                probe_block_fast(m, b, epoch, s_nmiss);
             }
         }
     }
-    if (lookups > 0) atomicAdd(&s_lookups, lookups);
-    __syncthreads();
 
-    const int n = (int) m.n_slots, claimed = s_nmiss, need = claimed < n ? claimed : n;
-    const bool take_cpu = (claimed > 0) && (claimed <= n) && (s_overflow == 0) &&
-                          ((long long) claimed * 100LL <= (long long) max_miss_pct * (long long) (s_lookups > 0 ? s_lookups : 1));
-    if (need == 0 || take_cpu) {
-        // Restore temporary -2 dedup markers back to -1 so GPU attention masks missed blocks cleanly.
-        for (int k = threadIdx.x; k < need; k += RT) {
-            m.page_table[m.miss_block[k]] = -1;
-        }
-        if (threadIdx.x < n_q) {
-            const int gq = q_base + threadIdx.x;
-            ctrl->n_miss[gq] = take_cpu ? s_qmiss[threadIdx.x] : 0;
-            ctrl->host_k_q[gq] = hk;
-            ctrl->host_v_q[gq] = hv;
-            ctrl->host_k_sc[gq] = hks;
-            ctrl->host_v_sc[gq] = hvs;
-        }
-        if (threadIdx.x == 0) {
-            m.ctl[0] = epoch;
-            m.ctl[2] = 0;   // copy_kernel does 0 work!
-            unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
-            c[0] += (unsigned long long) need;
-            c[1] += (unsigned long long) s_lookups;
-            c[2] += 1ull;
-        }
-        __syncthreads();
-        return take_cpu ? 1 : 0;
+    // Block-wide lookup sum via 32-lane warp reduction (zero shared-memory atomic contention).
+    for (int o = 16; o > 0; o >>= 1) lookups += __shfl_down_sync(0xffffffffu, lookups, o);
+    if ((threadIdx.x & 31) == 0) warp_sums[threadIdx.x >> 5] = lookups;
+    __syncthreads();
+    int total_lookups = 0;
+    if (threadIdx.x < 32) {
+        int v = warp_sums[threadIdx.x];
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        total_lookups = v;
     }
 
-    // Cold cache fallback: standard CLOCK eviction + PCIe copy to warm VRAM slots.
-    if (threadIdx.x < n_q) ctrl->n_miss[q_base + threadIdx.x] = 0;
+    const int need = s_nmiss;
+    if (need == 0) {
+        if (threadIdx.x == 0) {
+            m.ctl[0] = epoch;
+            m.ctl[2] = 0;
+            unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
+            c[1] += (unsigned long long) total_lookups;
+            c[2] += 1ull;
+        }
+        return;
+    }
+    // Fence warp 0's read of warp_sums[0..31] above before warps 1..31 overwrite warp_sums in block_scan.
+    __syncthreads();
+
+    const int n = (int) m.n_slots;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
-        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        int j = hand + (int) threadIdx.x;
+        if (j >= n) j -= n;
         const bool mine = m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
@@ -382,9 +516,11 @@ __device__ __forceinline__ int resolve_cpu_miss_core(KvStreamMap m, const int32_
             m.slot_ref[j] = 0;
         }
         got += total < want ? total : want;
-        hand = (int) (((long long) hand + cut) % n);
+        hand += cut;
+        if (hand >= n) hand -= n;
         __syncthreads();
     }
+
     const int placed = got < need ? got : need;
     for (int k = threadIdx.x; k < need; k += RT) {
         const int b = m.miss_block[k];
@@ -397,136 +533,137 @@ __device__ __forceinline__ int resolve_cpu_miss_core(KvStreamMap m, const int32_
         m.slot_ref[sl] = 1;
         m.page_table[b] = sl;
     }
-    if (claimed > n) {
-        __syncthreads();
-        for (int q = 0; q < n_q; ++q) {
-            const int width = steps[q * kStepCount + kStepWidth];
-            const int32_t* qi = ids + (long long) q * cap;
-            for (int i = threadIdx.x; i < width; i += RT) {
-                const int b = qi[i] / page_size;
-                if (i > 0 && qi[i - 1] / page_size == b) continue;
-                atomicCAS(&m.page_table[b], -2, -1);
-            }
-        }
-    }
     if (threadIdx.x == 0) {
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < claimed) m.ctl[3] += 1;
+        if (placed < need) m.ctl[3] += 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
-        c[1] += (unsigned long long) s_lookups;
+        c[1] += (unsigned long long) total_lookups;
         c[2] += 1ull;
     }
-    __syncthreads();
-    return 0;
 }
 
-__global__ void __launch_bounds__(RT) resolve_cpu_miss_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
-                                                              const int32_t* __restrict__ steps,
-                                                              const float* __restrict__ qcur,
-                                                              int n_q, int cap, int page_size, int n_head,
-                                                              int n_head_kv, float scale, int max_miss_pct,
-                                                              const int8_t* hk, const int8_t* hv,
-                                                              const uint16_t* hks, const uint16_t* hvs,
-                                                              uint32_t* __restrict__ d_seq,
-                                                              int32_t* __restrict__ d_active,
-                                                              CpuQsaMissCtrl* ctrl) {
-    const int active = resolve_cpu_miss_core(m, ids, steps, 0, n_q, cap, page_size, max_miss_pct,
-                                             hk, hv, hks, hvs, ctrl);
-    if (active) {
-        const int q_v4 = (n_head * kCpuQsaHD) >> 2;
-        for (int q = 0; q < n_q; ++q) {
-            if (ctrl->n_miss[q] <= 0) continue;
-            const float4* src = reinterpret_cast<const float4*>(qcur + (size_t) q * (size_t) n_head * kCpuQsaHD);
-            float4* dst = reinterpret_cast<float4*>(ctrl->q_host[q]);
-            for (int i = (int) threadIdx.x; i < q_v4; i += RT) dst[i] = src[i];
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            const uint32_t seq = (*d_seq) + 1u;
-            *d_seq = seq;
-            *d_active = 1;
-            ctrl->n_q = n_q;
-            ctrl->n_head = n_head;
-            ctrl->n_head_kv = n_head_kv;
-            ctrl->page_size = page_size;
-            ctrl->scale = scale;
-            __threadfence_system();
-            ctrl->req = seq;
-            __threadfence_system();
-        }
-    } else if (threadIdx.x == 0) {
-        *d_active = 0;
-    }
+__global__ void __launch_bounds__(RT) resolve_fast_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                          const int32_t* __restrict__ steps, int n_q, int cap,
+                                                          int page_shift, int page_size) {
+    resolve_body_fast(m, ids, steps, n_q, cap, page_shift, page_size);
 }
 
-struct KvResolveHostCpuGroups {
-    const int8_t* k_q[kKvResolveMaxGroups];
-    const int8_t* v_q[kKvResolveMaxGroups];
-    const uint16_t* k_sc[kKvResolveMaxGroups];
-    const uint16_t* v_sc[kKvResolveMaxGroups];
-};
-
-__global__ void __launch_bounds__(RT) resolve_groups_cpu_miss_kernel(KvResolveMapGroups mg,
-                                                                     KvResolveHostCpuGroups hc,
-                                                                     const int32_t* __restrict__ ids,
-                                                                     const int32_t* __restrict__ steps,
-                                                                     int cap, int page_size, int max_miss_pct,
-                                                                     CpuQsaMissCtrl* ctrl) {
+__global__ void __launch_bounds__(RT) resolve_groups_fast_kernel(KvResolveMapGroups mg, const int32_t* __restrict__ ids,
+                                                                 const int32_t* __restrict__ steps, int cap,
+                                                                 int page_shift, int page_size) {
     const unsigned g = blockIdx.x;
     if ((int) g >= mg.ng) return;
+    const KvStreamMap m = mg.map[g];
     const int first = mg.first[g];
     const int n_q = mg.ntok[g];
-    const int active = resolve_cpu_miss_core(mg.map[g], ids + (long long) first * cap,
-                                             steps + (long long) first * kStepCount, first, n_q, cap, page_size,
-                                             max_miss_pct, hc.k_q[g], hc.v_q[g], hc.k_sc[g], hc.v_sc[g], ctrl);
-    if (threadIdx.x == 0) ctrl->grp_active[g] = active;
+    resolve_body_fast(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_shift,
+                      page_size);
 }
 
-__global__ void __launch_bounds__(256) cpu_qsa_kick_groups_kernel(const float* __restrict__ qcur, int ng,
-                                                                  int n_q_total, uint32_t streamed_mask,
-                                                                  int n_head, int n_head_kv,
-                                                                  int page_size, float scale,
-                                                                  uint32_t* __restrict__ d_seq,
-                                                                  int32_t* __restrict__ d_active,
-                                                                  CpuQsaMissCtrl* ctrl) {
-    __shared__ int s_any;
-    if (threadIdx.x < (unsigned) n_q_total) {
-        if ((streamed_mask & (1u << threadIdx.x)) == 0u) ctrl->n_miss[threadIdx.x] = 0;
-    }
-    if (threadIdx.x == 0) {
-        int any = 0;
-        for (int g = 0; g < ng; ++g) any |= ctrl->grp_active[g];
-        s_any = any;
-    }
-    __syncthreads();
-    if (!s_any) {
-        if (threadIdx.x == 0) *d_active = 0;
+template <int N_RUNS, int BLOCK>
+__device__ __forceinline__ void copy_flat_body(const int32_t* __restrict__ ctl,
+                                               const int32_t* __restrict__ miss_block,
+                                               const int32_t* __restrict__ miss_slot,
+                                               const FlatRuns<N_RUNS>& r) {
+    const int need = ctl[2];
+    if (need <= 0) return;
+    bool fits_one_wave = true;
+    #pragma unroll
+    for (int a = 0; a < N_RUNS; ++a)
+        if ((r.len[a] >> 4) > BLOCK) fits_one_wave = false;
+    if (fits_one_wave) {
+        for (int k = blockIdx.x; k < need; k += gridDim.x) {
+            const long long b = miss_block[k], sl = miss_slot[k];
+            uint4 vals[N_RUNS];
+            #pragma unroll
+            for (int a = 0; a < N_RUNS; ++a) {
+                const int n16 = r.len[a] >> 4;
+                if ((int) threadIdx.x < n16)
+                    vals[a] = ld_cs_u4(reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]) + threadIdx.x);
+            }
+            #pragma unroll
+            for (int a = 0; a < N_RUNS; ++a) {
+                const int n16 = r.len[a] >> 4;
+                if ((int) threadIdx.x < n16)
+                    st_cs_u4(reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]) + threadIdx.x, vals[a]);
+            }
+        }
         return;
     }
-    const int q_v4 = (n_head * kCpuQsaHD) >> 2;
-    for (int q = 0; q < n_q_total; ++q) {
-        if (ctrl->n_miss[q] <= 0) continue;
-        const float4* src = reinterpret_cast<const float4*>(qcur + (size_t) q * (size_t) n_head * kCpuQsaHD);
-        float4* dst = reinterpret_cast<float4*>(ctrl->q_host[q]);
-        for (int i = (int) threadIdx.x; i < q_v4; i += 256) dst[i] = src[i];
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const long long b = miss_block[k], sl = miss_slot[k];
+        #pragma unroll
+        for (int a = 0; a < N_RUNS; ++a) {
+            const uint4* sp = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+            uint4* dp = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+            const int n16 = r.len[a] >> 4;
+            int i = threadIdx.x;
+            for (; i + BLOCK < n16; i += 2 * BLOCK) {
+                const uint4 v0 = ld_cs_u4(sp + i);
+                const uint4 v1 = ld_cs_u4(sp + i + BLOCK);
+                st_cs_u4(dp + i, v0);
+                st_cs_u4(dp + i + BLOCK, v1);
+            }
+            for (; i < n16; i += BLOCK) st_cs_u4(dp + i, ld_cs_u4(sp + i));
+        }
     }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const uint32_t seq = (*d_seq) + 1u;
-        *d_seq = seq;
-        *d_active = 1;
-        ctrl->n_q = n_q_total;
-        ctrl->n_head = n_head;
-        ctrl->n_head_kv = n_head_kv;
-        ctrl->page_size = page_size;
-        ctrl->scale = scale;
-        __threadfence_system();
-        ctrl->req = seq;
-        __threadfence_system();
+}
+
+template <int N_RUNS, int BLOCK>
+__global__ void __launch_bounds__(BLOCK) copy_fast_kernel(const int32_t* __restrict__ ctl,
+                                                          const int32_t* __restrict__ miss_block,
+                                                          const int32_t* __restrict__ miss_slot,
+                                                          FlatRuns<N_RUNS> r) {
+    copy_flat_body<N_RUNS, BLOCK>(ctl, miss_block, miss_slot, r);
+}
+
+template <int N_RUNS, int BLOCK>
+__global__ void __launch_bounds__(BLOCK) copy_groups_fast_kernel(KvCopyGroupsFlat<N_RUNS> cg) {
+    const unsigned g = blockIdx.y;
+    if ((int) g >= cg.ng) return;
+    copy_flat_body<N_RUNS, BLOCK>(cg.ctl[g], cg.miss_block[g], cg.miss_slot[g], cg.runs[g]);
+}
+
+template <int N_RUNS>
+void launch_copy_fast(const KvStreamMap& m, const Runs& r, unsigned grid, cudaStream_t cs) {
+    FlatRuns<N_RUNS> fr{};
+    int max16 = 0;
+    for (int a = 0; a < N_RUNS; ++a) {
+        fr.src[a] = r.src[a];
+        fr.dst[a] = r.dst[a];
+        fr.len[a] = r.len[a];
+        if ((r.len[a] >> 4) > max16) max16 = r.len[a] >> 4;
     }
+    if (max16 <= 128)
+        copy_fast_kernel<N_RUNS, 128><<<grid, 128, 0, cs>>>(m.ctl, m.miss_block, m.miss_slot, fr);
+    else
+        copy_fast_kernel<N_RUNS, 256><<<grid, 256, 0, cs>>>(m.ctl, m.miss_block, m.miss_slot, fr);
+}
+
+template <int N_RUNS>
+void launch_copy_groups_fast(const KvCopyGroups& cg, unsigned copy_x, cudaStream_t cs) {
+    KvCopyGroupsFlat<N_RUNS> fg{};
+    fg.ng = cg.ng;
+    int max16 = 0;
+    for (int i = 0; i < cg.ng; ++i) {
+        fg.ctl[i] = cg.ctl[i];
+        fg.miss_block[i] = cg.miss_block[i];
+        fg.miss_slot[i] = cg.miss_slot[i];
+        for (int a = 0; a < N_RUNS; ++a) {
+            fg.runs[i].src[a] = cg.runs[i].src[a];
+            fg.runs[i].dst[a] = cg.runs[i].dst[a];
+            fg.runs[i].len[a] = cg.runs[i].len[a];
+            if ((cg.runs[i].len[a] >> 4) > max16) max16 = cg.runs[i].len[a] >> 4;
+        }
+    }
+    const dim3 grid(copy_x, (unsigned) fg.ng);
+    if (max16 <= 128)
+        copy_groups_fast_kernel<N_RUNS, 128><<<grid, 128, 0, cs>>>(fg);
+    else
+        copy_groups_fast_kernel<N_RUNS, 256><<<grid, 256, 0, cs>>>(fg);
 }
 
 }  // namespace
@@ -546,11 +683,6 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
     check("reset");
 }
 
-void kv_stream_identity(const KvStreamMap& m, void* stream) {
-    identity_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
-    check("identity");
-}
-
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream) {
@@ -567,122 +699,93 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const Runs r = runs_of(slots, host, fmt, s);
+    if (kv_stream_fast_enabled()) {
+        const int ps = (int) s.page_size;
+        resolve_fast_kernel<<<1, RT, 0, cs>>>(m, ids, steps, (int) n_q, (int) cap, pow2_shift(ps), ps);
+        check("resolve fast");
+        const unsigned grid = (unsigned) std::min(std::max(kv_stream_sm_count(), 96), 256);
+        if (r.n == 4) launch_copy_fast<4>(m, r, grid, cs);
+        else if (r.n == 3) launch_copy_fast<3>(m, r, grid, cs);
+        else if (r.n == 2) launch_copy_fast<2>(m, r, grid, cs);
+        else copy_kernel<<<96, 128, 0, cs>>>(m, r);
+        check("copy fast");
+        return;
+    }
+    resolve_kernel<<<1, RT, 0, cs>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
-    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    copy_kernel<<<96, 128, 0, cs>>>(m, r);
     check("copy");
 }
 
 void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
                               const QsaShapes& s, void* stream) {
     if (g.ng <= 0) return;
-    if (g.ng > kKvResolveMaxGroups) {
-        std::fprintf(stderr, "kv_stream_resolve_groups: ng %d exceeds %d\n", g.ng, kKvResolveMaxGroups);
+    if (g.ng > kKvResolveMaxBatchGroups) {
+        std::fprintf(stderr, "kv_stream_resolve_groups: ng %d exceeds %d\n", g.ng, kKvResolveMaxBatchGroups);
         std::exit(1);
     }
     if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
         std::fprintf(stderr, "kv_stream_resolve_groups: a block's scale run must be a multiple of 16 bytes\n");
         std::exit(1);
     }
-    KvResolveMapGroups mg{};
-    KvCopyGroups cg{};
-    mg.ng = cg.ng = g.ng;
+    // Validate every group and enforce cross-slot disjointness across the entire batch before launching any chunk.
     for (int i = 0; i < g.ng; ++i) {
         if (g.ntok[i] < 1 || g.map[i].n_slots < RT || !g.map[i].page_table || !g.map[i].ctl) {
             std::fprintf(stderr, "kv_stream_resolve_groups: invalid group %d (ntok=%d, n_slots=%lld)\n", i, g.ntok[i],
                          (long long) g.map[i].n_slots);
             std::exit(1);
         }
-        // Hard invariant: every group MUST target a physically distinct KvStreamMap so CTAs never race on one map.
         for (int j = 0; j < i; ++j) {
             if (g.map[i].page_table == g.map[j].page_table || g.map[i].ctl == g.map[j].ctl) {
                 std::fprintf(stderr, "kv_stream_resolve_groups: duplicate KvStreamMap between groups %d and %d\n", j, i);
                 std::exit(1);
             }
         }
-        mg.map[i] = g.map[i];
-        mg.first[i] = g.first[i];
-        mg.ntok[i] = g.ntok[i];
-        cg.ctl[i] = g.map[i].ctl;
-        cg.miss_block[i] = g.map[i].miss_block;
-        cg.miss_slot[i] = g.map[i].miss_slot;
-        cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
     }
     const cudaStream_t cs = (cudaStream_t) stream;
-    resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
-    check("resolve groups");
-    const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
-    copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
-    check("copy groups");
-}
-
-void kv_stream_resolve_cpu_miss(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host,
-                                const KvHostPools& host_cpu, const float* qcur, int fmt,
-                                const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
-                                const QsaShapes& s, uint32_t* d_seq, int32_t* d_active,
-                                CpuQsaMissCtrl* ctrl_dev, int max_miss_pct, void* stream) {
-    if (n_q <= 0) return;
-    if (fmt != kKvInt8 || n_q > kCpuQsaMaxQ || s.head_dim != kCpuQsaHD || s.n_head > kCpuQsaMaxHeads ||
-        !host_cpu.k_q || !host_cpu.v_q || !host_cpu.k_scale || !host_cpu.v_scale || !ctrl_dev || m.n_slots < RT) {
-        kv_stream_resolve(m, slots, host, fmt, ids, steps, n_q, cap, s, stream);
-        return;
-    }
-    const cudaStream_t cs = (cudaStream_t) stream;
-    const float scale = 1.0f / std::sqrt((float) s.head_dim);
-    resolve_cpu_miss_kernel<<<1, RT, 0, cs>>>(m, ids, steps, qcur, (int) n_q, (int) cap, (int) s.page_size,
-                                              (int) s.n_head, (int) s.n_head_kv, scale, max_miss_pct,
-                                              host_cpu.k_q, host_cpu.v_q, host_cpu.k_scale, host_cpu.v_scale,
-                                              d_seq, d_active, ctrl_dev);
-    check("resolve cpu miss");
-    copy_kernel<<<96, 128, 0, cs>>>(m, runs_of(slots, host, fmt, s));
-    check("copy cpu miss");
-}
-
-void kv_stream_resolve_groups_cpu_miss(const KvResolveGroups& g, const KvHostPools* host_cpu, const float* qcur,
-                                       int n_q_total, const int32_t* ids, const int32_t* steps, int64_t cap,
-                                       const QsaShapes& s, uint32_t* d_seq, int32_t* d_active,
-                                       CpuQsaMissCtrl* ctrl_dev, int max_miss_pct, void* stream) {
-    if (g.ng <= 0) return;
-    if (g.ng > kKvResolveMaxGroups || n_q_total <= 0 || n_q_total > kCpuQsaMaxQ || s.head_dim != kCpuQsaHD ||
-        s.n_head > kCpuQsaMaxHeads || !host_cpu || !ctrl_dev) {
-        kv_stream_resolve_groups(g, ids, steps, cap, s, stream);
-        return;
-    }
-    KvResolveMapGroups mg{};
-    KvCopyGroups cg{};
-    KvResolveHostCpuGroups hc{};
-    mg.ng = cg.ng = g.ng;
-    uint32_t streamed_mask = 0u;
-    for (int i = 0; i < g.ng; ++i) {
-        if (g.fmt[i] != kKvInt8 || !host_cpu[i].k_q || !host_cpu[i].v_q || !host_cpu[i].k_scale || !host_cpu[i].v_scale ||
-            g.ntok[i] < 1 || g.map[i].n_slots < RT) {
-            kv_stream_resolve_groups(g, ids, steps, cap, s, stream);
-            return;
+    const bool fast_on = kv_stream_fast_enabled();
+    const int sms = fast_on ? kv_stream_sm_count() : 96;
+    for (int off = 0; off < g.ng; off += kKvResolveMaxGroups) {
+        const int n = std::min(kKvResolveMaxGroups, g.ng - off);
+        KvResolveMapGroups mg{};
+        KvCopyGroups cg{};
+        mg.ng = cg.ng = n;
+        for (int i = 0; i < n; ++i) {
+            const int src = off + i;
+            mg.map[i] = g.map[src];
+            mg.first[i] = g.first[src];
+            mg.ntok[i] = g.ntok[src];
+            cg.ctl[i] = g.map[src].ctl;
+            cg.miss_block[i] = g.map[src].miss_block;
+            cg.miss_slot[i] = g.map[src].miss_slot;
+            cg.runs[i] = runs_of(g.slots[src], g.host[src], g.fmt[src], s);
         }
-        mg.map[i] = g.map[i];
-        mg.first[i] = g.first[i];
-        mg.ntok[i] = g.ntok[i];
-        for (int q = 0; q < g.ntok[i]; ++q) streamed_mask |= (1u << (g.first[i] + q));
-        cg.ctl[i] = g.map[i].ctl;
-        cg.miss_block[i] = g.map[i].miss_block;
-        cg.miss_slot[i] = g.map[i].miss_slot;
-        cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
-        hc.k_q[i] = host_cpu[i].k_q;
-        hc.v_q[i] = host_cpu[i].v_q;
-        hc.k_sc[i] = host_cpu[i].k_scale;
-        hc.v_sc[i] = host_cpu[i].v_scale;
+        if (fast_on) {
+            const int ps = (int) s.page_size;
+            resolve_groups_fast_kernel<<<(unsigned) n, RT, 0, cs>>>(mg, ids, steps, (int) cap, pow2_shift(ps), ps);
+            check("resolve groups fast");
+            const int n0 = cg.runs[0].n;
+            bool same_n = true;
+            for (int i = 1; i < n; ++i)
+                if (cg.runs[i].n != n0) same_n = false;
+            const unsigned copy_x = n <= 1
+                ? (unsigned) std::min(std::max(sms, 96), 256)
+                : (unsigned) std::min(std::max(64, sms / n), 128);
+            if (same_n && n0 == 4) launch_copy_groups_fast<4>(cg, copy_x, cs);
+            else if (same_n && n0 == 3) launch_copy_groups_fast<3>(cg, copy_x, cs);
+            else if (same_n && n0 == 2) launch_copy_groups_fast<2>(cg, copy_x, cs);
+            else copy_groups_kernel<<<dim3(copy_x, (unsigned) n), 128, 0, cs>>>(cg);
+            check("copy groups fast");
+        } else {
+            resolve_groups_kernel<<<(unsigned) n, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
+            check("resolve groups");
+            const unsigned copy_x = n <= 1 ? 96u : (n == 2 ? 48u : 32u);
+            copy_groups_kernel<<<dim3(copy_x, (unsigned) n), 128, 0, cs>>>(cg);
+            check("copy groups");
+        }
     }
-    const cudaStream_t cs = (cudaStream_t) stream;
-    const float scale = 1.0f / std::sqrt((float) s.head_dim);
-    resolve_groups_cpu_miss_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, hc, ids, steps, (int) cap, (int) s.page_size,
-                                                                   max_miss_pct, ctrl_dev);
-    check("resolve groups cpu miss");
-    const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
-    copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
-    check("copy groups cpu miss");
-    cpu_qsa_kick_groups_kernel<<<1, 256, 0, cs>>>(qcur, g.ng, n_q_total, streamed_mask, (int) s.n_head, (int) s.n_head_kv,
-                                                  (int) s.page_size, scale, d_seq, d_active, ctrl_dev);
-    check("kick groups cpu miss");
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {
@@ -696,8 +799,8 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
         for (int a = 0; a < r.n; ++a)
-            if (cudaMemcpyAsync(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a], (size_t) (run * r.len[a]),
-                                cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+            if (strata::core::copy_split_async(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a],
+                                               (size_t) (run * r.len[a]), (cudaStream_t) stream) != cudaSuccess)
                 check("ring restore");
         b += run;
     }
@@ -708,8 +811,8 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
     for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
-                            (cudaStream_t) stream) != cudaSuccess)
+        if (strata::core::copy_split_async(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]),
+                                           (cudaStream_t) stream) != cudaSuccess)
             check("stage");
 }
 
@@ -718,8 +821,8 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
     for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
-                            cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+        if (strata::core::copy_split_async((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a],
+                                           (size_t) ((b1 - b0) * r.len[a]), (cudaStream_t) stream) != cudaSuccess)
             check("unstage");
 }
 
