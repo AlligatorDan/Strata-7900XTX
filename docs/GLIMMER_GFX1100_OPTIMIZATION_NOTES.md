@@ -26,7 +26,7 @@ Understanding *which bottleneck dominates* determines which optimizations transf
 
 | NemoChonk Technique & Verified Win | Applicability to Glimmer 1.5 (`gfx1100`) | Implementation Status & Action |
 |---|---|---|
-| **Windows Direct-IO GGUF Loader (`FILE_FLAG_NO_BUFFERING`, 4 MiB sector-aligned bounce reader)** — Cut NemoChonk cold model load from `66–82 s` → `28.5 s` (`-60.9%`) and eliminated Windows Standby Cache RAM thrashing (`nc_gguf.hpp`). | **Direct high-value win.** Switching between 95B NemoChonk, 35B Qwen4, and 30B Glimmer on 64 GiB RAM otherwise fills Windows Standby Cache with stale 15–55 GiB file pages. | **Implemented (opt-in `GLIMMER_DIRECT_IO=1`)** in `engine/src/glimmer/glimmer_gguf.hpp` (`MappedFile`) using a 4 MiB 4096-byte aligned bounce buffer when non-mmap reads are active (or when `GLIMMER_DIRECT_IO=1` disables mmap on large >16 MiB GGUFs). Benchmark cold-load time vs default mmap. |
+| **Windows Direct-IO GGUF Loader (`FILE_FLAG_NO_BUFFERING`, 4 MiB sector-aligned bounce reader)** — Cut NemoChonk cold model load from `66–82 s` → `28.5 s` (`-60.9%`) (`nc_gguf.hpp`). | **Not a win for `strata-glimmer` (measured regression).** Unlike NemoChonk's sequential streaming loader, `glimmer_gguf.hpp` issues thousands of small per-tensor `pread` calls, so unbuffered 4 MiB sector-aligned reads regressed cold load from **`15.7–19.8 s` → `267–415 s`**. | Implemented opt-in (`GLIMMER_DIRECT_IO=1`, default **OFF**) and unit-tested (`test_direct_io_unaligned_parity`); **keep OFF** in production unless `glimmer_gguf.hpp` is refactored to sequential bulk staging. |
 | **Windows WDDM DXGI Physical VRAM Guard (`IDXGIAdapter3::QueryVideoMemoryInfo`)** — Prevented silent WDDM system-RAM spill on 24 GiB RX 7900 XTX (`nc_engine.cu`). | **Already present in `glimmer_hip_compat.hpp:194-247`** (`STRATA_WDDM_BUDGET`, on by default). | Verified active. Keep `STRATA_WDDM_BUDGET=1` (default) and inspect reported DXGI free budget when choosing `prefill_chunk` and lossless `iq_repack` headroom. |
 | **Logical VRAM Arena & Dynamic Eviction (`Phase 9B.4`)** — Evicts lower-priority VRAM allocations when KV grows past initial estimates. | **Already mirrored in `glimmer_hip_engine.cu:1798-1968`** via priority-ordered `repack_iq_weights_on_gpu()` + `evict_repacked_for_vram()` when KV pages grow! | With ISTA `IQ3_S` (`12.52 GiB`), `RP_Q4_IQ3S` repacks `110 B -> 136 B / 256w` (`+23.6%`, `~2.9 GiB` delta), leaving `~6 GiB` free for KV + lazy vision while automatically evicting repacked tensors back to compact `IQ3_S` if context grows extreme `[SA]`. |
 | **Native RDNA3 Wave32 WMMA + Zero-Spill LDS Layouts (`Phase 10C`, `13C`)** — `1.93×` GDP prefill (`1.678 -> 0.871 ms`), `1.3–1.8×` MQA decode without rocBLAS/hipBLASLt overhead. | `glimmer_hip_wmma.cuh` and `glimmer_hip_flash_attn.cuh` already use zero-rocBLAS Wave32 WMMA! Inspect register spills / VGPR occupancy on `gfx1100` (48 WGPs / 96 CUs, 64 KiB LDS/WGP) during Phase 4 profiling `[SA]`. | Profile `[PROF_OPS]` per-op breakdown on `IQ3_S` and `IQ4_XS` once GPU is free; look for any `gfx12`-tuned tile sizes or CTA counts that under-occupy `gfx1100`'s 96 CUs. |
@@ -82,17 +82,78 @@ Once GPU testing is cleared, execute interleaved ABBA benchmarks on BOTH downloa
    - Draft: `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` (`2.76 GiB`)
    - Vision: `mmproj-Muse-Glimmer-1.5-30B-Unbound-BF16.gguf` (`3.59 GiB`)
 
-**A/B Experiments to Measure & Record Below:**
-- [ ] **Prefill Chunk Cap (`GLIMMER_WDDM_CHUNK_CAP`):** `256` (broken upstream `gfx1100` fallback) vs `512` (fixed default) vs `1024` vs `2048` across `pp512 / pp2048 / pp8192 / pp32768` (verify 0 WDDM TDR resets!).
-- [ ] **Lossless `IQ3_S` -> `RP_Q4_IQ3S` GPU Repacking:** Verify repacked count, VRAM delta, load overhead (<0.2s), and `tg128` solo + DFlash-2 gain vs `IQ4_XS`.
-- [ ] **HIP Graph Capture Verification:** Confirm solo + DFlash-2 + `B=4` HIP graphs capture and replay cleanly on Windows ROCm 7.2 WDDM.
-- [ ] **Batched Sync Consolidation (`GLIMMER_BATCH_SYNC_CONSOLIDATE=0` vs `1`):** `B=4` sampled (`temp=0.7`, penalties active).
-- [ ] **HIP Zero-rocBLAS GPU Vision (`STRATA_VISION_CUDA=1`):** Image-encoding latency & output parity on `mmproj Q8_0` and `mmproj BF16` vs CPU fallback.
-- [ ] **Windows Direct-IO (`GLIMMER_DIRECT_IO=0` vs `1`):** Cold bundle load time and RAM working-set impact.
-- [ ] **128K SAM Suffix + DFlash-2 (`d06eb5951`):** Code-edit / repetitive-structure throughput and acceptance rate.
+**A/B Experiments Measured & Recorded Below (2026-12-22 RX 7900 XTX):**
+- [x] **Prefill Chunk Cap (`GLIMMER_WDDM_CHUNK_CAP`):** `256` (broken upstream `gfx1100` fallback) vs `512` (fixed default) vs `1024` vs `2048` vs `4096` across `pp512 / pp2048 / pp8192 / pp32768` (0 WDDM TDR resets!).
+- [x] **Lossless `IQ3_S` -> `RP_Q4_IQ3S` GPU Repacking (`GLIMMER_IQ_REPACK`):** `222/222` mats (`+2.13 GiB`, `0.59–0.64 s`), `+17.8%` solo DFlash-2 decode (`82.1 -> 96.7 tok/s`), `test_hip_iq3s_repack_parity` exact lossless.
+- [x] **HIP Graph Capture Verification:** `4/4` HIP graphs captured and replayed cleanly (`upload=0`) on Windows ROCm 7.2 WDDM for both bundles.
+- [x] **Zero-D2H GPU Sampler (`GLIMMER_GPU_SAMPLE=1`) + `GLIMMER_BATCH_SYNC_CONSOLIDATE=1`:** Eliminated `+20.5 ms/step` (`B=4`) and `+48.3 ms/step` (`B=8`) CPU sampling overhead (`+15.6%` B=1, `+56.7%` B=4, `+134.8%` B=8 official sampled!).
+- [x] **Wave32 FP16 WMMA Split-KV GQA-16 Attention (`GLIMMER_ATTN_WMMA_SPLIT=2`):** `+28.7%` @ 8K, `+62.4%` @ 32K, `+57.0%` @ 64K with `16/16` bit-exact token parity (`9.25e-06` FP16 / `1.63e-05` Q8_0 unit error).
+- [x] **`wo` Split-K (`GLIMMER_WMMA_SPLITK_WO=1`) & Suffix Preemption Floor (`GLIMMER_SUFFIX_MIN_DFLASH=16`):** `+5.6%` code (`97.8 -> 103.3 tok/s`), `+4.1%` edit, plus preventing weak 4-token Wide-32/64 suffix preemptions (`64.3 -> 85.0–93.4 tok/s`).
+- [x] **HIP Zero-rocBLAS GPU Vision V1 -> V2 -> V3 (`STRATA_VISION_CUDA=1` + WMMA + 16-key LDS online-softmax + precomputed 2D RoPE + 12-thread GELU/LN/patch + `GLIMMER_VISION_STREAM=1`):** Cut `ISTA IQ3_S` (`mmproj Q8_0`) cold image TTFT from **`512.54 s` CPU -> `69.37 s` V1 -> `26.68 s` V2 -> `11.03 s` V3** (`46.5×` vs CPU, `1.14 s` warm, `0` permanent weight VRAM, identical OCR).
+- [x] **Windows Direct-IO (`GLIMMER_DIRECT_IO=0` vs `1`):** Regressed (`15.7–19.8 s -> 267–415 s`) due to small per-tensor `pread`s; kept OFF.
 
 ---
 
-## 6. Measured RX 7900 XTX Results
+## 6. Measured RX 7900 XTX Results (2026-12-22, Windows 11 · ROCm 7.2 HIP · `gfx1100`)
 
-*(Populated exclusively from same-day RX 7900 XTX runs after GPU testing completes.)*
+All runs below were executed on the same **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB GDDR6, stock 360W PPT) + Ryzen 9 9900X (`~64 GB/s` DDR5, 64 GiB RAM)** using real Muse-tokenized prompts (`strata_tokenizer` + exported `chat_template.jinja`) and `glimmer_hip_tests` (`7/7 PASS`, `ZMM=0` on baseline CPU objects).
+
+### 6.1 `ISTA GSQ-RCO-IQ3_S` Prefill Chunk Cap ABBA (`GLIMMER_WDDM_CHUNK_CAP`, FP16 KV, `ctx=131072`)
+
+Interleaved `256 -> 512 -> 1024 -> 2048 -> 2048 -> 1024 -> 512 -> 256` ABBA means (0 WDDM TDR resets across all runs; `<0.6%` pass-to-pass spread; `4096` capped to `2048` by planner VRAM headroom):
+
+| Chunk Cap | `pp512` | `pp2048` | `pp8192` | `pp32768` | Gain vs Upstream `256` (`pp32768`) | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `256` *(broken upstream RDNA3 fallback)* | 981.6 | 946.8 | 900.7 | 754.9 | baseline | Omitted `512` from `kCandidates` |
+| `512` *(Phase 3 fixed default)* | 1,222.8 | 1,205.6 | 1,168.9 | 1,031.1 | **+36.6%** | `free=2.67 GiB` |
+| `1024` *(opt-in)* | 1,219.5 | 1,311.6 | 1,257.8 | 1,115.9 | **+47.8%** | `free=2.47 GiB` |
+| **`2048` *(champion config)*** | **1,215.3** | **1,384.1** | **1,345.5** | **1,185.9** *(peak `1,206.2`)* | **+57.1%** | `free=2.08 GiB` FP16 / `2.84 GiB` Q8_0 (`pp64K`: `1,029 tok/s`) |
+
+### 6.2 `ISTA GSQ-RCO-IQ3_S` Solo Decode & Kernel Ablations (`tg256`, `ctx=131072`)
+
+| Configuration / Ablation | Code (`tok/s`) | Prose (`tok/s`) | Edit (`tok/s`) | `ms/round` (Code) | Notes / Parity |
+|---|---:|---:|---:|---:|---|
+| No draft, greedy (`temp=0`) | 52.77 *(54.68 @ Q8)* | 53.93 | 46.23 | 18.88 | `~776 GB/s` effective GDDR6 (`81%` of peak) |
+| No draft, official (`T=1.0, p=0.95, k=64`, baseline CPU) | 47.93 | 48.19 | 40.76 | 20.78 | Host logit D2H + unreserved `std::vector` |
+| **No draft, official + `GLIMMER_GPU_SAMPLE=1` (ABBA)** | **55.43** | — | — | **17.97** | **+15.6%** vs baseline (`49.45` fixed CPU); matches greedy! |
+| DFlash-2 `Q4_K` `k=15` + `--no-tc16` (greedy) | 31.12 | 22.87 | 29.23 | 110.75 | Proves Wave32 WMMA TC16 delivers `3.1×` |
+| DFlash-2 `Q4_K` `k=15` + `GLIMMER_IQ_REPACK=0` (greedy) | 82.05 | 62.45 | 60.34 | 42.00 | Unrepacked `IQ3_S` |
+| DFlash-2 `Q4_K` `k=15` baseline (`RP_Q4_IQ3S`, `suffix=1`, greedy) | 96.67 | 73.60 | 64.32 | 34.26 | **`+17.8%`** from lossless `222/222` `RP_Q4_IQ3S` repack |
+| DFlash-2 `Q4_K` `k=4` / `k=8` (`suffix=1`, greedy) | 84.58 / 89.37 | 71.36 / 76.77 | 68.14 / 71.28 | 34.26 / 34.80 | `k=4/8/15` all share 16-row WMMA tile (`k=15` optimal) |
+| DFlash-2 `k=15` + `ATTN_WMMA_SPLIT=2` + `SPLITK_WO=0` (ABBA) | 97.80 | 73.94 | 89.10 | 34.31 | `suffix=0` clean reference |
+| **DFlash-2 `k=15` + `ATTN_WMMA_SPLIT=2` + `SPLITK_WO=1` (ABBA)** | **103.27** | **75.98** | **92.78** | **33.83** | **`+5.6%`** code, **`+4.1%`** edit, **`+2.8%`** prose (`chunks>=16` `wo` Split-K) |
+| **Full Champion Stack (`suffix=1, MIN_DFLASH=16`, greedy)** | **102.02** | **77.04** | **85.02** *(peak 93.4)* | **33.78** | `GLIMMER_WMMA_FFN_NWAVES=2` noise (`102.11`), `1` regressed (`98.62`) -> kept `4` |
+| **Full Champion Stack (official `T=1.0, p=0.95, k=64`)** | **80.73** | **73.37** | **75.45** | **34.56** | `+7.1%` code & `+10.4%` edit vs `75.36` / `68.33` baseline |
+
+### 6.3 Long-Context `8K -> 64K` Wave32 WMMA Split-KV ABBA (`GLIMMER_ATTN_WMMA_SPLIT`, `ISTA IQ3_S`, FP16 KV)
+
+Interleaved `0 -> 1 -> 2 -> 2 -> 1 -> 0` ABBA (`chunk=2048`, `tg128`, DFlash-2 `k=15`, greedy — **`16/16` bit-exact token parity** across all 3 modes at `8K`, `32K`, and `64K`!):
+
+| Mode | `8K` Decode (`ms/r`) | `32K` Decode (`ms/r`) | `64K` Decode (`ms/r`) | `8K -> 64K` Attention Growth | Notes |
+|---|---:|---:|---:|---:|---|
+| `0` *(upstream scalar Split-KV)* | 67.14 (`46.14 ms`) | 32.73 (`64.68 ms`) | 30.92 (`89.30 ms`) | `+43.16 ms/r` | Both FP16 and Q8_0 KV stalled identically (`65.2 ms` @ 32K) |
+| `1` *(WMMA Split-KV global only)* | 73.28 (`42.27 ms`, `+9.1%`) | 47.43 (`46.17 ms`, `+44.9%`) | 47.98 (`50.91 ms`, `+55.2%`) | `+8.64 ms/r` | `16/16` bit-exact parity |
+| **`2` *(WMMA Split-KV global + SWA)*** | **86.42 (`37.69 ms`, `+28.7%`)** | **53.15 (`41.93 ms`, `+62.4%`)** *(peak `56.11`)* | **48.56 (`46.70 ms`, `+57.0%`)** | **`+9.01 ms/r` (`4.8×` less growth!)** | `16/16` bit-exact parity · official `T=1.0`: `67.35` @ 8K, `49.05` @ 32K |
+
+### 6.4 Continuous Batching `B=1..8` & Zero-D2H GPU Sampler ABBA (`GLIMMER_GPU_SAMPLE=1`, `ISTA IQ3_S`, `Q8_0` KV)
+
+| Batch & Sampling Mode | Baseline (`Part 1` CPU) | Fixed CPU (`reserve(vocab)`) | **`GLIMMER_GPU_SAMPLE=1` (ABBA)** | `p95` Step | Gain vs Baseline |
+|---|---:|---:|---:|---:|---:|
+| `B=1` greedy (`32K`) | 54.68 agg (`54.68/s`) | — | — | 18.69 ms | Reference |
+| `B=2` greedy (`32K`) | 77.62 agg (`38.81/s`) | — | — | 26.80 ms | Reference |
+| `B=4` greedy (`32K`) | 129.78 agg (`32.45/s`) | — | 129.65 agg (`32.41/s`) | 31.99 ms | Reference |
+| **`B=4` official (`T=1.0, k=64`, `32K`)** | 82.83 agg (`20.71/s`, `52.3 ms`) | 98.53 agg (`42.8 ms`) | **129.76 agg (`32.44/s`)** *(stack: `128.87`)* | **31.96 ms** | **+56.7%** *(100% of greedy!)* |
+| **`B=4` official (`T=1.0, k=64`, `128K` ctx)** | — | — | **128.70 agg (`32.18/s`)** | **32.10 ms** | **0% degradation at full 128K!** |
+| `B=8` greedy (`32K`) | 256.47 agg (`32.06/s`) | — | 256.08 agg (`32.01/s`) | 32.16 ms | Reference |
+| **`B=8` official (`T=1.0, k=64`, `32K`)** | 108.05 agg (`13.51/s`, `81.9 ms`) | 157.17 agg (`55.2 ms`) | **253.73 agg (`31.72/s`)** *(stack: `254.62`)* | **32.41 ms** | **+134.8% (`2.35×`!)** *(99% of greedy!)* |
+
+### 6.5 Zero-rocBLAS HIP GPU Vision Progression (`ISTA IQ3_S` `mmproj Q8_0`, Real 1080p Dashboard PNG)
+
+| Vision Backend / Optimization Stage | Cold Image TTFT | Warm Cache Hit | Speedup vs CPU | Permanent Weight VRAM | OCR Output Parity |
+|---|---:|---:|---:|---:|:---:|
+| Upstream HIP CPU Fallback (`--vision-mode cpu`) | 512.54 s | 1.16 s | 1.00× | 0 MiB | Reference (`Mistral 5 NemoChonk-Nano-95B ... 199`) |
+| Phase 3 HIP GPU V1 (scalar GEMM + 3-pass attn + 1-thr dequant) | 69.37 s | 1.18 s | **7.39×** | ~3.59 GiB *(WDDM spill)* | Identical |
+| Phase 4 HIP GPU V2 (Wave32 WMMA + 16-key LDS online-softmax + 12-thr dequant + `STREAM=1`) | 26.68 s | 1.15 s | **19.2×** | **0 MiB** | Identical |
+| **Phase 4 HIP GPU V3 (+ precomputed 2D RoPE + 12-thr GELU/LN/patch + `STREAM=1`)** | **11.03 s** | **1.14 s** | **46.5×** | **0 MiB** *(0 WDDM spill)* | **Identical** |
+
+*(Reference check on Bundle B `Unbound IQ4_XS` + `dflash Q8_0` + `mmproj BF16`, `18.48 GiB` VRAM, 4/4 HIP graphs: verified working end-to-end — `75.33` greedy / `64.13` official solo, `1,036 / 1,013 tok/s` `pp2048 / pp8192` @ `chunk=512`, `127.96 agg tok/s` `B=4` greedy, Vision V1 `55.36 s` GPU vs `285.98 s` CPU = `5.17×`.)*

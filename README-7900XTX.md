@@ -3,7 +3,7 @@
 RX 7900 XTX (`gfx1100` / RDNA3 Wave32, 24 GiB VRAM) + Ryzen 9 9900X (`~64 GB/s` DDR5, 64 GiB RAM, Windows 11 ROCm 7.2 HIP WDDM) optimized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (synced through **`v0.2.38` / Engine `0.1.90`**), covering three native `gfx1100` engines on one branch:
 
 1. **Mistral 5 NemoChonk-Nano-95B-A7B MXFP4 (`strata-nemochonk`, Phase 13 complete)** — 512K context, 4-slot hybrid Solo-MTP + Continuous Batching (`199.5 tok/s` B=4 @ 32K, `122.5` greedy / `117.0` sampled Solo MTP peak, `3,191` / `3,286 tok/s` 16K/32K prefill, `28.5 s` Direct-IO cold load, lazy BF16 GPU vision, 116-req 4-subagent E2E verified up to `410K` ctx).
-2. **Meta Muse-Glimmer 1.5 30B (`strata-glimmer`, `v0.2.38` + `gfx1100` HIP ports)** — 100% VRAM-resident 30B dense + DFlash-2 + zero-rocBLAS HIP GPU vision + 128K lossless SAM suffix + lossless `IQ3_S -> RP_Q4_IQ3S` repacking + Windows RDNA3 `chunk=512` fix + Direct-IO. See [docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md](docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md).
+2. **Meta Muse-Glimmer 1.5 30B (`strata-glimmer`, `v0.2.38` + `gfx1100` HIP optimizations)** — 100% VRAM-resident 30B dense + DFlash-2 (`102–103.5 tok/s` greedy / `80.7` official solo, `56.1` @ 32K, `48.6` @ 64K via Wave32 WMMA Split-KV GQA-16, `1,384 tok/s` prefill @ `chunk=2048`), zero-D2H GPU sampler (`128.9 agg` B=4 / `254.6 agg` B=8 official sampled, `128.7` @ 128K), and **`46.5×` faster zero-rocBLAS HIP GPU Vision V3** (`512.5 s -> 11.0 s` cold, `1.14 s` warm, `0 MiB` permanent weight VRAM). See [docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md](docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md).
 3. **Qwen4-35B-A3B (`strata` `q4_lite`, Pure `Q6_K` Head, Engine `0.1.90`)** — 100% lossless 6-slot 256K elastic INT8 KV (`10,240/10,240` experts VRAM-resident, zero evictions, `~2.15 GiB` free VRAM), layer-major coalesced multi-slot prefill (`STRATA_LM_HIP`, `STRATA_COALESCE_PREFILL=6`), slim batch slots + in-slot reads, MTP `1207` + step-by-step early stop + coupled Gumbel / suffix-v3, SSD conversation streaming with `WindowsSegmentPoolOs`, opt-in agent loop guards, and Waves 1–12 / A–D + PRs `#10777/#10779/#10787/#10584/#10741/#10780/#10776`.
 
 ## Branch Layout
@@ -418,9 +418,11 @@ strata-nemochonk.exe `
 Native zero-rocBLAS Wave32 WMMA + DFlash-2 + GPU Vision engine (`engine/src/glimmer/`), running **100% VRAM-resident** on RX 7900 XTX (`24 GiB` GDDR6). See **[docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md](docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md)** for the full cross-engine engineering transfer analysis from NemoChonk, Qwen4, and Pyroclast.
 
 ### `gfx1100` HIP Enhancements Over Upstream `v0.2.38`
-- **Windows RDNA3 Prefill Chunk Fix (`glimmer_planner.hpp`):** Added `512` to `kCandidates` (upstream set `wddm_chunk_cap=512` for RDNA3 but omitted `512` from `kCandidates={4096,2048,1024,256}`, silently dropping RX 7900 XTX to `chunk=256`) plus opt-in `GLIMMER_WDDM_CHUNK_CAP` for WDDM headroom A/B testing.
-- **Zero-rocBLAS HIP GPU Vision (`glimmer_vision_cuda.cu` -> HIP):** Ported upstream's zero-cuBLAS BF16 GEMM + 8-lane sub-warp ViT attention kernels directly to HIP (`STRATA_VISION_CUDA=1`) and enabled `GlimmerVisionMode::GpuLazy` in `glimmer_hip_engine.cu`.
-- **128K Exact Lossless SAM Suffix (`d06eb5951`), Opt-In `GLIMMER_BATCH_SYNC_CONSOLIDATE=1` (`1810bd0ed` HIP port), Opt-In `GLIMMER_DIRECT_IO=1` (`glimmer_gguf.hpp`), & SWA `kv_valid_end` Hardening (`b697e9227` + `213074c4d` HIP port).**
+- **Windows RDNA3 Prefill Chunk Fix (`glimmer_planner.hpp`):** Fixed `kCandidates` omitting `512` (`256 -> 512` default = `+36.6%` @ 32K) plus opt-in `GLIMMER_WDDM_CHUNK_CAP=2048` (**`+57.1%`** @ 32K, **`1,384 tok/s`** @ 2K, 0 WDDM TDR resets).
+- **Wave32 FP16 WMMA Split-KV GQA-16 Attention (`GLIMMER_ATTN_WMMA_SPLIT=2`, `glimmer_hip_flash_attn.cuh`):** Replaces scalar per-key shuffle attention for `T=2..16` across all 5 KV formats — **`+28.7%`** @ 8K (`67.1 -> 86.4`), **`+62.4%`** @ 32K (`32.7 -> 53.2`, peak `56.1`), **`+57.0%`** @ 64K (`30.9 -> 48.6`), `16/16` bit-exact token parity (`9.25e-06` FP16 / `1.63e-05` Q8_0 unit error).
+- **Zero-D2H Heterogeneous Batched GPU Sampler (`GLIMMER_GPU_SAMPLE=1`, `glimmer_hip_kernels.cuh` + `glimmer_hip_engine.cu`):** Eliminates `B × 202,048` FP32 logit D2H + host sorting for official Glimmer sampling (`temp=1.0, top_p=0.95, top_k=64`) — **`+15.6%`** B=1 (`47.9 -> 55.4`), **`+56.7%`** B=4 (`82.8 -> 129.8`, `128.7` @ 128K), **`+134.8%` (`2.35×`)** B=8 (`108.1 -> 253.7`, matching greedy!).
+- **Zero-rocBLAS HIP GPU Vision V3 (`glimmer_vision_cuda.cu` + `glimmer_vision.cpp`):** Wave32 BF16 WMMA GEMM (`hip_wmma::gemm_bf16`), 16-key LDS-tiled 1-pass online-softmax ViT attention (`attn_err=5.96e-08`), DXGI-safe streaming weight buffer (`GLIMMER_VISION_STREAM=1`, 0 permanent VRAM / 0 WDDM spill), precomputed 2D RoPE tables, and 12-thread `Q8_0` dequant / GELU / LayerNorm / patch embed — **`512.5 s -> 11.03 s` cold (`46.5×` vs CPU), `1.14 s` warm** with identical OCR.
+- **`wo` Split-K (`GLIMMER_WMMA_SPLITK_WO=1`), Suffix Floor (`GLIMMER_SUFFIX_MIN_DFLASH=16`), 128K Exact Lossless SAM (`d06eb5951`), `GLIMMER_BATCH_SYNC_CONSOLIDATE=1` (`1810bd0ed` HIP port), & SWA `kv_valid_end` Hardening (`b697e9227` + `213074c4d`).**
 
 ### Building `strata-glimmer` on Windows (ROCm 7.2 / HIP `gfx1100`)
 
@@ -430,13 +432,41 @@ cmake -S engine/src/glimmer -B build-glimmer-gfx1100 -G Ninja `
   -DSTRATA_ENABLE_HIP=ON `
   -DCMAKE_HIP_ARCHITECTURES=gfx1100
 
-cmake --build build-glimmer-gfx1100 --target strata-glimmer
+cmake --build build-glimmer-gfx1100 --target strata-glimmer glimmer_hip_tests glimmer_suffix_test
+.\build-glimmer-gfx1100\glimmer_hip_tests.exe   # 7/7 PASS
+.\build-glimmer-gfx1100\glimmer_suffix_test.exe # ALL PASSED
 ```
 
-### Downloaded Local Model Bundles (Verified via `strata-glimmer --info --kv`)
-- **Recommended (`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`, `12.51 GiB`):** `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` (`token_embd=BF16`, `output.weight=IQ4_XS`, **222** IQ* tensors = `6.67 GiB` covered by lossless zero-LUT `RP_Q2/RP_Q3/RP_Q4_IQ3S/RP_Q4_IQ3XXS` repacking) + `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (`1.53 GiB`) + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (`1.91 GiB`).
-- **Higher-Precision Reference (`Unbound IQ4_XS`, `14.16 GiB`):** `Muse-Glimmer-1.5-30B-Unbound-IQ4_XS.gguf` (`output.weight=Q6_K`, **365** uniform `IQ4_XS` tensors = `13.07 GiB`) + `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` (`2.76 GiB`) + `mmproj-Muse-Glimmer-1.5-30B-Unbound-BF16.gguf` (`3.59 GiB`).
-- **Benchmarks:** *(Pending same-day RX 7900 XTX ABBA runs once active GPU workload completes; will be recorded here and in `docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md`.)*
+### Recommended RX 7900 XTX Production Config (`ISTA GSQ-RCO-IQ3_S`, Port `8093`)
+
+**Champion `env` flags (all opt-in, ABBA-proven on RX 7900 XTX):**
+```json
+{
+  "GLIMMER_WDDM_CHUNK_CAP": "2048",
+  "GLIMMER_ATTN_WMMA_SPLIT": "2",
+  "GLIMMER_WMMA_SPLITK_WO": "1",
+  "GLIMMER_GPU_SAMPLE": "1",
+  "GLIMMER_BATCH_SYNC_CONSOLIDATE": "1",
+  "GLIMMER_SUFFIX_MIN_DFLASH": "16",
+  "GLIMMER_VISION_STREAM": "1"
+}
+```
+- **Solo DFlash-2 (`--parallel 1 --ctx 131072 --kv auto --vision-mode auto --suffix 1`):** `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` (`12.51 GiB`, `222/222` `RP_Q4_IQ3S` repacked in `0.6 s`) + `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (`1.53 GiB`) + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (`1.91 GiB`). Official sampling: `temperature=1.0, top_p=0.95, top_k=64`.
+- **Batch-4 (`--parallel 4 --ctx 131072 --kv q8_0 --kv-swa q8_0 --vision-mode auto --suffix 1`):** Full 128K continuous batching at `128.7 agg tok/s` (`32.2/slot`) official sampled.
+
+### Verified RX 7900 XTX Benchmarks (`ISTA GSQ-RCO-IQ3_S`, 2026-12-22, Same-Day Interleaved ABBA)
+
+| Benchmark (`ISTA GSQ-RCO-IQ3_S`, `ctx=131072`) | Upstream `v0.2.38` Baseline | **`gfx1100` Champion Stack** | Delta |
+|---|---:|---:|---:|
+| **Solo Prefill (`pp512 / pp2048 / pp8192 / pp32768`)** | `982 / 947 / 901 / 755` *(cap 256)* | **`1,215 / 1,384 / 1,346 / 1,186`** *(peak `1,206`)* | **`+46%` to `+57%`** |
+| **Solo DFlash-2 Greedy (Code / Prose / Edit)** | `96.7 / 73.6 / 64.3` | **`102.0–103.5 / 77.0 / 85.0–93.4 tok/s`** | **`+5.6%` / `+4.7%` / `+32–45%`** |
+| **Solo DFlash-2 Official `T=1.0` (Code / Prose / Edit)** | `75.4 / 81.1 / 68.3` | **`80.7 / 73.4 / 75.5 tok/s`** | **`+7.1%`** code · **`+10.4%`** edit |
+| **Long-Context DFlash-2 (`8K / 32K / 64K` Greedy)** | `67.1 / 32.7 / 30.9` | **`86.4 / 53.2` *(peak 56.1)* `/ 48.6 tok/s`** | **`+28.7%` / `+62.4%` / `+57.0%`** *(16/16 exact)* |
+| **Batch-4 Official Sampled `T=1.0` (`32K` / `128K`)** | `82.8 agg` (`52.3 ms` p95) | **`128.9` / `128.7 agg tok/s`** (`32.1 ms` p95) | **`+55.6%`** *(100% of greedy!)* |
+| **Batch-8 Official Sampled `T=1.0` (`32K`)** | `108.1 agg` (`81.9 ms` p95) | **`254.6 agg tok/s`** (`32.4 ms` p95) | **`+135.6%` (`2.36×`!)** |
+| **Vision OCR (`mmproj Q8_0`, 1080p PNG, Cold / Warm)** | `512.5 s` *(CPU fallback)* / `1.16 s` | **`11.03 s` / `1.14 s`** *(0 permanent VRAM)* | **`46.5×`** *(identical OCR)* |
+
+*(Unbound `IQ4_XS` + `dflash Q8_0` + `mmproj BF16` reference bundle also verified working end-to-end on RX 7900 XTX: `18.48 GiB` VRAM, 4/4 HIP graphs, `75.3` greedy / `64.1` official solo, `1,036 / 1,013 tok/s` `pp2048/pp8192` @ `chunk=512`, `128.0 agg tok/s` `B=4` greedy.)*
 
 ---
 
