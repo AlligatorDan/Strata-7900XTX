@@ -1643,6 +1643,155 @@ void test_hip_phase_g3_fusions() {
     std::printf("[PASS] test_hip_phase_g3_fusions (reduce->Q8_1 0-ULP + 7-qtype fused FFN->Q8_1 + SLC rawbuf 0-ULP)\n");
 }
 
+void test_hip_wddm_guard_and_unshared_attn_parity() {
+    // Part 1: Verify WDDM/HIP mem_get_info guard invariants (free <= hip_free <= total, adapter stats on Win32).
+    size_t raw_free = 0, raw_total = 0;
+    if (hipMemGetInfo(&raw_free, &raw_total) != hipSuccess || raw_total == 0) {
+        throw std::runtime_error("hipMemGetInfo failed in test_hip_wddm_guard_and_unshared_attn_parity");
+    }
+    size_t guard_free = 0, guard_total = 0;
+    if (strata::glimmer::hip_compat::mem_get_info(&guard_free, &guard_total) != hipSuccess) {
+        throw std::runtime_error("hip_compat::mem_get_info failed");
+    }
+    if (guard_total != raw_total || guard_free > raw_free) {
+        throw std::runtime_error("hip_compat::mem_get_info violated guard_free <= raw_free");
+    }
+#if defined(_WIN32)
+    if (strata::glimmer::hip_compat::wddm_budget_active(0)) {
+        strata::glimmer::hip_compat::WddmVramSnapshot snap{};
+        if (!strata::glimmer::hip_compat::wddm_query_vram(0, raw_total, snap) || !snap.has_dxgi || snap.budget == 0) {
+            throw std::runtime_error("wddm_query_vram failed on active Windows discrete GPU");
+        }
+        if (snap.has_adapter && snap.adapter_limit == 0) {
+            throw std::runtime_error("wddm_query_vram adapter_limit == 0");
+        }
+    }
+#endif
+
+    // Part 2: Verify divergent/unshared 4-slot paged attention parity (split_wmma vs allrows_wmma) on Q4_1!
+    // 4 slots with DIFFERENT lengths (128, 320, 512, 768), sharing ONLY page 0 and distinct physical pages 1..11.
+    constexpr int n_head = 32, n_kv = 2, D = 128, page_sz = 64, n_slots = 4, max_pages = 16, num_sp = 8;
+    constexpr int V_per_slot = 4, B_tot = n_slots * V_per_slot;
+    const int slot_lens[n_slots] = {128, 320, 512, 768};
+    const int row_bytes = (n_kv * D / 32) * 20;  // Q4_1 = 160 B/row
+
+    std::vector<int32_t> h_pt(static_cast<size_t>(n_slots) * max_pages, -1);
+    int next_pg = 1;  // phys page 0 shared across all 4 slots!
+    for (int s = 0; s < n_slots; ++s) {
+        const int np = (slot_lens[s] + page_sz - 1) / page_sz;
+        h_pt[static_cast<size_t>(s) * max_pages + 0] = 0;
+        for (int p = 1; p < np; ++p) {
+            h_pt[static_cast<size_t>(s) * max_pages + p] = next_pg++;
+        }
+    }
+    const int total_pages = next_pg;
+    const size_t kv_bytes = static_cast<size_t>(total_pages) * page_sz * row_bytes;
+    std::vector<uint8_t> h_ck(kv_bytes), h_cv(kv_bytes);
+    uint32_t rng = 0x13579BDFu;
+    auto fill_q41 = [&](std::vector<uint8_t>& buf) {
+        const size_t n_blks = buf.size() / 20u;
+        const uint16_t d16 = __half_as_ushort(__float2half(0.0625f));
+        const uint16_t m16 = __half_as_ushort(__float2half(-0.5f));
+        for (size_t b = 0; b < n_blks; ++b) {
+            uint8_t* p = buf.data() + b * 20u;
+            std::memcpy(p + 0, &d16, 2);
+            std::memcpy(p + 2, &m16, 2);
+            for (int j = 4; j < 20; ++j) {
+                rng = rng * 1664525u + 1013904223u;
+                p[j] = static_cast<uint8_t>(rng >> 24);
+            }
+        }
+    };
+    fill_q41(h_ck);
+    fill_q41(h_cv);
+
+    std::vector<float> h_q(static_cast<size_t>(B_tot) * n_head * D);
+    for (size_t i = 0; i < h_q.size(); ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        h_q[i] = 0.01f * float(int(rng >> 24) - 128);
+    }
+    std::vector<int32_t> h_sids(B_tot), h_spos(B_tot), h_gs(n_slots), h_gp(n_slots), h_gr(n_slots), h_gl(n_slots);
+    for (int s = 0; s < n_slots; ++s) {
+        const int base_pos = slot_lens[s] - V_per_slot;
+        h_gs[s] = s; h_gp[s] = base_pos; h_gr[s] = s * V_per_slot; h_gl[s] = V_per_slot;
+        for (int v = 0; v < V_per_slot; ++v) {
+            h_sids[s * V_per_slot + v] = s;
+            h_spos[s * V_per_slot + v] = base_pos + v;
+        }
+    }
+
+    float *d_q = nullptr, *d_po = nullptr, *d_pm = nullptr, *d_pl = nullptr, *d_o1 = nullptr, *d_o2 = nullptr;
+    uint8_t *d_ck = nullptr, *d_cv = nullptr;
+    int32_t *d_pt = nullptr, *d_sids = nullptr, *d_spos = nullptr, *d_gs = nullptr, *d_gp = nullptr, *d_gr = nullptr, *d_gl = nullptr;
+    const size_t ml_cnt = static_cast<size_t>(B_tot) * n_head * num_sp;
+    const size_t out_cnt = static_cast<size_t>(B_tot) * n_head * D;
+    if (hipMalloc(&d_q, h_q.size() * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_ck, kv_bytes) != hipSuccess || hipMalloc(&d_cv, kv_bytes) != hipSuccess ||
+        hipMalloc(&d_pt, h_pt.size() * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_sids, B_tot * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_spos, B_tot * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_gs, n_slots * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_gp, n_slots * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_gr, n_slots * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_gl, n_slots * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_po, ml_cnt * D * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_pm, ml_cnt * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_pl, ml_cnt * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_o1, out_cnt * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_o2, out_cnt * sizeof(float)) != hipSuccess) {
+        throw std::runtime_error("hipMalloc failed in test_hip_wddm_guard_and_unshared_attn_parity");
+    }
+    (void)hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_ck, h_ck.data(), kv_bytes, hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_cv, h_cv.data(), kv_bytes, hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_sids, h_sids.data(), B_tot * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_spos, h_spos.data(), B_tot * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_gs, h_gs.data(), n_slots * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_gp, h_gp.data(), n_slots * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_gr, h_gr.data(), n_slots * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_gl, h_gl.data(), n_slots * sizeof(int32_t), hipMemcpyHostToDevice);
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    if (!strata::glimmer::hip_fa::launch_paged_flash_split_wmma(
+            4, d_q, d_ck, d_cv, d_po, d_pm, d_pl, d_gs, d_gp, d_gr, d_gl,
+            d_pt, max_pages, page_sz, n_slots, n_head, n_kv, D, 0, 0, scale, num_sp, nullptr, num_sp)) {
+        throw std::runtime_error("launch_paged_flash_split_wmma failed");
+    }
+    strata::glimmer::kernels::launch_gqa_split_reduce(d_po, d_pm, d_pl, d_o1, B_tot, n_head, D, num_sp, num_sp, nullptr);
+
+    if (!strata::glimmer::hip_fa::launch_paged_flash_split_allrows_wmma(
+            4, d_q, d_ck, d_cv, d_po, d_pm, d_pl, d_sids, d_spos,
+            d_pt, max_pages, page_sz, B_tot, n_head, n_kv, D, scale, num_sp, nullptr, num_sp)) {
+        throw std::runtime_error("launch_paged_flash_split_allrows_wmma failed");
+    }
+    strata::glimmer::kernels::launch_gqa_split_reduce(d_po, d_pm, d_pl, d_o2, B_tot, n_head, D, num_sp, num_sp, nullptr);
+    (void)hipDeviceSynchronize();
+
+    std::vector<float> h_o1(out_cnt), h_o2(out_cnt);
+    (void)hipMemcpy(h_o1.data(), d_o1, out_cnt * sizeof(float), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(h_o2.data(), d_o2, out_cnt * sizeof(float), hipMemcpyDeviceToHost);
+    (void)hipFree(d_q); (void)hipFree(d_ck); (void)hipFree(d_cv); (void)hipFree(d_pt);
+    (void)hipFree(d_sids); (void)hipFree(d_spos); (void)hipFree(d_gs); (void)hipFree(d_gp);
+    (void)hipFree(d_gr); (void)hipFree(d_gl); (void)hipFree(d_po); (void)hipFree(d_pm);
+    (void)hipFree(d_pl); (void)hipFree(d_o1); (void)hipFree(d_o2);
+
+    float max_abs = 0.0f;
+    for (size_t i = 0; i < out_cnt; ++i) {
+        if (!std::isfinite(h_o1[i]) || !std::isfinite(h_o2[i])) {
+            throw std::runtime_error("non-finite output in unshared attn parity");
+        }
+        max_abs = std::max(max_abs, std::fabs(h_o1[i] - h_o2[i]));
+    }
+    if (max_abs > 1e-3f) {
+        throw std::runtime_error("unshared split_wmma vs allrows_wmma max_abs=" + std::to_string(max_abs));
+    }
+    std::printf("[PASS] test_hip_wddm_guard_and_unshared_attn_parity (guard_free=%.2f/%.2f GiB, unshared Q4_1 max_abs=%.3e)\n",
+                static_cast<double>(guard_free) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(guard_total) / (1024.0 * 1024.0 * 1024.0),
+                max_abs);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1676,6 +1825,7 @@ int main(int argc, char** argv) {
         {"test_hip_prefill_fused_wmma_parity", true, &test_hip_prefill_fused_wmma_parity},
         {"test_hip_shared_page_attn_parity", true, &test_hip_shared_page_attn_parity},
         {"test_hip_phase_g3_fusions", true, &test_hip_phase_g3_fusions},
+        {"test_hip_wddm_guard_and_unshared_attn_parity", true, &test_hip_wddm_guard_and_unshared_attn_parity},
     };
 
     int ran = 0, failed = 0, skipped = 0;

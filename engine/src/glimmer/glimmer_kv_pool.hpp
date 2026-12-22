@@ -350,6 +350,10 @@ struct SharedKvPageCore {
             err = "glimmer_kv_pool: share_prefix page count exceeds max_pages_per_slot";
             return false;
         }
+        if (active_pages[static_cast<size_t>(from_slot)] < n_pages_out) {
+            err = "glimmer_kv_pool: share_prefix exceeds source active_pages";
+            return false;
+        }
         const int32_t* from_pt = slot_pt(from_slot);
         int32_t* to_pt = slot_pt(to_slot);
         for (int64_t p = 0; p < n_pages_out; ++p) {

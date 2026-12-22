@@ -923,10 +923,10 @@ struct GlimmerEngine::Impl {
     uint8_t graph_batch_greedy_state[kBatchBucketCount] = {};
     cudaGraphExec_t graph_batch_raw[kBatchBucketCount] = {};
     uint8_t graph_batch_raw_state[kBatchBucketCount] = {};
-    cudaGraphExec_t graph_batch_spec_greedy[2] = {};
-    uint8_t graph_batch_spec_greedy_state[2] = {};
-    cudaGraphExec_t graph_batch_spec_raw[2] = {};
-    uint8_t graph_batch_spec_raw_state[2] = {};
+    cudaGraphExec_t graph_batch_spec_greedy[4] = {};
+    uint8_t graph_batch_spec_greedy_state[4] = {};
+    cudaGraphExec_t graph_batch_spec_raw[4] = {};
+    uint8_t graph_batch_spec_raw_state[4] = {};
     cudaGraphExec_t graph_draft_batch[8] = {};
     uint8_t graph_draft_batch_state[8] = {};
     int graph_draft_batch_k[8] = {};
@@ -1329,7 +1329,117 @@ struct GlimmerEngine::Impl {
         }
 
         // 4. Load target (+ optional DFlash-2 draft) weights with placement options.
+        // Direct-on-load lossless IQ* -> RP_Q* repacking through ONE reusable GPU staging buffer:
+        // avoids 222 post-load hipMalloc+hipFree cycles (~5-6 GiB WDDM suballocator heap retention!).
+        void* d_direct_stage[2] = {nullptr, nullptr};
+        size_t d_direct_stage_cap[2] = {0, 0};
+        int direct_repack_count = 0;
+        size_t direct_repack_delta_total = 0;
+        const double direct_repack_t0 = now_sec();
+        struct DirectStageCleanup {
+            void** ptrs;
+            ~DirectStageCleanup() {
+                for (int d = 0; d < 2; ++d) {
+                    if (ptrs[d]) {
+                        (void)cudaSetDevice(d);
+                        (void)cudaFree(ptrs[d]);
+                        ptrs[d] = nullptr;
+                    }
+                }
+                (void)cudaSetDevice(0);
+            }
+        } direct_stage_cleanup{d_direct_stage};
+
+        const char* env_iq_off = std::getenv("GLIMMER_IQ_REPACK");
+        const bool want_direct_repack = !(env_iq_off && env_iq_off[0] == '0') && !preq.is_uma && opts.gpus == 1;
+        size_t direct_repack_budget = 0;
+        if (want_direct_repack) {
+            size_t free0 = 0, tot0 = 0;
+            if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free0, &tot0) == cudaSuccess) {
+                const size_t global_row_b = kv_row_bytes_for_mode(global_kv_mode, 2, 128);
+                const int64_t ctx_pages = (max_ctx + 63) / 64;
+                const uint64_t kv_min_b = static_cast<uint64_t>(13) * 2ull * 64ull *
+                                          static_cast<uint64_t>(global_row_b) * static_cast<uint64_t>(ctx_pages);
+                const uint64_t base_need =
+                    preq.total_active_bytes + preq.draft_bytes +
+                    (load_opts.host_selector ? 0ull : preq.selector_bytes) +
+                    kv_min_b + (1152ull << 20);  // workspaces + SWA + DFlash KV + staging headroom
+                if (free0 > base_need) {
+                    direct_repack_budget = free0 - static_cast<size_t>(base_need);
+                }
+            }
+        }
+        if (want_direct_repack && direct_repack_budget >= (64ull << 20)) {
+            load_opts.direct_repack_fn = [&](int dev, const std::string& name, int src_qt,
+                                             int n_in, int n_out, const uint8_t* raw_data, size_t raw_bytes,
+                                             void*& out_d_ptr, int& out_qt, size_t& out_bytes) -> bool {
+                (void)name;
+                if (dev != 0 || n_in <= 0 || n_out <= 0 || (n_in & 255) != 0) return false;
+                const int dst_qt = glimmer_repack_target_qtype(src_qt);
+                if (dst_qt == 0) return false;
+                const size_t rb = glimmer_repack_row_bytes(dst_qt, n_in);
+                if (rb == 0) return false;
+                const size_t new_b = rb * static_cast<size_t>(n_out);
+                const size_t delta_b = (new_b > raw_bytes) ? (new_b - raw_bytes) : 0u;
+                if (delta_b > direct_repack_budget) return false;
+
+                GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+                if (raw_bytes > d_direct_stage_cap[dev]) {
+                    if (d_direct_stage[dev]) {
+                        GLIMMER_CUDA_CHECK(cudaFree(d_direct_stage[dev]));
+                        d_direct_stage[dev] = nullptr;
+                        d_direct_stage_cap[dev] = 0;
+                    }
+                    const size_t alloc_cap = std::max(raw_bytes, static_cast<size_t>(96ull << 20));
+                    if (cudaMalloc(&d_direct_stage[dev], alloc_cap) != cudaSuccess || !d_direct_stage[dev]) {
+                        (void)cudaGetLastError();
+                        return false;
+                    }
+                    d_direct_stage_cap[dev] = alloc_cap;
+                }
+                void* dst_ptr = nullptr;
+                if (cudaMalloc(&dst_ptr, new_b) != cudaSuccess || !dst_ptr) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
+                GLIMMER_CUDA_CHECK(cudaMemcpy(d_direct_stage[dev], raw_data, raw_bytes, cudaMemcpyHostToDevice));
+                if (!glimmer_repack_iq_gpu(src_qt, d_direct_stage[dev], dst_qt, dst_ptr, n_in, n_out, nullptr)) {
+                    (void)cudaGetLastError();
+                    (void)cudaFree(dst_ptr);
+                    return false;
+                }
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                direct_repack_budget = (direct_repack_budget >= delta_b) ? (direct_repack_budget - delta_b) : 0u;
+                direct_repack_delta_total += delta_b;
+                ++direct_repack_count;
+                out_d_ptr = dst_ptr;
+                out_qt = dst_qt;
+                out_bytes = new_b;
+                return true;
+            };
+        }
+
         model.load(opts.target_gguf, opts.draft_gguf, opts.gpus, split_override, load_opts);
+        // Free the single reusable staging buffer immediately so KV pool sees full free VRAM.
+        for (int d = 0; d < 2; ++d) {
+            if (d_direct_stage[d]) {
+                (void)cudaSetDevice(d);
+                (void)cudaFree(d_direct_stage[d]);
+                d_direct_stage[d] = nullptr;
+                d_direct_stage_cap[d] = 0;
+            }
+        }
+        (void)cudaSetDevice(0);
+        if (direct_repack_count > 0) {
+            size_t f_now = 0, t_now = 0;
+            (void)cudaMemGetInfo(&f_now, &t_now);
+            std::fprintf(stderr,
+                         "[glimmer] direct_iq_repack: repacked=%d mats (+%.2fGiB, %.3fs, 0 hipFree churn, free=%.2fGiB)\n",
+                         direct_repack_count,
+                         static_cast<double>(direct_repack_delta_total) / (1024.0 * 1024.0 * 1024.0),
+                         now_sec() - direct_repack_t0,
+                         static_cast<double>(f_now) / (1024.0 * 1024.0 * 1024.0));
+        }
 
         // 5. Validate loaded model dimensions & contracts.
         const auto& cfg = model.cfg;
@@ -1751,8 +1861,15 @@ struct GlimmerEngine::Impl {
                 const uint64_t bytes_per_page_all =
                     static_cast<uint64_t>(std::max(1, n_global_layers)) * 2ull * 64ull *
                     static_cast<uint64_t>(global_row_bytes);
-                const int64_t max_needed_pages =
+                int64_t max_needed_pages =
                     static_cast<int64_t>(parallel_slots) * static_cast<int64_t>(max_pages_per_slot);
+                if (const char* cap_env = std::getenv("GLIMMER_KV_POOL_CAP_TOKS"); cap_env && *cap_env) {
+                    const int64_t cap_toks = std::atoll(cap_env);
+                    if (cap_toks > 0) {
+                        const int64_t cap_pages = std::max<int64_t>(parallel_slots, (cap_toks + 63) / 64);
+                        max_needed_pages = std::min(max_needed_pages, cap_pages);
+                    }
+                }
                 target_gguf_path = opts.target_gguf;
                 if (!iq_repack_done) {
                     const size_t min_ctx_kv_reserve =
@@ -1762,14 +1879,18 @@ struct GlimmerEngine::Impl {
                     iq_repack_done = true;
                 }
 
-                // Size global physical page pool to fill remaining safe VRAM cleanly
-                // (preserving BitplaneHead + 1.5 GiB headroom when planner enabled it and min shared KV fits).
+                // Size global physical page pool to fill remaining safe VRAM cleanly.
+                // On Windows WDDM, cudaMemGetInfo() already reserves adapter-wide desktop + phys_margin_b,
+                // so avoid double-subtracting plan.vram_safety_reserve_bytes on top of WDDM's physical cap.
                 size_t free_b = 0, total_b = 0;
                 GLIMMER_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+                const uint64_t target_res = hip_compat::wddm_budget_active(0)
+                    ? std::min<uint64_t>(plan.vram_safety_reserve_bytes, 256ull * kMiB)
+                    : plan.vram_safety_reserve_bytes;
                 uint64_t reserve_b = std::min<uint64_t>(
-                    plan.vram_safety_reserve_bytes,
+                    target_res,
                     (free_b > 256ull * kMiB) ? (free_b - 256ull * kMiB) : 0ull);
-                
+
                 const uint64_t avail_for_pages = (free_b > reserve_b) ? (free_b - reserve_b) : 0ull;
                 const int64_t avail_pages = static_cast<int64_t>(avail_for_pages / bytes_per_page_all);
                 total_phys_pages = std::min(max_needed_pages, avail_pages);
@@ -1984,7 +2105,7 @@ struct GlimmerEngine::Impl {
             graph_batch_greedy_state[i] = 0;
             graph_batch_raw_state[i] = 0;
         }
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 4; ++i) {
             if (graph_batch_spec_greedy[i]) { cudaGraphExecDestroy(graph_batch_spec_greedy[i]); graph_batch_spec_greedy[i] = nullptr; }
             if (graph_batch_spec_raw[i])    { cudaGraphExecDestroy(graph_batch_spec_raw[i]);    graph_batch_spec_raw[i] = nullptr; }
             graph_batch_spec_greedy_state[i] = 0;
@@ -2076,15 +2197,17 @@ struct GlimmerEngine::Impl {
                 (void)cudaGetLastError();
                 continue;
             }
+            const bool wddm_on = hip_compat::wddm_budget_active(d);
             const size_t base_reserve = ws[d].is_uma
                 ? std::max<size_t>(4ull << 30, total_b / 8u)
-                : std::max<size_t>(768ull << 20, total_b / 16u);
+                : (wddm_on ? (256ull << 20) : std::max<size_t>(768ull << 20, total_b / 16u));
             const size_t reserve = base_reserve + extra_reserve_bytes;
             size_t budget = (free_b > reserve) ? (free_b - reserve) : 0u;
 
             for (auto& c : cands) {
                 if (c.device != d) continue;
-                // Need transient headroom for new_bytes before freeing old buffer, and net delta within budget.
+                // Need transient headroom for new_bytes before freeing old buffer, and real WDDM/HIP free
+                // above extra_reserve_bytes so suballocator fragmentation never starves KV or spills to PCIe.
                 if (c.delta_bytes > budget) continue;
                 size_t cur_free = 0, cur_tot = 0;
                 if (cudaMemGetInfo(&cur_free, &cur_tot) != cudaSuccess) {
@@ -2092,7 +2215,8 @@ struct GlimmerEngine::Impl {
                     break;
                 }
                 const size_t transient_floor = ws[d].is_uma ? (2ull << 30) : (256ull << 20);
-                if (cur_free < c.new_bytes + transient_floor) continue;
+                const size_t need_free = c.new_bytes + transient_floor + (wddm_on ? extra_reserve_bytes : 0u);
+                if (cur_free < need_free) continue;
 
                 void* dst_ptr = nullptr;
                 const cudaError_t merr = cudaMalloc(&dst_ptr, c.new_bytes);
@@ -2127,6 +2251,14 @@ struct GlimmerEngine::Impl {
                 repacked_entries.push_back(RepackEntry{
                     c.mat, c.name, d, old_qt, c.dst_qt, old_bytes, c.new_bytes, c.priority});
             }
+#if defined(STRATA_USE_HIP)
+            hipMemPool_t def_pool = nullptr;
+            if (hipDeviceGetDefaultMemPool(&def_pool, d) == hipSuccess && def_pool != nullptr) {
+                (void)hipMemPoolTrimTo(def_pool, 0);
+            } else {
+                (void)hipGetLastError();
+            }
+#endif
             size_t f_end = 0, t_end = 0;
             if (cudaMemGetInfo(&f_end, &t_end) == cudaSuccess) {
                 free_after_min = (d == 0) ? f_end : std::min(free_after_min, f_end);
@@ -4876,10 +5008,65 @@ struct GlimmerEngine::Impl {
         }
     }
 
+    // Cheap O(1) page-table probe deciding whether cross-slot Shared-Page allrows_wmma wins over
+    // per-group split_wmma. Shared prefixes (n_uniq ~ 1) gain 2-4x KV bandwidth reduction in allrows;
+    // divergent multi-agent contexts (n_uniq = 2..4) avoid 67-75% wave idling by routing to split_wmma.
+    bool should_use_allrows_attn(const std::vector<int>& slots_vec) const {
+        static const int shared_mode = []() {
+            const char* e = std::getenv("GLIMMER_SHARED_PAGE_ATTN");
+            if (!e || !*e) return 1;  // 1=auto, 0=always split_wmma, 2=always allrows_wmma
+            return std::atoi(e);
+        }();
+        if (shared_mode == 0) return false;
+        if (shared_mode == 2) return true;
+        const int n_s = static_cast<int>(slots_vec.size());
+        if (n_s <= 0) return false;
+        if (n_s == 1) {
+            static const bool b1_allrows = []() {
+                const char* e = std::getenv("GLIMMER_SHARED_PAGE_B1");
+                return e && e[0] == '1';
+            }();
+            return b1_allrows;
+        }
+        int64_t max_p = 0;
+        for (int s : slots_vec) {
+            if (s >= 0 && s < parallel_slots) {
+                max_p = std::max(max_p, kv_pool.active_pages[static_cast<size_t>(s)]);
+            }
+        }
+        if (max_p <= 0) return false;
+        constexpr int kSamples = 32;
+        const int64_t step = std::max<int64_t>(1, max_p / kSamples);
+        int tot_mapped = 0;
+        int tot_uniq = 0;
+        int32_t seen[16];
+        for (int64_t p = 0; p < max_p; p += step) {
+            int nu = 0;
+            for (int s : slots_vec) {
+                if (s < 0 || s >= parallel_slots) continue;
+                if (p >= kv_pool.active_pages[static_cast<size_t>(s)]) continue;
+                const int32_t pg = kv_pool.slot_pt(s)[p];
+                if (pg < 0) continue;
+                ++tot_mapped;
+                bool dup = false;
+                for (int u = 0; u < nu; ++u) {
+                    if (seen[u] == pg) { dup = true; break; }
+                }
+                if (!dup && nu < 16) seen[nu++] = pg;
+            }
+            tot_uniq += nu;
+        }
+        if (tot_mapped <= 0) return false;
+        const int saved = tot_mapped - tot_uniq;
+        // Require >=50% deduplication savings (e.g. avg_uniq <= 2.0 at B=4, <= 1.5 at B=3, == 1.0 at B=2).
+        return (saved * 2 >= tot_mapped);
+    }
+
     // Core single-GPU paged forward body used for BOTH paged prefill (T tokens of 1 slot) and batched decode/verify.
     void forward_paged_body(int B, const int32_t* d_sids, const int32_t* d_spos,
                             LogitMode logit_mode, bool capture_taps, bool is_batched_decode,
-                            int n_attn_groups = 0, int prefill_slot = -1, int prefill_pos0 = -1) {
+                            int n_attn_groups = 0, int prefill_slot = -1, int prefill_pos0 = -1,
+                            bool prefer_allrows_attn = true) {
         auto& w = ws[0];
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
@@ -5023,11 +5210,7 @@ struct GlimmerEngine::Impl {
                                              : ((B <= 16) ? kv_splits_t16 : 16);
                 const int num_sp = std::min(max_sp_fit, want_sp);
                 if (num_sp >= 1) {
-                    static const bool use_shared_page_attn = []() {
-                        const char* e = std::getenv("GLIMMER_SHARED_PAGE_ATTN");
-                        return !(e && e[0] == '0');
-                    }();
-                    if (!is_local && use_shared_page_attn && n_attn_groups >= 2 && B <= 16) {
+                    if (!is_local && prefer_allrows_attn && n_attn_groups >= 2 && B <= 16) {
                         attn_done = hip_fa::launch_paged_flash_split_allrows_wmma(
                             static_cast<int>(lfmt), w.q, ck, cv,
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
@@ -5754,7 +5937,9 @@ struct GlimmerEngine::Impl {
                     B_exec, H, cfg.vocab_size, w.stream, /*rms_norm=*/true, cfg.rms_eps);
             }
             forward_paged_body(B_exec, w.d_slot_ids, w.d_slot_pos, lm, want_v1_taps,
-                               /*is_batched_decode=*/true, /*n_attn_groups=*/B_exec);
+                               /*is_batched_decode=*/true, /*n_attn_groups=*/B_exec,
+                               /*prefill_slot=*/-1, /*prefill_pos0=*/-1,
+                               /*prefer_allrows_attn=*/false);
         };
         if (!prof_ops_active && !has_cpu_ffn && !want_v1_taps && exec_bidx >= 0) {
             cudaGraphExec_t& g_exec = all_greedy_no_pen ? graph_batch_greedy[exec_bidx] : graph_batch_raw[exec_bidx];
@@ -6122,6 +6307,12 @@ struct GlimmerEngine::Impl {
             h_emb_busy_dev = 0;
         }
 
+        std::vector<int> run_slots_suf;
+        run_slots_suf.reserve(run_plans.size());
+        for (const auto& pl : run_plans) run_slots_suf.push_back(pl.slot);
+        const bool use_allrows = should_use_allrows_attn(run_slots_suf);
+        const int gslot = use_allrows ? 1 : 0;
+
         const LogitMode lm = all_greedy_no_pen ? LogitMode::AllGreedyArgmax : LogitMode::AllRaw;
         auto run_body = [&]() {
             if (gpu_emb) {
@@ -6130,11 +6321,13 @@ struct GlimmerEngine::Impl {
                     T_exec, H, cfg.vocab_size, w.stream, /*rms_norm=*/true, cfg.rms_eps);
             }
             forward_paged_body(T_exec, w.d_slot_ids, w.d_slot_pos, lm, /*capture_taps=*/false,
-                               /*is_batched_decode=*/true, /*n_attn_groups=*/n_groups_exec);
+                               /*is_batched_decode=*/true, /*n_attn_groups=*/n_groups_exec,
+                               /*prefill_slot=*/-1, /*prefill_pos0=*/-1,
+                               /*prefer_allrows_attn=*/use_allrows);
         };
         if (use_graph16) {
-            cudaGraphExec_t& g_exec = all_greedy_no_pen ? graph_batch_spec_greedy[0] : graph_batch_spec_raw[0];
-            uint8_t& g_state = all_greedy_no_pen ? graph_batch_spec_greedy_state[0] : graph_batch_spec_raw_state[0];
+            cudaGraphExec_t& g_exec = all_greedy_no_pen ? graph_batch_spec_greedy[gslot] : graph_batch_spec_raw[gslot];
+            uint8_t& g_state = all_greedy_no_pen ? graph_batch_spec_greedy_state[gslot] : graph_batch_spec_raw_state[gslot];
             if (!run_or_capture_graph(0, w.stream, g_exec, g_state, run_body, nullptr, /*warmup_first=*/true)) {
                 run_body();
             }
@@ -6584,6 +6777,12 @@ struct GlimmerEngine::Impl {
             h_emb_busy_dev = 0;
         }
 
+        std::vector<int> run_slots_df;
+        run_slots_df.reserve(run_plans.size());
+        for (const auto& pl : run_plans) run_slots_df.push_back(pl.slot);
+        const bool use_allrows = should_use_allrows_attn(run_slots_df);
+        const int gslot = use_allrows ? 3 : 2;
+
         // Capture hidden-state taps inside the target verify pass so DFlash-2 stays 100% synced!
         const LogitMode lm = all_greedy_no_pen ? LogitMode::AllGreedyArgmax : LogitMode::AllRaw;
         auto run_body = [&]() {
@@ -6593,11 +6792,13 @@ struct GlimmerEngine::Impl {
                     T_exec, H, cfg.vocab_size, w.stream, /*rms_norm=*/true, cfg.rms_eps);
             }
             forward_paged_body(T_exec, w.d_slot_ids, w.d_slot_pos, lm, /*capture_taps=*/true,
-                               /*is_batched_decode=*/true, /*n_attn_groups=*/n_groups_exec);
+                               /*is_batched_decode=*/true, /*n_attn_groups=*/n_groups_exec,
+                               /*prefill_slot=*/-1, /*prefill_pos0=*/-1,
+                               /*prefer_allrows_attn=*/use_allrows);
         };
         if (use_graph16) {
-            cudaGraphExec_t& g_exec = all_greedy_no_pen ? graph_batch_spec_greedy[1] : graph_batch_spec_raw[1];
-            uint8_t& g_state = all_greedy_no_pen ? graph_batch_spec_greedy_state[1] : graph_batch_spec_raw_state[1];
+            cudaGraphExec_t& g_exec = all_greedy_no_pen ? graph_batch_spec_greedy[gslot] : graph_batch_spec_raw[gslot];
+            uint8_t& g_state = all_greedy_no_pen ? graph_batch_spec_greedy_state[gslot] : graph_batch_spec_raw_state[gslot];
             if (!run_or_capture_graph(0, w.stream, g_exec, g_state, run_body, nullptr, /*warmup_first=*/true)) {
                 run_body();
             }
