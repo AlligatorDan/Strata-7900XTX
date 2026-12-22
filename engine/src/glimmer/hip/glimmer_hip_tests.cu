@@ -1423,6 +1423,226 @@ void test_hip_shared_page_attn_parity() {
     std::printf("[PASS] test_hip_shared_page_attn_parity (Q4_1+Q8_0+NVFP4 allrows + W16 prefill, worst_err=%.2e)\n", worst_err);
 }
 
+void test_hip_phase_g3_fusions() {
+    // Verify Phase G3:
+    //  (1) k_gqa_split_reduce direct Q8_1 epilogue == k_gqa_split_reduce(FP32) + k_quantize_q8_1 (0-ULP bit-exact!)
+    //  (2) k_hip_wmma_q256<QT, 1, 4, false, false, true> (USE_SLC=true raw buffer) == USE_SLC=false (0-ULP exact!)
+    //  (3) k_hip_wmma_q256_gate_up_q81 (both USE_SLC=false and true) == dispatch_int8(gate)+dispatch_int8(up)+k_swiglu_quant_q8_1
+    //      across RP_Q4_IQ3S (52), Q4_K (12), Q5_K (13), Q6_K (14), IQ4_XS (23), RP_Q3 (51), RP_Q2 (50) — including odd N tails!
+    if (!strata::glimmer::hip_wmma::device_has_wmma()) {
+        std::printf("[SKIP] test_hip_phase_g3_fusions (no WMMA)\n");
+        return;
+    }
+
+    // --- Part 1: k_gqa_split_reduce direct Q8_1 epilogue ---
+    {
+        const int T = 16, n_head = 32, D = 128, n_sp = 8;
+        const size_t part_elems = static_cast<size_t>(T) * n_head * n_sp * D;
+        const size_t ml_elems   = static_cast<size_t>(T) * n_head * n_sp;
+        const size_t out_elems  = static_cast<size_t>(T) * n_head * D;
+        const size_t n_q8_blks  = out_elems / 32u;
+
+        std::vector<float> h_po(part_elems), h_pm(ml_elems), h_pl(ml_elems), h_gate(out_elems);
+        for (size_t i = 0; i < part_elems; ++i) h_po[i] = 0.05f * float(((int(i * 19 + 7) % 37) - 18));
+        for (size_t i = 0; i < ml_elems; ++i) {
+            h_pm[i] = -2.0f + 0.1f * float(int(i * 13 + 3) % 40);
+            h_pl[i] = 0.25f + 0.05f * float(int(i * 7 + 1) % 20);
+        }
+        for (size_t i = 0; i < out_elems; ++i) h_gate[i] = 0.1f * float(((int(i * 23 + 5) % 41) - 20));
+
+        float *d_po = nullptr, *d_pm = nullptr, *d_pl = nullptr, *d_gate = nullptr, *d_out = nullptr;
+        strata::glimmer::kernels::Q81BlockRaw *d_q8_ref = nullptr, *d_q8_fused = nullptr;
+        if (hipMalloc(&d_po, part_elems * sizeof(float)) != hipSuccess ||
+            hipMalloc(&d_pm, ml_elems * sizeof(float)) != hipSuccess ||
+            hipMalloc(&d_pl, ml_elems * sizeof(float)) != hipSuccess ||
+            hipMalloc(&d_gate, out_elems * sizeof(float)) != hipSuccess ||
+            hipMalloc(&d_out, out_elems * sizeof(float)) != hipSuccess ||
+            hipMalloc(&d_q8_ref, n_q8_blks * sizeof(strata::glimmer::kernels::Q81BlockRaw)) != hipSuccess ||
+            hipMalloc(&d_q8_fused, n_q8_blks * sizeof(strata::glimmer::kernels::Q81BlockRaw)) != hipSuccess) {
+            throw std::runtime_error("hipMalloc failed in test_hip_phase_g3_fusions Part 1");
+        }
+        (void)hipMemcpy(d_po, h_po.data(), part_elems * sizeof(float), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_pm, h_pm.data(), ml_elems * sizeof(float), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_pl, h_pl.data(), ml_elems * sizeof(float), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_gate, h_gate.data(), out_elems * sizeof(float), hipMemcpyHostToDevice);
+
+        strata::glimmer::kernels::launch_gqa_split_reduce(
+            d_po, d_pm, d_pl, d_out, T, n_head, D, n_sp, n_sp, nullptr, nullptr, nullptr, nullptr, d_gate, nullptr);
+        strata::glimmer::kernels::k_quantize_q8_1<<<static_cast<unsigned>((out_elems + 255) / 256), 256, 0, nullptr>>>(
+            d_out, d_q8_ref, static_cast<int>(out_elems));
+        strata::glimmer::kernels::launch_gqa_split_reduce(
+            d_po, d_pm, d_pl, d_out, T, n_head, D, n_sp, n_sp, nullptr, nullptr, nullptr, nullptr, d_gate, d_q8_fused);
+        (void)hipDeviceSynchronize();
+
+        std::vector<uint8_t> h_ref(n_q8_blks * 36u), h_fus(n_q8_blks * 36u);
+        (void)hipMemcpy(h_ref.data(), d_q8_ref, h_ref.size(), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_fus.data(), d_q8_fused, h_fus.size(), hipMemcpyDeviceToHost);
+        (void)hipFree(d_po); (void)hipFree(d_pm); (void)hipFree(d_pl);
+        (void)hipFree(d_gate); (void)hipFree(d_out); (void)hipFree(d_q8_ref); (void)hipFree(d_q8_fused);
+        if (std::memcmp(h_ref.data(), h_fus.data(), h_ref.size()) != 0) {
+            throw std::runtime_error("k_gqa_split_reduce direct Q8_1 epilogue mismatch vs k_quantize_q8_1!");
+        }
+    }
+
+    // --- Part 2 & 3: Fused W_gate+W_up->SiLU*u->Q8_1 + SLC raw buffer loads ---
+    const int T = 16, K = 512, N = 224;  // 224 = 3*64 + 32 (tests partial final 64-col CTA!)
+    std::vector<float> h_x(static_cast<size_t>(T) * K);
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.03f * float(((int(i * 31 + 11) % 39) - 19));
+
+    float *d_x = nullptr, *d_g = nullptr, *d_u = nullptr, *d_y_slc = nullptr;
+    strata::glimmer::kernels::Q81BlockRaw *d_xq = nullptr, *d_q8_ref = nullptr, *d_q8_fus = nullptr, *d_q8_slc = nullptr;
+    const size_t xq_blks = static_cast<size_t>(T) * (K / 32u);
+    const size_t yq_blks = static_cast<size_t>(T) * (N / 32u);
+    if (hipMalloc(&d_x, h_x.size() * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_g, static_cast<size_t>(T) * N * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_u, static_cast<size_t>(T) * N * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_y_slc, static_cast<size_t>(T) * N * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_xq, xq_blks * 36u) != hipSuccess ||
+        hipMalloc(&d_q8_ref, yq_blks * 36u) != hipSuccess ||
+        hipMalloc(&d_q8_fus, yq_blks * 36u) != hipSuccess ||
+        hipMalloc(&d_q8_slc, yq_blks * 36u) != hipSuccess) {
+        throw std::runtime_error("hipMalloc failed in test_hip_phase_g3_fusions Part 2");
+    }
+    (void)hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice);
+    strata::glimmer::kernels::k_quantize_q8_1<<<static_cast<unsigned>((h_x.size() + 255) / 256), 256, 0, nullptr>>>(
+        d_x, d_xq, static_cast<int>(h_x.size()));
+
+    const int qtypes[] = {52, 12, 13, 14, 23, 51, 50};
+    auto bb_of = [](int q) -> size_t {
+        switch (q) {
+            case 12: return 144u; case 13: return 176u; case 14: return 210u;
+            case 23: case 52: return 136u; case 51: return 108u; case 50: return 80u;
+            default: return 0u;
+        }
+    };
+    const uint16_t clean_d = __half_as_ushort(__float2half(0.03125f));
+    const uint16_t clean_dm = __half_as_ushort(__float2half(0.015625f));
+    for (int qt : qtypes) {
+        const size_t bb = bb_of(qt);
+        const int nsb = K / 256;
+        const size_t wbytes = static_cast<size_t>(N) * nsb * bb;
+        std::vector<uint8_t> h_wg(wbytes), h_wu(wbytes);
+        uint32_t rng = 0x9E3779B9u ^ static_cast<uint32_t>(qt * 1000003u);
+        for (size_t i = 0; i < wbytes; ++i) {
+            rng = rng * 1664525u + 1013904223u; h_wg[i] = static_cast<uint8_t>(rng >> 24);
+            rng = rng * 1664525u + 1013904223u; h_wu[i] = static_cast<uint8_t>(rng >> 24);
+        }
+        auto patch_scales = [&](std::vector<uint8_t>& h) {
+            for (int r = 0; r < N; ++r) {
+                for (int s = 0; s < nsb; ++s) {
+                    uint8_t* p = h.data() + (static_cast<size_t>(r) * nsb + s) * bb;
+                    if (qt == 52)      { std::memcpy(p + 132, &clean_d, 2); }
+                    else if (qt == 51) { std::memcpy(p + 104, &clean_d, 2); }
+                    else if (qt == 50) { std::memcpy(p + 76,  &clean_d, 2); }
+                    else if (qt == 14) { std::memcpy(p + 208, &clean_d, 2); }
+                    else if (qt == 12 || qt == 13) { std::memcpy(p + 0, &clean_d, 2); std::memcpy(p + 2, &clean_dm, 2); }
+                    else               { std::memcpy(p + 0, &clean_d, 2); }
+                }
+            }
+        };
+        patch_scales(h_wg); patch_scales(h_wu);
+        uint8_t *d_wg = nullptr, *d_wu = nullptr;
+        if (hipMalloc(&d_wg, wbytes) != hipSuccess || hipMalloc(&d_wu, wbytes) != hipSuccess) {
+            throw std::runtime_error("hipMalloc d_wg/d_wu failed");
+        }
+        (void)hipMemcpy(d_wg, h_wg.data(), wbytes, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_wu, h_wu.data(), wbytes, hipMemcpyHostToDevice);
+
+        // Reference: separate dispatch_int8(gate), dispatch_int8(up), launch_swiglu_quant_q8_1
+        if (!strata::glimmer::hip_wmma::dispatch_int8(qt, d_wg, d_xq, d_g, K, N, T, nullptr) ||
+            !strata::glimmer::hip_wmma::dispatch_int8(qt, d_wu, d_xq, d_u, K, N, T, nullptr)) {
+            throw std::runtime_error("ref dispatch_int8 failed qt=" + std::to_string(qt));
+        }
+        strata::glimmer::kernels::launch_swiglu_quant_q8_1(d_g, d_u, d_q8_ref, T * N, false, nullptr);
+
+        // Fused gate+up->Q8_1 (pointer path)
+        if (!strata::glimmer::hip_wmma::dispatch_ffn_swiglu_to_q8_1(qt, d_wg, d_wu, d_xq, d_q8_fus, K, N, T, nullptr)) {
+            throw std::runtime_error("dispatch_ffn_swiglu_to_q8_1 failed qt=" + std::to_string(qt));
+        }
+
+        // Direct SLC raw-buffer test for both single mat (k_hip_wmma_q256<..., true>) and fused FFN (k_hip_wmma_q256_gate_up_q81<..., true>)!
+        const dim3 grid(static_cast<unsigned>((N + 63) / 64));
+        const auto* xq_w = reinterpret_cast<const strata::glimmer::hip_wmma::detail::Q81Block*>(d_xq);
+        auto* yq_slc_w   = reinterpret_cast<strata::glimmer::hip_wmma::detail::Q81Block*>(d_q8_slc);
+        switch (qt) {
+            case 52:
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256<52, 1, 4, false, false, true><<<grid, 128, 0, nullptr>>>(d_wg, xq_w, d_y_slc, K, N, T, 0, 1);
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256_gate_up_q81<52, true><<<grid, 128, 0, nullptr>>>(d_wg, d_wu, xq_w, yq_slc_w, K, N, T, 0);
+                break;
+            case 12:
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256<12, 1, 4, false, false, true><<<grid, 128, 0, nullptr>>>(d_wg, xq_w, d_y_slc, K, N, T, 0, 1);
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256_gate_up_q81<12, true><<<grid, 128, 0, nullptr>>>(d_wg, d_wu, xq_w, yq_slc_w, K, N, T, 0);
+                break;
+            case 13:
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256<13, 1, 4, false, false, true><<<grid, 128, 0, nullptr>>>(d_wg, xq_w, d_y_slc, K, N, T, 0, 1);
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256_gate_up_q81<13, true><<<grid, 128, 0, nullptr>>>(d_wg, d_wu, xq_w, yq_slc_w, K, N, T, 0);
+                break;
+            case 14:
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256<14, 1, 4, false, false, true><<<grid, 128, 0, nullptr>>>(d_wg, xq_w, d_y_slc, K, N, T, 0, 1);
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256_gate_up_q81<14, true><<<grid, 128, 0, nullptr>>>(d_wg, d_wu, xq_w, yq_slc_w, K, N, T, 0);
+                break;
+            case 23:
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256<23, 1, 4, false, false, true><<<grid, 128, 0, nullptr>>>(d_wg, xq_w, d_y_slc, K, N, T, 0, 1);
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256_gate_up_q81<23, true><<<grid, 128, 0, nullptr>>>(d_wg, d_wu, xq_w, yq_slc_w, K, N, T, 0);
+                break;
+            case 51:
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256<51, 1, 4, false, false, true><<<grid, 128, 0, nullptr>>>(d_wg, xq_w, d_y_slc, K, N, T, 0, 1);
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256_gate_up_q81<51, true><<<grid, 128, 0, nullptr>>>(d_wg, d_wu, xq_w, yq_slc_w, K, N, T, 0);
+                break;
+            case 50:
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256<50, 1, 4, false, false, true><<<grid, 128, 0, nullptr>>>(d_wg, xq_w, d_y_slc, K, N, T, 0, 1);
+                strata::glimmer::hip_wmma::detail::k_hip_wmma_q256_gate_up_q81<50, true><<<grid, 128, 0, nullptr>>>(d_wg, d_wu, xq_w, yq_slc_w, K, N, T, 0);
+                break;
+        }
+        (void)hipDeviceSynchronize();
+
+        std::vector<float> h_g(static_cast<size_t>(T) * N), h_slc(static_cast<size_t>(T) * N);
+        (void)hipMemcpy(h_g.data(), d_g, h_g.size() * sizeof(float), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_slc.data(), d_y_slc, h_slc.size() * sizeof(float), hipMemcpyDeviceToHost);
+        if (std::memcmp(h_g.data(), h_slc.data(), h_g.size() * sizeof(float)) != 0) {
+            throw std::runtime_error("SLC raw-buffer k_hip_wmma_q256 mismatch vs pointer path qt=" + std::to_string(qt));
+        }
+
+        std::vector<uint8_t> h_qref(yq_blks * 36u), h_qfus(yq_blks * 36u), h_qslc(yq_blks * 36u);
+        (void)hipMemcpy(h_qref.data(), d_q8_ref, h_qref.size(), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_qfus.data(), d_q8_fus, h_qfus.size(), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_qslc.data(), d_q8_slc, h_qslc.size(), hipMemcpyDeviceToHost);
+        if (std::memcmp(h_qfus.data(), h_qslc.data(), h_qfus.size()) != 0) {
+            throw std::runtime_error("SLC raw-buffer fused FFN mismatch vs pointer fused FFN qt=" + std::to_string(qt));
+        }
+        // Also verify dispatch_pair_grid_int8 (Q+Gate grid-concat fusion) is 0-ULP bit-exact vs separate dispatch_int8!
+        if (qt == 52 || qt == 12 || qt == 14) {
+            float *d_pa = nullptr, *d_pb = nullptr;
+            if (hipMalloc(&d_pa, static_cast<size_t>(T) * N * sizeof(float)) != hipSuccess ||
+                hipMalloc(&d_pb, static_cast<size_t>(T) * N * sizeof(float)) != hipSuccess) {
+                throw std::runtime_error("hipMalloc pair_grid failed");
+            }
+            if (!strata::glimmer::hip_wmma::dispatch_pair_grid_int8(qt, d_wg, d_pa, N, d_wu, d_pb, N, d_xq, K, T, nullptr)) {
+                throw std::runtime_error("dispatch_pair_grid_int8 failed qt=" + std::to_string(qt));
+            }
+            (void)hipDeviceSynchronize();
+            std::vector<float> h_u(static_cast<size_t>(T) * N), h_pa(static_cast<size_t>(T) * N), h_pb(static_cast<size_t>(T) * N);
+            (void)hipMemcpy(h_u.data(), d_u, h_u.size() * sizeof(float), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(h_pa.data(), d_pa, h_pa.size() * sizeof(float), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(h_pb.data(), d_pb, h_pb.size() * sizeof(float), hipMemcpyDeviceToHost);
+            (void)hipFree(d_pa); (void)hipFree(d_pb);
+            if (std::memcmp(h_g.data(), h_pa.data(), h_g.size() * sizeof(float)) != 0 ||
+                std::memcmp(h_u.data(), h_pb.data(), h_u.size() * sizeof(float)) != 0) {
+                throw std::runtime_error("dispatch_pair_grid_int8 mismatch vs dispatch_int8 qt=" + std::to_string(qt));
+            }
+        }
+        (void)hipFree(d_wg); (void)hipFree(d_wu);
+
+        // Compare dequantized fused Q8_1 vs reference Q8_1 (0-ULP exact with IEEE expf!).
+        if (std::memcmp(h_qref.data(), h_qfus.data(), h_qref.size()) != 0) {
+            throw std::runtime_error("fused FFN Q8_1 not 0-ULP exact vs ref qt=" + std::to_string(qt));
+        }
+    }
+    (void)hipFree(d_x); (void)hipFree(d_g); (void)hipFree(d_u); (void)hipFree(d_y_slc);
+    (void)hipFree(d_xq); (void)hipFree(d_q8_ref); (void)hipFree(d_q8_fus); (void)hipFree(d_q8_slc);
+    std::printf("[PASS] test_hip_phase_g3_fusions (reduce->Q8_1 0-ULP + 7-qtype fused FFN->Q8_1 + SLC rawbuf 0-ULP)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1455,6 +1675,7 @@ int main(int argc, char** argv) {
         {"test_hip_dflash_conv_tail_parity", true, &test_hip_dflash_conv_tail_parity},
         {"test_hip_prefill_fused_wmma_parity", true, &test_hip_prefill_fused_wmma_parity},
         {"test_hip_shared_page_attn_parity", true, &test_hip_shared_page_attn_parity},
+        {"test_hip_phase_g3_fusions", true, &test_hip_phase_g3_fusions},
     };
 
     int ran = 0, failed = 0, skipped = 0;

@@ -553,6 +553,21 @@ __device__ __forceinline__ float wsum32(float v) {
 #endif
 }
 
+__device__ __forceinline__ int wsum32_i32(int v) {
+#if GLIMMER_HIP_IS_RDNA_W32
+    v += __builtin_amdgcn_update_dpp(0, v, 0x161, 0xf, 0xf, false);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x162, 0xf, 0xf, false);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x164, 0xf, 0xf, false);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x168, 0xf, 0xf, false);
+    v += __builtin_amdgcn_permlanex16(0, v, 0x76543210, 0xfedcba98, false, false);
+    return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+    return v;
+#endif
+}
+
 __device__ __forceinline__ float wmax32(float v) {
 #if GLIMMER_HIP_IS_RDNA_W32
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false)));
@@ -594,8 +609,29 @@ __device__ __forceinline__ int vcmpne4(int a, int b) {
 }
 
 // Wave32 shuffle wrappers matching CUDA's 32-lane warp semantics (explicit sub-warp width=32).
+// On RDNA2/3/4 Wave32, constant power-of-2 XOR masks dispatch to zero-LDS DPP / permlanex16!
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t /*mask*/, T val, int lane_mask, int width = 32) {
+#if GLIMMER_HIP_IS_RDNA_W32
+    if constexpr (sizeof(T) == 4) {
+        if (__builtin_constant_p(lane_mask) && __builtin_constant_p(width)) {
+            int bits;
+            __builtin_memcpy(&bits, &val, 4);
+            int res = bits;
+            bool handled = false;
+            if (lane_mask == 1 && width >= 2)       { res = __builtin_amdgcn_update_dpp(0, bits, 0x161, 0xf, 0xf, false); handled = true; }
+            else if (lane_mask == 2 && width >= 4)  { res = __builtin_amdgcn_update_dpp(0, bits, 0x162, 0xf, 0xf, false); handled = true; }
+            else if (lane_mask == 4 && width >= 8)  { res = __builtin_amdgcn_update_dpp(0, bits, 0x164, 0xf, 0xf, false); handled = true; }
+            else if (lane_mask == 8 && width >= 16) { res = __builtin_amdgcn_update_dpp(0, bits, 0x168, 0xf, 0xf, false); handled = true; }
+            else if (lane_mask == 16 && width == 32){ res = __builtin_amdgcn_permlanex16(0, bits, 0x76543210, 0xfedcba98, false, false); handled = true; }
+            if (handled) {
+                T out;
+                __builtin_memcpy(&out, &res, 4);
+                return out;
+            }
+        }
+    }
+#endif
     return __shfl_xor(val, lane_mask, width);
 }
 

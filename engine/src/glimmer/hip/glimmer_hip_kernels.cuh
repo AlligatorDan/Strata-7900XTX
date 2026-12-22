@@ -394,13 +394,8 @@ __device__ __forceinline__ float q81_div_full(float a, float b) {
 
 __device__ __forceinline__ void q81_quant_warp_write(
     float v, int lane, Q81BlockRaw* dst_blk) {
-    float amax = fabsf(v);
-    float sum = v;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-        sum += __shfl_xor_sync(0xffffffffu, sum, off);
-    }
+    const float amax = hip_dev::wmax32(fabsf(v));
+    const float sum  = hip_dev::wsum32(v);
     float d = 0.0f;
     float inv_d = 0.0f;
     if (lane == 0) {
@@ -1466,7 +1461,8 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce(
     const float* __restrict__ ext_o,  // [T, n_head, head_dim] or nullptr (u_ext)
     const float* __restrict__ ext_m,  // [T, n_head] or nullptr (m_ext, natural log)
     const float* __restrict__ ext_l,  // [T, n_head] or nullptr (l_ext)
-    const float* __restrict__ attn_gate = nullptr) // [T, n_head, head_dim] or nullptr (fused sigmoid gate)
+    const float* __restrict__ attn_gate = nullptr, // [T, n_head, head_dim] or nullptr (fused sigmoid gate)
+    Q81BlockRaw* __restrict__ out_q8_1 = nullptr)  // [T, (n_head*head_dim)/32] or nullptr (fused direct Q8_1 epilogue!)
 {
     const int h   = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
@@ -1536,7 +1532,11 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce(
             const float g = attn_gate[rh * head_dim + d];
             res *= 1.0f / (1.0f + expf(-g));
         }
-        out[rh * head_dim + d] = res;
+        if (out_q8_1 != nullptr) {
+            q81_quant_warp_write(res, d & 31, out_q8_1 + ((rh * head_dim + d) >> 5));
+        } else {
+            out[rh * head_dim + d] = res;
+        }
     }
 }
 
@@ -1545,12 +1545,14 @@ inline void launch_gqa_split_reduce(
     float* out, int T, int n_head, int head_dim,
     int n_gpu_splits, int split_stride, cudaStream_t stream,
     const float* ext_o = nullptr, const float* ext_m = nullptr, const float* ext_l = nullptr,
-    const float* attn_gate = nullptr) {
+    const float* attn_gate = nullptr,
+    Q81BlockRaw* out_q8_1 = nullptr) {
     if (T <= 0 || n_head <= 0 || head_dim <= 0) return;
     const int sp_stride = (split_stride > 0) ? split_stride : n_gpu_splits;
+    Q81BlockRaw* q8_dst = ((head_dim & 31) == 0 && head_dim <= 128) ? out_q8_1 : nullptr;
     k_gqa_split_reduce<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 128, 0, stream>>>(
         part_o, part_m, part_l, out, n_head, head_dim,
-        n_gpu_splits, sp_stride, ext_o, ext_m, ext_l, attn_gate);
+        n_gpu_splits, sp_stride, ext_o, ext_m, ext_l, attn_gate, q8_dst);
 }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)

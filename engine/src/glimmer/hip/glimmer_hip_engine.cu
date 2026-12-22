@@ -1430,11 +1430,14 @@ struct GlimmerEngine::Impl {
                     throw std::runtime_error("strata-glimmer host_selector active but pinned selector tables null");
                 }
                 host_selector.bind(model.h_sel_pred, model.h_sel_succ, dc.selector_rank, cfg.vocab_size);
-                h_df_cands.alloc(15u * 16u);
-                h_df_cand_cnt.alloc(15u);
-                h_df_gate.alloc(15u * static_cast<size_t>(dc.selector_rank));
+                h_df_cands.alloc(32u * 16u);
+                h_df_cand_cnt.alloc(32u);
+                h_df_gate.alloc(32u * static_cast<size_t>(dc.selector_rank));
                 h_df_ids_sel.alloc(static_cast<size_t>(kMaxDraft));
-                h_df_cand_q_sel.alloc(15u * 16u);
+                h_df_cand_q_sel.alloc(32u * 16u);
+            } else {
+                // Phase G3.3B: small pinned buffer (4 KiB) for optional T=1.0 confidence-weighted draft allocation.
+                h_df_cands.alloc(32u * 16u);
             }
         }
 
@@ -1619,7 +1622,8 @@ struct GlimmerEngine::Impl {
             uint8_t* shared_act = w.alloc<uint8_t>(act_scratch);
             w.q8_1  = shared_act;
             w.x_f16 = reinterpret_cast<__half*>(shared_act);
-            w.ffn_q8_1 = w.alloc<uint8_t>(3u * ((static_cast<size_t>(I) + 31u) / 32u) * 36u);
+            const size_t ffn_q8_dim = static_cast<size_t>(std::max(I, model.df_cfg.enabled ? model.df_cfg.n_ff : 0));
+            w.ffn_q8_1 = w.alloc<uint8_t>(32u * ((ffn_q8_dim + 31u) / 32u) * 36u);
 
             // Hybrid CPU+GPU FFN per-device double-buffered copy streams & private d_y_cpu[2]
             if (max_cpu_ff_dev[d] > 0) {
@@ -2552,9 +2556,41 @@ struct GlimmerEngine::Impl {
         static const bool fuse_q8_epi_ffn =
             (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
              std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
+        static const bool fuse_ffn_wmma = []() {
+            const char* e = std::getenv("GLIMMER_FUSE_FFN_WMMA");
+            return e && e[0] == '1';
+        }();
         const bool can_fuse_dn = fuse_q8_epi_ffn &&
                                  ((ff_dim & 31) == 0) &&
                                  will_use_q8_1_proj(w, lw.wffn_down, T, is_batched_decode);
+        // Phase G3.1B: Single-launch fused W_gate + W_up -> SiLU(g)*u -> Q8_1 (w.ffn_q8_1) for T=4..32!
+        if (fuse_ffn_wmma && can_fuse_dn && w.ffn_q8_1 != nullptr &&
+            T >= 4 && T <= 32 && allow_tc16(w) &&
+            hip_wmma::supports_ffn_fused_q8_1(lw.wffn_gate.qtype, lw.wffn_up.qtype, H, ff_dim)) {
+            if (!w.q8_1_valid) {
+                glimmer_quantize_q8_1(w.x_norm, w.q8_1, H, T, w.stream);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            if (hip_wmma::dispatch_ffn_swiglu_to_q8_1(
+                    lw.wffn_gate.qtype, lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr,
+                    w.q8_1, w.ffn_q8_1, H, ff_dim, T, w.stream)) {
+                prof_op_cat = 4;
+                if (!hip_wmma::dispatch_int8(lw.wffn_down.qtype, lw.wffn_down.d_ptr,
+                                             w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream,
+                                             w.kv_part_o, w.kv_part_o_floats)) {
+                    if (!glimmer_gemv_q8_1(lw.wffn_down.qtype, lw.wffn_down.d_ptr,
+                                           w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream)) {
+                        throw std::runtime_error("glimmer_gemv_q8_1 down failed after fused FFN on layer " + std::to_string(l));
+                    }
+                }
+                maybe_apply_nvfp4_scale(w, lw.wffn_down, w.branch, T);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+                prof_op_cat = -1;
+                return;
+            }
+        }
         bool reuse_dn = false;
         project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
         project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
@@ -4539,11 +4575,25 @@ struct GlimmerEngine::Impl {
                     w.d_df_batch_slots, w.d_df_batch_kv_len, df_slot_stride_elems,
                     M, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, attn_scale, df_splits, df_splits);
             }
+            static const bool fuse_reduce_q8_df = []() {
+                const char* e = std::getenv("GLIMMER_FUSE_REDUCE_Q8");
+                return !(e && e[0] == '0');
+            }();
+            const bool df_wo_q8 = fuse_reduce_q8_df && can_q8_df &&
+                                  !is_float_qtype(dl.wo.qtype) && !dl.wo.nvfp4_prepacked &&
+                                  ((dc.n_head * dc.head_dim) & 31) == 0 && dc.head_dim <= 128 &&
+                                  will_use_q8_1_proj(w, dl.wo, T_df, false);
             kernels::launch_gqa_split_reduce(
                 w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                T_df, dc.n_head, dc.head_dim, df_splits, df_splits, w.stream);
+                T_df, dc.n_head, dc.head_dim, df_splits, df_splits, w.stream,
+                nullptr, nullptr, nullptr, nullptr,
+                df_wo_q8 ? reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1) : nullptr);
+            if (df_wo_q8) {
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
 
-            project(w, dl.wo, w.attn_out, w.branch, T_df, false);
+            project(w, dl.wo, w.attn_out, w.branch, T_df, df_wo_q8);
             kernels::launch_dflash_conv_add_rmsnorm_q8_1(
                 w.df_x, w.branch, w.df_delta, dl.attn_conv_base.d_ptr,
                 dl.ffn_norm.d_ptr, w.df_norm, nullptr, T_df, H, 1, dc.rms_eps, w.stream, 0, M, 0);
@@ -4562,21 +4612,47 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            project(w, dl.wffn_gate, w.df_prep, w.ffn_g, T_df, gu_quant);
-            project(w, dl.wffn_up, w.df_prep, w.ffn_u, T_df, gu_quant);
-
             const bool dn_quant = can_q8_df && !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
                                   !dl.wffn_down.nvfp4_prepacked;
-            if (dn_quant) {
-                kernels::launch_swiglu_quant_q8_1(
-                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T_df * I, false, w.stream);
-                w.q8_1_valid = true;
-                w.x_f16_fmt = ActBufFormat::Invalid;
-            } else {
-                kernels::k_swiglu_inplace<<<(((T_df * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
-                    w.ffn_g, w.ffn_u, T_df * I);
+            static const bool fuse_ffn_wmma_df = []() {
+                const char* e = std::getenv("GLIMMER_FUSE_FFN_WMMA");
+                return e && e[0] == '1';
+            }();
+            bool df_ffn_fused_done = false;
+            if (fuse_ffn_wmma_df && gu_quant && dn_quant && w.ffn_q8_1 != nullptr &&
+                T_df >= 4 && T_df <= 32 && allow_tc16(w) &&
+                hip_wmma::supports_ffn_fused_q8_1(dl.wffn_gate.qtype, dl.wffn_up.qtype, H, I) &&
+                will_use_q8_1_proj(w, dl.wffn_down, T_df, false)) {
+                if (hip_wmma::dispatch_ffn_swiglu_to_q8_1(
+                        dl.wffn_gate.qtype, dl.wffn_gate.d_ptr, dl.wffn_up.d_ptr,
+                        w.q8_1, w.ffn_q8_1, H, I, T_df, w.stream)) {
+                    if (!hip_wmma::dispatch_int8(dl.wffn_down.qtype, dl.wffn_down.d_ptr,
+                                                 w.ffn_q8_1, w.branch, I, H, T_df, w.stream,
+                                                 w.kv_part_o, w.kv_part_o_floats)) {
+                        glimmer_gemv_q8_1(dl.wffn_down.qtype, dl.wffn_down.d_ptr,
+                                          w.ffn_q8_1, w.branch, I, H, T_df, w.stream);
+                    }
+                    maybe_apply_nvfp4_scale(w, dl.wffn_down, w.branch, T_df);
+                    w.q8_1_valid = false;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                    df_ffn_fused_done = true;
+                }
             }
-            project(w, dl.wffn_down, w.ffn_act, w.branch, T_df, dn_quant);
+            if (!df_ffn_fused_done) {
+                project(w, dl.wffn_gate, w.df_prep, w.ffn_g, T_df, gu_quant);
+                project(w, dl.wffn_up, w.df_prep, w.ffn_u, T_df, gu_quant);
+
+                if (dn_quant) {
+                    kernels::launch_swiglu_quant_q8_1(
+                        w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T_df * I, false, w.stream);
+                    w.q8_1_valid = true;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                } else {
+                    kernels::k_swiglu_inplace<<<(((T_df * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
+                        w.ffn_g, w.ffn_u, T_df * I);
+                }
+                project(w, dl.wffn_down, w.ffn_act, w.branch, T_df, dn_quant);
+            }
 
             const bool last_df = (l == dc.n_layers - 1);
             const float* next_nw = last_df ? model.df_output_norm.d_ptr
@@ -4617,7 +4693,9 @@ struct GlimmerEngine::Impl {
                                const std::vector<int>& df_pos,
                                const std::vector<int32_t>& anchors,
                                int offer_k,
-                               std::vector<int32_t>& out_ids) {
+                               std::vector<int32_t>& out_ids,
+                               std::vector<float>* out_conf = nullptr,
+                               const std::vector<float>* inv_temps = nullptr) {
         const auto& dc = model.df_cfg;
         const int B_df = static_cast<int>(slots.size());
         const int min_even_m = ((offer_k + 1) + 1) & ~1;
@@ -4698,8 +4776,46 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                 h_out_ids.get(), w.df_ids, out_ids.size() * sizeof(int32_t),
                 cudaMemcpyDeviceToHost, w.stream));
+            const bool copy_conf = (out_conf != nullptr && h_df_cands.get() != nullptr && K_tot <= 32);
+            if (copy_conf) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    h_df_cands.get(), w.df_cands, static_cast<size_t>(K_tot) * 16u * sizeof(kernels::DraftCand),
+                    cudaMemcpyDeviceToHost, w.stream));
+            }
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
             std::memcpy(out_ids.data(), h_out_ids.get(), out_ids.size() * sizeof(int32_t));
+            if (copy_conf) {
+                out_conf->assign(static_cast<size_t>(K_tot), 1.0f);
+                for (int b = 0; b < B_df; ++b) {
+                    const float inv_t = (inv_temps && b < static_cast<int>(inv_temps->size()) && (*inv_temps)[static_cast<size_t>(b)] > 0.0f)
+                                            ? std::clamp((*inv_temps)[static_cast<size_t>(b)], 0.5f, 4.0f)
+                                            : 1.0f;
+                    for (int d = 0; d < offer_k; ++d) {
+                        const int k_row = b * offer_k + d;
+                        const int32_t sel = out_ids[static_cast<size_t>(b * (offer_k + 1) + 1 + d)];
+                        const kernels::DraftCand* c = h_df_cands.get() + static_cast<size_t>(k_row) * 16u;
+                        float mx = -1e30f;
+                        float sel_s = -1e30f;
+                        for (int j = 0; j < 16; ++j) {
+                            if (c[j].id >= 0 && std::isfinite(c[j].score)) {
+                                mx = std::max(mx, c[j].score);
+                                if (c[j].id == sel) sel_s = c[j].score;
+                            }
+                        }
+                        if (mx > -1e29f) {
+                            if (sel_s <= -1e29f) sel_s = mx;
+                            float sum_e = 0.0f;
+                            for (int j = 0; j < 16; ++j) {
+                                if (c[j].id >= 0 && std::isfinite(c[j].score)) {
+                                    sum_e += std::exp((c[j].score - mx) * inv_t);
+                                }
+                            }
+                            const float p = (sum_e > 0.0f) ? (std::exp((sel_s - mx) * inv_t) / sum_e) : 0.0f;
+                            (*out_conf)[static_cast<size_t>(k_row)] = p;
+                        }
+                    }
+                }
+            }
         } else if (host_selector.ready() && K_tot <= 15) {
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                 h_df_cands.get(), w.df_cands, static_cast<size_t>(K_tot) * 16u * sizeof(kernels::DraftCand),
@@ -4844,9 +4960,32 @@ struct GlimmerEngine::Impl {
                     project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
                 }
             } else if (kv_stacked) {
-                project(w, lw.wq, w.x_norm, w.q, B, reuse_in_q8, is_batched_decode);
-                project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
-                project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
+                static const bool fuse_q_gate = []() {
+                    const char* e = std::getenv("GLIMMER_FUSE_Q_GATE");
+                    return !(e && e[0] == '0');
+                }();
+                bool qg_done = false;
+                if (fuse_q_gate && B >= 4 && B <= 16 && allow_tc16(w) &&
+                    lw.wq.qtype == lw.wgate.qtype && lw.wq.n_in == lw.wgate.n_in &&
+                    !lw.wq.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
+                    lw.wq.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f) {
+                    if (!reuse_in_q8) {
+                        glimmer_quantize_q8_1(w.x_norm, w.q8_1, lw.wq.n_in, B, w.stream);
+                        w.q8_1_valid = true;
+                        w.x_f16_fmt = ActBufFormat::Invalid;
+                    }
+                    qg_done = hip_wmma::dispatch_pair_grid_int8(
+                        lw.wq.qtype, lw.wq.d_ptr, w.q, lw.wq.n_out,
+                        lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
+                        w.q8_1, lw.wq.n_in, B, w.stream);
+                }
+                if (qg_done) {
+                    project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
+                } else {
+                    project(w, lw.wq, w.x_norm, w.q, B, reuse_in_q8, is_batched_decode);
+                    project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
+                }
             } else {
                 project(w, lw.wq, w.x_norm, w.q, B, reuse_in_q8, is_batched_decode);
                 project(w, lw.wk, w.x_norm, w.k, B, true, is_batched_decode);
@@ -4867,6 +5006,7 @@ struct GlimmerEngine::Impl {
             // Paged/SWA batched GQA attention WITH fused attn_gate sigmoid multiplication!
             const bool gqa16_std = (cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128);
             bool attn_done = false;
+            bool wo_reuse_q8 = false;
             if (prefill_slot >= 0 && B >= 16 && paged_wmma_split_mode > 0 && w.has_wmma && gqa16_std) {
                 attn_done = hip_fa::launch_paged_flash_prefill_wmma(
                     static_cast<int>(lfmt), w.q, ck, cv, w.attn_gate, w.attn_out,
@@ -4906,10 +5046,24 @@ struct GlimmerEngine::Impl {
                             sw_win, swa_cap, attn_scale, num_sp, w.stream, num_sp);
                     }
                     if (attn_done) {
+                        static const bool fuse_reduce_q8 = []() {
+                            const char* e = std::getenv("GLIMMER_FUSE_REDUCE_Q8");
+                            return !(e && e[0] == '0');
+                        }();
+                        const bool direct_wo_q8 = fuse_reduce_q8 &&
+                                                  ((cfg.n_head * cfg.head_dim) & 31) == 0 &&
+                                                  cfg.head_dim <= 128 &&
+                                                  will_use_q8_1_proj(w, lw.wo, B, is_batched_decode);
                         kernels::launch_gqa_split_reduce(
                             w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
                             B, cfg.n_head, cfg.head_dim, num_sp, num_sp, w.stream,
-                            nullptr, nullptr, nullptr, w.attn_gate);
+                            nullptr, nullptr, nullptr, w.attn_gate,
+                            direct_wo_q8 ? reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1) : nullptr);
+                        if (direct_wo_q8) {
+                            w.q8_1_valid = true;
+                            w.x_f16_fmt = ActBufFormat::Invalid;
+                            wo_reuse_q8 = true;
+                        }
                     }
                 }
             }
@@ -4922,7 +5076,7 @@ struct GlimmerEngine::Impl {
             }
 
             // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1!
-            project(w, lw.wo, w.attn_out, w.branch, B, false, is_batched_decode);
+            project(w, lw.wo, w.attn_out, w.branch, B, wo_reuse_q8, is_batched_decode);
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, B, is_batched_decode);
             if (ffn_in_q8) {
                 kernels::launch_residual_rmsnorm_q8_1(
@@ -6201,22 +6355,104 @@ struct GlimmerEngine::Impl {
         const double t0 = prof ? now_sec() : 0.0;
 
         // Run ONE batched DFlash-2 forward pass for all slots that did not take the strong Suffix fast-skip!
+        static const bool df_adapt = []() {
+            const char* e = std::getenv("GLIMMER_BATCH_DF_ADAPT");
+            return e && e[0] == '1';
+        }();
+        static const int df_adapt_k = []() {
+            const char* e = std::getenv("GLIMMER_BATCH_DF_ADAPT_K");
+            return (e && *e) ? std::clamp(std::atoi(e), 2, 7) : 5;
+        }();
+        static const float df_min_p = []() {
+            const char* e = std::getenv("GLIMMER_BATCH_DF_MIN_P");
+            return (e && *e) ? std::clamp(static_cast<float>(std::atof(e)), 0.0f, 0.99f) : 0.0f;
+        }();
         bool used_dflash = false;
         if (!all_strong_suffix && !df_slots.empty()) {
+            const int B_df = static_cast<int>(df_slots.size());
+            const int propose_k = (df_adapt && B_df >= 2)
+                                      ? std::min({df_adapt_k, 32 / B_df, model.df_cfg.block_size - 1})
+                                      : offer_k;
             std::vector<int32_t> df_out;
-            if (draft_propose_batched(df_slots, df_pos_vec, df_anchors, offer_k, df_out)) {
+            std::vector<float> df_conf;
+            std::vector<float> inv_temps;
+            if (df_adapt && B_df >= 2) {
+                inv_temps.reserve(static_cast<size_t>(B_df));
+                for (int s : df_slots) {
+                    const float t = batch_slots_state[static_cast<size_t>(s)].opts.temperature;
+                    inv_temps.push_back((t > 0.0f) ? (1.0f / std::max(1e-5f, t)) : 1.0f);
+                }
+            }
+            if (draft_propose_batched(df_slots, df_pos_vec, df_anchors, propose_k, df_out,
+                                      (df_adapt && B_df >= 2) ? &df_conf : nullptr,
+                                      (df_adapt && B_df >= 2) ? &inv_temps : nullptr)) {
                 used_dflash = true;
-                int df_i = 0;
-                for (auto& pl : plans) {
-                    if (!pl.from_suffix && pl.cap_v >= 2 && pl.df_ready) {
-                        const int base = df_i * (offer_k + 1);
-                        const int nd = std::min(offer_k, pl.cap_v - 1);
+                if (df_adapt && B_df >= 2 && static_cast<int>(df_conf.size()) == B_df * propose_k) {
+                    // Optimal greedy knapsack allocation of (max_t - fixed_rows) verification slots across active DFlash slots!
+                    int used_rows = 0;
+                    std::vector<int> df_plan_idx;
+                    df_plan_idx.reserve(static_cast<size_t>(B_df));
+                    for (int pi = 0; pi < static_cast<int>(plans.size()); ++pi) {
+                        const auto& pl = plans[static_cast<size_t>(pi)];
+                        if (!pl.from_suffix && pl.cap_v >= 2 && pl.df_ready) {
+                            df_plan_idx.push_back(pi);
+                            used_rows += 1;  // anchor row
+                        } else {
+                            used_rows += pl.V;
+                        }
+                    }
+                    std::vector<std::vector<float>> cum_p(static_cast<size_t>(B_df), std::vector<float>(static_cast<size_t>(propose_k), 0.0f));
+                    for (int b = 0; b < B_df; ++b) {
+                        float acc_p = 1.0f;
+                        for (int d = 0; d < propose_k; ++d) {
+                            acc_p *= df_conf[static_cast<size_t>(b * propose_k + d)];
+                            cum_p[static_cast<size_t>(b)][static_cast<size_t>(d)] = acc_p;
+                        }
+                    }
+                    std::vector<int> assigned(static_cast<size_t>(B_df), 0);
+                    int budget = std::max(0, max_t - used_rows);
+                    while (budget > 0) {
+                        int best_b = -1;
+                        float best_p = df_min_p;
+                        for (int b = 0; b < B_df; ++b) {
+                            const auto& pl = plans[static_cast<size_t>(df_plan_idx[static_cast<size_t>(b)])];
+                            const int cur = assigned[static_cast<size_t>(b)];
+                            const int rem_cap = std::min(propose_k, std::min(pl.cap_v - 1, model.df_cfg.block_size - 1));
+                            if (cur < rem_cap) {
+                                const float p = cum_p[static_cast<size_t>(b)][static_cast<size_t>(cur)];
+                                if (p > best_p || (best_b < 0 && p >= best_p && df_min_p <= 0.0f)) {
+                                    best_p = p;
+                                    best_b = b;
+                                }
+                            }
+                        }
+                        if (best_b < 0) break;
+                        assigned[static_cast<size_t>(best_b)] += 1;
+                        --budget;
+                    }
+                    for (int b = 0; b < B_df; ++b) {
+                        auto& pl = plans[static_cast<size_t>(df_plan_idx[static_cast<size_t>(b)])];
+                        const int base = b * (propose_k + 1);
+                        const int nd = assigned[static_cast<size_t>(b)];
                         pl.toks.resize(1);
                         for (int d = 0; d < nd; ++d) {
                             pl.toks.push_back(df_out[static_cast<size_t>(base + 1 + d)]);
                         }
                         pl.V = 1 + nd;
-                        ++df_i;
+                    }
+                } else {
+                    int df_i = 0;
+                    for (auto& pl : plans) {
+                        if (!pl.from_suffix && pl.cap_v >= 2 && pl.df_ready) {
+                            const int base = df_i * (propose_k + 1);
+                            const int nd = std::min(propose_k, pl.cap_v - 1);
+                            pl.toks.resize(1);
+                            for (int d = 0; d < nd; ++d) {
+                                pl.toks.push_back(df_out[static_cast<size_t>(base + 1 + d)]);
+                            }
+                            pl.V = 1 + nd;
+                            ++df_i;
+                        }
                     }
                 }
             }
