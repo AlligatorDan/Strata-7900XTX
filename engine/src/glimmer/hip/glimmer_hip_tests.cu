@@ -1792,6 +1792,338 @@ void test_hip_wddm_guard_and_unshared_attn_parity() {
                 max_abs);
 }
 
+void test_hip_stochastic_leviathan_and_split_top64() {
+    using namespace strata::glimmer::kernels;
+    // Part A: Bit-for-bit parity of 2-stage Split-Vocab Top-64 vs 1-stage Leviathan across real vocab=202048.
+    constexpr int count = 16;
+    constexpr int vocab = 202048;
+    constexpr int top_k = 64;
+    constexpr int splits = 8;
+    const float inv_temp = 1.0f;
+    const float top_p = 0.95f;
+    const float min_p = 0.05f;
+    const uint64_t seed = 0x123456789ABCDEF0ULL;
+    const uint32_t step_idx = 42u;
+
+    std::vector<float> h_logits(static_cast<size_t>(count) * vocab, -20.0f);
+    uint32_t rng = 0xC0FFEE11u;
+    auto next_u = [&]() -> uint32_t {
+        rng = rng * 1664525u + 1013904223u;
+        return rng;
+    };
+    for (int r = 0; r < count; ++r) {
+        float* lr = h_logits.data() + static_cast<size_t>(r) * vocab;
+        for (int i = 0; i < vocab; ++i) {
+            lr[i] = -12.0f + 0.0002f * static_cast<float>(next_u() & 0xFFFFu);
+        }
+        // Inject sharp top candidates, exact ties across split boundaries, NaN, and -INF.
+        lr[17] = 9.5f;
+        lr[50512] = 9.5f;   // tie across split 0 and split 2
+        lr[101024] = 9.5f;  // tie across split 4
+        lr[151536] = 9.25f;
+        lr[202047] = 8.9f;
+        lr[1000] = std::numeric_limits<float>::quiet_NaN();
+        lr[1001] = -std::numeric_limits<float>::infinity();
+        for (int j = 0; j < 70; ++j) {
+            const int id = (r * 997 + j * 2713) % vocab;
+            if (id != 1000 && id != 1001 && id != 17 && id != 50512 && id != 101024) {
+                lr[id] = 6.0f + 0.04f * static_cast<float>(j);
+            }
+        }
+    }
+
+    std::vector<int32_t> h_draft(count, 0);
+    std::vector<DraftCand> h_cands(15 * 16, DraftCand{-INFINITY, -1});
+    std::vector<float> h_cq(15 * 16, 0.0f);
+    for (int r = 0; r < 15; ++r) {
+        h_cands[r * 16 + 0] = DraftCand{9.5f, 17};
+        h_cands[r * 16 + 1] = DraftCand{9.5f, 50512};
+        h_cands[r * 16 + 2] = DraftCand{9.5f, 101024};
+        h_cands[r * 16 + 3] = DraftCand{9.25f, 151536};
+        h_cands[r * 16 + 4] = DraftCand{8.9f, 202047};
+        h_cq[r * 16 + 0] = 0.30f;
+        h_cq[r * 16 + 1] = 0.25f;
+        h_cq[r * 16 + 2] = 0.20f;
+        h_cq[r * 16 + 3] = 0.15f;
+        h_cq[r * 16 + 4] = 0.10f;
+        h_draft[r + 1] = h_cands[r * 16 + (r % 5)].id;
+    }
+
+    float *d_logits = nullptr, *d_cq = nullptr;
+    int32_t *d_draft = nullptr, *d_out1 = nullptr, *d_acc1 = nullptr, *d_out2 = nullptr, *d_acc2 = nullptr;
+    DraftCand *d_cands = nullptr, *d_part = nullptr;
+    BatchSpecVerifyParam* d_bparams = nullptr;
+    if (hipMalloc(&d_logits, h_logits.size() * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_draft, count * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_cands, h_cands.size() * sizeof(DraftCand)) != hipSuccess ||
+        hipMalloc(&d_cq, h_cq.size() * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_part, static_cast<size_t>(count) * splits * 64u * sizeof(DraftCand)) != hipSuccess ||
+        hipMalloc(&d_out1, count * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_acc1, count * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_out2, count * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_acc2, count * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_bparams, count * sizeof(BatchSpecVerifyParam)) != hipSuccess) {
+        throw std::runtime_error("hipMalloc failed in test_hip_stochastic_leviathan_and_split_top64 Part A");
+    }
+    (void)hipMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_draft, h_draft.data(), count * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_cands, h_cands.data(), h_cands.size() * sizeof(DraftCand), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_cq, h_cq.data(), h_cq.size() * sizeof(float), hipMemcpyHostToDevice);
+
+    // A1: Multi-candidate solo Leviathan 1-stage vs 2-stage
+    k_verify_leviathan<<<count, 256>>>(d_logits, d_draft, d_cands, d_cq, d_out1, d_acc1,
+                                       vocab, inv_temp, top_k, top_p, min_p, seed, step_idx);
+    k_top64_s1<<<dim3(splits, count), 256>>>(d_logits, d_part, vocab, top_k, splits);
+    k_verify_leviathan_s2<<<count, 256>>>(d_part, d_draft, d_cands, d_cq, d_out2, d_acc2,
+                                          vocab, inv_temp, top_k, top_p, min_p, seed, step_idx, splits);
+    (void)hipDeviceSynchronize();
+    std::vector<int32_t> o1(count), a1(count), o2(count), a2(count);
+    (void)hipMemcpy(o1.data(), d_out1, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(a1.data(), d_acc1, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(o2.data(), d_out2, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(a2.data(), d_acc2, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+    for (int r = 0; r < count; ++r) {
+        if (o1[r] != o2[r] || a1[r] != a2[r]) {
+            throw std::runtime_error("2-stage multi-cand Leviathan mismatch at row " + std::to_string(r));
+        }
+    }
+
+    // A2: One-hot solo suffix Leviathan (cand_ids == nullptr, cand_q == nullptr) 1-stage vs 2-stage
+    k_verify_leviathan<<<count, 256>>>(d_logits, d_draft, nullptr, nullptr, d_out1, d_acc1,
+                                       vocab, inv_temp, top_k, top_p, min_p, seed + 7u, step_idx);
+    k_verify_leviathan_s2<<<count, 256>>>(d_part, d_draft, nullptr, nullptr, d_out2, d_acc2,
+                                          vocab, inv_temp, top_k, top_p, min_p, seed + 7u, step_idx, splits);
+    (void)hipDeviceSynchronize();
+    (void)hipMemcpy(o1.data(), d_out1, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(a1.data(), d_acc1, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(o2.data(), d_out2, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(a2.data(), d_acc2, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+    for (int r = 0; r < count; ++r) {
+        if (o1[r] != o2[r] || a1[r] != a2[r]) {
+            throw std::runtime_error("2-stage one-hot suffix Leviathan mismatch at row " + std::to_string(r));
+        }
+    }
+
+    // A3: Batched spec verify (mixed greedy, one-hot suffix, and multi-cand DFlash) 1-stage vs 2-stage
+    std::vector<BatchSpecVerifyParam> h_bp(count);
+    for (int r = 0; r < count; ++r) {
+        h_bp[r].seed = seed + static_cast<uint64_t>(r) * 131u;
+        h_bp[r].inv_temp = (r % 3 == 0) ? 0.0f : inv_temp;
+        h_bp[r].top_p = top_p;
+        h_bp[r].min_p = min_p;
+        h_bp[r].top_k = top_k;
+        h_bp[r].draft_tok = (r < 15) ? h_draft[r + 1] : -1;
+        h_bp[r].cand_row = (r < 15 && (r % 3 == 1)) ? r : -1;
+    }
+    (void)hipMemcpy(d_bparams, h_bp.data(), count * sizeof(BatchSpecVerifyParam), hipMemcpyHostToDevice);
+    k_verify_batch_spec_gpu<<<count, 256>>>(d_logits, d_bparams, d_out1, d_acc1, vocab, step_idx, d_cands, d_cq);
+    k_verify_batch_spec_gpu_s2<<<count, 256>>>(d_part, d_bparams, d_out2, d_acc2, vocab, step_idx, top_k, splits, d_cands, d_cq);
+    (void)hipDeviceSynchronize();
+    (void)hipMemcpy(o1.data(), d_out1, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(a1.data(), d_acc1, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(o2.data(), d_out2, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(a2.data(), d_acc2, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+    for (int r = 0; r < count; ++r) {
+        if (o1[r] != o2[r] || a1[r] != a2[r]) {
+            throw std::runtime_error("2-stage batched spec verify mismatch at row " + std::to_string(r));
+        }
+    }
+
+    (void)hipFree(d_logits); (void)hipFree(d_draft); (void)hipFree(d_cands);
+    (void)hipFree(d_cq); (void)hipFree(d_part); (void)hipFree(d_out1);
+    (void)hipFree(d_acc1); (void)hipFree(d_out2); (void)hipFree(d_acc2); (void)hipFree(d_bparams);
+
+    // Part B: Exact lossless marginal distribution & 1 - TV(p, q) acceptance of stochastic DFlash selector + Leviathan.
+    constexpr int small_v = 128;
+    constexpr int rank = 16;
+    constexpr int n_active = 6;
+    const float tgt_l[n_active] = {2.2f, 2.0f, 1.7f, 1.3f, 0.8f, 0.4f};
+    const float dft_l[n_active] = {2.1f, 2.05f, 1.65f, 1.35f, 0.85f, 0.5f};
+
+    double sum_p = 0.0, sum_q = 0.0;
+    double p_ref[n_active]{}, q_ref[n_active]{};
+    for (int i = 0; i < n_active; ++i) {
+        p_ref[i] = std::exp(static_cast<double>(tgt_l[i] - tgt_l[0]));
+        q_ref[i] = std::exp(static_cast<double>(dft_l[i] - dft_l[0]));
+        sum_p += p_ref[i];
+        sum_q += q_ref[i];
+    }
+    double theory_acc = 0.0;
+    for (int i = 0; i < n_active; ++i) {
+        p_ref[i] /= sum_p;
+        q_ref[i] /= sum_q;
+        theory_acc += std::min(p_ref[i], q_ref[i]);
+    }
+
+    std::vector<__nv_bfloat16> h_zero_cb(static_cast<size_t>(small_v) * rank, __float2bfloat16_rn(0.0f));
+    std::vector<float> h_zero_gate(15 * rank, 0.0f);
+    std::vector<DraftCand> h_sc(15 * 16, DraftCand{-INFINITY, -1});
+    std::vector<uint8_t> h_cnt(15, static_cast<uint8_t>(n_active));
+    for (int r = 0; r < 15; ++r) {
+        for (int i = 0; i < n_active; ++i) {
+            h_sc[r * 16 + i] = DraftCand{dft_l[i], i};
+        }
+    }
+    std::vector<float> h_tlogits(static_cast<size_t>(16) * small_v, -1e9f);
+    for (int r = 0; r < 16; ++r) {
+        for (int i = 0; i < n_active; ++i) {
+            h_tlogits[static_cast<size_t>(r) * small_v + i] = tgt_l[i];
+        }
+    }
+
+    __nv_bfloat16 *d_cb = nullptr;
+    float *d_gate = nullptr, *d_tlog = nullptr, *d_out_q = nullptr, *d_out_q0 = nullptr;
+    DraftCand *d_sc = nullptr, *d_spart = nullptr;
+    uint8_t *d_cnt = nullptr;
+    int32_t *d_anc = nullptr, *d_df_ids = nullptr, *d_df_ids0 = nullptr, *d_vout = nullptr, *d_vacc = nullptr;
+    DraftSampleState *d_st = nullptr;
+    if (hipMalloc(&d_cb, h_zero_cb.size() * sizeof(__nv_bfloat16)) != hipSuccess ||
+        hipMalloc(&d_gate, h_zero_gate.size() * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_sc, h_sc.size() * sizeof(DraftCand)) != hipSuccess ||
+        hipMalloc(&d_cnt, 15 * sizeof(uint8_t)) != hipSuccess ||
+        hipMalloc(&d_anc, sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_df_ids, 16 * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_df_ids0, 16 * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_out_q, 15 * 16 * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_out_q0, 15 * 16 * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_tlog, h_tlogits.size() * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_spart, 16u * splits * 64u * sizeof(DraftCand)) != hipSuccess ||
+        hipMalloc(&d_vout, 16 * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_vacc, 16 * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_st, sizeof(DraftSampleState)) != hipSuccess) {
+        throw std::runtime_error("hipMalloc failed in test_hip_stochastic_leviathan_and_split_top64 Part B");
+    }
+    const int32_t anchor0 = 0;
+    (void)hipMemcpy(d_cb, h_zero_cb.data(), h_zero_cb.size() * sizeof(__nv_bfloat16), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_gate, h_zero_gate.data(), h_zero_gate.size() * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(DraftCand), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_cnt, h_cnt.data(), 15 * sizeof(uint8_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_anc, &anchor0, sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_tlog, h_tlogits.data(), h_tlogits.size() * sizeof(float), hipMemcpyHostToDevice);
+
+    // B1: Greedy parity (inv_temp == 0 matches d_sample == nullptr bit-for-bit)
+    DraftSampleState greedy_st{999ULL, 7u, 0.0f, 0.95f, 0.0f};
+    (void)hipMemcpy(d_st, &greedy_st, sizeof(DraftSampleState), hipMemcpyHostToDevice);
+    launch_dflash_selector_chain15(d_cb, d_cb, d_sc, d_gate, d_df_ids0, d_out_q0, d_anc, rank, small_v, d_cnt, nullptr, nullptr);
+    launch_dflash_selector_chain15(d_cb, d_cb, d_sc, d_gate, d_df_ids, d_out_q, d_anc, rank, small_v, d_cnt, nullptr, d_st);
+    (void)hipDeviceSynchronize();
+    int32_t g_ids0[16], g_ids1[16];
+    float g_q0[15 * 16], g_q1[15 * 16];
+    (void)hipMemcpy(g_ids0, d_df_ids0, sizeof(g_ids0), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(g_ids1, d_df_ids, sizeof(g_ids1), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(g_q0, d_out_q0, sizeof(g_q0), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(g_q1, d_out_q, sizeof(g_q1), hipMemcpyDeviceToHost);
+    for (int i = 0; i < 16; ++i) {
+        if (g_ids0[i] != g_ids1[i] || (i > 0 && g_ids1[i] != 0)) {
+            throw std::runtime_error("greedy selector parity failed");
+        }
+    }
+    for (int i = 0; i < 15 * 16; ++i) {
+        if (g_q0[i] != g_q1[i]) throw std::runtime_error("greedy selector q parity failed");
+    }
+
+    // B2: Monte Carlo verification over 600 steps x 15 positions = 9000 independent trials
+    k_top64_s1<<<dim3(splits, 16), 256>>>(d_tlog, d_spart, small_v, 64, splits);
+    int64_t hist[n_active]{};
+    int64_t total_trials = 0;
+    int64_t total_acc = 0;
+    constexpr int kSteps = 600;
+    for (int step = 0; step < kSteps; ++step) {
+        DraftSampleState st{0xA5A5A5A500000001ULL, static_cast<uint32_t>(step), 1.0f, 1.0f, 0.0f};
+        (void)hipMemcpy(d_st, &st, sizeof(DraftSampleState), hipMemcpyHostToDevice);
+        launch_dflash_selector_chain15(d_cb, d_cb, d_sc, d_gate, d_df_ids, d_out_q, d_anc, rank, small_v, d_cnt, nullptr, d_st);
+        k_verify_leviathan_s2<<<16, 256>>>(d_spart, d_df_ids, d_sc, d_out_q, d_vout, d_vacc,
+                                           small_v, 1.0f, 64, 1.0f, 0.0f, 0x5A5A5A5A00000002ULL,
+                                           static_cast<uint32_t>(step), splits);
+        (void)hipDeviceSynchronize();
+        int32_t vout[16], vacc[16], dids[16];
+        (void)hipMemcpy(vout, d_vout, sizeof(vout), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(vacc, d_vacc, sizeof(vacc), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(dids, d_df_ids, sizeof(dids), hipMemcpyDeviceToHost);
+        if (step == 0) {
+            float fq[15 * 16];
+            (void)hipMemcpy(fq, d_out_q, sizeof(fq), hipMemcpyDeviceToHost);
+            for (int r = 0; r < 15; ++r) {
+                double qs = 0.0;
+                for (int c = 0; c < 16; ++c) qs += fq[r * 16 + c];
+                if (std::fabs(qs - 1.0) > 1e-4) {
+                    throw std::runtime_error("stochastic selector q does not sum to 1.0");
+                }
+                if (dids[r + 1] < 0 || dids[r + 1] >= n_active || fq[r * 16 + dids[r + 1]] <= 0.0f) {
+                    throw std::runtime_error("stochastic selector drew zero-prob token");
+                }
+            }
+        }
+        for (int r = 0; r < 15; ++r) {
+            if (vout[r] < 0 || vout[r] >= n_active) {
+                throw std::runtime_error("Leviathan verify sampled out-of-support token");
+            }
+            hist[vout[r]]++;
+            total_acc += (vacc[r] != 0) ? 1 : 0;
+            total_trials++;
+        }
+    }
+    const double emp_acc = static_cast<double>(total_acc) / static_cast<double>(total_trials);
+    double max_p_err = 0.0;
+    for (int i = 0; i < n_active; ++i) {
+        const double ep = static_cast<double>(hist[i]) / static_cast<double>(total_trials);
+        max_p_err = std::max(max_p_err, std::fabs(ep - p_ref[i]));
+    }
+    if (std::fabs(emp_acc - theory_acc) > 0.025 || emp_acc <= p_ref[0] + 0.30) {
+        throw std::runtime_error("stochastic Leviathan acceptance mismatch: emp=" +
+                                 std::to_string(emp_acc) + " theory=" + std::to_string(theory_acc));
+    }
+    if (max_p_err > 0.015) {
+        throw std::runtime_error("stochastic Leviathan marginal distribution error=" + std::to_string(max_p_err));
+    }
+
+    (void)hipFree(d_cb); (void)hipFree(d_gate); (void)hipFree(d_sc); (void)hipFree(d_cnt);
+    (void)hipFree(d_anc); (void)hipFree(d_df_ids); (void)hipFree(d_df_ids0);
+    (void)hipFree(d_out_q); (void)hipFree(d_out_q0); (void)hipFree(d_tlog);
+    (void)hipFree(d_spart); (void)hipFree(d_vout); (void)hipFree(d_vacc); (void)hipFree(d_st);
+
+    // Part C: k_fill_solo_paged_meta correctness for T = 1, 9, 16
+    int32_t *d_pos = nullptr, *d_sids = nullptr, *d_spos = nullptr;
+    int32_t *d_gs = nullptr, *d_gp = nullptr, *d_gr = nullptr, *d_gl = nullptr;
+    if (hipMalloc(&d_pos, sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_sids, 16 * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_spos, 16 * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_gs, 4 * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_gp, 4 * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_gr, 4 * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_gl, 4 * sizeof(int32_t)) != hipSuccess) {
+        throw std::runtime_error("hipMalloc failed in Part C");
+    }
+    const int32_t pos0 = 12345;
+    (void)hipMemcpy(d_pos, &pos0, sizeof(int32_t), hipMemcpyHostToDevice);
+    for (int T : {1, 9, 16}) {
+        k_fill_solo_paged_meta<<<1, 32>>>(d_pos, d_sids, d_spos, d_gs, d_gp, d_gr, d_gl, 0, T);
+        (void)hipDeviceSynchronize();
+        int32_t hsids[16]{}, hspos[16]{}, hgs[4]{}, hgp[4]{}, hgr[4]{}, hgl[4]{};
+        (void)hipMemcpy(hsids, d_sids, T * sizeof(int32_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(hspos, d_spos, T * sizeof(int32_t), hipMemcpyDeviceToHost);
+        const int ng = (T + 3) >> 2;
+        (void)hipMemcpy(hgs, d_gs, ng * sizeof(int32_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(hgp, d_gp, ng * sizeof(int32_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(hgr, d_gr, ng * sizeof(int32_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(hgl, d_gl, ng * sizeof(int32_t), hipMemcpyDeviceToHost);
+        for (int i = 0; i < T; ++i) {
+            if (hsids[i] != 0 || hspos[i] != pos0 + i) throw std::runtime_error("k_fill_solo_paged_meta slot/pos mismatch");
+        }
+        for (int g = 0; g < ng; ++g) {
+            const int exp_len = std::min(4, T - g * 4);
+            if (hgs[g] != 0 || hgp[g] != pos0 + g * 4 || hgr[g] != g * 4 || hgl[g] != exp_len) {
+                throw std::runtime_error("k_fill_solo_paged_meta group mismatch");
+            }
+        }
+    }
+    (void)hipFree(d_pos); (void)hipFree(d_sids); (void)hipFree(d_spos);
+    (void)hipFree(d_gs); (void)hipFree(d_gp); (void)hipFree(d_gr); (void)hipFree(d_gl);
+
+    std::printf("[PASS] test_hip_stochastic_leviathan_and_split_top64 (2-stage bit-exact V=%d, emp_acc=%.4f vs theory=%.4f vs top1=%.4f, max_p_err=%.4f)\n",
+                vocab, emp_acc, theory_acc, p_ref[0], max_p_err);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1826,6 +2158,7 @@ int main(int argc, char** argv) {
         {"test_hip_shared_page_attn_parity", true, &test_hip_shared_page_attn_parity},
         {"test_hip_phase_g3_fusions", true, &test_hip_phase_g3_fusions},
         {"test_hip_wddm_guard_and_unshared_attn_parity", true, &test_hip_wddm_guard_and_unshared_attn_parity},
+        {"test_hip_stochastic_leviathan_and_split_top64", true, &test_hip_stochastic_leviathan_and_split_top64},
     };
 
     int ran = 0, failed = 0, skipped = 0;

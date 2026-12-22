@@ -605,6 +605,33 @@ __device__ __forceinline__ float attn_exp2(float x, bool fast_ex2) {
 
 __global__ void k_set_int(int* dst, int val) { *dst = val; }
 
+// Fills per-token & 4-row-grouped Split-KV metadata from device *d_pos inside a captured HIP Graph
+// for solo GEN decode/verify on paged (--parallel > 1) servers.
+__global__ void k_fill_solo_paged_meta(
+    const int* __restrict__ d_pos,
+    int32_t* __restrict__ d_slot_ids,
+    int32_t* __restrict__ d_slot_pos,
+    int32_t* __restrict__ d_group_slots,
+    int32_t* __restrict__ d_group_pos0,
+    int32_t* __restrict__ d_group_row0,
+    int32_t* __restrict__ d_group_len,
+    int slot, int T) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int pos0 = *d_pos;
+    if (tid < T) {
+        d_slot_ids[tid] = slot;
+        d_slot_pos[tid] = pos0 + tid;
+    }
+    const int n_groups = (T + 3) >> 2;
+    if (tid < n_groups) {
+        const int v0 = tid << 2;
+        d_group_slots[tid] = slot;
+        d_group_pos0[tid]  = pos0 + v0;
+        d_group_row0[tid]  = v0;
+        d_group_len[tid]   = min(4, T - v0);
+    }
+}
+
 // Per-head RMSNorm on Q and K + interleaved (NORM) RoPE on sliding layers, plus append K/V to FP16 cache.
 // Grid: (n_head + n_kv, T), Block: 64 threads (each thread handles 2 elements: pair (2*tid, 2*tid+1) for head_dim=128)
 __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
@@ -5374,14 +5401,26 @@ struct alignas(8) BatchSampleParam {
     uint64_t seed;
 };
 
-// Per-row parameters for k_verify_batch_spec_gpu (heterogeneous batched one-hot speculative verify).
+// Per-row parameters for k_verify_batch_spec_gpu (heterogeneous batched speculative verify:
+// supports greedy, one-hot suffix/DFlash, AND full 16-candidate stochastic Leviathan DFlash-2).
 struct alignas(8) BatchSpecVerifyParam {
     float inv_temp;      // <= 0.0f => greedy argmax; > 0.0f => 1.0f / temperature
     float top_p;
     float min_p;
     int top_k;
-    int32_t draft_tok;   // >= 0 => one-hot draft token to verify; < 0 => pure sample (bonus/last row)
+    int32_t draft_tok;   // >= 0 => draft token to verify; < 0 => pure sample (bonus/last row)
     uint64_t seed;
+    int32_t cand_row = -1; // >= 0 => index into cand_ids/cand_q [cand_row*16..+15]; < 0 => one-hot
+};
+
+// Device-resident sampling parameters for stochastic temperature-matched DFlash-2 proposal
+// inside CUDA/HIP Graph graph_draft (updated via 24-byte H2D async copy before replay).
+struct alignas(8) DraftSampleState {
+    uint64_t seed;
+    uint32_t step_idx;
+    float inv_temp;      // <= 0.0f => deterministic argmax + one-hot (unchanged greedy)
+    float top_p;         // (0, 1] optional top-p truncation over the <=16 candidates
+    float min_p;         // [0, 1) optional min-p truncation over the <=16 candidates
 };
 
 struct LeviathanSmem {
@@ -5403,17 +5442,132 @@ struct LeviathanSmem {
     float s_prob[64];
 };
 
+__device__ __forceinline__ void verify_or_sample_leviathan_top64_finish(
+    LeviathanSmem& sm,
+    int row, bool has_draft, int32_t draft_x,
+    int32_t* __restrict__ out_ids,
+    int32_t* __restrict__ out_accept,
+    int vocab, float inv_temp, int top_k, float top_p, float min_p,
+    uint64_t seed, uint32_t step_idx) {
+    auto& s_q_id = sm.s_q_id;
+    auto& s_q_val = sm.s_q_val;
+    auto& s_wtop = sm.s_wtop;
+    auto& s_prob = sm.s_prob;
+
+    auto lookup_q = [&](int32_t tok) {
+        if (!has_draft) return 0.0f;
+        for (int j = 0; j < 16; ++j) if (s_q_id[j] == tok) return s_q_val[j];
+        return 0.0f;
+    };
+
+    const float row_max = s_wtop[0][0].score;
+    if (isnan(row_max) || row_max <= -INFINITY) {
+        if (out_accept) out_accept[row] = 0;
+        out_ids[row] = 0;
+        return;
+    }
+    const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -INFINITY;
+    int n_keep = 0;
+    ExactWeightSum z = exact_weight_zero();
+#pragma unroll 1
+    for (int j = 0; j < top_k; ++j) {
+        const DraftCand c = s_wtop[0][j];
+        if (c.id < 0 || c.id >= vocab || isnan(c.score)) break;
+        if (j > 0 && c.score < min_cut) break;
+        const float pw = safe_logit_weight_f(c.score, row_max, inv_temp);
+        s_prob[j] = pw;
+        exact_weight_add_f(z, pw);
+        ++n_keep;
+    }
+    if (top_p < 1.0f && exact_weight_nonzero(z) && n_keep > 1) {
+        ExactWeightSum cum = exact_weight_zero();
+        int keep_p = 0;
+#pragma unroll 1
+        for (int j = 0; j < n_keep; ++j) {
+            exact_weight_add_f(cum, s_prob[j]);
+            keep_p = j + 1;
+            if (exact_weight_ge_top_p(cum, z, top_p)) break;
+        }
+        n_keep = keep_p;
+        z = exact_weight_zero();
+#pragma unroll 1
+        for (int j = 0; j < n_keep; ++j) exact_weight_add_f(z, s_prob[j]);
+    }
+    const double z_d = exact_weight_to_double(z);
+    const double inv_z = (z_d > 0.0) ? (1.0 / z_d) : 0.0;
+
+    const uint4 r4 = philox4x32_10(
+        make_uint4(static_cast<uint32_t>(row), step_idx, 0u, 0u),
+        make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32)));
+    const float u_acc = u01_from_u32(r4.x);
+    const float u_res = u01_from_u32(r4.y);
+
+    const int32_t x = has_draft ? draft_x : -1;
+    const float q_x = has_draft ? lookup_q(x) : 0.0f;
+    float p_x = 0.0f;
+    if (has_draft && x >= 0 && x < vocab) {
+#pragma unroll 1
+        for (int j = 0; j < n_keep; ++j) {
+            if (s_wtop[0][j].id == x) { p_x = static_cast<float>(static_cast<double>(s_prob[j]) * inv_z); break; }
+        }
+    }
+    const bool accepted = (has_draft && q_x > 0.0f && p_x > 0.0f && u_acc * q_x < p_x);
+    if (out_accept) out_accept[row] = accepted ? 1 : 0;
+    if (accepted) {
+        out_ids[row] = x;
+    } else {
+        // Sort retained <=64 candidates by ascending token ID so residual CDF matches token-ID scan order.
+#pragma unroll 1
+        for (int a = 1; a < n_keep; ++a) {
+            const DraftCand kc = s_wtop[0][a];
+            const float kp = s_prob[a];
+            int b = a - 1;
+            while (b >= 0 && s_wtop[0][b].id > kc.id) {
+                s_wtop[0][b + 1] = s_wtop[0][b];
+                s_prob[b + 1] = s_prob[b];
+                --b;
+            }
+            s_wtop[0][b + 1] = kc;
+            s_prob[b + 1] = kp;
+        }
+        double z_res = 0.0;
+        double z_tgt = 0.0;
+#pragma unroll 1
+        for (int j = 0; j < n_keep; ++j) {
+            const double pv = static_cast<double>(s_prob[j]) * inv_z;
+            z_tgt += pv;
+            z_res += has_draft ? fmax(0.0, pv - static_cast<double>(lookup_q(s_wtop[0][j].id))) : pv;
+        }
+        const bool use_res = (has_draft && z_res > 1e-12);
+        const double target = static_cast<double>(u_res) * (use_res ? z_res : z_tgt);
+        double acc = 0.0;
+        int32_t chosen = -1;
+#pragma unroll 1
+        for (int j = 0; j < n_keep; ++j) {
+            const double pv = static_cast<double>(s_prob[j]) * inv_z;
+            const double w = use_res ? fmax(0.0, pv - static_cast<double>(lookup_q(s_wtop[0][j].id))) : pv;
+            if (w > 0.0) {
+                chosen = s_wtop[0][j].id;
+                acc += w;
+                if (acc > target) break;
+            }
+        }
+        out_ids[row] = (chosen >= 0) ? chosen : 0;
+    }
+}
+
 __device__ __forceinline__ void verify_or_sample_leviathan_row(
     LeviathanSmem& sm,
     const float* __restrict__ logits,       // [count, vocab]
     const int32_t* __restrict__ draft_ids,  // [count] or nullptr
-    const DraftCand* __restrict__ cand_ids, // [15, 16] or nullptr
-    const float* __restrict__ cand_q,       // [15, 16] or nullptr
+    const DraftCand* __restrict__ cand_ids, // [15, 16] or [K_tot, 16] or nullptr
+    const float* __restrict__ cand_q,       // [15, 16] or [K_tot, 16] or nullptr
     int32_t* __restrict__ out_ids,          // [count]
     int32_t* __restrict__ out_accept,       // [count] or nullptr
     int vocab, float inv_temp, int top_k, float top_p, float min_p,
     uint64_t seed, uint32_t step_idx,
-    int32_t onehot_draft_tok = -1) {
+    int32_t onehot_draft_tok = -1,
+    int32_t cand_row_override = -1) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float* lr = logits + static_cast<size_t>(row) * vocab;
     auto& s_buf = sm.s_buf;
@@ -5431,19 +5585,32 @@ __device__ __forceinline__ void verify_or_sample_leviathan_row(
     auto& s_q_id = sm.s_q_id;
     auto& s_q_val = sm.s_q_val;
     auto& s_wtop = sm.s_wtop;
-    auto& s_prob = sm.s_prob;
 
-    const bool onehot_mode = (onehot_draft_tok >= 0);
-    const bool has_draft = onehot_mode ||
-                           (draft_ids != nullptr && cand_ids != nullptr &&
-                            cand_q != nullptr && row < static_cast<int>(gridDim.x) - 1);
+    const bool batch_multi_mode = (onehot_draft_tok >= 0 && cand_row_override >= 0 &&
+                                   cand_ids != nullptr && cand_q != nullptr);
+    const bool onehot_mode = (onehot_draft_tok >= 0 && !batch_multi_mode);
+    const bool solo_suffix_onehot = (!onehot_mode && !batch_multi_mode &&
+                                     draft_ids != nullptr && cand_ids == nullptr && cand_q == nullptr &&
+                                     row < static_cast<int>(gridDim.x) - 1);
+    const bool solo_multi_mode = (!onehot_mode && !batch_multi_mode &&
+                                  draft_ids != nullptr && cand_ids != nullptr && cand_q != nullptr &&
+                                  row < static_cast<int>(gridDim.x) - 1);
+    const bool has_draft = batch_multi_mode || onehot_mode || solo_suffix_onehot || solo_multi_mode;
+    const int32_t draft_x = (onehot_draft_tok >= 0) ? onehot_draft_tok
+                          : (has_draft ? draft_ids[row + 1] : -1);
     if (tid < 16) {
-        if (onehot_mode) {
-            s_q_id[tid]  = (tid == 0) ? onehot_draft_tok : -1;
-            s_q_val[tid] = (tid == 0) ? 1.0f : 0.0f;
+        if (onehot_mode || solo_suffix_onehot) {
+            s_q_id[tid]  = (tid == 0) ? draft_x : -1;
+            s_q_val[tid] = (tid == 0) ? 1.0f    : 0.0f;
+        } else if (batch_multi_mode) {
+            s_q_id[tid]  = cand_ids[cand_row_override * 16 + tid].id;
+            s_q_val[tid] = cand_q[cand_row_override * 16 + tid];
+        } else if (solo_multi_mode) {
+            s_q_id[tid]  = cand_ids[row * 16 + tid].id;
+            s_q_val[tid] = cand_q[row * 16 + tid];
         } else {
-            s_q_id[tid]  = has_draft ? cand_ids[row * 16 + tid].id : -1;
-            s_q_val[tid] = has_draft ? cand_q[row * 16 + tid]      : 0.0f;
+            s_q_id[tid]  = -1;
+            s_q_val[tid] = 0.0f;
         }
     }
     __syncthreads();
@@ -5457,100 +5624,9 @@ __device__ __forceinline__ void verify_or_sample_leviathan_row(
     if (top_k > 0 && top_k <= 64 && top_k < vocab) {
         block_extract_top64(lr, vocab, top_k, s_wtop);
         if (tid == 0) {
-            const float row_max = s_wtop[0][0].score;
-            if (isnan(row_max) || row_max <= -INFINITY) {
-                if (out_accept) out_accept[row] = 0;
-                out_ids[row] = 0;
-                return;
-            }
-            const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -INFINITY;
-            int n_keep = 0;
-            ExactWeightSum z = exact_weight_zero();
-#pragma unroll 1
-            for (int j = 0; j < top_k; ++j) {
-                const DraftCand c = s_wtop[0][j];
-                if (c.id < 0 || c.id >= vocab || isnan(c.score)) break;
-                if (j > 0 && c.score < min_cut) break;
-                const float pw = safe_logit_weight_f(c.score, row_max, inv_temp);
-                s_prob[j] = pw;
-                exact_weight_add_f(z, pw);
-                ++n_keep;
-            }
-            if (top_p < 1.0f && exact_weight_nonzero(z) && n_keep > 1) {
-                ExactWeightSum cum = exact_weight_zero();
-                int keep_p = 0;
-#pragma unroll 1
-                for (int j = 0; j < n_keep; ++j) {
-                    exact_weight_add_f(cum, s_prob[j]);
-                    keep_p = j + 1;
-                    if (exact_weight_ge_top_p(cum, z, top_p)) break;
-                }
-                n_keep = keep_p;
-                z = exact_weight_zero();
-#pragma unroll 1
-                for (int j = 0; j < n_keep; ++j) exact_weight_add_f(z, s_prob[j]);
-            }
-            const double z_d = exact_weight_to_double(z);
-            const double inv_z = (z_d > 0.0) ? (1.0 / z_d) : 0.0;
-
-            const uint4 r4 = philox4x32_10(
-                make_uint4(static_cast<uint32_t>(row), step_idx, 0u, 0u),
-                make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32)));
-            const float u_acc = u01_from_u32(r4.x);
-            const float u_res = u01_from_u32(r4.y);
-
-            const int32_t x = onehot_mode ? onehot_draft_tok : (has_draft ? draft_ids[row + 1] : -1);
-            const float q_x = has_draft ? lookup_q(x) : 0.0f;
-            float p_x = 0.0f;
-            if (has_draft && x >= 0 && x < vocab) {
-#pragma unroll 1
-                for (int j = 0; j < n_keep; ++j) {
-                    if (s_wtop[0][j].id == x) { p_x = static_cast<float>(static_cast<double>(s_prob[j]) * inv_z); break; }
-                }
-            }
-            const bool accepted = (has_draft && q_x > 0.0f && p_x > 0.0f && u_acc * q_x < p_x);
-            if (out_accept) out_accept[row] = accepted ? 1 : 0;
-            if (accepted) {
-                out_ids[row] = x;
-            } else {
-                // Sort retained <=64 candidates by ascending token ID so residual CDF matches token-ID scan order.
-#pragma unroll 1
-                for (int a = 1; a < n_keep; ++a) {
-                    const DraftCand kc = s_wtop[0][a];
-                    const float kp = s_prob[a];
-                    int b = a - 1;
-                    while (b >= 0 && s_wtop[0][b].id > kc.id) {
-                        s_wtop[0][b + 1] = s_wtop[0][b];
-                        s_prob[b + 1] = s_prob[b];
-                        --b;
-                    }
-                    s_wtop[0][b + 1] = kc;
-                    s_prob[b + 1] = kp;
-                }
-                double z_res = 0.0;
-                double z_tgt = 0.0;
-#pragma unroll 1
-                for (int j = 0; j < n_keep; ++j) {
-                    const double pv = static_cast<double>(s_prob[j]) * inv_z;
-                    z_tgt += pv;
-                    z_res += has_draft ? fmax(0.0, pv - static_cast<double>(lookup_q(s_wtop[0][j].id))) : pv;
-                }
-                const bool use_res = (has_draft && z_res > 1e-12);
-                const double target = static_cast<double>(u_res) * (use_res ? z_res : z_tgt);
-                double acc = 0.0;
-                int32_t chosen = -1;
-#pragma unroll 1
-                for (int j = 0; j < n_keep; ++j) {
-                    const double pv = static_cast<double>(s_prob[j]) * inv_z;
-                    const double w = use_res ? fmax(0.0, pv - static_cast<double>(lookup_q(s_wtop[0][j].id))) : pv;
-                    if (w > 0.0) {
-                        chosen = s_wtop[0][j].id;
-                        acc += w;
-                        if (acc > target) break;
-                    }
-                }
-                out_ids[row] = (chosen >= 0) ? chosen : 0;
-            }
+            verify_or_sample_leviathan_top64_finish(
+                sm, row, has_draft, draft_x, out_ids, out_accept,
+                vocab, inv_temp, top_k, top_p, min_p, seed, step_idx);
         }
         return;
     }
@@ -5746,7 +5822,7 @@ __device__ __forceinline__ void verify_or_sample_leviathan_row(
     const float u_acc = u01_from_u32(r4.x);
     const float u_res = u01_from_u32(r4.y);
 
-    const int32_t x = onehot_mode ? onehot_draft_tok : (has_draft ? draft_ids[row + 1] : -1);
+    const int32_t x = draft_x;
     const float q_x = has_draft ? lookup_q(x) : 0.0f;
     const float p_x = (has_draft && x >= 0 && x < vocab && is_kept(x, lr[x], cutoff, k_eq_id_lim))
         ? static_cast<float>(static_cast<double>(safe_logit_weight_f(lr[x], row_max, inv_temp)) * inv_z) : 0.0f;
@@ -5924,15 +6000,168 @@ __global__ void k_sample_batch_gpu(
         vocab, p.inv_temp, p.top_k, p.top_p, p.min_p, p.seed, step_idx);
 }
 
-// Zero-D2H batched speculative verify kernel (heterogeneous greedy + exact one-hot Leviathan rejection).
-// Works identically for deterministic Batched SAM Suffix AND one-hot Batched DFlash-2 in ONE launch.
+// 2-Stage Split-Vocab Exact Top-K (1 <= K <= 64, splits <= 8) for high-CU occupancy on RDNA3/Blackwell.
+// Stage 1: Grid (splits, count), Block 256 -> 128 CTAs for count=16 (8x higher occupancy than 1-stage!).
+// Produces bit-for-bit identical Top-K ordering (score desc, token_id asc) to block_extract_top64.
+__global__ void __launch_bounds__(256) k_top64_s1(
+    const float* __restrict__ logits,       // [count, vocab]
+    DraftCand* __restrict__ part,           // [count * splits * 64]
+    int vocab, int K, int splits) {
+    const int sp = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float* lr = logits + static_cast<size_t>(row) * vocab;
+
+    __shared__ DraftCand s_wtop[8][64];
+    s_wtop[warp][lane] = DraftCand{-INFINITY, 0x7fffffff};
+    s_wtop[warp][lane + 32] = DraftCand{-INFINITY, 0x7fffffff};
+    __syncwarp();
+
+    float thresh = -INFINITY;
+    int last_id = 0x7fffffff;
+    auto feed_val = [&](float v, int idx) {
+        const bool hit = (idx < vocab) && !isnan(v) && ((v > thresh) || (v == thresh && idx < last_id));
+        uint32_t mask = __ballot_sync(0xffffffffu, hit);
+        while (mask) {
+            const int src = __ffs(mask) - 1;
+            mask &= (mask - 1u);
+            const float cv = __shfl_sync(0xffffffffu, v, src);
+            const int cid = __shfl_sync(0xffffffffu, idx, src);
+            warp_insert_top64(s_wtop[warp], K, cv, cid, thresh, last_id);
+        }
+    };
+
+    const bool aligned4 = ((vocab & 3) == 0) && ((reinterpret_cast<uintptr_t>(lr) & 15u) == 0);
+    if (aligned4) {
+        const int n4 = vocab >> 2;
+        const int lo4 = (n4 * sp) / splits;
+        const int hi4 = (n4 * (sp + 1)) / splits;
+        const float4* lr4 = reinterpret_cast<const float4*>(lr);
+        for (int base = lo4; base < hi4; base += 256) {
+            const int i4 = base + tid;
+            const float4 v4 = (i4 < hi4)
+                ? __ldg(lr4 + i4)
+                : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+            const int id0 = i4 << 2;
+            feed_val(v4.x, id0);
+            feed_val(v4.y, id0 + 1);
+            feed_val(v4.z, id0 + 2);
+            feed_val(v4.w, id0 + 3);
+        }
+    } else {
+        const int lo = (vocab * sp) / splits;
+        const int hi = (vocab * (sp + 1)) / splits;
+        for (int base = lo; base < hi; base += 256) {
+            const int i = base + tid;
+            const float v = (i < hi) ? __ldg(lr + i) : -INFINITY;
+            feed_val(v, i);
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+#pragma unroll 1
+        for (int w = 1; w < 8; ++w) {
+#pragma unroll 1
+            for (int j = 0; j < K; ++j) {
+                const DraftCand c = s_wtop[w][j];
+                if (c.score < thresh || (c.score == thresh && c.id >= last_id)) break;
+                warp_insert_top64(s_wtop[0], K, c.score, c.id, thresh, last_id);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64) {
+        part[(static_cast<size_t>(row) * static_cast<size_t>(splits) + static_cast<size_t>(sp)) * 64u + tid] =
+            (tid < K) ? s_wtop[0][tid] : DraftCand{-INFINITY, 0x7fffffff};
+    }
+}
+
+__device__ __forceinline__ void merge_split_top64(
+    const DraftCand* __restrict__ part, int row, int K, int splits, DraftCand s_wtop[8][64]) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (warp < splits) {
+        const DraftCand* src = part + (static_cast<size_t>(row) * static_cast<size_t>(splits) + static_cast<size_t>(warp)) * 64u;
+        s_wtop[warp][lane] = (lane < K) ? src[lane] : DraftCand{-INFINITY, 0x7fffffff};
+        s_wtop[warp][lane + 32] = (lane + 32 < K) ? src[lane + 32] : DraftCand{-INFINITY, 0x7fffffff};
+    } else {
+        s_wtop[warp][lane] = DraftCand{-INFINITY, 0x7fffffff};
+        s_wtop[warp][lane + 32] = DraftCand{-INFINITY, 0x7fffffff};
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float thresh = s_wtop[0][K - 1].score;
+        int last_id = s_wtop[0][K - 1].id;
+#pragma unroll 1
+        for (int w = 1; w < splits; ++w) {
+#pragma unroll 1
+            for (int j = 0; j < K; ++j) {
+                const DraftCand c = s_wtop[w][j];
+                if (c.score < thresh || (c.score == thresh && c.id >= last_id)) break;
+                warp_insert_top64(s_wtop[0], K, c.score, c.id, thresh, last_id);
+            }
+        }
+    }
+    __syncthreads();
+}
+
+// Stage 2 of 2-stage Split-Vocab Leviathan Verify (requires 1 <= top_k <= 64, 1 <= splits <= 8).
+// Bit-for-bit identical output to k_verify_leviathan.
+// Grid: (count), Block: 256, Dynamic SMEM: 0.
+__global__ void __launch_bounds__(256) k_verify_leviathan_s2(
+    const DraftCand* __restrict__ part,     // [count * splits * 64]
+    const int32_t* __restrict__ draft_ids,  // [count] or nullptr
+    const DraftCand* __restrict__ cand_ids, // [15, 16] or nullptr
+    const float* __restrict__ cand_q,       // [15, 16] or nullptr
+    int32_t* __restrict__ out_ids,          // [count]
+    int32_t* __restrict__ out_accept,       // [count] or nullptr
+    int vocab, float inv_temp, int top_k, float top_p, float min_p,
+    uint64_t seed, uint32_t step_idx, int splits) {
+    __shared__ LeviathanSmem sm;
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const bool solo_suffix_onehot = (draft_ids != nullptr && cand_ids == nullptr && cand_q == nullptr &&
+                                     row < static_cast<int>(gridDim.x) - 1);
+    const bool solo_multi_mode = (draft_ids != nullptr && cand_ids != nullptr && cand_q != nullptr &&
+                                  row < static_cast<int>(gridDim.x) - 1);
+    const bool has_draft = solo_suffix_onehot || solo_multi_mode;
+    const int32_t draft_x = has_draft ? draft_ids[row + 1] : -1;
+    if (tid < 16) {
+        if (solo_suffix_onehot) {
+            sm.s_q_id[tid]  = (tid == 0) ? draft_x : -1;
+            sm.s_q_val[tid] = (tid == 0) ? 1.0f    : 0.0f;
+        } else if (solo_multi_mode) {
+            sm.s_q_id[tid]  = cand_ids[row * 16 + tid].id;
+            sm.s_q_val[tid] = cand_q[row * 16 + tid];
+        } else {
+            sm.s_q_id[tid]  = -1;
+            sm.s_q_val[tid] = 0.0f;
+        }
+    }
+    merge_split_top64(part, row, top_k, splits, sm.s_wtop);
+    if (tid == 0) {
+        verify_or_sample_leviathan_top64_finish(
+            sm, row, has_draft, draft_x, out_ids, out_accept,
+            vocab, inv_temp, top_k, top_p, min_p, seed, step_idx);
+    }
+}
+
+// Zero-D2H batched speculative verify kernel (heterogeneous greedy + one-hot OR full 16-cand Leviathan).
+// Works identically for deterministic Batched SAM Suffix AND stochastic Batched DFlash-2 in ONE launch.
 // Grid: (T_tot), Block: 256, Dynamic SMEM: 0.
 __global__ void k_verify_batch_spec_gpu(
     const float* __restrict__ logits,
     const BatchSpecVerifyParam* __restrict__ params,
     int32_t* __restrict__ out_ids,
     int32_t* __restrict__ out_accept,
-    int vocab, uint32_t step_idx) {
+    int vocab, uint32_t step_idx,
+    const DraftCand* __restrict__ cand_ids = nullptr,
+    const float* __restrict__ cand_q = nullptr) {
     __shared__ LeviathanSmem sm;
     const int row = blockIdx.x;
     const BatchSpecVerifyParam p = params[row];
@@ -5984,8 +6213,53 @@ __global__ void k_verify_batch_spec_gpu(
         return;
     }
     verify_or_sample_leviathan_row(
-        sm, logits, nullptr, nullptr, nullptr, out_ids, out_accept,
-        vocab, p.inv_temp, p.top_k, p.top_p, p.min_p, p.seed, step_idx, p.draft_tok);
+        sm, logits, nullptr, cand_ids, cand_q, out_ids, out_accept,
+        vocab, p.inv_temp, p.top_k, p.top_p, p.min_p, p.seed, step_idx,
+        p.draft_tok, p.cand_row);
+}
+
+// Stage 2 of 2-stage Split-Vocab Batched Speculative Verify (when all rows share uniform 1 <= top_k <= 64).
+__global__ void __launch_bounds__(256) k_verify_batch_spec_gpu_s2(
+    const DraftCand* __restrict__ part,
+    const BatchSpecVerifyParam* __restrict__ params,
+    int32_t* __restrict__ out_ids,
+    int32_t* __restrict__ out_accept,
+    int vocab, uint32_t step_idx, int top_k, int splits,
+    const DraftCand* __restrict__ cand_ids = nullptr,
+    const float* __restrict__ cand_q = nullptr) {
+    __shared__ LeviathanSmem sm;
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const BatchSpecVerifyParam p = params[row];
+    const bool batch_multi = (p.draft_tok >= 0 && p.cand_row >= 0 && cand_ids != nullptr && cand_q != nullptr);
+    const bool has_draft = (p.draft_tok >= 0);
+    if (tid < 16) {
+        if (batch_multi) {
+            sm.s_q_id[tid]  = cand_ids[p.cand_row * 16 + tid].id;
+            sm.s_q_val[tid] = cand_q[p.cand_row * 16 + tid];
+        } else if (has_draft) {
+            sm.s_q_id[tid]  = (tid == 0) ? p.draft_tok : -1;
+            sm.s_q_val[tid] = (tid == 0) ? 1.0f : 0.0f;
+        } else {
+            sm.s_q_id[tid]  = -1;
+            sm.s_q_val[tid] = 0.0f;
+        }
+    }
+    merge_split_top64(part, row, top_k, splits, sm.s_wtop);
+    if (tid == 0) {
+        if (p.inv_temp <= 0.0f) {
+            const int32_t winner = (sm.s_wtop[0][0].id >= 0 && sm.s_wtop[0][0].id < vocab &&
+                                    !isnan(sm.s_wtop[0][0].score))
+                                       ? sm.s_wtop[0][0].id
+                                       : 0;
+            out_ids[row] = winner;
+            if (out_accept) out_accept[row] = (p.draft_tok >= 0 && winner == p.draft_tok) ? 1 : 0;
+        } else {
+            verify_or_sample_leviathan_top64_finish(
+                sm, row, has_draft, p.draft_tok, out_ids, out_accept,
+                vocab, p.inv_temp, p.top_k, p.top_p, p.min_p, p.seed, step_idx);
+        }
+    }
 }
 
 // Opt-in Zero-Entropy Speculation (Exponential-Race, arXiv:2612.25280 Eq. 2-3) verify kernel.
@@ -6343,10 +6617,145 @@ __global__ void k_verify_exp_race(
     }
 }
 
+// Shared warp-register selector step for k_dflash_selector_chain15 & k_dflash_selector_chain_batched.
+// - When st.inv_temp <= 0.0f: exact deterministic argmax (score desc, id asc) + one-hot q.
+// - When st.inv_temp > 0.0f: exact temperature-matched stochastic proposal q over <=16 candidates
+//   (with min_p + 16-lane warp-shuffle bitonic top_p) and matching out_cand_q so Leviathan verify
+//   achieves optimal 1 - TV(p, q) acceptance while remaining 100% lossless to target distribution p.
+// All 16 warps execute identically in registers -> ZERO extra CTA barrier!
+__device__ __forceinline__ int32_t select_cand16_step(
+    bool l_real, float l_score, int l_id,
+    int r, int vocab, int warp, int lane,
+    const DraftSampleState& st,
+    float* __restrict__ out_q_row) {
+    int bval = (l_real && !isnan(l_score)) ? 1 : 0;
+    float bv = bval ? l_score : -INFINITY;
+    int bi = bval ? lane : 0;
+    int bid = bval ? l_id : 0;
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        const int oval = __shfl_xor_sync(0xffffffffu, bval, off);
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        const int oid = __shfl_xor_sync(0xffffffffu, bid, off);
+        if (oval && (!bval || ov > bv || (ov == bv && oid < bid))) {
+            bval = oval; bv = ov; bi = oi; bid = oid;
+        }
+    }
+    const int win_valid = __shfl_sync(0xffffffffu, bval, 0);
+    int argmax_lane = __shfl_sync(0xffffffffu, bi, 0);
+    int argmax_id = __shfl_sync(0xffffffffu, bid, 0);
+    const float max_s = __shfl_sync(0xffffffffu, bv, 0);
+    bool has_q = (win_valid != 0);
+    const uint32_t real_mask = __ballot_sync(0xffffffffu, l_real);
+    if (!win_valid) {
+        if (real_mask != 0u) {
+            argmax_lane = __ffs(static_cast<int>(real_mask)) - 1;
+            argmax_id = __shfl_sync(0xffffffffu, l_id, argmax_lane);
+            has_q = true;
+        } else {
+            argmax_lane = -1;
+            argmax_id = 0;
+            has_q = false;
+        }
+    }
+
+    if (!has_q || st.inv_temp <= 0.0f || !win_valid || !isfinite(max_s)) {
+        const int safe_win_id = (has_q && argmax_id >= 0 && argmax_id < vocab) ? argmax_id : 0;
+        if (warp == 0 && out_q_row && lane < 16) {
+            out_q_row[lane] = (has_q && lane == argmax_lane) ? 1.0f : 0.0f;
+        }
+        return safe_win_id;
+    }
+
+    // Stochastic Leviathan proposal over the <=16 candidates (all warps deterministic via Philox).
+    const float min_cut = (st.min_p > 0.0f) ? (max_s + logf(st.min_p) / st.inv_temp) : -INFINITY;
+    float w = (l_real && !isnan(l_score) && (l_score >= min_cut || lane == argmax_lane))
+                  ? safe_logit_weight_f(l_score, max_s, st.inv_temp)
+                  : 0.0f;
+
+    if (st.top_p > 0.0f && st.top_p < 1.0f) {
+        // 16-lane descending bitonic sort on (w desc, orig_lane asc) in registers (lanes 0..15 isolated).
+        float sw = (lane < 16) ? w : -1.0f;
+        int oi = lane & 15;
+#pragma unroll
+        for (int k = 2; k <= 16; k <<= 1) {
+#pragma unroll
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const int other = lane ^ j;
+                const float osw = __shfl_xor_sync(0xffffffffu, sw, j);
+                const int o_oi = __shfl_xor_sync(0xffffffffu, oi, j);
+                const bool want_desc = ((lane & k) == 0);
+                const bool a_better = (sw > osw) || (sw == osw && oi < o_oi);
+                const bool take_other = ((lane < other) == want_desc) ? (!a_better) : a_better;
+                if (lane < 16 && take_other) {
+                    sw = osw;
+                    oi = o_oi;
+                }
+            }
+        }
+        float sw_pos = (lane < 16 && sw > 0.0f) ? sw : 0.0f;
+        float tot_w = sw_pos;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) tot_w += __shfl_xor_sync(0xffffffffu, tot_w, off);
+        tot_w = __shfl_sync(0xffffffffu, tot_w, 0);
+        float cum = sw_pos;
+#pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            const float prev = __shfl_up_sync(0xffffffffu, cum, off);
+            if ((lane & 15) >= off) cum += prev;
+        }
+        const float prev_cum = cum - sw_pos;
+        const bool kept = (lane < 16) && ((lane == 0) || (sw_pos > 0.0f && prev_cum < st.top_p * tot_w));
+        uint32_t keep_mask = kept ? (1u << oi) : 0u;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) keep_mask |= __shfl_xor_sync(0xffffffffu, keep_mask, off);
+        keep_mask = __shfl_sync(0xffffffffu, keep_mask, 0);
+        if (lane < 16 && ((keep_mask >> lane) & 1u) == 0u) w = 0.0f;
+    }
+
+    float z = (lane < 16) ? w : 0.0f;
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) z += __shfl_xor_sync(0xffffffffu, z, off);
+    z = __shfl_sync(0xffffffffu, z, 0);
+
+    const float q = (lane < 16)
+                        ? ((z > 0.0f) ? (w / z) : ((lane == argmax_lane) ? 1.0f : 0.0f))
+                        : 0.0f;
+
+    float cdf = q;
+#pragma unroll
+    for (int off = 1; off < 16; off <<= 1) {
+        const float prev = __shfl_up_sync(0xffffffffu, cdf, off);
+        if ((lane & 15) >= off) cdf += prev;
+    }
+
+    const uint4 r4 = philox4x32_10(
+        make_uint4(static_cast<uint32_t>(r), st.step_idx, 0xDF1A54u, 0u),
+        make_uint2(static_cast<uint32_t>(st.seed), static_cast<uint32_t>(st.seed >> 32)));
+    const float u = u01_from_u32(r4.x);
+
+    const uint32_t hit_mask = __ballot_sync(0xffffffffu, lane < 16 && q > 0.0f && cdf > u);
+    const uint32_t pos_mask = __ballot_sync(0xffffffffu, lane < 16 && q > 0.0f);
+    int final_lane = argmax_lane;
+    if (hit_mask != 0u) {
+        final_lane = __ffs(static_cast<int>(hit_mask)) - 1;
+    } else if (pos_mask != 0u) {
+        final_lane = 31 - __clz(pos_mask);
+    }
+    const int final_id = __shfl_sync(0xffffffffu, l_id, final_lane);
+    const int safe_win_id = (final_id >= 0 && final_id < vocab) ? final_id : 0;
+
+    if (warp == 0 && out_q_row && lane < 16) {
+        out_q_row[lane] = q;
+    }
+    return safe_win_id;
+}
+
 // Single-launch 15-position fused selector (replaces k_dflash_pairs + k_dflash_choose).
 // Launch: <<<1, 512, 0, w.stream>>> (16 warps, 1 warp per candidate c=0..15).
-// Reads anchor from device pointer d_anchor so it stays inside CUDA Graph graph_draft.
-// Emits exact one-hot proposal distribution matching deterministic argmax selection.
+// Reads anchor & optional DraftSampleState from device pointers so it stays inside CUDA/HIP Graph graph_draft.
+// Emits exact proposal distribution (one-hot when inv_temp<=0, stochastic softmax when inv_temp>0).
 // Double-buffered 1-barrier selector chain with vectorized uint2 BF16 loads and cached candidates.
 __global__ void k_dflash_selector_chain15(
     const __nv_bfloat16* __restrict__ pred_cb,
@@ -6357,7 +6766,8 @@ __global__ void k_dflash_selector_chain15(
     float* GLIMMER_PDL_RESTRICT out_cand_q,
     const int32_t* GLIMMER_PDL_RESTRICT d_anchor,
     int rank, int vocab,
-    const uint8_t* GLIMMER_PDL_RESTRICT cand_cnt = nullptr) {
+    const uint8_t* GLIMMER_PDL_RESTRICT cand_cnt = nullptr,
+    const DraftSampleState* __restrict__ d_sample = nullptr) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     __shared__ float s_scores[2][16];
@@ -6367,6 +6777,7 @@ __global__ void k_dflash_selector_chain15(
     pdl::wait();
     pdl::trigger();
 
+    const DraftSampleState st = d_sample ? *d_sample : DraftSampleState{0ULL, 0u, 0.0f, 1.0f, 0.0f};
     const bool vec4_ok = ((rank & 3) == 0) &&
                          ((reinterpret_cast<uintptr_t>(pred_cb) & 7u) == 0u) &&
                          ((reinterpret_cast<uintptr_t>(succ_cb) & 7u) == 0u) &&
@@ -6426,48 +6837,14 @@ __global__ void k_dflash_selector_chain15(
         // Single barrier per step (double-buffered slot buf = r & 1 is race-free across all 16 warps).
         __syncthreads();
 
-        // All 16 warps independently reduce s_scores[buf][0..15] in registers (eliminates 2nd barrier!).
+        // All 16 warps independently reduce/sample s_scores[buf][0..15] in registers (ZERO 2nd barrier!).
         const bool l_real = (lane < 16) && (s_cand_real[buf][lane] != 0u);
         const float l_score = (lane < 16) ? s_scores[buf][lane] : -INFINITY;
         const int l_id = (lane < 16) ? s_cand_id[buf][lane] : 0;
-        int bval = (l_real && !isnan(l_score)) ? 1 : 0;
-        float bv = bval ? l_score : -INFINITY;
-        int bi = bval ? lane : 0;
-        int bid = bval ? l_id : 0;
-#pragma unroll
-        for (int off = 8; off > 0; off >>= 1) {
-            const int oval = __shfl_xor_sync(0xffffffffu, bval, off);
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
-            const int oid = __shfl_xor_sync(0xffffffffu, bid, off);
-            if (oval && (!bval || ov > bv || (ov == bv && oid < bid))) {
-                bval = oval; bv = ov; bi = oi; bid = oid;
-            }
-        }
-        const int win_valid = __shfl_sync(0xffffffffu, bval, 0);
-        int final_lane = __shfl_sync(0xffffffffu, bi, 0);
-        int final_id = __shfl_sync(0xffffffffu, bid, 0);
-        bool has_q = (win_valid != 0);
-        const uint32_t real_mask = __ballot_sync(0xffffffffu, l_real);
-        if (!win_valid) {
-            if (real_mask != 0u) {
-                final_lane = __ffs(static_cast<int>(real_mask)) - 1;
-                final_id = __shfl_sync(0xffffffffu, l_id, final_lane);
-                has_q = true;
-            } else {
-                final_lane = -1;
-                final_id = 0;
-                has_q = false;
-            }
-        }
-        const int safe_win_id = (has_q && final_id >= 0 && final_id < vocab) ? final_id : 0;
-        if (warp == 0) {
-            if (out_cand_q && lane < 16) {
-                // Exact one-hot proposal distribution matching deterministic argmax selection.
-                out_cand_q[r * 16 + lane] = (has_q && lane == final_lane) ? 1.0f : 0.0f;
-            }
-            if (lane == 0) out_ids[r + 1] = safe_win_id;
-        }
+        const int32_t safe_win_id = select_cand16_step(
+            l_real, l_score, l_id, r, vocab, warp, lane, st,
+            out_cand_q ? (out_cand_q + r * 16) : nullptr);
+        if (warp == 0 && lane == 0) out_ids[r + 1] = safe_win_id;
         pred_id = safe_win_id;
     }
 }
@@ -6482,13 +6859,15 @@ inline void launch_dflash_selector_chain15(
     const int32_t* d_anchor,
     int rank, int vocab,
     const uint8_t* cand_cnt,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const DraftSampleState* d_sample = nullptr) {
     pdl::launch(k_dflash_selector_chain15, dim3(1), dim3(512), 0, stream,
-                pred_cb, succ_cb, cand, gate, out_ids, out_cand_q, d_anchor, rank, vocab, cand_cnt);
+                pred_cb, succ_cb, cand, gate, out_ids, out_cand_q, d_anchor, rank, vocab, cand_cnt, d_sample);
 }
 
 // Batched DFlash-2 rank-256 chain selector: B slots in parallel, offer_k steps each (1..15).
-// Grid: (B), Block: 512 (16 warps per slot). Writes out_ids[b * (offer_k + 1) + 0..offer_k].
+// Grid: (B), Block: 512 (16 warps per slot). Writes out_ids[b * (offer_k + 1) + 0..offer_k]
+// and optional out_cand_q[(b * offer_k + r) * 16 + 0..15].
 __global__ void k_dflash_selector_chain_batched(
     const __nv_bfloat16* __restrict__ pred_cb,
     const __nv_bfloat16* __restrict__ succ_cb,
@@ -6497,7 +6876,9 @@ __global__ void k_dflash_selector_chain_batched(
     int32_t* __restrict__ out_ids,         // [B * (offer_k + 1)]
     const int32_t* __restrict__ d_anchors, // [B]
     int offer_k, int rank, int vocab,
-    const uint8_t* __restrict__ cand_cnt = nullptr) {
+    const uint8_t* __restrict__ cand_cnt = nullptr,
+    float* __restrict__ out_cand_q = nullptr,
+    const DraftSampleState* __restrict__ d_samples = nullptr) {
     const int b = static_cast<int>(blockIdx.x);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -6505,6 +6886,7 @@ __global__ void k_dflash_selector_chain_batched(
     __shared__ int32_t s_cand_id[2][16];
     __shared__ uint8_t s_cand_real[2][16];
 
+    const DraftSampleState st = d_samples ? d_samples[b] : DraftSampleState{0ULL, 0u, 0.0f, 1.0f, 0.0f};
     const bool vec4_ok = ((rank & 3) == 0) &&
                          ((reinterpret_cast<uintptr_t>(pred_cb) & 7u) == 0u) &&
                          ((reinterpret_cast<uintptr_t>(succ_cb) & 7u) == 0u) &&
@@ -6568,33 +6950,9 @@ __global__ void k_dflash_selector_chain_batched(
         const bool l_real = (lane < 16) && (s_cand_real[buf][lane] != 0u);
         const float l_score = (lane < 16) ? s_scores[buf][lane] : -INFINITY;
         const int l_id = (lane < 16) ? s_cand_id[buf][lane] : 0;
-        int bval = (l_real && !isnan(l_score)) ? 1 : 0;
-        float bv = bval ? l_score : -INFINITY;
-        int bid = bval ? l_id : 0;
-#pragma unroll
-        for (int off = 8; off > 0; off >>= 1) {
-            const int oval = __shfl_xor_sync(0xffffffffu, bval, off);
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-            const int oid = __shfl_xor_sync(0xffffffffu, bid, off);
-            if (oval && (!bval || ov > bv || (ov == bv && oid < bid))) {
-                bval = oval; bv = ov; bid = oid;
-            }
-        }
-        const int win_valid = __shfl_sync(0xffffffffu, bval, 0);
-        int final_id = __shfl_sync(0xffffffffu, bid, 0);
-        bool has_q = (win_valid != 0);
-        const uint32_t real_mask = __ballot_sync(0xffffffffu, l_real);
-        if (!win_valid) {
-            if (real_mask != 0u) {
-                const int fl = __ffs(static_cast<int>(real_mask)) - 1;
-                final_id = __shfl_sync(0xffffffffu, l_id, fl);
-                has_q = true;
-            } else {
-                final_id = 0;
-                has_q = false;
-            }
-        }
-        const int safe_win_id = (has_q && final_id >= 0 && final_id < vocab) ? final_id : 0;
+        const int32_t safe_win_id = select_cand16_step(
+            l_real, l_score, l_id, r, vocab, warp, lane, st,
+            out_cand_q ? (out_cand_q + gr * 16) : nullptr);
         if (warp == 0 && lane == 0) out_b[r + 1] = safe_win_id;
         pred_id = safe_win_id;
     }
