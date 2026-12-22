@@ -7578,6 +7578,134 @@ static bool test_phase13a_w2_colmajor() {
     return ok;
 }
 
+static bool test_phase13c_gdp_wmma_wy() {
+#if !defined(STRATA_USE_HIP)
+    std::printf("[SKIP] Phase 13C RDNA3 WMMA Chunked WY GDP (HIP gfx11 only)\n");
+    return true;
+#else
+    if (!nc_hip_has_gfx11_wmma(0)) {
+        std::printf("[SKIP] Phase 13C RDNA3 WMMA Chunked WY GDP (no gfx11 WMMA)\n");
+        return true;
+    }
+    bool ok = true;
+    cudaStream_t stream = nullptr;
+    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+
+    const int H = 24;
+    const float decay_lb = -10.0f;
+    const int cases[] = {16, 48, 256, 513};
+    std::mt19937 rng(13003);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> ddist(-2.0f, 0.5f);
+
+    const int Tmax = 2048;
+    const size_t ws_bytes = std::max(nc_gdp_wmma_wy_workspace_bytes(1024, H),
+                                     nc_gdp_prenorm_workspace_bytes(512, H));
+    void* d_ws = nullptr;
+    __nv_bfloat16 *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_dec = nullptr, *d_beta = nullptr;
+    __nv_bfloat16 *d_o_ref = nullptr, *d_o_wmma = nullptr;
+    float *d_A = nullptr, *d_dt = nullptr, *d_st_ref = nullptr, *d_st_wmma = nullptr;
+    cudaMalloc(&d_ws, ws_bytes);
+    cudaMalloc(&d_q, (size_t)Tmax * H * 128 * 2);
+    cudaMalloc(&d_k, (size_t)Tmax * 3 * H * 128 * 2);
+    cudaMalloc(&d_v, (size_t)Tmax * 3 * H * 64 * 2);
+    cudaMalloc(&d_dec, (size_t)Tmax * H * 2);
+    cudaMalloc(&d_beta, (size_t)Tmax * 3 * H * 2);
+    cudaMalloc(&d_o_ref, (size_t)Tmax * H * 64 * 2);
+    cudaMalloc(&d_o_wmma, (size_t)Tmax * H * 64 * 2);
+    cudaMalloc(&d_A, (size_t)H * 4);
+    cudaMalloc(&d_dt, (size_t)H * 4);
+    cudaMalloc(&d_st_ref, (size_t)H * 64 * 128 * 4);
+    cudaMalloc(&d_st_wmma, (size_t)H * 64 * 128 * 4);
+
+    std::vector<float> h_A(H), h_dt(H), h_st0((size_t)H * 64 * 128);
+    for (int i = 0; i < H; ++i) { h_A[i] = -0.3f - 0.1f * (i % 5); h_dt[i] = -0.5f + 0.1f * (i % 4); }
+    for (auto& x : h_st0) x = 0.05f * fdist(rng);
+    cudaMemcpy(d_A, h_A.data(), (size_t)H * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_dt, h_dt.data(), (size_t)H * 4, cudaMemcpyHostToDevice);
+
+    std::vector<uint16_t> h_q((size_t)Tmax * H * 128), h_k((size_t)Tmax * 3 * H * 128), h_v((size_t)Tmax * 3 * H * 64);
+    std::vector<uint16_t> h_dec((size_t)Tmax * H), h_beta((size_t)Tmax * 3 * H);
+    for (auto& x : h_q)    x = f32_to_bf16(fdist(rng));
+    for (auto& x : h_k)    x = f32_to_bf16(fdist(rng));
+    for (auto& x : h_v)    x = f32_to_bf16(fdist(rng));
+    for (auto& x : h_dec)  x = f32_to_bf16(ddist(rng));
+    for (auto& x : h_beta) x = f32_to_bf16(fdist(rng));
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_k, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_dec, h_dec.data(), h_dec.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_beta, h_beta.data(), h_beta.size() * 2, cudaMemcpyHostToDevice);
+
+    for (int hh_outer = 0; hh_outer <= 1; ++hh_outer) {
+        for (int T : cases) {
+            cudaMemcpy(d_st_ref, h_st0.data(), h_st0.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_st_wmma, h_st0.data(), h_st0.size() * 4, cudaMemcpyHostToDevice);
+            nc_gdp_recurrence(d_q, d_k, d_v, d_dec, d_beta, d_A, d_dt, d_st_ref, d_o_ref,
+                              T, H, 128, 64, 3, decay_lb, stream, nullptr, true, hh_outer != 0);
+            const bool ran = nc_gdp_wmma_wy_prefill(d_ws, ws_bytes, d_q, d_k, d_v, d_dec, d_beta,
+                                                    d_A, d_dt, d_st_wmma, d_o_wmma,
+                                                    T, H, decay_lb, stream, true, hh_outer != 0);
+            cudaStreamSynchronize(stream);
+            std::vector<uint16_t> o_ref((size_t)T * H * 64), o_w((size_t)T * H * 64);
+            std::vector<float> st_ref(h_st0.size()), st_w(h_st0.size());
+            cudaMemcpy(o_ref.data(), d_o_ref, o_ref.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(o_w.data(), d_o_wmma, o_w.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(st_ref.data(), d_st_ref, st_ref.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(st_w.data(), d_st_wmma, st_w.size() * 4, cudaMemcpyDeviceToHost);
+            auto calc_cos = [](const auto& a, const auto& b, bool is_bf16) {
+                double dot = 0, na = 0, nb = 0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    double va = is_bf16 ? (double)bf16_to_f32((uint16_t)a[i]) : (double)a[i];
+                    double vb = is_bf16 ? (double)bf16_to_f32((uint16_t)b[i]) : (double)b[i];
+                    dot += va * vb; na += va * va; nb += vb * vb;
+                }
+                return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+            };
+            const double cos_o  = calc_cos(o_ref, o_w, true);
+            const double cos_st = calc_cos(st_ref, st_w, false);
+            const bool pass = ran && (cos_o > 0.999) && (cos_st > 0.999);
+            if (!pass) ok = false;
+            std::printf("[%s] Phase 13C GDP WMMA WY (T=%d hh_outer=%d): cos_out=%.7f cos_ssm=%.7f\n",
+                        pass ? "PASS" : "FAIL", T, hh_outer, cos_o, cos_st);
+        }
+    }
+
+    // Quick 1-layer T=2048 speed check: prenorm vs WMMA WY (averaged over 32 layers = 1 full 16K/4K sub-chunk pass)
+    {
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        nc_gdp_recurrence_prenorm(d_ws, ws_bytes, d_q, d_k, d_v, d_dec, d_beta, d_A, d_dt, d_st_ref, d_o_ref, 2048, H, decay_lb, stream, true, false);
+        nc_gdp_wmma_wy_prefill(d_ws, ws_bytes, d_q, d_k, d_v, d_dec, d_beta, d_A, d_dt, d_st_wmma, d_o_wmma, 2048, H, decay_lb, stream, true, false);
+        cudaStreamSynchronize(stream);
+
+        cudaEventRecord(e0, stream);
+        for (int r = 0; r < 16; ++r) {
+            nc_gdp_recurrence_prenorm(d_ws, ws_bytes, d_q, d_k, d_v, d_dec, d_beta, d_A, d_dt, d_st_ref, d_o_ref, 2048, H, decay_lb, stream, true, false);
+        }
+        cudaEventRecord(e1, stream);
+        cudaEventSynchronize(e1);
+        float ms_pre = 0.0f; cudaEventElapsedTime(&ms_pre, e0, e1);
+
+        cudaEventRecord(e0, stream);
+        for (int r = 0; r < 16; ++r) {
+            nc_gdp_wmma_wy_prefill(d_ws, ws_bytes, d_q, d_k, d_v, d_dec, d_beta, d_A, d_dt, d_st_wmma, d_o_wmma, 2048, H, decay_lb, stream, true, false);
+        }
+        cudaEventRecord(e1, stream);
+        cudaEventSynchronize(e1);
+        float ms_wmma = 0.0f; cudaEventElapsedTime(&ms_wmma, e0, e1);
+        std::printf("[BENCH] Phase 13C GDP T=2048 H=24 (x16): prenorm=%.2f ms (%.3f ms/call) vs WMMA_WY=%.2f ms (%.3f ms/call) -> %.2fx\n",
+                    ms_pre, ms_pre / 16.0f, ms_wmma, ms_wmma / 16.0f, (ms_wmma > 0.0f) ? (ms_pre / ms_wmma) : 0.0f);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+    }
+
+    cudaFree(d_ws); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_dec); cudaFree(d_beta);
+    cudaFree(d_o_ref); cudaFree(d_o_wmma); cudaFree(d_A); cudaFree(d_dt); cudaFree(d_st_ref); cudaFree(d_st_wmma);
+    cudaStreamDestroy(stream);
+    return ok;
+#endif
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -7656,6 +7784,7 @@ int main(int argc, char** argv) {
     run_t(test_phase10c_decode_kernels);
     run_t(test_phase12_kernels);
     run_t(test_phase13a_w2_colmajor);
+    run_t(test_phase13c_gdp_wmma_wy);
     std::printf("[SUMMARY] passed=%d failed=%d skipped=%d (total=%d)\n",
                 n_pass, n_fail, n_skip, n_pass + n_fail + n_skip);
     std::printf("ALL UNIT TESTS: %s\n", (n_fail == 0) ? "PASS" : "FAIL");

@@ -113,12 +113,12 @@ struct NcPlacementSummary {
 };
 
 struct NcPrefillSplitParams {
-    double t_pcie_us           = 130.0; // Host copy + PCIe H2D + 3.5us repack cost per cold expert (us)
-    double t_cpu_read_us       = 42.0;  // DDR5 weight read cost per cold expert on CPU pool (colmajor W2, us)
-    double t_cpu_tok_us        = 1.15;  // CPU compute cost per routed token in AVX-512 VNNI + colmajor W2 (us)
-    double t_gpu_tok_us        = 0.28;  // GPU WMMA compute cost per routed token (us)
-    double t_gpu_base_per_tok  = 1.10;  // Overlapped GPU mixer + shared FFN headstart per chunk token (us/tok)
-    int    min_gpu_toks        = 12;    // Never PCIe-stage a cold expert with fewer than min_gpu_toks tokens
+    double t_pcie_us           = 135.0; // Host copy + PCIe H2D + 3.5us repack cost per cold expert (us)
+    double t_cpu_read_us       = 60.0;  // DDR5 weight read cost per cold expert on CPU pool (colmajor W2, us)
+    double t_cpu_tok_us        = 1.85;  // CPU compute cost per routed token in AVX-512 VNNI + colmajor W2 (us)
+    double t_gpu_tok_us        = 0.32;  // GPU WMMA compute cost per routed token (us)
+    double t_gpu_base_per_tok  = 0.85;  // Overlapped GPU shared FFN headstart per chunk token (us/tok)
+    int    min_gpu_toks        = 10;    // Never PCIe-stage a cold expert with fewer than min_gpu_toks tokens
 };
 
 // Partition cold MoE experts between CPU pool (lightest token counts) and PCIe-staged GPU WMMA

@@ -417,6 +417,29 @@ static bool nc_gdp_wy_enabled() {
     return on;
 }
 
+static bool nc_gdp_wmma_enabled() {
+#if defined(STRATA_USE_HIP)
+    static const bool on = []() {
+        const char* s = std::getenv("STRATA_NC_GDP_WMMA");
+        if (!s || !s[0]) return true; // Phase 13C: 1.88x unit, -40.5% PP4K GdpConvRec, bit-exact parity
+        return s[0] != '0';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+static int nc_idx_tile_override() {
+    static const int val = []() {
+        const char* s = std::getenv("STRATA_NC_IDX_TILE");
+        if (!s || !s[0]) return 0; // 0 = auto dynamic (256 at <=64K, 128 at 128K, 64 at 256K, 32 at 512K)
+        const int n = std::atoi(s);
+        return (n >= 16 && n <= 256) ? n : 0;
+    }();
+    return val;
+}
+
 static bool nc_gdp_prenorm_enabled() {
     static const bool on = []() {
         const char* s = std::getenv("STRATA_NC_GDP_PRENORM");
@@ -782,6 +805,7 @@ struct GpuCtx {
     static constexpr int TASK_PKT_RING = 64;
     static constexpr int CPU_OUT_RING  = 4;
     static constexpr int IDX_TILE      = 32;
+    int idx_tile = IDX_TILE;
     static constexpr int ZC_MAX_T      = 6;
     static constexpr size_t ROUTER_IDS_OFF = 0;
     static constexpr size_t ROUTER_WTS_OFF = 512;
@@ -1026,6 +1050,7 @@ struct GpuCtx {
         __nv_bfloat16*  d_idx_kn        = nullptr;
         __nv_bfloat16*  d_idx_w         = nullptr;
         float*          d_idx_scores    = nullptr;
+        int             idx_tile        = IDX_TILE;
         int32_t*        d_idx_topk      = nullptr;
         float*          d_attn_split_o  = nullptr;
         float*          d_attn_split_ml = nullptr;
@@ -1074,7 +1099,7 @@ struct GpuCtx {
         dst.d_dsa_q = d_dsa_q; dst.d_dsa_k = d_dsa_k; dst.d_dsa_v = d_dsa_v; dst.d_dsa_o = d_dsa_o;
         dst.d_idx_qin = d_idx_qin; dst.d_idx_q = d_idx_q; dst.d_idx_k = d_idx_k;
         dst.d_idx_kn = d_idx_kn; dst.d_idx_w = d_idx_w;
-        dst.d_idx_scores = d_idx_scores; dst.d_idx_topk = d_idx_topk;
+        dst.d_idx_scores = d_idx_scores; dst.idx_tile = idx_tile; dst.d_idx_topk = d_idx_topk;
         dst.d_attn_split_o = d_attn_split_o; dst.d_attn_split_ml = d_attn_split_ml;
         dst.d_dense_inter = d_dense_inter; dst.d_shared_inter = d_shared_inter;
         dst.d_router_logits = d_router_logits; dst.d_topk_ids = d_topk_ids; dst.d_topk_wts = d_topk_wts;
@@ -1109,7 +1134,7 @@ struct GpuCtx {
         d_dsa_q = src.d_dsa_q; d_dsa_k = src.d_dsa_k; d_dsa_v = src.d_dsa_v; d_dsa_o = src.d_dsa_o;
         d_idx_qin = src.d_idx_qin; d_idx_q = src.d_idx_q; d_idx_k = src.d_idx_k;
         d_idx_kn = src.d_idx_kn; d_idx_w = src.d_idx_w;
-        d_idx_scores = src.d_idx_scores; d_idx_topk = src.d_idx_topk;
+        d_idx_scores = src.d_idx_scores; idx_tile = src.idx_tile; d_idx_topk = src.d_idx_topk;
         d_attn_split_o = src.d_attn_split_o; d_attn_split_ml = src.d_attn_split_ml;
         d_dense_inter = src.d_dense_inter; d_shared_inter = src.d_shared_inter;
         d_router_logits = src.d_router_logits; d_topk_ids = src.d_topk_ids; d_topk_wts = src.d_topk_wts;
@@ -1958,7 +1983,13 @@ struct NcEngine::Impl {
         alloc_t(out.d_idx_k,    (size_t)Tmix * cfg.dsa_head_dim);
         alloc_t(out.d_idx_kn,   (size_t)Tmix * cfg.dsa_head_dim);
         alloc_t(out.d_idx_w,    (size_t)Tmix * cfg.dsa_n_heads);
-        const size_t idx_tile_rows = (size_t)std::min(Tmix, GpuCtx::IDX_TILE);
+        // Phase 13C: dynamic IDX_TILE capped to <=64 MiB (16M floats): 256 at <=64K (8x fewer launches,
+        // 100% CU fill on k_dsa_radix_topk!), 128 at 128K, 64 at 256K, 32 at 512K (0 extra 512K VRAM).
+        const int ov_tile = nc_idx_tile_override();
+        const int auto_tile = std::max(32, std::min(256, (int)((16777216u / (size_t)kv_lim) & ~size_t(31u))));
+        const int want_tile = (ov_tile > 0) ? ov_tile : auto_tile;
+        const size_t idx_tile_rows = (size_t)std::max(1, std::min(Tmix, want_tile));
+        out.idx_tile = (int)idx_tile_rows;
         alloc_t(out.d_idx_scores,    idx_tile_rows * (size_t)kv_lim);
         alloc_t(out.d_idx_topk,      (size_t)Tmix * cfg.dsa_topk);
         const size_t max_split_slots = std::max<size_t>((size_t)Tmix, 64u);
@@ -4227,8 +4258,9 @@ struct NcEngine::Impl {
 
             const int idx_q_stride = cfg.dsa_n_heads * cfg.dsa_head_dim;
             const NcDsaPageLayout pl = c.page_layout();
-            for (int t0 = 0; t0 < T; t0 += GpuCtx::IDX_TILE) {
-                const int tc = std::min(GpuCtx::IDX_TILE, T - t0);
+            const int tile_step = std::max(1, g.idx_tile);
+            for (int t0 = 0; t0 < T; t0 += tile_step) {
+                const int tc = std::min(tile_step, T - t0);
                 nc_dsa_indexer_topk(g.d_idx_q + (size_t)t0 * idx_q_stride,
                                     p_iw + (size_t)t0 * idx_w_dim,
                                     c.idx_k_cache,
@@ -4511,15 +4543,24 @@ struct NcEngine::Impl {
                                    rec ? st.k_conv_hist : nullptr,
                                    rec ? st.v_conv_hist : nullptr);
 
-            const bool try_wy = (T >= 32 && !rec && nc_gdp_wy_enabled() &&
+            const bool try_wmma_wy = (T >= 64 && !rec && nc_gdp_wmma_enabled() &&
+                                      cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
+                                      cfg.gdp_num_householder == 3 && g.d_fp8_deq != nullptr &&
+                                      g.fp8_deq_elems * sizeof(__nv_bfloat16) >= nc_gdp_wmma_wy_workspace_bytes(16, cfg.gdp_n_v_heads));
+            const bool try_wy = (!try_wmma_wy && T >= 32 && !rec && nc_gdp_wy_enabled() &&
                                  cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
                                  cfg.gdp_num_householder == 3 && g.d_fp8_deq != nullptr &&
                                  g.fp8_deq_elems * sizeof(__nv_bfloat16) >= nc_gdp_wy_workspace_bytes(32, cfg.gdp_n_v_heads));
-            const bool try_prenorm = (!try_wy && T >= 64 && !rec && nc_gdp_prenorm_enabled() &&
+            const bool try_prenorm = (!try_wmma_wy && !try_wy && T >= 64 && !rec && nc_gdp_prenorm_enabled() &&
                                       cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
                                       cfg.gdp_num_householder == 3 && g.d_fp8_deq != nullptr &&
                                       g.fp8_deq_elems * sizeof(__nv_bfloat16) >= nc_gdp_prenorm_workspace_bytes(32, cfg.gdp_n_v_heads));
             const bool ran_fast_gdp =
+                (try_wmma_wy && nc_gdp_wmma_wy_prefill(g.d_fp8_deq, g.fp8_deq_elems * sizeof(__nv_bfloat16),
+                                                       g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+                                                       p_d, p_b, w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
+                                                       T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, g.stream,
+                                                       cfg.is_gguf, cfg.gdp_hh_outer)) ||
                 (try_wy && nc_gdp_wy_prefill(g.cublas, g.d_fp8_deq, g.fp8_deq_elems * sizeof(__nv_bfloat16),
                                              g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
                                              p_d, p_b, w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,

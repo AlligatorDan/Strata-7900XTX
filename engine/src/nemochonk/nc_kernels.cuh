@@ -311,6 +311,15 @@ bool nc_gdp_recurrence_prenorm(void* workspace, size_t workspace_bytes,
                                int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
                                bool neg_exp_a_prebaked = false, bool hh_outer = false);
 
+size_t nc_gdp_wmma_wy_workspace_bytes(int max_sub_T, int n_heads);
+bool nc_gdp_wmma_wy_prefill(void* workspace, size_t workspace_bytes,
+                            const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                            const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                            const float* A_log, const float* dt_bias,
+                            float* ssm_state, __nv_bfloat16* out,
+                            int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
+                            bool neg_exp_a_prebaked = false, bool hh_outer = false);
+
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
                          int T, int n_heads, int head_v_dim, float eps, cudaStream_t stream,

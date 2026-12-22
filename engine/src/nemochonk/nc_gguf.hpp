@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -21,6 +22,15 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <malloc.h>
+#include <windows.h>
 #endif
 
 namespace strata::nemochonk {
@@ -871,6 +881,14 @@ public:
             if (fd >= 0) ::close(fd);
         }
 #else
+        for (void* h : win_direct_handles_) {
+            if (h && h != INVALID_HANDLE_VALUE) ::CloseHandle(static_cast<HANDLE>(h));
+        }
+        win_direct_handles_.clear();
+        for (uint8_t* b : win_bounce_bufs_) {
+            if (b) ::_aligned_free(b);
+        }
+        win_bounce_bufs_.clear();
         for (std::FILE* fp : win_files_) {
             if (fp) std::fclose(fp);
         }
@@ -974,11 +992,17 @@ public:
         fds_.assign(shard_paths_.size(), -1);
 #ifdef _WIN32
         win_files_.assign(shard_paths_.size(), nullptr);
+        win_direct_handles_.assign(shard_paths_.size(), nullptr);
+        win_bounce_bufs_.assign(shard_paths_.size(), nullptr);
         win_file_mus_.clear();
         win_file_mus_.reserve(shard_paths_.size());
         for (size_t si = 0; si < shard_paths_.size(); ++si) {
             win_file_mus_.push_back(std::make_unique<std::mutex>());
         }
+        const bool use_direct_io = []() {
+            const char* s = std::getenv("STRATA_NC_GGUF_DIRECT_IO");
+            return !(s && s[0] == '0');
+        }();
 #endif
         for (size_t si = 0; si < shard_paths_.size(); ++si) {
             if (!parse_shard((int)si, shard_paths_[si], err)) {
@@ -994,14 +1018,34 @@ public:
             }
             fds_[si] = fd;
 #else
-            std::FILE* fp = std::fopen(shard_paths_[si].c_str(), "rb");
-            if (!fp) {
-                err = "failed to open GGUF shard: " + shard_paths_[si];
-                close();
-                return false;
+            // Bypass Windows OS File System Standby Cache on large (>16 MiB) GGUF loads so reading a 50+ GB
+            // model on a 64 GB host does not evict our own Host RAM expert pool to pagefile.sys!
+            if (use_direct_io && shard_sizes_[si] >= (16ULL << 20)) {
+                const std::filesystem::path wp(shard_paths_[si]);
+                HANDLE h = ::CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                         OPEN_EXISTING,
+                                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN,
+                                         nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    void* b = ::_aligned_malloc(kWinBounceBytes, kWinSectorAlign);
+                    if (b) {
+                        win_direct_handles_[si] = static_cast<void*>(h);
+                        win_bounce_bufs_[si]    = static_cast<uint8_t*>(b);
+                    } else {
+                        ::CloseHandle(h);
+                    }
+                }
             }
-            std::setvbuf(fp, nullptr, _IONBF, 0);
-            win_files_[si] = fp;
+            if (!win_direct_handles_[si]) {
+                std::FILE* fp = std::fopen(shard_paths_[si].c_str(), "rb");
+                if (!fp) {
+                    err = "failed to open GGUF shard: " + shard_paths_[si];
+                    close();
+                    return false;
+                }
+                std::setvbuf(fp, nullptr, _IONBF, 0);
+                win_files_[si] = fp;
+            }
 #endif
         }
         return true;
@@ -1093,7 +1137,11 @@ private:
     std::vector<uint64_t> shard_sizes_;
     std::vector<int> fds_;
 #ifdef _WIN32
+    static constexpr size_t kWinSectorAlign = 4096;
+    static constexpr size_t kWinBounceBytes = 4u << 20; // 4 MiB sector-aligned direct-IO bounce buffer
     std::vector<std::FILE*> win_files_;
+    std::vector<void*> win_direct_handles_;
+    std::vector<uint8_t*> win_bounce_bufs_;
     std::vector<std::unique_ptr<std::mutex>> win_file_mus_;
 #endif
     std::unordered_map<std::string, GgufMetaVal> meta_;
@@ -1123,9 +1171,40 @@ private:
         }
         return true;
 #else
+        if (nbytes == 0) return true;
+        std::lock_guard<std::mutex> lk(*win_file_mus_[(size_t)shard_idx]);
+        void* dh = win_direct_handles_[(size_t)shard_idx];
+        uint8_t* bounce = win_bounce_bufs_[(size_t)shard_idx];
+        if (dh && bounce) {
+            HANDLE h = static_cast<HANDLE>(dh);
+            uint8_t* p = static_cast<uint8_t*>(dst);
+            size_t done = 0;
+            while (done < nbytes) {
+                const uint64_t cur_off   = offset + (uint64_t)done;
+                const uint64_t aln_off   = cur_off & ~uint64_t(kWinSectorAlign - 1);
+                const size_t   lead_skip = (size_t)(cur_off - aln_off);
+                const size_t   max_pay   = kWinBounceBytes - lead_skip;
+                const size_t   take      = std::min<size_t>(nbytes - done, max_pay);
+                const size_t   req_aln   = ((lead_skip + take) + (kWinSectorAlign - 1)) & ~size_t(kWinSectorAlign - 1);
+                LARGE_INTEGER li{};
+                li.QuadPart = static_cast<LONGLONG>(aln_off);
+                if (!::SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
+                    err = "direct-IO seek failed on GGUF shard: " + shard_paths_[(size_t)shard_idx];
+                    return false;
+                }
+                DWORD got = 0;
+                if (!::ReadFile(h, bounce, static_cast<DWORD>(req_aln), &got, nullptr) ||
+                    (size_t)got < lead_skip + take) {
+                    err = "direct-IO read failed on GGUF shard: " + shard_paths_[(size_t)shard_idx];
+                    return false;
+                }
+                std::memcpy(p + done, bounce + lead_skip, take);
+                done += take;
+            }
+            return true;
+        }
         std::FILE* fp = win_files_[(size_t)shard_idx];
         if (!fp) { err = "GGUF shard handle not open: " + shard_paths_[(size_t)shard_idx]; return false; }
-        std::lock_guard<std::mutex> lk(*win_file_mus_[(size_t)shard_idx]);
         if (_fseeki64(fp, (long long)offset, SEEK_SET) != 0) {
             err = "seek failed on GGUF shard: " + shard_paths_[(size_t)shard_idx];
             return false;
