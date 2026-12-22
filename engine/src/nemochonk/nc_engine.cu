@@ -681,15 +681,17 @@ static float nc_mtp_conf_cum_stop() {
     return val;
 }
 
-// Phase 13D: multi-swap async LRU decode promotion cap per step (STRATA_NC_DECODE_PROMO_CAP, default 1, max 8).
-static int nc_decode_promo_cap() {
-    static const int val = []() {
+// Phase 13D: multi-swap async LRU decode promotion cap per step (STRATA_NC_DECODE_PROMO_CAP, 1..8).
+// When unset: auto-selects 1 for solo (B=1) to keep host memcpy overhead off short solo steps,
+// and 4 for batched (B>=2) where 4x routed lookups warm VRAM Hit% by +7 pts (+19.5% B=4 32K).
+static int nc_decode_promo_cap(bool is_batched) {
+    static const int override_val = []() {
         const char* v = std::getenv("STRATA_NC_DECODE_PROMO_CAP");
-        if (!v || !v[0]) return 1;
+        if (!v || !v[0]) return 0;
         const int n = std::atoi(v);
         return std::clamp(n, 1, 8);
     }();
-    return val;
+    return (override_val > 0) ? override_val : (is_batched ? 4 : 1);
 }
 
 // WDDM kick cadence in mailbox mode (STRATA_NC_MB_KICK: 0=none until end, 1=kick once after MoE layer 0, N>1=every N MoE layers).
@@ -1509,6 +1511,7 @@ struct NcEngine::Impl {
     int max_ctx = 0;
     uint64_t model_fingerprint = 0;
     int decode_promos_this_step = 0;
+    int step_promo_cap = 1;
     int promo_layer_cursor = 0;
     int promo_layer_seen = 0;
     bool in_spec_step = false;
@@ -5193,7 +5196,7 @@ struct NcEngine::Impl {
             }
 
             const int cur_moe_idx = promo_layer_seen++;
-            const int promo_cap = nc_decode_promo_cap();
+            const int promo_cap = std::clamp(step_promo_cap, 1, 8);
             const int n_moe_tot = std::max(1, (int)mb_step_layers.size());
             const bool layer_turn_ok = (promo_cap >= n_moe_tot) ||
                                        (cur_moe_idx >= promo_layer_cursor) ||
@@ -6473,7 +6476,7 @@ struct NcEngine::Impl {
         // across steps so early layers do not starve later layers, and require the candidate to be hotter
         // than its victim unless the victim has been cold for > 128 clocks.
         const int cur_moe_idx = promo_layer_seen++;
-        const int promo_cap = nc_decode_promo_cap();
+        const int promo_cap = std::clamp(step_promo_cap, 1, 8);
         const int n_moe_tot = std::max(1, cfg.num_moe_layers);
         const bool layer_turn_ok = (T >= 32) || (promo_cap >= n_moe_tot) ||
                                    (cur_moe_idx >= promo_layer_cursor) ||
@@ -10269,9 +10272,11 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
     const bool pb = cfg_.is_gguf;
     const bool dec_q8 = impl_->is_gguf;
     const bool fuse_wr = nc_fuse_wideres_enabled();
+    const int pcap = nc_decode_promo_cap(B >= 2);
     impl_->decode_promos_this_step = 0;
+    impl_->step_promo_cap = pcap;
     impl_->promo_layer_seen = 0;
-    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + nc_decode_promo_cap()) % std::max(1, cfg_.num_moe_layers);
+    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + pcap) % std::max(1, cfg_.num_moe_layers);
     const int bp_mode = nc_batch_promote_mode();
     const int batch_promo_thresh = (opts_.promote_thresh > 0 && bp_mode > 0)
         ? ((bp_mode == 1) ? (opts_.promote_thresh * B) : opts_.promote_thresh) : 0;
@@ -10727,10 +10732,12 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         const bool pb = cfg_.is_gguf;
         const bool dec_q8 = (chunk <= 8 && impl_->is_gguf);
         if (!impl_->in_spec_step) {
+            const int pcap = nc_decode_promo_cap(false);
             impl_->decode_promos_this_step = 0;
+            impl_->step_promo_cap = pcap;
             impl_->promo_layer_seen = 0;
             if (chunk <= 8) {
-                impl_->promo_layer_cursor = (impl_->promo_layer_cursor + nc_decode_promo_cap()) % std::max(1, cfg_.num_moe_layers);
+                impl_->promo_layer_cursor = (impl_->promo_layer_cursor + pcap) % std::max(1, cfg_.num_moe_layers);
             }
         }
         const bool fuse_wr = nc_fuse_wideres_enabled();
@@ -11136,9 +11143,11 @@ bool NcEngine::step_mtp_impl(int slot, int last_token, int depth, const NcSampli
         return false;
     }
     impl_->arena_ensure_decode_refilled(cfg_);
+    const int pcap = nc_decode_promo_cap(false);
     impl_->decode_promos_this_step = 0;
+    impl_->step_promo_cap = pcap;
     impl_->promo_layer_seen = 0;
-    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + nc_decode_promo_cap()) % std::max(1, cfg_.num_moe_layers);
+    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + pcap) % std::max(1, cfg_.num_moe_layers);
     struct SpecScopeGuard {
         bool& flag;
         explicit SpecScopeGuard(bool& f) : flag(f) { flag = true; }
@@ -11684,9 +11693,11 @@ bool NcEngine::forward_batch_verify_impl(const int* slot_ids, const int* positio
     const bool pb = cfg_.is_gguf;
     const bool dec_q8 = impl_->is_gguf;
     const bool fuse_wr = nc_fuse_wideres_enabled();
+    const int pcap = nc_decode_promo_cap(B >= 2);
     impl_->decode_promos_this_step = 0;
+    impl_->step_promo_cap = pcap;
     impl_->promo_layer_seen = 0;
-    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + nc_decode_promo_cap()) % std::max(1, cfg_.num_moe_layers);
+    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + pcap) % std::max(1, cfg_.num_moe_layers);
     const int bp_mode = nc_batch_promote_mode();
     const int batch_promo_thresh = (opts_.promote_thresh > 0 && bp_mode > 0)
         ? ((bp_mode == 1) ? (opts_.promote_thresh * T_tot) : opts_.promote_thresh) : 0;
