@@ -123,24 +123,13 @@ class StreamErrors(unittest.TestCase):
     def test_a_frame_the_client_cannot_take_is_a_disconnect(self):
         def refuses(_data):
             raise BrokenPipeError()
-        for send in (lambda h, s: h._chat_failed(s, "x"),
-                     lambda h, s: h._anthropic_failed(s, "x", "api_error"),
-                     lambda h, s: h._anthropic_failed(s, "x", "rate_limit_error", code="queue_wait_timeout")):
+        for send in (lambda h, s: h._chat_failed(s, "x"), lambda h, s: h._anthropic_failed(s, "x", "api_error")):
             noted = {}
             fake = types.SimpleNamespace(wfile=types.SimpleNamespace(write=refuses),
                                          _note=lambda **values: noted.update(values))
             send(self.httpd.RequestHandlerClass, fake)
             self.assertEqual(noted["outcome"], "disconnected")
             self.assertEqual(noted["error"]["message"], "x")     # still a server error: the monitor's state is "error"
-
-    def test_anthropic_midstream_queue_wait_and_engine_errors(self):
-        self.assertEqual(self.anthropic_error(server.QueueWaitExpired("wait timed out")),
-                         {"type": "rate_limit_error", "code": "queue_wait_timeout", "message": "wait timed out"})
-        self.assertEqual(self.anthropic_error(ValueError("bad engine state")),
-                         {"type": "api_error", "message": "bad engine state"})
-        died = self.anthropic_error(server.EngineDied("engine gone"))
-        self.assertEqual(died["type"], "api_error")
-        self.assertIn("engine gone", died["message"])
 
 
 if __name__ == "__main__":

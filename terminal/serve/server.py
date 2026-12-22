@@ -2282,7 +2282,7 @@ class StrataEngine:
         cancel._strata_preslot = None
         cancel._strata_preslot_gen = None
         with self.slot_cv:
-            if pre_gen is None or self.gen == pre_gen:
+            if pre_gen is None or getattr(self, "gen", 0) == pre_gen:
                 self.slot_busy[slot] = False
                 self.slot_claims.discard(slot)
                 self.slot_cv.notify_all()
@@ -2329,7 +2329,7 @@ class StrataEngine:
             return                                   # one or two requests on this engine: a plain read, at most 10 ms lost
         if COALESCE_WAIT_MS > 0:
             time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
-        co_gen = self.gen
+        co_gen = getattr(self, "gen", 0)
         with self.slot_cv:
             if cold_only and any(isinstance(lv, dict) and lv.get("state") == "decoding" for lv in self.slot_live):
                 return
