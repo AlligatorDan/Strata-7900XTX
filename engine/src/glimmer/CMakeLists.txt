@@ -395,6 +395,7 @@ if(STRATA_ENABLE_HIP)
   set(_glimmer_gpu_srcs
     hip/glimmer_hip_engine.cu
     hip/glimmer_hip_quant.cu
+    glimmer_vision_cuda.cu
   )
   set_source_files_properties(${_glimmer_gpu_srcs} PROPERTIES LANGUAGE HIP)
 else()
@@ -439,9 +440,11 @@ target_compile_definitions(strata-glimmer PRIVATE GLIMMER_VERSION="${GLIMMER_VER
 if(STRATA_ENABLE_HIP)
   target_compile_definitions(strata-glimmer PRIVATE
     STRATA_GLIMMER_HIP=1
+    STRATA_VISION_CUDA=1
     $<$<COMPILE_LANGUAGE:HIP>:STRATA_USE_HIP=1>
     ${_glimmer_hipblaslt_def}
     $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
+    $<$<BOOL:${WIN32}>:_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR>
   )
   target_compile_options(strata-glimmer PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-value>
@@ -511,4 +514,66 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   enable_testing()
   add_test(NAME glimmer_unit_tests COMMAND glimmer_unit_tests)
   set_tests_properties(glimmer_unit_tests PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+if(STRATA_BUILD_TESTS AND STRATA_ENABLE_HIP)
+  set_source_files_properties(hip/glimmer_hip_tests.cu PROPERTIES LANGUAGE HIP)
+  add_executable(glimmer_hip_tests
+    hip/glimmer_hip_tests.cu
+    hip/glimmer_hip_quant.cu
+    glimmer_vision.cpp
+    glimmer_vision_cuda.cu
+    ${_glimmer_cpu_ffn_srcs}
+  )
+  if(COMMAND strata_utf8_manifest)
+    strata_utf8_manifest(glimmer_hip_tests)
+  elseif(WIN32 AND EXISTS "${_glimmer_engine_root}/cmake/strata-utf8.manifest")
+    target_link_options(glimmer_hip_tests PRIVATE
+      "LINKER:/MANIFEST:EMBED"
+      "LINKER:/MANIFESTINPUT:${_glimmer_engine_root}/cmake/strata-utf8.manifest")
+  endif()
+  if(_glimmer_standalone)
+    set_target_properties(glimmer_hip_tests PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
+  endif()
+  target_include_directories(glimmer_hip_tests PRIVATE ${_glimmer_includes})
+  target_compile_definitions(glimmer_hip_tests PRIVATE
+    GLIMMER_VERSION="${GLIMMER_VERSION}"
+    STRATA_GLIMMER_HIP=1
+    STRATA_VISION_CUDA=1
+    $<$<COMPILE_LANGUAGE:HIP>:STRATA_USE_HIP=1>
+    ${_glimmer_hipblaslt_def}
+    $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
+    $<$<BOOL:${WIN32}>:_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR>
+  )
+  target_compile_options(glimmer_hip_tests PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-value>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-ffp-contract=off;-Wno-unused-value>
+  )
+  target_link_libraries(glimmer_hip_tests PRIVATE ${_glimmer_libs})
+  if(WIN32)
+    if(MSVC)
+      target_link_options(glimmer_hip_tests PRIVATE /STACK:33554432)
+    else()
+      target_link_options(glimmer_hip_tests PRIVATE "LINKER:/STACK:33554432")
+    endif()
+  endif()
+  set_target_properties(glimmer_hip_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  enable_testing()
+  add_test(NAME glimmer_hip_tests COMMAND glimmer_hip_tests)
+  set_tests_properties(glimmer_hip_tests PROPERTIES SKIP_RETURN_CODE 77)
+
+  if(EXISTS "${_glimmer_engine_root}/tests/glimmer_suffix_test.cpp")
+    add_executable(glimmer_suffix_test "${_glimmer_engine_root}/tests/glimmer_suffix_test.cpp")
+    target_include_directories(glimmer_suffix_test PRIVATE ${_glimmer_includes})
+    target_compile_definitions(glimmer_suffix_test PRIVATE
+      $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
+      $<$<BOOL:${WIN32}>:_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR>
+    )
+    set_target_properties(glimmer_suffix_test PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+    add_test(NAME glimmer_suffix_test COMMAND glimmer_suffix_test)
+  endif()
 endif()

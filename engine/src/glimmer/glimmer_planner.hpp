@@ -537,12 +537,18 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     if (plan.parallel == 1) {
         const uint64_t base_need = fixed_vram + sum_ffn + plan.global_kv_total_bytes;
         const uint64_t base_headroom = (total_usable_vram > base_need) ? (total_usable_vram - base_need) : 0ull;
-        constexpr int kCandidates[4] = {4096, 2048, 1024, 256};
+        constexpr int kCandidates[5] = {4096, 2048, 1024, 512, 256};
         int wddm_chunk_cap = 4096;
         if (req.is_windows && glimmer_arch_is_hip(plan.arch)) {
             wddm_chunk_cap = (plan.arch == GlimmerArchClass::Rdna4) ? 1024
                            : (plan.arch == GlimmerArchClass::Rdna2) ? 256
                                                                     : 512;
+            if (const char* env_cap = std::getenv("GLIMMER_WDDM_CHUNK_CAP"); env_cap && *env_cap) {
+                const int v = std::atoi(env_cap);
+                if (v == 256 || v == 512 || v == 1024 || v == 2048 || v == 4096) {
+                    wddm_chunk_cap = v;
+                }
+            }
         }
         int chosen_chunk = 256;
         for (int cand : kCandidates) {
@@ -550,7 +556,8 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             const uint64_t min_headroom =
                 (cand == 4096) ? (10ull * kGiB) :
                 (cand == 2048) ? (6ull * kGiB)  :
-                (cand == 1024) ? (2560ull * kMiB) : 0ull;
+                (cand == 1024) ? (2560ull * kMiB) :
+                (cand == 512)  ? (1024ull * kMiB) : 0ull;
             if (base_headroom < min_headroom) continue;
             const uint64_t cand_swa = estimate_swa_kv_bytes(kGlimmerSwaWindow + cand, 1, plan.swa_kv_format);
             const uint64_t cand_scratch = estimate_prefill_scratch_bytes(cand);

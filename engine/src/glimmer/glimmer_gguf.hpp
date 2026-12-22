@@ -9,10 +9,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -25,6 +27,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <malloc.h>
 #include <windows.h>
 #else
 #include <cerrno>
@@ -211,6 +214,9 @@ public:
 #ifdef _WIN32
         std::swap(file_, o.file_);
         std::swap(mapping_, o.mapping_);
+        std::swap(direct_file_, o.direct_file_);
+        std::swap(direct_bounce_, o.direct_bounce_);
+        std::swap(direct_mu_, o.direct_mu_);
 #else
         std::swap(fd_, o.fd_);
 #endif
@@ -234,6 +240,29 @@ public:
             return false;
         }
         size_ = static_cast<uint64_t>(fsz.QuadPart);
+        // Opt-in Windows Direct-IO (GLIMMER_DIRECT_IO=1): bypasses Windows Standby File Cache on
+        // large (>16 MiB) GGUF loads so switching models on 64 GB RAM never thrashes host pages.
+        const bool want_direct = []() {
+            const char* v = std::getenv("GLIMMER_DIRECT_IO");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        if (want_direct && size_ >= (16ull << 20)) {
+            HANDLE dh = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN,
+                                    nullptr);
+            if (dh != INVALID_HANDLE_VALUE) {
+                void* buf = _aligned_malloc(kWinDirectBounceBytes, kWinDirectSectorAlign);
+                if (buf) {
+                    direct_file_ = dh;
+                    direct_bounce_ = static_cast<uint8_t*>(buf);
+                    direct_mu_ = std::make_unique<std::mutex>();
+                    try_mmap = false;
+                } else {
+                    CloseHandle(dh);
+                }
+            }
+        }
         if (try_mmap && size_ > 0) {
             mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
             if (mapping_ != nullptr) {
@@ -276,9 +305,14 @@ public:
 #ifdef _WIN32
         if (mapped_ && data_) UnmapViewOfFile(data_);
         if (mapping_) CloseHandle(mapping_);
+        if (direct_file_ != INVALID_HANDLE_VALUE) CloseHandle(direct_file_);
+        if (direct_bounce_) _aligned_free(direct_bounce_);
         if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
         file_ = INVALID_HANDLE_VALUE;
         mapping_ = nullptr;
+        direct_file_ = INVALID_HANDLE_VALUE;
+        direct_bounce_ = nullptr;
+        direct_mu_.reset();
 #else
         if (mapped_ && data_) ::munmap(const_cast<uint8_t*>(data_), static_cast<size_t>(size_));
         if (fd_ >= 0) ::close(fd_);
@@ -297,6 +331,31 @@ public:
             return true;
         }
 #ifdef _WIN32
+        if (direct_file_ != INVALID_HANDLE_VALUE && direct_bounce_ && direct_mu_) {
+            std::lock_guard<std::mutex> lk(*direct_mu_);
+            uint8_t* out = static_cast<uint8_t*>(dst);
+            size_t done = 0;
+            while (done < nbytes) {
+                const uint64_t cur_off = offset + static_cast<uint64_t>(done);
+                const uint64_t aln_off = cur_off & ~static_cast<uint64_t>(kWinDirectSectorAlign - 1u);
+                const size_t lead_skip = static_cast<size_t>(cur_off - aln_off);
+                const size_t max_pay = kWinDirectBounceBytes - lead_skip;
+                const size_t take = std::min<size_t>(nbytes - done, max_pay);
+                const size_t req_aln = ((lead_skip + take) + (kWinDirectSectorAlign - 1u)) &
+                                       ~static_cast<size_t>(kWinDirectSectorAlign - 1u);
+                LARGE_INTEGER li{};
+                li.QuadPart = static_cast<LONGLONG>(aln_off);
+                if (!SetFilePointerEx(direct_file_, li, nullptr, FILE_BEGIN)) return false;
+                DWORD got = 0;
+                if (!ReadFile(direct_file_, direct_bounce_, static_cast<DWORD>(req_aln), &got, nullptr) ||
+                    static_cast<size_t>(got) < lead_skip + take) {
+                    return false;
+                }
+                std::memcpy(out + done, direct_bounce_ + lead_skip, take);
+                done += take;
+            }
+            return true;
+        }
         uint8_t* out = static_cast<uint8_t*>(dst);
         size_t done = 0;
         while (done < nbytes) {
@@ -329,14 +388,24 @@ public:
     const uint8_t* data() const noexcept { return data_; }
     uint64_t size() const noexcept { return size_; }
     bool is_mapped() const noexcept { return mapped_; }
+#ifdef _WIN32
+    bool is_direct_io() const noexcept { return direct_file_ != INVALID_HANDLE_VALUE && direct_bounce_ != nullptr; }
+#else
+    bool is_direct_io() const noexcept { return false; }
+#endif
 
 private:
     const uint8_t* data_ = nullptr;
     uint64_t size_ = 0;
     bool mapped_ = false;
 #ifdef _WIN32
+    static constexpr size_t kWinDirectSectorAlign = 4096u;
+    static constexpr size_t kWinDirectBounceBytes = 4u << 20;
     HANDLE file_ = INVALID_HANDLE_VALUE;
     HANDLE mapping_ = nullptr;
+    HANDLE direct_file_ = INVALID_HANDLE_VALUE;
+    uint8_t* direct_bounce_ = nullptr;
+    mutable std::unique_ptr<std::mutex> direct_mu_;
 #else
     int fd_ = -1;
 #endif

@@ -5,7 +5,11 @@
 
 #include "glimmer_vision_cuda.hpp"
 
+#ifdef STRATA_USE_HIP
+#include "hip/glimmer_hip_compat.hpp"
+#else
 #include <cuda_runtime.h>
+#endif
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
