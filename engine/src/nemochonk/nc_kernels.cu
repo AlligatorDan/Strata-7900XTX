@@ -10074,6 +10074,109 @@ void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_v
     k_argmax_f32_p2<<<1, 32, 0, stream>>>(d_out_val + 1, d_out_id + 1, blocks, d_out_id, d_out_val);
 }
 
+// Phase 13D: Single-pass online softmax argmax + top-1 probability p_max for confidence-calibrated MTP early stop.
+__device__ __forceinline__ void d_online_softmax_merge(float& bv, int32_t& bi, float& bs,
+                                                       float ov, int32_t oi, float os) {
+    if (os <= 0.0f) return;
+    if (bs <= 0.0f) {
+        bv = ov; bi = oi; bs = os;
+    } else if (ov > bv || (ov == bv && oi < bi)) {
+        bs = os + bs * __expf(bv - ov);
+        bv = ov; bi = oi;
+    } else {
+        bs = bs + os * __expf(ov - bv);
+    }
+}
+
+__global__ void k_argmax_conf_f32_p1(const float* __restrict__ logits, int V, float inv_temp,
+                                     float* __restrict__ blk_val, int32_t* __restrict__ blk_idx,
+                                     float* __restrict__ blk_sum) {
+    __shared__ float   s_val[8];
+    __shared__ int32_t s_idx[8];
+    __shared__ float   s_sum[8];
+    const int tid    = threadIdx.x;
+    const int gid    = blockIdx.x * blockDim.x + tid;
+    const int stride = gridDim.x * blockDim.x;
+
+    float   bv = -FLT_MAX;
+    int32_t bi = 0;
+    float   bs = 0.0f;
+    for (int i = gid; i < V; i += stride) {
+        const float v = logits[i];
+        if (!isfinite(v)) continue;
+        const float vs = v * inv_temp;
+        if (!isfinite(vs)) continue;
+        if (bs <= 0.0f) {
+            bv = vs; bi = i; bs = 1.0f;
+        } else if (vs > bv || (vs == bv && i < bi)) {
+            bs = bs * __expf(bv - vs) + 1.0f;
+            bv = vs; bi = i;
+        } else {
+            bs += __expf(vs - bv);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        const float   os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
+        d_online_softmax_merge(bv, bi, bs, ov, oi, os);
+    }
+    const int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) { s_val[wid] = bv; s_idx[wid] = bi; s_sum[wid] = bs; }
+    __syncthreads();
+    if (wid == 0) {
+        float   wv = (lane < 8) ? s_val[lane] : -FLT_MAX;
+        int32_t wi = (lane < 8) ? s_idx[lane] : 0;
+        float   ws = (lane < 8) ? s_sum[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+            const float   os = __shfl_xor_sync(0xFFFFFFFFu, ws, off);
+            d_online_softmax_merge(wv, wi, ws, ov, oi, os);
+        }
+        if (lane == 0) {
+            blk_val[blockIdx.x] = wv;
+            blk_idx[blockIdx.x] = wi;
+            blk_sum[blockIdx.x] = ws;
+        }
+    }
+}
+
+__global__ void k_argmax_conf_f32_p2(const float* __restrict__ blk_val, const int32_t* __restrict__ blk_idx,
+                                     const float* __restrict__ blk_sum, int n,
+                                     int32_t* __restrict__ out_id, float* __restrict__ out_prob) {
+    const int tid = threadIdx.x;
+    float   bv = (tid < n) ? blk_val[tid] : -FLT_MAX;
+    int32_t bi = (tid < n) ? blk_idx[tid] : 0;
+    float   bs = (tid < n) ? blk_sum[tid] : 0.0f;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        const float   os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
+        d_online_softmax_merge(bv, bi, bs, ov, oi, os);
+    }
+    if (tid == 0) {
+        *out_id   = bi;
+        *out_prob = (bs > 0.0f) ? fminf(1.0f, fmaxf(0.0f, 1.0f / bs)) : 0.0f;
+    }
+}
+
+void nc_argmax_conf_f32(const float* logits, int V, float inv_temp,
+                        int32_t* d_out_id, float* d_out_val, cudaStream_t stream) {
+    if (V <= 0) return;
+    const float it = (inv_temp > 0.0f && std::isfinite(inv_temp))
+        ? std::clamp(inv_temp, 1e-3f, 100.0f)
+        : 1.0f;
+    constexpr int blocks = 32;
+    k_argmax_conf_f32_p1<<<blocks, 256, 0, stream>>>(
+        logits, V, it, d_out_val + 1, d_out_id + 1, d_out_val + 1 + blocks);
+    k_argmax_conf_f32_p2<<<1, 32, 0, stream>>>(
+        d_out_val + 1, d_out_id + 1, d_out_val + 1 + blocks, blocks, d_out_id, d_out_val);
+}
+
 __global__ void k_argmax_f32_p1_batched(const float* __restrict__ logits, int V,
                                         float* __restrict__ blk_val, int32_t* __restrict__ blk_idx) {
     __shared__ float s_val[8];

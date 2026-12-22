@@ -7706,6 +7706,107 @@ static bool test_phase13c_gdp_wmma_wy() {
 #endif
 }
 
+static bool test_phase13d_argmax_conf() {
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreate(&stream) != cudaSuccess) return false;
+    bool ok = true;
+    const int Vmax = 262144;
+    float* d_logits = nullptr;
+    int32_t* d_id = nullptr;
+    float* d_val = nullptr;
+    cudaMalloc(&d_logits, (size_t)Vmax * sizeof(float));
+    cudaMalloc(&d_id, 512 * sizeof(int32_t));
+    cudaMalloc(&d_val, 512 * sizeof(float));
+
+    struct Case { const char* name; int V; float inv_temp; int mode; };
+    const Case cases[] = {
+        {"sharp_32k_t1",   32768,  1.0f,         0},
+        {"sharp_32k_t07",  32768,  1.0f / 0.7f,  0},
+        {"flat_32k",       32768,  1.0f,         1},
+        {"shift_pos1e4",   32768,  1.0f,         2},
+        {"shift_neg1e4",   32768,  1.0f,         3},
+        {"tie_lowest_idx", 32768,  1.0f,         4},
+        {"nan_inf_mix",    32768,  1.0f,         5},
+        {"full_262k_t07", 262144,  1.0f / 0.7f,  0},
+    };
+    std::mt19937 rng(1337);
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+    for (const auto& tc : cases) {
+        std::vector<float> h((size_t)tc.V);
+        for (int i = 0; i < tc.V; ++i) h[(size_t)i] = dist(rng);
+        if (tc.mode == 0) {
+            h[12345 % tc.V] = 15.0f;
+            h[23456 % tc.V] = 14.2f;
+        } else if (tc.mode == 1) {
+            for (int i = 0; i < tc.V; ++i) h[(size_t)i] *= 0.25f;
+        } else if (tc.mode == 2) {
+            for (int i = 0; i < tc.V; ++i) h[(size_t)i] += 10000.0f;
+            h[7777] = 10012.5f;
+        } else if (tc.mode == 3) {
+            for (int i = 0; i < tc.V; ++i) h[(size_t)i] -= 10000.0f;
+            h[9999] = -9988.0f;
+        } else if (tc.mode == 4) {
+            h[4096] = 14.0f;
+            h[20000] = 14.0f;
+        } else if (tc.mode == 5) {
+            h[0] = std::numeric_limits<float>::quiet_NaN();
+            h[17] = -std::numeric_limits<float>::infinity();
+            h[100] = std::numeric_limits<float>::infinity();
+            h[1234] = 11.5f;
+        }
+
+        // Exact FP64 reference
+        double ref_max = -1e300;
+        int32_t ref_id = 0;
+        bool any = false;
+        for (int i = 0; i < tc.V; ++i) {
+            if (!std::isfinite(h[(size_t)i])) continue;
+            const double vs = (double)h[(size_t)i] * (double)tc.inv_temp;
+            if (!any || vs > ref_max) { ref_max = vs; ref_id = i; any = true; }
+        }
+        double ref_sum = 0.0;
+        for (int i = 0; i < tc.V; ++i) {
+            if (!std::isfinite(h[(size_t)i])) continue;
+            ref_sum += std::exp((double)h[(size_t)i] * (double)tc.inv_temp - ref_max);
+        }
+        const double ref_p = (ref_sum > 0.0) ? (1.0 / ref_sum) : 0.0;
+
+        cudaMemcpyAsync(d_logits, h.data(), (size_t)tc.V * sizeof(float), cudaMemcpyHostToDevice, stream);
+        nc_argmax_conf_f32(d_logits, tc.V, tc.inv_temp, d_id, d_val, stream);
+        int32_t gpu_id = -1;
+        float gpu_p = -1.0f;
+        cudaMemcpyAsync(&gpu_id, d_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(&gpu_p, d_val, sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        const double err_p = std::abs((double)gpu_p - ref_p);
+        const bool pass = (gpu_id == ref_id) && std::isfinite(gpu_p) && (err_p < 1e-5);
+        if (!pass) ok = false;
+        std::printf("[%s] Phase 13D argmax_conf (%s): id=%d/%d p_max=%.7f/%.7f err=%.2e\n",
+                    pass ? "PASS" : "FAIL", tc.name, gpu_id, ref_id, gpu_p, ref_p, err_p);
+    }
+
+    // Latency microbench at draft_vocab=32768
+    {
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        nc_argmax_conf_f32(d_logits, 32768, 1.0f, d_id, d_val, stream);
+        cudaStreamSynchronize(stream);
+        cudaEventRecord(e0, stream);
+        for (int r = 0; r < 200; ++r) nc_argmax_conf_f32(d_logits, 32768, 1.0f, d_id, d_val, stream);
+        cudaEventRecord(e1, stream);
+        cudaEventSynchronize(e1);
+        float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+        std::printf("[BENCH] Phase 13D nc_argmax_conf_f32 V=32768 (x200): %.2f ms (%.2f us/call)\n",
+                    ms, ms * 1000.0f / 200.0f);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+    }
+
+    cudaFree(d_logits); cudaFree(d_id); cudaFree(d_val);
+    cudaStreamDestroy(stream);
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -7785,6 +7886,7 @@ int main(int argc, char** argv) {
     run_t(test_phase12_kernels);
     run_t(test_phase13a_w2_colmajor);
     run_t(test_phase13c_gdp_wmma_wy);
+    run_t(test_phase13d_argmax_conf);
     std::printf("[SUMMARY] passed=%d failed=%d skipped=%d (total=%d)\n",
                 n_pass, n_fail, n_skip, n_pass + n_fail + n_skip);
     std::printf("ALL UNIT TESTS: %s\n", (n_fail == 0) ? "PASS" : "FAIL");

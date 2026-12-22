@@ -658,6 +658,40 @@ static bool nc_decode_mailbox_enabled() {
     return on;
 }
 
+// Phase 13D: confidence-calibrated early-stop MTP drafting (opt-in until same-day A/B proves faster).
+// STRATA_NC_MTP_CONF_STOP (0.0 = off; e.g. 0.45): stop drafting early if draft top-1 prob p_max < thresh.
+static float nc_mtp_conf_stop() {
+    static const float val = []() {
+        const char* v = std::getenv("STRATA_NC_MTP_CONF_STOP");
+        if (!v || !v[0]) return 0.0f;
+        const float f = std::strtof(v, nullptr);
+        return (std::isfinite(f) && f > 0.0f) ? std::min(f, 0.99f) : 0.0f;
+    }();
+    return val;
+}
+
+// STRATA_NC_MTP_CONF_CUM (0.0 = off; e.g. 0.25): stop drafting early if prod_{j<=d} p_max_j < thresh.
+static float nc_mtp_conf_cum_stop() {
+    static const float val = []() {
+        const char* v = std::getenv("STRATA_NC_MTP_CONF_CUM");
+        if (!v || !v[0]) return 0.0f;
+        const float f = std::strtof(v, nullptr);
+        return (std::isfinite(f) && f > 0.0f) ? std::min(f, 0.99f) : 0.0f;
+    }();
+    return val;
+}
+
+// Phase 13D: multi-swap async LRU decode promotion cap per step (STRATA_NC_DECODE_PROMO_CAP, default 1, max 8).
+static int nc_decode_promo_cap() {
+    static const int val = []() {
+        const char* v = std::getenv("STRATA_NC_DECODE_PROMO_CAP");
+        if (!v || !v[0]) return 1;
+        const int n = std::atoi(v);
+        return std::clamp(n, 1, 8);
+    }();
+    return val;
+}
+
 // WDDM kick cadence in mailbox mode (STRATA_NC_MB_KICK: 0=none until end, 1=kick once after MoE layer 0, N>1=every N MoE layers).
 static int nc_decode_mailbox_kick() {
     static const int val = []() {
@@ -976,6 +1010,7 @@ struct GpuCtx {
     float*         d_cand_val = nullptr;
     int32_t*       d_cand_id = nullptr;
     int32_t*       h_argmax_id = nullptr;
+    float*         h_argmax_val = nullptr;
     int32_t*       h_cand_cnt = nullptr;
     float*         h_cand_val = nullptr;
     int32_t*       h_cand_id = nullptr;
@@ -1311,6 +1346,7 @@ struct GpuCtx {
         free_host(h_grp_pkt);
         free_host(h_router_d2h);
         free_host(h_argmax_id);
+        free_host(h_argmax_val);
         free_host(h_cand_cnt);
         free_host(h_cand_val);
         free_host(h_cand_id);
@@ -5157,8 +5193,13 @@ struct NcEngine::Impl {
             }
 
             const int cur_moe_idx = promo_layer_seen++;
-            const bool layer_turn_ok = (cur_moe_idx >= promo_layer_cursor);
-            if (promote_thresh > 0 && decode_promos_this_step < 1 && layer_turn_ok &&
+            const int promo_cap = nc_decode_promo_cap();
+            const int n_moe_tot = std::max(1, (int)mb_step_layers.size());
+            const bool layer_turn_ok = (promo_cap >= n_moe_tot) ||
+                                       (cur_moe_idx >= promo_layer_cursor) ||
+                                       (promo_layer_cursor + promo_cap > n_moe_tot &&
+                                        cur_moe_idx < (promo_layer_cursor + promo_cap) - n_moe_tot);
+            if (promote_thresh > 0 && decode_promos_this_step < promo_cap && layer_turn_ok &&
                 best_cand >= 0 && m.vram_slots > 0 && !m.promo_in_flight && m.promo_ev != nullptr) {
                 const int ri = g.promo_ring_cur;
                 if (g.h_promo_ring[ri] != nullptr && cudaEventQuery(g.promo_ring_ev[ri]) == cudaSuccess) {
@@ -6432,8 +6473,13 @@ struct NcEngine::Impl {
         // across steps so early layers do not starve later layers, and require the candidate to be hotter
         // than its victim unless the victim has been cold for > 128 clocks.
         const int cur_moe_idx = promo_layer_seen++;
-        const bool layer_turn_ok = (T >= 32) || (cur_moe_idx >= promo_layer_cursor);
-        const bool decode_promo_paced = (T <= 6 && (decode_promos_this_step >= 1 || !layer_turn_ok));
+        const int promo_cap = nc_decode_promo_cap();
+        const int n_moe_tot = std::max(1, cfg.num_moe_layers);
+        const bool layer_turn_ok = (T >= 32) || (promo_cap >= n_moe_tot) ||
+                                   (cur_moe_idx >= promo_layer_cursor) ||
+                                   (promo_layer_cursor + promo_cap > n_moe_tot &&
+                                    cur_moe_idx < (promo_layer_cursor + promo_cap) - n_moe_tot);
+        const bool decode_promo_paced = (T <= 6 && (decode_promos_this_step >= promo_cap || !layer_turn_ok));
         if (!decode_promo_paced && !plan.promote_candidates.empty() && m.vram_slots > 0 && !m.promo_in_flight && m.promo_ev != nullptr) {
             const int max_b = (T >= 32) ? std::min<int>((int)plan.promote_candidates.size(), MoeLayerWeights::MAX_PROMO_BATCH) : 1;
             const uint64_t safe_ts_cap = (T >= 32) ? plan.pre_chunk_lru
@@ -7781,6 +7827,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>((size_t)GpuCtx::CAND_BATCH_CAP * GpuCtx::CAND_ID_STRIDE, err))) return false;
         placement_.scratch_gib[(size_t)(n_gpus - 1)] += (double)(gl.tracked_alloc_bytes - tr_out_sc0) / (1024.0 * 1024.0 * 1024.0);
         NC_CUDA_CHECK(cudaMallocHost(&gl.h_argmax_id, (size_t)16 * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMallocHost(&gl.h_argmax_val, (size_t)16 * sizeof(float)));
         NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_cnt, (size_t)GpuCtx::CAND_BATCH_CAP * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_val, (size_t)GpuCtx::CAND_BATCH_CAP * GpuCtx::CAND_MAX * sizeof(float)));
         NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_id,  (size_t)GpuCtx::CAND_BATCH_CAP * GpuCtx::CAND_ID_STRIDE * sizeof(int32_t)));
@@ -10224,7 +10271,7 @@ bool NcEngine::forward_batch_slots_impl(const int* slot_ids, const int* token_id
     const bool fuse_wr = nc_fuse_wideres_enabled();
     impl_->decode_promos_this_step = 0;
     impl_->promo_layer_seen = 0;
-    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + 1) % std::max(1, cfg_.num_moe_layers);
+    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + nc_decode_promo_cap()) % std::max(1, cfg_.num_moe_layers);
     const int bp_mode = nc_batch_promote_mode();
     const int batch_promo_thresh = (opts_.promote_thresh > 0 && bp_mode > 0)
         ? ((bp_mode == 1) ? (opts_.promote_thresh * B) : opts_.promote_thresh) : 0;
@@ -10683,7 +10730,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             impl_->decode_promos_this_step = 0;
             impl_->promo_layer_seen = 0;
             if (chunk <= 8) {
-                impl_->promo_layer_cursor = (impl_->promo_layer_cursor + 1) % std::max(1, cfg_.num_moe_layers);
+                impl_->promo_layer_cursor = (impl_->promo_layer_cursor + nc_decode_promo_cap()) % std::max(1, cfg_.num_moe_layers);
             }
         }
         const bool fuse_wr = nc_fuse_wideres_enabled();
@@ -11091,7 +11138,7 @@ bool NcEngine::step_mtp_impl(int slot, int last_token, int depth, const NcSampli
     impl_->arena_ensure_decode_refilled(cfg_);
     impl_->decode_promos_this_step = 0;
     impl_->promo_layer_seen = 0;
-    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + 1) % std::max(1, cfg_.num_moe_layers);
+    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + nc_decode_promo_cap()) % std::max(1, cfg_.num_moe_layers);
     struct SpecScopeGuard {
         bool& flag;
         explicit SpecScopeGuard(bool& f) : flag(f) { flag = true; }
@@ -11113,9 +11160,24 @@ bool NcEngine::step_mtp_impl(int slot, int last_token, int depth, const NcSampli
     depth = std::min(std::max(0, depth), max_spec_drafts);
     const bool have_lookup = (impl_->suffix_of(slot) != nullptr && opts_.lookup_min_match > 0 && max_spec_drafts > 0);
     const bool mtp_owned_ready = (impl_->mtp.loaded && impl_->mtp.pos_of(slot) >= 0);
+    const float conf_stop = nc_mtp_conf_stop();
+    const float conf_cum  = nc_mtp_conf_cum_stop();
+    const bool use_conf_early_stop = (conf_stop > 0.0f || conf_cum > 0.0f);
     int req_depth = depth;
     if (opts_.mtp_adaptive && mtp_owned_ready && depth > 1) {
-        if (nc_mtp_cost_adaptive_enabled()) {
+        if (use_conf_early_stop) {
+            // Confidence early-stop adapts draft count per token: keep full depth ceiling unless cooled down!
+            if (impl_->mtp_eff_depth == 0) {
+                if (++impl_->mtp_cooldown >= 16) {
+                    impl_->mtp_cooldown = 0;
+                    req_depth = depth;
+                } else {
+                    req_depth = 0;
+                }
+            } else {
+                req_depth = depth;
+            }
+        } else if (nc_mtp_cost_adaptive_enabled()) {
             // Seed each depth 1..depth once so we have real measured wall-clock ms per depth, then maximize E[tok]/ms!
             int unmeasured = 0;
             for (int d = 1; d <= depth; ++d) {
@@ -11226,6 +11288,8 @@ bool NcEngine::step_mtp_impl(int slot, int last_token, int depth, const NcSampli
         if (draft_vocab_cap >= 1024 && draft_w.N >= 65536 && draft_vocab_cap < draft_w.N) {
             draft_w.N = draft_vocab_cap;
         }
+        const float draft_inv_temp = (sp && sp->temp > 0.0f) ? (1.0f / sp->temp) : 1.0f;
+        float cum_p = 1.0f;
         for (int d = 0; d < req_depth; ++d) {
             const int cur_mp = m.pos_of(slot);
             if (mc_slot.ring_window <= 0 && cur_mp >= opts_.max_ctx) break;
@@ -11240,14 +11304,29 @@ bool NcEngine::step_mtp_impl(int slot, int last_token, int depth, const NcSampli
             const int sp_dlm = impl_->prof.begin_gpu(Impl::ProfStage::MtpDraft, gl.dev_id, gl.stream, true);
             const uint8_t* draft_lm_q8 = nc_qtype_is_kquant(draft_w.qtype) ? gl.d_act_q8 : nullptr;
             nc_linear_f32(gl.cublas, gl.d_final_h, draft_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, draft_lm_q8, gl.d_act_q8, gl.fp8_deq_elems);
-            nc_argmax_f32(gl.d_logits, draft_w.N, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            const bool want_conf = use_conf_early_stop && (d + 1 < req_depth);
+            if (want_conf) {
+                nc_argmax_conf_f32(gl.d_logits, draft_w.N, draft_inv_temp, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            } else {
+                nc_argmax_f32(gl.d_logits, draft_w.N, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            }
             impl_->prof.end_gpu(sp_dlm, gl.stream);
             cudaMemcpyAsync(gl.h_argmax_id, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+            if (want_conf) {
+                cudaMemcpyAsync(gl.h_argmax_val, gl.d_argmax_val, sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
+            }
             cudaStreamSynchronize(gl.stream);
             if (impl_->prof.enabled) impl_->prof.drain_gpu();
             const int pred = gl.h_argmax_id[0];
             draft_ids.push_back(pred);
             cur_tok = pred;
+            if (want_conf) {
+                const float p_max = gl.h_argmax_val[0];
+                cum_p *= p_max;
+                if ((conf_stop > 0.0f && p_max < conf_stop) || (conf_cum > 0.0f && cum_p < conf_cum)) {
+                    break;
+                }
+            }
         }
     }
 
@@ -11607,7 +11686,7 @@ bool NcEngine::forward_batch_verify_impl(const int* slot_ids, const int* positio
     const bool fuse_wr = nc_fuse_wideres_enabled();
     impl_->decode_promos_this_step = 0;
     impl_->promo_layer_seen = 0;
-    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + 1) % std::max(1, cfg_.num_moe_layers);
+    impl_->promo_layer_cursor = (impl_->promo_layer_cursor + nc_decode_promo_cap()) % std::max(1, cfg_.num_moe_layers);
     const int bp_mode = nc_batch_promote_mode();
     const int batch_promo_thresh = (opts_.promote_thresh > 0 && bp_mode > 0)
         ? ((bp_mode == 1) ? (opts_.promote_thresh * T_tot) : opts_.promote_thresh) : 0;

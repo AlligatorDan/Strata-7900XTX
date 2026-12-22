@@ -673,6 +673,10 @@ inline float nc_u23_to_open_u01(uint32_t bits23) noexcept {
 
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_argmax_f32_batched(const float* logits, int V, int B, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
+// Phase 13D: single-pass online softmax argmax + top-1 probability p_max (d_out_id[0]=id, d_out_val[0]=p_max).
+// Uses d_out_id[1..32] and d_out_val[1..64] as scratch (requires >=33 ints in d_out_id and >=65 floats in d_out_val).
+void nc_argmax_conf_f32(const float* logits, int V, float inv_temp,
+                        int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,
                           int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
