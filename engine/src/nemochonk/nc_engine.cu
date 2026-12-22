@@ -186,6 +186,8 @@ struct MoeLayerWeights {
     // Per-layer expert geometry & format (MXFP4, K-quant Q4_K/Q6_K/Q5_K/Q3_K/Q8_0, or Strata S_K!)
     ExpertBytes eb;
     bool is_kquant = false;
+    bool w2_colmajor = false;     // Phase 13A: Split-64 piece-blocked column-major MXFP4 W2 in Host RAM (CPU zero-skip)
+    bool gpu_w2_colmajor = false; // Optional GPU VRAM colmajor W2 (default false = Hybrid Host-ColMajor + GPU-RowMajor!)
     NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
     NcQuantType w2_qtype = NcQuantType::MXFP4_OCP;
     std::string gguf_up_exps;
@@ -679,6 +681,28 @@ static int nc_batch_spec_mode() {
     return val;
 }
 
+// Phase 13A: Hybrid Split-64 column-major MXFP4 W2 in Host RAM (exact ReLU^2 zero-skipping on CPU)
+// paired with Row-Major W2 in GPU VRAM (uint4 + v_dot2_f32_bf16 + WMMA + 3.5us GPU repack on copy_stream).
+// STRATA_NC_W2_COLMAJOR: default ON (measured +15% B=4 decode & +11-22% solo MTP); 0=row-major baseline.
+// STRATA_NC_W2_COLMAJOR_GPU=1 forces GPU colmajor too (opt-in).
+static bool nc_w2_colmajor_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("STRATA_NC_W2_COLMAJOR");
+        if (!v || !v[0]) return true;
+        return v[0] != '0';
+    }();
+    return on;
+}
+
+static bool nc_w2_colmajor_gpu_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("STRATA_NC_W2_COLMAJOR_GPU");
+        if (!v || !v[0]) return false;
+        return v[0] != '0';
+    }();
+    return on;
+}
+
 static uint64_t nc_decode_mailbox_timeout_ns() {
     static const uint64_t val = []() {
         const char* v = std::getenv("STRATA_NC_MB_TIMEOUT_MS");
@@ -793,6 +817,8 @@ struct GpuCtx {
     uint8_t*    h_promo_ring[PROMO_RING] = {};
     cudaEvent_t promo_ring_ev[PROMO_RING] = {};
     int         promo_ring_cur = 0;
+    uint8_t*    d_w2_repack_tmp = nullptr; // 1.67 MiB scratch for 3.5us GPU colmajor->rowmajor repack on copy_stream
+    size_t      w2_repack_tmp_bytes = 0;
 
     float* d_streams = nullptr;
     __nv_bfloat16* d_emb_in = nullptr;
@@ -1227,6 +1253,8 @@ struct GpuCtx {
         cold_stage_eb_bytes = 0;
         cold_stage_max_tasks = 0;
         cold_stage_max_groups = 0;
+        d_w2_repack_tmp = nullptr;
+        w2_repack_tmp_bytes = 0;
         tracked_alloc_bytes = 0;
         init_free_vram = 0;
         moe_inter_cap = 0;
@@ -1416,6 +1444,8 @@ struct NcEngine::Impl {
     bool in_spec_step = false;
     ExpertBytes eb;
     size_t max_eb_total = 0;
+    int arena_repack_L = 0;
+    int arena_repack_I = 0;
     std::vector<GpuCtx> gpus;
     std::vector<BlockWeights> blocks;
     std::vector<GdpState> gdp_states;
@@ -2210,6 +2240,49 @@ struct NcEngine::Impl {
         g.arena_exp_limit = new_limit;
     }
 
+    // Phase 13A Hybrid Host-ColMajor + GPU-RowMajor H2D upload helper (always serialized on stream).
+    // When host holds Split-64 colmajor W2 and GPU holds Row-Major W2, copies W1+S1 directly to dst_gpu_base,
+    // stages W2+S2 through 1.67 MiB d_w2_repack_tmp, and repacks colmajor->rowmajor on GPU in ~3.5 us!
+    static void copy_expert_h2d_async(GpuCtx& g, const MoeLayerWeights& m,
+                                      uint8_t* dst_gpu_base, const uint8_t* h_src,
+                                      int L, int I, cudaStream_t stream) {
+        if (m.w2_colmajor && !m.gpu_w2_colmajor && g.d_w2_repack_tmp != nullptr &&
+            g.w2_repack_tmp_bytes >= m.eb.w2_packed + m.eb.w2_scale) {
+            const size_t w1_tot = m.eb.w1_packed + m.eb.w1_scale;
+            const size_t w2_tot = m.eb.w2_packed + m.eb.w2_scale;
+            cudaMemcpyAsync(dst_gpu_base, h_src, w1_tot, cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(g.d_w2_repack_tmp, h_src + w1_tot, w2_tot, cudaMemcpyHostToDevice, stream);
+            nc_mxfp4_w2_colmajor_to_rowmajor(
+                g.d_w2_repack_tmp, g.d_w2_repack_tmp + m.eb.w2_packed,
+                dst_gpu_base + w1_tot, dst_gpu_base + w1_tot + m.eb.w2_packed,
+                L, I, stream);
+        } else {
+            cudaMemcpyAsync(dst_gpu_base, h_src, m.eb.total(), cudaMemcpyHostToDevice, stream);
+        }
+    }
+
+    static void repack_expert_w2_gpu_inplace(GpuCtx& g, const MoeLayerWeights& m,
+                                             uint8_t* d_slot_base, int L, int I, cudaStream_t stream) {
+        if (!(m.w2_colmajor && !m.gpu_w2_colmajor && g.d_w2_repack_tmp != nullptr &&
+              g.w2_repack_tmp_bytes >= m.eb.w2_packed + m.eb.w2_scale)) return;
+        const size_t w1_tot = m.eb.w1_packed + m.eb.w1_scale;
+        const size_t w2_tot = m.eb.w2_packed + m.eb.w2_scale;
+        nc_mxfp4_w2_colmajor_to_rowmajor(
+            d_slot_base + w1_tot, d_slot_base + w1_tot + m.eb.w2_packed,
+            g.d_w2_repack_tmp, g.d_w2_repack_tmp + m.eb.w2_packed,
+            L, I, stream);
+        cudaMemcpyAsync(d_slot_base + w1_tot, g.d_w2_repack_tmp, w2_tot, cudaMemcpyDeviceToDevice, stream);
+    }
+
+    static bool ensure_w2_repack_tmp(GpuCtx& g, size_t need_bytes, std::string& err) {
+        if (need_bytes == 0 || g.w2_repack_tmp_bytes >= need_bytes) return true;
+        cudaSetDevice(g.dev_id);
+        g.d_w2_repack_tmp = g.dev_alloc<uint8_t>(need_bytes, err);
+        if (!g.d_w2_repack_tmp) return false;
+        g.w2_repack_tmp_bytes = need_bytes;
+        return true;
+    }
+
     void arena_step_refill(GpuCtx& g, int E, int max_slots, bool blocking_burst = false) {
         if (!g.arena_active) return;
         arena_commit_refill(g, E, /*wait_all=*/false);
@@ -2282,9 +2355,8 @@ struct NcEngine::Impl {
             MoeLayerWeights* m = g.arena_moes[(size_t)mi];
             auto& op = g.arena_refill[ri];
             std::memcpy(op.h_buf, m->host_w1_p(e), g.arena_slot_stride);
-            cudaMemcpyAsync(g.d_arena + (size_t)gslot * g.arena_slot_stride,
-                            op.h_buf, g.arena_slot_stride,
-                            cudaMemcpyHostToDevice, g.copy_stream);
+            copy_expert_h2d_async(g, *m, g.d_arena + (size_t)gslot * g.arena_slot_stride,
+                                  op.h_buf, arena_repack_L, arena_repack_I, g.copy_stream);
             cudaEventRecord(op.ev, g.copy_stream);
             op.in_flight = true;
             op.moe_idx   = mi;
@@ -2581,8 +2653,8 @@ struct NcEngine::Impl {
             }
             auto& op = g.arena_refill[ri];
             std::memcpy(op.h_buf, m->host_w1_p(c.e), g.arena_slot_stride);
-            cudaMemcpyAsync(g.d_arena + (size_t)best_sl * g.arena_slot_stride,
-                            op.h_buf, g.arena_slot_stride, cudaMemcpyHostToDevice, g.copy_stream);
+            copy_expert_h2d_async(g, *m, g.d_arena + (size_t)best_sl * g.arena_slot_stride,
+                                  op.h_buf, arena_repack_L, arena_repack_I, g.copy_stream);
             cudaEventRecord(op.ev, g.copy_stream);
             op.in_flight = true;
             m->expert_to_slot[(size_t)c.e] = best_sl;
@@ -3229,6 +3301,8 @@ struct NcEngine::Impl {
         }
 
         m.vram_slots = std::min(slots, (int)mxfp4_ids.size());
+        m.w2_colmajor = nc_w2_colmajor_enabled() && ((L & 127) == 0) && ((I & 31) == 0);
+        m.gpu_w2_colmajor = m.w2_colmajor && nc_w2_colmajor_gpu_enabled();
         m.slot_to_expert.assign((size_t)m.vram_slots, -1);
         m.slot_last_use.assign((size_t)m.vram_slots, 0);
 
@@ -3304,6 +3378,14 @@ struct NcEngine::Impl {
                             !st.read_named_raw(ep + ".w2.weight_scale", m.host_arena.get() + sl.s2_off, eb.w2_scale,  lerr)) {
                             terrs[(size_t)t] = lerr; return;
                         }
+                        if (m.w2_colmajor) {
+                            std::vector<uint8_t> tmp_p(eb.w2_packed), tmp_s(eb.w2_scale);
+                            nc_dq::repack_ocp_mxfp4_w2_row_to_colmajor(
+                                m.host_arena.get() + sl.w2_off, m.host_arena.get() + sl.s2_off,
+                                tmp_p.data(), tmp_s.data(), L, I);
+                            std::memcpy(m.host_arena.get() + sl.w2_off, tmp_p.data(), eb.w2_packed);
+                            std::memcpy(m.host_arena.get() + sl.s2_off, tmp_s.data(), eb.w2_scale);
+                        }
                     } else {
                         const char* suf = (sl.fmt == ExpertFmt::S4_K) ? ".s4k" : (sl.fmt == ExpertFmt::S3_K ? ".s3k" : ".s2k");
                         size_t w1b = sl.w2_off - sl.w1_off;
@@ -3323,10 +3405,18 @@ struct NcEngine::Impl {
         if (m.vram_slots > 0) {
             cudaSetDevice(g.dev_id);
             if (!skip_host_for_vram) {
+                if (m.w2_colmajor && !m.gpu_w2_colmajor) {
+                    if (!ensure_w2_repack_tmp(g, eb.w2_packed + eb.w2_scale, err)) return false;
+                }
                 for (int s = 0; s < m.vram_slots; ++s) {
                     int e = m.slot_to_expert[(size_t)s];
-                    NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, eb), m.host_w1_p(e), eb.total(), cudaMemcpyHostToDevice));
+                    if (m.w2_colmajor && !m.gpu_w2_colmajor) {
+                        copy_expert_h2d_async(g, m, m.gpu_slot_base(s, eb), m.host_w1_p(e), L, I, g.stream);
+                    } else {
+                        NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, eb), m.host_w1_p(e), eb.total(), cudaMemcpyHostToDevice));
+                    }
                 }
+                if (m.w2_colmajor && !m.gpu_w2_colmajor) NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
             } else {
                 // Parallel disk read in small 16-expert batches -> H2D -> drop staging buffer (0 permanent RAM!)
                 constexpr int BATCH = 16;
@@ -3347,6 +3437,13 @@ struct NcEngine::Impl {
                                 !st.read_named_raw(ep + ".w2.weight",       dst + eb.w1_packed + eb.w1_scale,              eb.w2_packed, lerr) ||
                                 !st.read_named_raw(ep + ".w2.weight_scale", dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, eb.w2_scale, lerr)) {
                                 berrs[(size_t)j] = lerr;
+                            } else if (m.gpu_w2_colmajor) {
+                                uint8_t* w2p = dst + eb.w1_packed + eb.w1_scale;
+                                uint8_t* w2s = w2p + eb.w2_packed;
+                                std::vector<uint8_t> tmp_p(eb.w2_packed), tmp_s(eb.w2_scale);
+                                nc_dq::repack_ocp_mxfp4_w2_row_to_colmajor(w2p, w2s, tmp_p.data(), tmp_s.data(), L, I);
+                                std::memcpy(w2p, tmp_p.data(), eb.w2_packed);
+                                std::memcpy(w2s, tmp_s.data(), eb.w2_scale);
                             }
                         });
                     }
@@ -3753,6 +3850,8 @@ struct NcEngine::Impl {
             m.eb = eb;
             m.eb.raw_w1 = (size_t)I * nc_qtype_row_bytes(q1, L);
             m.eb.raw_w2 = (size_t)L * nc_qtype_row_bytes(q2, I);
+            m.w2_colmajor = nc_w2_colmajor_enabled() && ((L & 127) == 0) && ((I & 31) == 0);
+        m.gpu_w2_colmajor = m.w2_colmajor && nc_w2_colmajor_gpu_enabled();
         } else if (nc_qtype_is_kquant(q1) && nc_qtype_is_kquant(q2)) {
             m.is_kquant = true;
             m.w1_qtype  = q1;
@@ -3786,7 +3885,7 @@ struct NcEngine::Impl {
     }
 
     bool gguf_read_one_expert(const MoeLayerWeights& m, int e, const NcConfig& cfg,
-                              uint8_t* dst, std::string& err) const {
+                              uint8_t* dst, std::string& err, int colmajor_override = -1) const {
         const NcGgufDir& src = m.gguf_src ? *m.gguf_src : gguf;
         if (m.is_kquant) {
             if (!src.read_slice(m.gguf_up_exps, (uint64_t)e * m.eb.raw_w1, dst, m.eb.raw_w1, err)) return false;
@@ -3798,10 +3897,18 @@ struct NcEngine::Impl {
             if (!src.read_slice(m.gguf_down_exps, (uint64_t)e * m.eb.raw_w2, r2.data(), m.eb.raw_w2, err)) return false;
             nc_dq::convert_mxfp4_blk_to_ocp(r1.data(), dst, dst + m.eb.w1_packed,
                                             cfg.expert_hidden_dim, cfg.expert_latent_dim);
-            nc_dq::convert_mxfp4_blk_to_ocp(r2.data(),
-                                            dst + m.eb.w1_packed + m.eb.w1_scale,
-                                            dst + m.eb.w1_packed + m.eb.w1_scale + m.eb.w2_packed,
-                                            cfg.expert_latent_dim, cfg.expert_hidden_dim);
+            const bool use_cm = (colmajor_override >= 0) ? (colmajor_override != 0) : m.w2_colmajor;
+            if (use_cm) {
+                nc_dq::convert_mxfp4_blk_to_ocp_colmajor(r2.data(),
+                                                         dst + m.eb.w1_packed + m.eb.w1_scale,
+                                                         dst + m.eb.w1_packed + m.eb.w1_scale + m.eb.w2_packed,
+                                                         cfg.expert_latent_dim, cfg.expert_hidden_dim);
+            } else {
+                nc_dq::convert_mxfp4_blk_to_ocp(r2.data(),
+                                                dst + m.eb.w1_packed + m.eb.w1_scale,
+                                                dst + m.eb.w1_packed + m.eb.w1_scale + m.eb.w2_packed,
+                                                cfg.expert_latent_dim, cfg.expert_hidden_dim);
+            }
             return true;
         }
     }
@@ -3893,10 +4000,19 @@ struct NcEngine::Impl {
         if (m.vram_slots > 0) {
             cudaSetDevice(g.dev_id);
             if (!skip_host_for_vram) {
+                if (m.w2_colmajor && !m.gpu_w2_colmajor) {
+                    if (!ensure_w2_repack_tmp(g, m.eb.w2_packed + m.eb.w2_scale, err)) return false;
+                }
                 for (int s = 0; s < m.vram_slots; ++s) {
                     int e = m.slot_to_expert[(size_t)s];
-                    NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, m.eb), m.host_w1_p(e), m.eb.total(), cudaMemcpyHostToDevice));
+                    if (m.w2_colmajor && !m.gpu_w2_colmajor) {
+                        copy_expert_h2d_async(g, m, m.gpu_slot_base(s, m.eb), m.host_w1_p(e),
+                                              cfg.expert_latent_dim, cfg.expert_hidden_dim, g.stream);
+                    } else {
+                        NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, m.eb), m.host_w1_p(e), m.eb.total(), cudaMemcpyHostToDevice));
+                    }
                 }
+                if (m.w2_colmajor && !m.gpu_w2_colmajor) NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
             } else {
                 constexpr int BATCH = 16;
                 std::vector<uint8_t> stage((size_t)BATCH * m.eb.total());
@@ -3909,7 +4025,8 @@ struct NcEngine::Impl {
                         bths.emplace_back([&, j]() {
                             int e = m.slot_to_expert[(size_t)(s0 + j)];
                             std::string lerr;
-                            if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
+                            if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr,
+                                                      m.gpu_w2_colmajor ? 1 : 0)) {
                                 berrs[(size_t)j] = lerr;
                             }
                         });
@@ -3934,7 +4051,8 @@ struct NcEngine::Impl {
                     bths.emplace_back([&, j]() {
                         int e = m.peer_slot_to_expert[(size_t)(s0 + j)];
                         std::string lerr;
-                        if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
+                        if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr,
+                                                  m.gpu_w2_colmajor ? 1 : 0)) {
                             berrs[(size_t)j] = lerr;
                         }
                     });
@@ -4699,6 +4817,7 @@ struct NcEngine::Impl {
                         CpuExpertGroup& cg = groups[found];
                         cg = CpuExpertGroup{};
                         cg.fmt       = m->slices[(size_t)e].fmt;
+                        cg.w2_colmajor = m->w2_colmajor;
                         cg.w1_qtype  = m->w1_qtype;
                         cg.w2_qtype  = m->w2_qtype;
                         cg.w1_packed = m->host_w1_p(e);
@@ -4878,7 +4997,7 @@ struct NcEngine::Impl {
             g.d_mb_hot_toks, g.d_mb_hot_wts,
             g.d_moe_inter, use_w2_part ? nullptr : g.d_latent_accum,
             L, I, cfg.clamp_scale, g.stream, false, 0, g.d_mb_hot_ngrp,
-            use_w2_part ? g.d_mb_w2_part : nullptr);
+            use_w2_part ? g.d_mb_w2_part : nullptr, m.gpu_w2_colmajor);
         prof.end_gpu(sp_gpu_exp, g.stream);
 
         const int sp_lat = prof.begin_gpu(ProfStage::MoeLatentOut, g.dev_id, g.stream);
@@ -5005,9 +5124,8 @@ struct NcEngine::Impl {
                             m.slot_to_expert[(size_t)victim_slot] = -1;
                         }
                         std::memcpy(g.h_promo_ring[ri], m.host_w1_p(best_cand), m.eb.total());
-                        cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
-                                        g.h_promo_ring[ri], m.eb.total(),
-                                        cudaMemcpyHostToDevice, g.copy_stream);
+                        copy_expert_h2d_async(g, m, m.gpu_slot_base(victim_slot, m.eb),
+                                              g.h_promo_ring[ri], arena_repack_L, arena_repack_I, g.copy_stream);
                         cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
                         g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
                         m.promo_cands[0] = best_cand;
@@ -5221,6 +5339,7 @@ struct NcEngine::Impl {
                     }
                     CpuExpertGroup cg;
                     cg.fmt       = m.slices[(size_t)e].fmt;
+                    cg.w2_colmajor = m.w2_colmajor;
                     cg.w1_qtype  = m.w1_qtype;
                     cg.w2_qtype  = m.w2_qtype;
                     cg.w1_packed = m.host_w1_p(e);
@@ -5324,6 +5443,7 @@ struct NcEngine::Impl {
                 int c = (int)cb.size();
                 CpuExpertGroup cg;
                 cg.fmt       = m.slices[(size_t)e].fmt;
+                cg.w2_colmajor = m.w2_colmajor;
                 cg.w1_qtype  = m.w1_qtype;
                 cg.w2_qtype  = m.w2_qtype;
                 cg.w1_packed = m.host_w1_p(e);
@@ -5645,6 +5765,7 @@ struct NcEngine::Impl {
                             int c = (int)std::min<size_t>(step, cb.size() - i);
                             CpuExpertGroup cg;
                             cg.fmt       = m.slices[(size_t)e].fmt;
+                            cg.w2_colmajor = m.w2_colmajor;
                             cg.w1_qtype  = m.w1_qtype;
                             cg.w2_qtype  = m.w2_qtype;
                             cg.w1_packed = m.host_w1_p(e);
@@ -5775,7 +5896,7 @@ struct NcEngine::Impl {
                     nc_mxfp4_experts_gpu_batched(
                         peer.d_latent_in, pp_w1, pp_s1, pp_w2, pp_s2, pp_tk, pp_wt,
                         peer.d_moe_inter, peer.d_latent_accum,
-                        plan.n_peer_tasks, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        plan.n_peer_tasks, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream, m.gpu_w2_colmajor);
                 }
             } else {
                 cudaMemcpyAsync(peer.d_groups, peer.h_groups, (size_t)plan.n_peer_groups * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, peer.stream);
@@ -5796,11 +5917,12 @@ struct NcEngine::Impl {
                         peer.d_task_tok, peer.d_task_wt, peer.d_moe_inter, peer.d_latent_accum,
                         L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
 #if !defined(STRATA_USE_HIP)
-                        (T >= 32 && peer.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                        (T >= 32 && peer.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
 #else
                         (T >= 32 && nc_hip_has_gfx11_wmma(peer.dev_id) && nc_hip_wmma_enabled() &&
-                         !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                         !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
 #endif
+                        0, nullptr, nullptr, m.gpu_w2_colmajor);
                 }
             }
             if (peer_direct_signal) {
@@ -5931,12 +6053,12 @@ struct NcEngine::Impl {
                     }
                     nc_mxfp4_experts_gpu_batched_val(
                         g.d_latent_in, args, g.d_moe_inter, g.d_latent_accum,
-                        plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
+                        plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream, m.gpu_w2_colmajor);
                 } else {
                     nc_mxfp4_experts_gpu_batched(
                         g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
                         dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
-                        plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
+                        plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream, m.gpu_w2_colmajor);
                 }
             } else {
                 const GpuExpertGroup* hp_grps = plan.use_grp_pkt ? g.h_grp_pkt[plan.grp_pkt_slot].groups : g.h_groups;
@@ -5957,7 +6079,8 @@ struct NcEngine::Impl {
                         nc_mxfp4_experts_gpu_grouped(
                             g.d_latent_in, dp_grps + g_start + i, j - i,
                             dp_gtk, dp_gwt, g.d_moe_inter, g.d_latent_accum,
-                            L, I, cfg.clamp_scale, g.stream, use_tc_flag, tok_base);
+                            L, I, cfg.clamp_scale, g.stream, use_tc_flag, tok_base,
+                            nullptr, nullptr, m.gpu_w2_colmajor);
                         i = j;
                     }
                 };
@@ -6099,6 +6222,11 @@ struct NcEngine::Impl {
                 }
 
                 cudaMemcpyAsync(d_half, h_half, (size_t)cnt_e * eb_tot, cudaMemcpyHostToDevice, g.copy_stream);
+                if (m.w2_colmajor && !m.gpu_w2_colmajor) {
+                    for (int si = 0; si < cnt_e; ++si) {
+                        repack_expert_w2_gpu_inplace(g, m, d_half + (size_t)si * eb_tot, L, I, g.copy_stream);
+                    }
+                }
                 cudaMemcpyAsync(g.d_staged_groups[hb], dst_grps, (size_t)grp_cnt * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.copy_stream);
                 cudaMemcpyAsync(g.d_staged_tok[hb], dst_toks, (size_t)tok_off * sizeof(int32_t), cudaMemcpyHostToDevice, g.copy_stream);
                 cudaMemcpyAsync(g.d_staged_wt[hb], dst_wts, (size_t)tok_off * sizeof(float), cudaMemcpyHostToDevice, g.copy_stream);
@@ -6120,7 +6248,8 @@ struct NcEngine::Impl {
                         nc_mxfp4_experts_gpu_grouped(
                             g.d_latent_in, g.d_staged_groups[hb] + i, j - i,
                             g.d_staged_tok[hb], g.d_staged_wt[hb], g.d_moe_inter, g.d_latent_accum,
-                            L, I, cfg.clamp_scale, g.stream, true, tb);
+                            L, I, cfg.clamp_scale, g.stream, true, tb,
+                            nullptr, nullptr, m.gpu_w2_colmajor);
                         i = j;
                     }
                 }
@@ -6138,7 +6267,8 @@ struct NcEngine::Impl {
                         nc_mxfp4_experts_gpu_grouped(
                             g.d_latent_in, g.d_staged_groups[hb] + n_tc + i, j - i,
                             g.d_staged_tok[hb], g.d_staged_wt[hb], g.d_moe_inter, g.d_latent_accum,
-                            L, I, cfg.clamp_scale, g.stream, false, tb);
+                            L, I, cfg.clamp_scale, g.stream, false, tb,
+                            nullptr, nullptr, m.gpu_w2_colmajor);
                         i = j;
                     }
                 }
@@ -6267,9 +6397,8 @@ struct NcEngine::Impl {
                     m.slot_to_expert[(size_t)victim_slot] = -1;
                 }
                 std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
-                cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
-                                g.h_promo_ring[ri], m.eb.total(),
-                                cudaMemcpyHostToDevice, g.copy_stream);
+                copy_expert_h2d_async(g, m, m.gpu_slot_base(victim_slot, m.eb),
+                                      g.h_promo_ring[ri], L, I, g.copy_stream);
                 cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
                 g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
                 m.promo_cands[launched] = cand;
@@ -6390,7 +6519,7 @@ struct NcEngine::Impl {
                 gl.d_latent_in, gl.d_topk_ids, gl.d_topk_wts, m.moe.d_expert_to_slot, m.moe.d_expert_pool,
                 m.moe.eb.total(), off_s1, off_w2, off_s2, gl.d_moe_inter, gl.d_latent_accum,
                 cfg.num_experts_per_tok, cfg.num_experts, cfg.expert_latent_dim, cfg.expert_hidden_dim,
-                cfg.clamp_scale, gl.stream);
+                cfg.clamp_scale, gl.stream, 1, m.moe.gpu_w2_colmajor);
             uint8_t* lat_q8 = nc_qtype_is_kquant(m.moe.up_proj.qtype) ? gl.d_act_q8 : nullptr;
             nc_rmsnorm_f32_to_bf16(gl.d_latent_accum, m.moe.latent_norm, gl.d_latent_normed, 1,
                                    cfg.expert_latent_dim, cfg.norm_eps, gl.stream, lat_q8);
@@ -6600,7 +6729,7 @@ struct NcEngine::Impl {
             gl.d_latent_in, gl.d_topk_ids, gl.d_topk_wts, m.moe.d_expert_to_slot, m.moe.d_expert_pool,
             m.moe.eb.total(), off_s1, off_w2, off_s2, gl.d_moe_inter, gl.d_latent_accum,
             cfg.num_experts_per_tok, cfg.num_experts, cfg.expert_latent_dim, cfg.expert_hidden_dim,
-            cfg.clamp_scale, gl.stream, B);
+            cfg.clamp_scale, gl.stream, B, m.moe.gpu_w2_colmajor);
         uint8_t* lat_q8 = (B <= 6 && nc_qtype_is_kquant(m.moe.up_proj.qtype)) ? gl.d_act_q8 : nullptr;
         nc_rmsnorm_f32_to_bf16(gl.d_latent_accum, m.moe.latent_norm, gl.d_latent_normed, B,
                                cfg.expert_latent_dim, cfg.norm_eps, gl.stream, lat_q8);
@@ -7826,6 +7955,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 NC_CUDA_CHECK(cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream));
             }
         }
+        if (nc_w2_colmajor_enabled() && !nc_w2_colmajor_gpu_enabled() && impl_->max_eb_total > 0) {
+            impl_->arena_repack_L = cfg_.expert_latent_dim;
+            impl_->arena_repack_I = cfg_.expert_hidden_dim;
+            const size_t w2_need = (size_t)cfg_.expert_latent_dim * (size_t)(cfg_.expert_hidden_dim / 2) +
+                                   (size_t)cfg_.expert_latent_dim * (size_t)(cfg_.expert_hidden_dim / 32);
+            if (!Impl::ensure_w2_repack_tmp(g, w2_need, err)) return false;
+        }
         const bool want_cold_stage = (nc_prefill_gpu_cold_min() > 0 || nc_prefill_dynamic_split_enabled());
         const size_t deq_elems_for_stage = use_vram_arena ? g.prefill_fp8_deq_elems : g.fp8_deq_elems;
         if (want_cold_stage && Tmax >= 256 && impl_->max_eb_total > 0 && deq_elems_for_stage > 0) {
@@ -8191,6 +8327,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 }
                 NC_CUDA_CHECK(cudaMemcpy(g.d_arena + (size_t)s0 * eb0, up_stage.data(),
                                          (size_t)cnt * eb0, cudaMemcpyHostToDevice));
+                for (int j = 0; j < cnt; ++j) {
+                    const auto& c = placed[(size_t)(s0 + j)];
+                    MoeLayerWeights* mp = gpu_moes[(size_t)c.li].first;
+                    if (mp->w2_colmajor && !mp->gpu_w2_colmajor) {
+                        Impl::repack_expert_w2_gpu_inplace(
+                            g, *mp, g.d_arena + (size_t)(s0 + j) * eb0,
+                            cfg_.expert_latent_dim, cfg_.expert_hidden_dim, g.stream);
+                    }
+                }
+            }
+            if (nc_w2_colmajor_enabled() && !nc_w2_colmajor_gpu_enabled()) {
+                NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
             }
             int mn_sl = E, mx_sl = 0;
             int mtp_sl = -1;
@@ -8452,10 +8600,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!opts.quiet) {
-        std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | mb=%d | promote=%d | MTP=%d | eprof=%d | kv=%s idx_kv=%s | slots=%d | chunk=%d\n",
+        std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | mb=%d | w2cm=%d | promote=%d | MTP=%d | eprof=%d | kv=%s idx_kv=%s | slots=%d | chunk=%d\n",
                      load_s, impl_->cpu_pool->num_threads(), active_mxfp4_cpu_isa(), strata::quant::sk::active_sk_isa(),
                      impl_->fp8_linear_count, impl_->kquant_linear_count, impl_->kquant_expert_count, impl_->sk_expert_count,
-                     (int)impl_->p2p_ok, (int)opts.shortcut_overlap, (int)nc_decode_mailbox_enabled(), opts.promote_thresh, (int)impl_->mtp.loaded,
+                     (int)impl_->p2p_ok, (int)opts.shortcut_overlap, (int)nc_decode_mailbox_enabled(),
+                     (int)nc_w2_colmajor_enabled(), opts.promote_thresh, (int)impl_->mtp.loaded,
                      (int)placement_.eprof_loaded, nc_kv_type_name(opts.kv_type), nc_idx_kv_type_name(opts.idx_kv_type),
                      opts_.parallel_slots, opts_.max_chunk);
         for (int gi = 0; gi < n_gpus; ++gi) {

@@ -7292,6 +7292,292 @@ static bool test_phase12_kernels() {
     return ok;
 }
 
+static bool test_phase13a_w2_colmajor() {
+    bool ok = true;
+    const int L = 768;
+    const int I = 4096;
+    const float clamp_sc = 16.0f;
+    const size_t w1p_b = (size_t)I * (L / 2);
+    const size_t w1s_b = (size_t)I * (L / 32);
+    const size_t w2p_b = (size_t)L * (I / 2);
+    const size_t w2s_b = (size_t)L * (I / 32);
+    const size_t raw_w2_b = (size_t)L * (I / 32) * 17u;
+
+    std::mt19937 rng(13001);
+    std::vector<uint8_t> w1p(w1p_b), w1s(w1s_b), raw_w2(raw_w2_b);
+    for (size_t i = 0; i < w1p_b; ++i) w1p[i] = (uint8_t)(rng() & 0xFF);
+    for (size_t i = 0; i < w1s_b; ++i) w1s[i] = (uint8_t)(122 + (rng() % 5));
+    for (size_t r = 0; r < (size_t)L; ++r) {
+        for (size_t b = 0; b < (size_t)(I / 32); ++b) {
+            uint8_t* blk = raw_w2.data() + (r * (I / 32) + b) * 17u;
+            const int mod = (int)((r * 131 + b * 17) % 100);
+            blk[0] = (mod == 0) ? 0u : ((mod == 1) ? 1u : ((mod == 2) ? 255u : (uint8_t)(122 + (rng() % 5))));
+            for (int j = 0; j < 16; ++j) blk[1 + j] = (uint8_t)(rng() & 0xFF);
+        }
+    }
+
+    // 1. Direct GGUF -> colmajor vs GGUF -> rowmajor -> colmajor repack (byte-for-byte exact)
+    std::vector<uint8_t> w2p_row(w2p_b), w2s_row(w2s_b);
+    std::vector<uint8_t> w2p_cm1(w2p_b), w2s_cm1(w2s_b);
+    std::vector<uint8_t> w2p_cm2(w2p_b), w2s_cm2(w2s_b);
+    nc_dq::convert_mxfp4_blk_to_ocp(raw_w2.data(), w2p_row.data(), w2s_row.data(), L, I);
+    nc_dq::convert_mxfp4_blk_to_ocp_colmajor(raw_w2.data(), w2p_cm1.data(), w2s_cm1.data(), L, I);
+    nc_dq::repack_ocp_mxfp4_w2_row_to_colmajor(w2p_row.data(), w2s_row.data(), w2p_cm2.data(), w2s_cm2.data(), L, I);
+    const bool pack_exact = (w2p_cm1 == w2p_cm2) && (w2s_cm1 == w2s_cm2);
+    if (!pack_exact) ok = false;
+    std::printf("[%s] Phase 13A W2 colmajor GGUF direct vs OCP repack byte-exact\n",
+                pack_exact ? "PASS" : "FAIL");
+
+    // 2. Direct ISA parity on sparse (~84% zero) & all-zero inputs (AVX-512 vs AVX2 vs row-major F32)
+    {
+        std::vector<float> inter((size_t)I, 0.0f);
+        std::uniform_real_distribution<float> fdist(0.05f, 3.5f);
+        for (int c = 0; c < I; ++c) {
+            if ((rng() % 100) < 16) inter[(size_t)c] = fdist(rng);
+        }
+        const float wt = 0.37f;
+        std::vector<float> ref(L, 0.0f);
+        for (int r = 0; r < L; ++r) {
+            ref[(size_t)r] = wt * mxfp4_dot_f32_avx2(w2p_row.data() + (size_t)r * (I / 2),
+                                                     w2s_row.data() + (size_t)r * (I / 32),
+                                                     inter.data(), I);
+        }
+        std::vector<float> out_avx512(L, 0.0f), out_avx2(L, 0.0f), out_zero(L, 0.0f);
+        std::vector<float> z_inter(I, 0.0f);
+        const size_t pc_pstride = (size_t)I * 64u;
+        const size_t pc_sstride = (size_t)(I / 32) * 128u;
+        float max_512 = 0.0f, max_2 = 0.0f, max_z = 0.0f;
+        for (int pc = 0; pc < L / 128; ++pc) {
+#if defined(NC_HAVE_AVX512_TU)
+            if (nc_cpu_has_avx512()) {
+                nc_mxfp4_w2_colmajor_1tok_avx512_impl(w2p_cm1.data() + pc * pc_pstride,
+                                                      w2s_cm1.data() + pc * pc_sstride,
+                                                      inter.data(), I, wt, out_avx512.data() + pc * 128);
+                nc_mxfp4_w2_colmajor_1tok_avx512_impl(w2p_cm1.data() + pc * pc_pstride,
+                                                      w2s_cm1.data() + pc * pc_sstride,
+                                                      z_inter.data(), I, wt, out_zero.data() + pc * 128);
+            }
+#endif
+#if defined(NC_HAVE_AVX2_TU)
+            if (nc_cpu_has_avx2()) {
+                nc_mxfp4_w2_colmajor_1tok_avx2_impl(w2p_cm1.data() + pc * pc_pstride,
+                                                    w2s_cm1.data() + pc * pc_sstride,
+                                                    inter.data(), I, wt, out_avx2.data() + pc * 128);
+            }
+#endif
+        }
+        for (int r = 0; r < L; ++r) {
+            if (nc_cpu_has_avx512()) {
+                max_512 = std::max(max_512, std::fabs(out_avx512[(size_t)r] - ref[(size_t)r]));
+                max_z   = std::max(max_z, std::fabs(out_zero[(size_t)r]));
+            }
+            if (nc_cpu_has_avx2()) {
+                max_2 = std::max(max_2, std::fabs(out_avx2[(size_t)r] - ref[(size_t)r]));
+            }
+        }
+        const bool isa_ok = (max_512 < 1e-3f && max_2 < 1e-3f && max_z == 0.0f);
+        if (!isa_ok) ok = false;
+        std::printf("[%s] Phase 13A CPU colmajor W2 ISA parity (84%% zeros): max_avx512=%.6g max_avx2=%.6g all_zero=%.6g\n",
+                    isa_ok ? "PASS" : "FAIL", max_512, max_2, max_z);
+    }
+
+    // 3. Full CpuMxfp4Pool end-to-end (T=1 decode, T=4 multi-tok, T=32 fused prefill) row-major vs col-major
+    {
+        CpuMxfp4Pool pool(4);
+        std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+        for (int T : {1, 4, 32}) {
+            const int n_grps = (T == 32) ? 16 : 2;
+            std::vector<float> lat((size_t)T * L);
+            for (auto& v : lat) v = fdist(rng);
+            std::vector<int> ext_toks;
+            std::vector<float> ext_wts;
+            std::vector<CpuExpertGroup> g_row((size_t)n_grps), g_cm((size_t)n_grps);
+            for (int g = 0; g < n_grps; ++g) {
+                g_row[g].fmt = g_cm[g].fmt = ExpertFmt::MXFP4;
+                g_row[g].w1_packed = g_cm[g].w1_packed = w1p.data();
+                g_row[g].w1_scale  = g_cm[g].w1_scale  = w1s.data();
+                g_row[g].w2_packed = w2p_row.data(); g_row[g].w2_scale = w2s_row.data(); g_row[g].w2_colmajor = false;
+                g_cm[g].w2_packed  = w2p_cm1.data(); g_cm[g].w2_scale  = w2s_cm1.data(); g_cm[g].w2_colmajor  = true;
+                g_row[g].count = g_cm[g].count = T;
+                if (T <= 8) {
+                    for (int t = 0; t < T; ++t) {
+                        g_row[g].token_idx[t] = g_cm[g].token_idx[t] = t;
+                        g_row[g].weight[t] = g_cm[g].weight[t] = 0.25f + 0.05f * (float)t;
+                    }
+                } else {
+                    if (g == 0) {
+                        ext_toks.resize((size_t)T); ext_wts.resize((size_t)T);
+                        for (int t = 0; t < T; ++t) { ext_toks[t] = t; ext_wts[t] = 0.1f + 0.01f * (float)(t % 7); }
+                    }
+                    g_row[g].ext_token_idx = g_cm[g].ext_token_idx = ext_toks.data();
+                    g_row[g].ext_weight    = g_cm[g].ext_weight    = ext_wts.data();
+                }
+            }
+            std::vector<float> out_row((size_t)T * L, 0.0f), out_cm((size_t)T * L, 0.0f);
+            pool.run_groups(g_row.data(), n_grps, lat.data(), out_row.data(), T, L, I, clamp_sc);
+            pool.run_groups(g_cm.data(),  n_grps, lat.data(), out_cm.data(),  T, L, I, clamp_sc);
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < out_row.size(); ++i) {
+                dot += (double)out_row[i] * out_cm[i];
+                na  += (double)out_row[i] * out_row[i];
+                nb  += (double)out_cm[i]  * out_cm[i];
+            }
+            const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+            const bool p_ok = (cos_sim > 0.999);
+            if (!p_ok) ok = false;
+            std::printf("[%s] Phase 13A CpuMxfp4Pool colmajor parity (T=%d grps=%d): cos=%.7f\n",
+                        p_ok ? "PASS" : "FAIL", T, n_grps, cos_sim);
+        }
+    }
+
+    // 4. GPU decode (batched, batched_val, from_slots, grouped T=1/T=4 + w2_part_out) & WMMA TC prefill (T=32, T=64)
+    {
+        cudaStream_t stream = nullptr;
+        cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+
+        const size_t eb_tot = w1p_b + w1s_b + w2p_b + w2s_b;
+        const size_t off_s1 = w1p_b, off_w2 = off_s1 + w1s_b, off_s2 = off_w2 + w2p_b;
+        std::vector<uint8_t> h_pool_row(eb_tot), h_pool_cm(eb_tot);
+        std::memcpy(h_pool_row.data(),          w1p.data(), w1p_b);
+        std::memcpy(h_pool_row.data() + off_s1, w1s.data(), w1s_b);
+        std::memcpy(h_pool_row.data() + off_w2, w2p_row.data(), w2p_b);
+        std::memcpy(h_pool_row.data() + off_s2, w2s_row.data(), w2s_b);
+        std::memcpy(h_pool_cm.data(),           w1p.data(), w1p_b);
+        std::memcpy(h_pool_cm.data() + off_s1,  w1s.data(), w1s_b);
+        std::memcpy(h_pool_cm.data() + off_w2,  w2p_cm1.data(), w2p_b);
+        std::memcpy(h_pool_cm.data() + off_s2,  w2s_cm1.data(), w2s_b);
+
+        uint8_t *d_pool_row = nullptr, *d_pool_cm = nullptr;
+        __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr;
+        float *d_out_row = nullptr, *d_out_cm = nullptr, *d_part_row = nullptr, *d_part_cm = nullptr;
+        int32_t *d_toks = nullptr, *d_e2s = nullptr;
+        float *d_wts = nullptr;
+        GpuExpertGroup *d_grp_row = nullptr, *d_grp_cm = nullptr;
+
+        cudaMalloc(&d_pool_row, eb_tot);
+        cudaMalloc(&d_pool_cm,  eb_tot);
+        cudaMalloc(&d_lat,      (size_t)64 * L * 2);
+        cudaMalloc(&d_inter,    (size_t)64 * I * 2);
+        cudaMalloc(&d_out_row,  (size_t)64 * L * 4);
+        cudaMalloc(&d_out_cm,   (size_t)64 * L * 4);
+        cudaMalloc(&d_part_row, (size_t)8  * L * 4);
+        cudaMalloc(&d_part_cm,  (size_t)8  * L * 4);
+        cudaMalloc(&d_toks,     (size_t)64 * 4);
+        cudaMalloc(&d_wts,      (size_t)64 * 4);
+        cudaMalloc(&d_e2s,      sizeof(int32_t));
+        cudaMalloc(&d_grp_row,  sizeof(GpuExpertGroup));
+        cudaMalloc(&d_grp_cm,   sizeof(GpuExpertGroup));
+
+        cudaMemcpy(d_pool_row, h_pool_row.data(), eb_tot, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pool_cm,  h_pool_cm.data(),  eb_tot, cudaMemcpyHostToDevice);
+        int32_t zero_i32 = 0;
+        cudaMemcpy(d_e2s, &zero_i32, sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+        std::vector<uint16_t> h_lat((size_t)64 * L);
+        for (auto& v : h_lat) v = f32_to_bf16(fdist(rng));
+        cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * 2, cudaMemcpyHostToDevice);
+
+        std::vector<int32_t> h_toks(64);
+        std::vector<float> h_wts(64);
+        for (int i = 0; i < 64; ++i) { h_toks[i] = i; h_wts[i] = 0.2f + 0.03f * (float)(i % 9); }
+        cudaMemcpy(d_toks, h_toks.data(), 64 * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wts,  h_wts.data(),  64 * 4, cudaMemcpyHostToDevice);
+
+        auto check_gpu = [&](const char* label, int T, bool use_tc, bool use_part) {
+            GpuExpertGroup gr{d_pool_row, d_pool_row + off_s1, d_pool_row + off_w2, d_pool_row + off_s2, 0, T};
+            GpuExpertGroup gc{d_pool_cm,  d_pool_cm  + off_s1, d_pool_cm  + off_w2, d_pool_cm  + off_s2, 0, T};
+            cudaMemcpy(d_grp_row, &gr, sizeof(gr), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_grp_cm,  &gc, sizeof(gc), cudaMemcpyHostToDevice);
+            cudaMemsetAsync(d_out_row, 0, (size_t)T * L * 4, stream);
+            cudaMemsetAsync(d_out_cm,  0, (size_t)T * L * 4, stream);
+            if (use_part) {
+                cudaMemsetAsync(d_part_row, 0, (size_t)T * L * 4, stream);
+                cudaMemsetAsync(d_part_cm,  0, (size_t)T * L * 4, stream);
+            }
+            nc_mxfp4_experts_gpu_grouped(d_lat, d_grp_row, 1, d_toks, d_wts, d_inter, d_out_row,
+                                         L, I, clamp_sc, stream, use_tc, 0, nullptr, use_part ? d_part_row : nullptr, false);
+            nc_mxfp4_experts_gpu_grouped(d_lat, d_grp_cm,  1, d_toks, d_wts, d_inter, d_out_cm,
+                                         L, I, clamp_sc, stream, use_tc, 0, nullptr, use_part ? d_part_cm  : nullptr, true);
+            cudaStreamSynchronize(stream);
+            std::vector<float> a((size_t)T * L), b((size_t)T * L);
+            cudaMemcpy(a.data(), use_part ? d_part_row : d_out_row, a.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(b.data(), use_part ? d_part_cm  : d_out_cm,  b.size() * 4, cudaMemcpyDeviceToHost);
+            float max_d = 0.0f;
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                max_d = std::max(max_d, std::fabs(a[i] - b[i]));
+                dot += (double)a[i] * b[i]; na += (double)a[i] * a[i]; nb += (double)b[i] * b[i];
+            }
+            const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+            const bool g_ok = (max_d < 5e-3f && cos_sim > 0.99999);
+            if (!g_ok) ok = false;
+            std::printf("[%s] Phase 13A GPU colmajor %s (T=%d tc=%d part=%d): max_diff=%.6g cos=%.7f\n",
+                        g_ok ? "PASS" : "FAIL", label, T, (int)use_tc, (int)use_part, max_d, cos_sim);
+        };
+
+        check_gpu("grouped_T1",      1,  false, false);
+        check_gpu("grouped_T1_part", 1,  false, true);
+        check_gpu("grouped_T4",      4,  false, false);
+        check_gpu("grouped_T4_part", 4,  false, true);
+        check_gpu("grouped_T6",      6,  false, false);
+        check_gpu("tc_prefill_T32",  32, true,  false);
+        check_gpu("tc_prefill_T64",  64, true,  false);
+
+        // Also test from_slots (MTP VRAM-only draft T=1 & T=4)
+        for (int T : {1, 4}) {
+            std::vector<int32_t> h_ids(T, 0);
+            int32_t* d_ids = nullptr;
+            cudaMalloc(&d_ids, (size_t)T * 4);
+            cudaMemcpy(d_ids, h_ids.data(), (size_t)T * 4, cudaMemcpyHostToDevice);
+            nc_mxfp4_experts_gpu_from_slots(d_lat, d_ids, d_wts, d_e2s, d_pool_row, eb_tot, off_s1, off_w2, off_s2,
+                                            d_inter, d_out_row, 1, 1, L, I, clamp_sc, stream, T, false);
+            nc_mxfp4_experts_gpu_from_slots(d_lat, d_ids, d_wts, d_e2s, d_pool_cm,  eb_tot, off_s1, off_w2, off_s2,
+                                            d_inter, d_out_cm,  1, 1, L, I, clamp_sc, stream, T, true);
+            cudaStreamSynchronize(stream);
+            std::vector<float> a((size_t)T * L), b((size_t)T * L);
+            cudaMemcpy(a.data(), d_out_row, a.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(b.data(), d_out_cm,  b.size() * 4, cudaMemcpyDeviceToHost);
+            float max_d = 0.0f;
+            for (size_t i = 0; i < a.size(); ++i) max_d = std::max(max_d, std::fabs(a[i] - b[i]));
+            const bool fs_ok = (max_d < 5e-3f);
+            if (!fs_ok) ok = false;
+            std::printf("[%s] Phase 13A GPU colmajor from_slots (T=%d): max_diff=%.6g\n",
+                        fs_ok ? "PASS" : "FAIL", T, max_d);
+            cudaFree(d_ids);
+        }
+
+        // 3b) GPU nc_mxfp4_w2_colmajor_to_rowmajor byte-exact inverse check (Hybrid Host-ColMajor + GPU-RowMajor!)
+        {
+            const size_t wp_b = w2p_row.size(), ws_b = w2s_row.size();
+            uint8_t* d_rm_p = nullptr; uint8_t* d_rm_s = nullptr;
+            cudaMalloc(&d_rm_p, wp_b);
+            cudaMalloc(&d_rm_s, ws_b);
+            cudaMemsetAsync(d_rm_p, 0, wp_b, stream);
+            cudaMemsetAsync(d_rm_s, 0, ws_b, stream);
+            nc_mxfp4_w2_colmajor_to_rowmajor(d_pool_cm + off_w2, d_pool_cm + off_s2, d_rm_p, d_rm_s, L, I, stream);
+            cudaStreamSynchronize(stream);
+            std::vector<uint8_t> got_p(wp_b), got_s(ws_b);
+            cudaMemcpy(got_p.data(), d_rm_p, wp_b, cudaMemcpyDeviceToHost);
+            cudaMemcpy(got_s.data(), d_rm_s, ws_b, cudaMemcpyDeviceToHost);
+            const bool rp_ok = (got_p == w2p_row) && (got_s == w2s_row);
+            if (!rp_ok) ok = false;
+            std::printf("[%s] Phase 13A GPU nc_mxfp4_w2_colmajor_to_rowmajor byte-exact\n",
+                        rp_ok ? "PASS" : "FAIL");
+            cudaFree(d_rm_p); cudaFree(d_rm_s);
+        }
+
+        cudaFree(d_pool_row); cudaFree(d_pool_cm);
+        cudaFree(d_lat); cudaFree(d_inter);
+        cudaFree(d_out_row); cudaFree(d_out_cm);
+        cudaFree(d_part_row); cudaFree(d_part_cm);
+        cudaFree(d_toks); cudaFree(d_wts); cudaFree(d_e2s);
+        cudaFree(d_grp_row); cudaFree(d_grp_cm);
+        cudaStreamDestroy(stream);
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) {
@@ -7369,6 +7655,7 @@ int main(int argc, char** argv) {
     run_t(test_phase9b4_paged_dsa);
     run_t(test_phase10c_decode_kernels);
     run_t(test_phase12_kernels);
+    run_t(test_phase13a_w2_colmajor);
     std::printf("[SUMMARY] passed=%d failed=%d skipped=%d (total=%d)\n",
                 n_pass, n_fail, n_skip, n_pass + n_fail + n_skip);
     std::printf("ALL UNIT TESTS: %s\n", (n_fail == 0) ? "PASS" : "FAIL");

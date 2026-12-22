@@ -530,6 +530,11 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         bool bias_in_score_space, cudaStream_t stream,
                         const int32_t* allowed_slots = nullptr);
 
+void nc_mxfp4_w2_colmajor_to_rowmajor(
+    const uint8_t* src_w2_cm, const uint8_t* src_s2_cm,
+    uint8_t* dst_w2_rm, uint8_t* dst_s2_rm,
+    int latent_dim, int inter_dim, cudaStream_t stream);
+
 void nc_mxfp4_experts_gpu_from_slots(
     const __nv_bfloat16* latent_in,
     const int32_t* d_topk_ids,
@@ -540,7 +545,7 @@ void nc_mxfp4_experts_gpu_from_slots(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int K, int E, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, int T = 1);
+    cudaStream_t stream, int T = 1, bool w2_colmajor = false);
 
 struct NcMxfp4BatchedArgs {
     static constexpr int MAX_TASKS = 16;
@@ -565,7 +570,7 @@ void nc_mxfp4_experts_gpu_batched(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream, bool w2_colmajor = false);
 
 void nc_mxfp4_experts_gpu_batched_val(
     const __nv_bfloat16* latent_in,
@@ -573,7 +578,7 @@ void nc_mxfp4_experts_gpu_batched_val(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream, bool w2_colmajor = false);
 
 struct GpuExpertGroup {
     const uint8_t* w1_packed;
@@ -602,7 +607,8 @@ void nc_mxfp4_experts_gpu_grouped(
     cudaStream_t stream, bool use_tc = false,
     int inter_tok_base = 0,
     const int32_t* d_n_groups = nullptr,
-    float* w2_part_out = nullptr);
+    float* w2_part_out = nullptr,
+    bool w2_colmajor = false);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,

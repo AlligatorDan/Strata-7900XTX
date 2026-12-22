@@ -190,6 +190,84 @@ static inline float clamped_relu2_scalar(float x, float clamp_scale) noexcept {
     return c > 0.0f ? bf16_round_f32(c * c) : 0.0f;
 }
 
+static inline float nc_e8m0_half_scalar(uint8_t e) noexcept {
+    if (e == 0 || e == 255) return 0.0f;
+    uint32_t bits = (e == 1) ? 0x00400000u : (static_cast<uint32_t>(e - 1) << 23);
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static void mxfp4_w2_colmajor_1tok_dispatch(Mxfp4IsaMode mode,
+                                            const uint8_t* w2_piece_packed, const uint8_t* w2_piece_scale,
+                                            const float* inter, int I, float weight, float* dst128) noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+    if (mode >= Mxfp4IsaMode::AVX512_F32) {
+        nc_mxfp4_w2_colmajor_1tok_avx512_impl(w2_piece_packed, w2_piece_scale, inter, I, weight, dst128);
+        return;
+    }
+#endif
+#if defined(NC_HAVE_AVX2_TU)
+    if (mode == Mxfp4IsaMode::AVX2) {
+        nc_mxfp4_w2_colmajor_1tok_avx2_impl(w2_piece_packed, w2_piece_scale, inter, I, weight, dst128);
+        return;
+    }
+#endif
+    static constexpr float kE2M1_2x[16] = {
+        0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f,
+        0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f
+    };
+    const int nb = I >> 5;
+    float acc[128] = {};
+    for (int b = 0; b < nb; ++b) {
+        const float* xb = inter + (b << 5);
+        uint32_t mask = 0u;
+        for (int k = 0; k < 32; ++k) if (xb[k] != 0.0f) mask |= (1u << k);
+        if (!mask) continue;
+        float blk[128] = {};
+        const uint8_t* bp = w2_piece_packed + static_cast<size_t>(b) * 32u * 64u;
+        const uint8_t* sb = w2_piece_scale  + static_cast<size_t>(b) * 128u;
+        for (int k = 0; k < 32; ++k) {
+            if ((mask & (1u << k)) == 0u) continue;
+            const float a = xb[k];
+            const uint8_t* cp = bp + static_cast<size_t>(k) * 64u;
+            for (int r = 0; r < 64; ++r) {
+                const uint8_t v = cp[r];
+                blk[r]      += a * kE2M1_2x[v & 0x0Fu];
+                blk[64 + r] += a * kE2M1_2x[v >> 4];
+            }
+        }
+        for (int r = 0; r < 128; ++r) acc[r] += blk[r] * nc_e8m0_half_scalar(sb[r]);
+    }
+    for (int r = 0; r < 128; ++r) dst128[r] += acc[r] * weight;
+}
+
+static void mxfp4_w2_colmajor_multi_tok_dispatch(Mxfp4IsaMode mode,
+                                                 const uint8_t* w2_piece_packed, const uint8_t* w2_piece_scale,
+                                                 const float* const* inter_ptrs, const float* weights,
+                                                 const int* tok_ids, int cnt, int I, int H,
+                                                 int piece_row0, float* my_out) noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+    if (mode >= Mxfp4IsaMode::AVX512_F32) {
+        nc_mxfp4_w2_colmajor_multi_tok_avx512_impl(w2_piece_packed, w2_piece_scale,
+                                                   inter_ptrs, weights, tok_ids, cnt, I, H, piece_row0, my_out);
+        return;
+    }
+#endif
+#if defined(NC_HAVE_AVX2_TU)
+    if (mode == Mxfp4IsaMode::AVX2) {
+        nc_mxfp4_w2_colmajor_multi_tok_avx2_impl(w2_piece_packed, w2_piece_scale,
+                                                 inter_ptrs, weights, tok_ids, cnt, I, H, piece_row0, my_out);
+        return;
+    }
+#endif
+    for (int m = 0; m < cnt; ++m) {
+        mxfp4_w2_colmajor_1tok_dispatch(mode, w2_piece_packed, w2_piece_scale,
+                                        inter_ptrs[m], I, weights[m],
+                                        my_out + static_cast<size_t>(tok_ids[m]) * static_cast<size_t>(H) + piece_row0);
+    }
+}
+
 static inline strata::quant::sk::SkCode fmt_to_sk(ExpertFmt f) noexcept {
     using strata::quant::sk::SkCode;
     if (f == ExpertFmt::S4_K) return SkCode::S4_K;
@@ -1505,15 +1583,17 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         for (int j = 0; j < nrows; ++j) {
                             tile_out[j] = clamped_relu2_scalar(tile_out[j], cur_clamp_);
                         }
-                        if (has_kq_groups_) {
+                        if (has_kq_groups_ || grp.w2_colmajor) {
                             std::memcpy(inter_buf_.data() + static_cast<size_t>(ioff) * I + r0,
                                         tile_out, static_cast<size_t>(nrows) * sizeof(float));
                         }
-                        // Fuse Q8_1 quantization while tile_out is hot in L1d (eliminates Phase 2 barrier!)
-                        nc_quant_f32_to_q8_1_avx512_impl(
-                            tile_out,
-                            kq_inter_q8_.data() + static_cast<size_t>(ioff) * kq_per_I + static_cast<size_t>(r0 >> 5),
-                            nrows);
+                        if (!grp.w2_colmajor) {
+                            // Fuse Q8_1 quantization while tile_out is hot in L1d (eliminates Phase 2 barrier!)
+                            nc_quant_f32_to_q8_1_avx512_impl(
+                                tile_out,
+                                kq_inter_q8_.data() + static_cast<size_t>(ioff) * kq_per_I + static_cast<size_t>(r0 >> 5),
+                                nrows);
+                        }
                     } else {
                         // Sub-tile tokens in 8-wide register batches INSIDE the 64-row W1 tile (25.5 KB):
                         // t0=0 pulls W1 tile from DDR5 into L1d/L2; t0=8,16,... reuse W1 at 100% cache hit!
@@ -1540,14 +1620,16 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                                 for (int j = 0; j < nrows; ++j) {
                                     tok_act[j] = clamped_relu2_scalar(tile_out[j * tc + m], cur_clamp_);
                                 }
-                                if (has_kq_groups_) {
+                                if (has_kq_groups_ || grp.w2_colmajor) {
                                     std::memcpy(inter_buf_.data() + static_cast<size_t>(ioff + t0 + m) * I + r0,
                                                 tok_act, static_cast<size_t>(nrows) * sizeof(float));
                                 }
-                                nc_quant_f32_to_q8_1_avx512_impl(
-                                    tok_act,
-                                    kq_inter_q8_.data() + static_cast<size_t>(ioff + t0 + m) * kq_per_I + static_cast<size_t>(r0 >> 5),
-                                    nrows);
+                                if (!grp.w2_colmajor) {
+                                    nc_quant_f32_to_q8_1_avx512_impl(
+                                        tok_act,
+                                        kq_inter_q8_.data() + static_cast<size_t>(ioff + t0 + m) * kq_per_I + static_cast<size_t>(r0 >> 5),
+                                        nrows);
+                                }
                             }
                         }
                     }
@@ -1691,12 +1773,21 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     }
                 }
             }
-            nc_mxfp4_expert_fused_avx512_vnni_impl(
-                grp.w1_packed, w1_pstride, grp.w1_scale, w1_sstride,
-                grp.w2_packed, w2_pstride, grp.w2_scale, w2_sstride,
-                kq_x_q8_.data(), kq_per_H,
-                toks, grp.weights(), grp.count,
-                H, I, cur_clamp_, my_out, my_scratch, tls_fused_stride_);
+            if (grp.w2_colmajor && (H & 127) == 0) {
+                nc_mxfp4_expert_fused_colmajor_avx512_impl(
+                    grp.w1_packed, w1_pstride, grp.w1_scale, w1_sstride,
+                    grp.w2_packed, grp.w2_scale,
+                    kq_x_q8_.data(), kq_per_H,
+                    toks, grp.weights(), grp.count,
+                    H, I, cur_clamp_, my_out, my_scratch, tls_fused_stride_);
+            } else {
+                nc_mxfp4_expert_fused_avx512_vnni_impl(
+                    grp.w1_packed, w1_pstride, grp.w1_scale, w1_sstride,
+                    grp.w2_packed, w2_pstride, grp.w2_scale, w2_sstride,
+                    kq_x_q8_.data(), kq_per_H,
+                    toks, grp.weights(), grp.count,
+                    H, I, cur_clamp_, my_out, my_scratch, tls_fused_stride_);
+            }
         }
 #endif
     } else if (p == 3) {
@@ -1764,6 +1855,48 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             }
         }
     } else {
+        if (all_w2_colmajor_ && (H & 127) == 0 && (I & 31) == 0) {
+            // Phase 13A: Piece-blocked Split-64 column-major W2 decode (128-row pieces = 64B/col cache lines, exact ReLU^2 zero-skip!)
+            const int n_pieces = H >> 7;
+            const int total_work = n_groups * n_pieces;
+            const size_t piece_pstride = static_cast<size_t>(I) * 64u;
+            const size_t piece_sstride = static_cast<size_t>(I >> 5) * 128u;
+            float* my_out = tls_out_.data() + static_cast<size_t>(tid) * static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
+            std::memset(my_out, 0, static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H) * sizeof(float));
+
+            const float* inter_ptrs_buf[64];
+            while (true) {
+                const int w = next_work_.fetch_add(1, std::memory_order_relaxed);
+                if (w >= total_work) break;
+                const int g_i = w / n_pieces;
+                const int pc  = w % n_pieces;
+                const auto& grp = cur_groups_[g_i];
+                const int cnt = grp.count;
+                const int* grp_toks = grp.tokens();
+                const float* grp_wts = grp.weights();
+                const int ioff = grp_inter_off_[g_i];
+                const uint8_t* p_pack = grp.w2_packed + static_cast<size_t>(pc) * piece_pstride;
+                const uint8_t* p_scl  = grp.w2_scale  + static_cast<size_t>(pc) * piece_sstride;
+                const int r0 = pc * 128;
+                if (cnt == 1) {
+                    const float* inter = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                    mxfp4_w2_colmajor_1tok_dispatch(
+                        mxfp4_mode_, p_pack, p_scl, inter, I, grp_wts[0],
+                        my_out + static_cast<size_t>(grp_toks[0]) * static_cast<size_t>(H) + r0);
+                } else {
+                    for (int t0 = 0; t0 < cnt; t0 += 64) {
+                        const int tc = std::min(64, cnt - t0);
+                        for (int m = 0; m < tc; ++m) {
+                            inter_ptrs_buf[m] = inter_buf_.data() + static_cast<size_t>(ioff + t0 + m) * I;
+                        }
+                        mxfp4_w2_colmajor_multi_tok_dispatch(
+                            mxfp4_mode_, p_pack, p_scl, inter_ptrs_buf, grp_wts + t0, grp_toks + t0,
+                            tc, I, H, r0, my_out);
+                    }
+                }
+            }
+            return;
+        }
         constexpr int TILE = 32;
         const int tiles_per_grp = (H + TILE - 1) / TILE;
         const int total_work = n_groups * tiles_per_grp;
@@ -1973,18 +2106,26 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     has_sk_groups_ = false;
     has_kq_groups_ = false;
     has_mxfp4_groups_ = false;
+    has_w2_colmajor_ = false;
+    all_w2_colmajor_ = (n_groups > 0);
     bool has_mxfp4_1tok = false;
     bool has_mxfp4_multi = false;
     for (int g = 0; g < n_groups; ++g) {
         grp_inter_off_[static_cast<size_t>(g)] = total_toks;
         total_toks += groups[g].count;
-        if (groups[g].fmt == ExpertFmt::KQUANT) has_kq_groups_ = true;
-        else if (groups[g].fmt == ExpertFmt::MXFP4) {
+        if (groups[g].fmt == ExpertFmt::KQUANT) {
+            has_kq_groups_ = true;
+            all_w2_colmajor_ = false;
+        } else if (groups[g].fmt == ExpertFmt::MXFP4) {
             has_mxfp4_groups_ = true;
+            if (groups[g].w2_colmajor) has_w2_colmajor_ = true;
+            else all_w2_colmajor_ = false;
             if (groups[g].count == 1) has_mxfp4_1tok = true;
             else has_mxfp4_multi = true;
+        } else {
+            has_sk_groups_ = true;
+            all_w2_colmajor_ = false;
         }
-        else has_sk_groups_ = true;
     }
     cur_total_group_toks_ = total_toks;
 #if defined(NC_HAVE_AVX512_TU)
@@ -2018,7 +2159,8 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
 #endif
     const bool need_vnni_q8 = use_vnni_mxfp4_1tok_ || use_vnni_mxfp4_multi_ || use_fused_vnni_;
     const bool need_f32_mxfp4_inter = !use_fused_vnni_ &&
-                                      ((has_mxfp4_1tok && !use_vnni_mxfp4_1tok_) ||
+                                      (has_w2_colmajor_ ||
+                                       (has_mxfp4_1tok && !use_vnni_mxfp4_1tok_) ||
                                        (has_mxfp4_multi && !use_vnni_mxfp4_multi_));
 
     if (has_sk_groups_) {
@@ -2045,12 +2187,18 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
                                      kq_x_q8_.data() + static_cast<size_t>(t) * kq_per_H, latent_dim);
         }
         if (!use_fused_vnni_) {
-            const size_t kq_per_I = static_cast<size_t>(inter_dim >> 5);
-            const size_t need_ki = static_cast<size_t>(total_toks) * kq_per_I;
-            if (kq_inter_q8_.size() < need_ki) kq_inter_q8_.resize(need_ki);
+            if (!all_w2_colmajor_ || has_kq_groups_) {
+                const size_t kq_per_I = static_cast<size_t>(inter_dim >> 5);
+                const size_t need_ki = static_cast<size_t>(total_toks) * kq_per_I;
+                if (kq_inter_q8_.size() < need_ki) kq_inter_q8_.resize(need_ki);
+            }
         } else {
 #if defined(NC_HAVE_AVX512_TU)
             tls_fused_stride_ = nc_mxfp4_expert_fused_scratch_bytes(latent_dim, inter_dim);
+            if (has_w2_colmajor_) {
+                tls_fused_stride_ = std::max(tls_fused_stride_,
+                                             nc_mxfp4_expert_fused_colmajor_scratch_bytes(latent_dim, inter_dim));
+            }
             const size_t need_fs = static_cast<size_t>(num_threads_) * tls_fused_stride_;
             if (tls_fused_scratch_.size() < need_fs) tls_fused_scratch_.resize(need_fs);
 #endif
@@ -2162,6 +2310,7 @@ void CpuMxfp4Pool::run_tasks(const CpuExpertTask* tasks, int n_tasks,
     for (int i = 0; i < n_tasks; ++i) {
         std::memcpy(lat.data() + static_cast<size_t>(tasks[i].token_idx) * latent_dim, tasks[i].latent_in, static_cast<size_t>(latent_dim) * 4);
         grps[static_cast<size_t>(i)].fmt = ExpertFmt::MXFP4;
+        grps[static_cast<size_t>(i)].w2_colmajor = tasks[i].w2_colmajor;
         grps[static_cast<size_t>(i)].w1_packed = tasks[i].w1_packed;
         grps[static_cast<size_t>(i)].w1_scale  = tasks[i].w1_scale;
         grps[static_cast<size_t>(i)].w2_packed = tasks[i].w2_packed;

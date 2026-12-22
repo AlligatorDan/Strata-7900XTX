@@ -742,6 +742,78 @@ inline void convert_mxfp4_blk_to_ocp(const uint8_t* src, uint8_t* dst_packed, ui
     }
 }
 
+// Convert GGUF type-39 MXFP4 W2 [rows=L, K=I] directly into Split-64 piece-blocked column-major OCP MXFP4
+// (exact bit-for-bit same byte footprint, zero re-quantization):
+//   piece p in [0 .. rows/128 - 1], 32-col block b in [0 .. K/32 - 1], col c in [0 .. K - 1]:
+//   - dst_packed[(p * K + c) * 64 + r_lo]: lo nibble = row p*128 + r_lo, hi nibble = row p*128 + 64 + r_lo (r_lo in 0..63)
+//   - dst_scale[(p * (K/32) + b) * 128 + r_loc]: UE8M0 scale of (row p*128 + r_loc, block b) (r_loc in 0..127)
+// Each active column's 128 rows occupy exactly one 64-byte cache line for exact ReLU^2 zero-skipping on CPU and GPU.
+inline void convert_mxfp4_blk_to_ocp_colmajor(const uint8_t* src, uint8_t* dst_packed, uint8_t* dst_scale,
+                                              int64_t rows, int64_t K) noexcept {
+    if ((rows & 127) != 0 || (K & 31) != 0) {
+        convert_mxfp4_blk_to_ocp(src, dst_packed, dst_scale, rows, K);
+        return;
+    }
+    const int64_t nb = K >> 5;
+    const int64_t n_pieces = rows >> 7;
+    const int64_t row_bytes = nb * 17;
+    for (int64_t p = 0; p < n_pieces; ++p) {
+        uint8_t* p_pack = dst_packed + p * K * 64;
+        uint8_t* p_scl  = dst_scale  + p * nb * 128;
+        for (int64_t b = 0; b < nb; ++b) {
+            uint8_t* b_scl = p_scl + b * 128;
+            for (int64_t r_lo = 0; r_lo < 64; ++r_lo) {
+                const uint8_t* s_lo = src + (p * 128 + r_lo) * row_bytes + b * 17;
+                const uint8_t* s_hi = src + (p * 128 + 64 + r_lo) * row_bytes + b * 17;
+                b_scl[r_lo]      = s_lo[0];
+                b_scl[64 + r_lo] = s_hi[0];
+                for (int64_t j = 0; j < 16; ++j) {
+                    const uint8_t vlo = s_lo[1 + j];
+                    const uint8_t vhi = s_hi[1 + j];
+                    p_pack[(b * 32 + j) * 64 + r_lo]      = (uint8_t)((vlo & 0x0Fu) | ((vhi & 0x0Fu) << 4));
+                    p_pack[(b * 32 + 16 + j) * 64 + r_lo] = (uint8_t)((vlo >> 4)    | ((vhi >> 4)    << 4));
+                }
+            }
+        }
+    }
+}
+
+// Repack row-major OCP MXFP4 W2 [rows=L, K=I] into Split-64 piece-blocked column-major OCP MXFP4 (bit-exact).
+inline void repack_ocp_mxfp4_w2_row_to_colmajor(const uint8_t* src_packed, const uint8_t* src_scale,
+                                                uint8_t* dst_packed, uint8_t* dst_scale,
+                                                int64_t rows, int64_t K) noexcept {
+    if ((rows & 127) != 0 || (K & 31) != 0) {
+        std::memcpy(dst_packed, src_packed, (size_t)rows * (size_t)(K >> 1));
+        std::memcpy(dst_scale,  src_scale,  (size_t)rows * (size_t)(K >> 5));
+        return;
+    }
+    const int64_t nb = K >> 5;
+    const int64_t n_pieces = rows >> 7;
+    const int64_t rstride_p = K >> 1;
+    for (int64_t p = 0; p < n_pieces; ++p) {
+        uint8_t* p_pack = dst_packed + p * K * 64;
+        uint8_t* p_scl  = dst_scale  + p * nb * 128;
+        for (int64_t b = 0; b < nb; ++b) {
+            uint8_t* b_scl = p_scl + b * 128;
+            for (int64_t r_lo = 0; r_lo < 64; ++r_lo) {
+                const int64_t r0 = p * 128 + r_lo;
+                const int64_t r1 = r0 + 64;
+                b_scl[r_lo]      = src_scale[r0 * nb + b];
+                b_scl[64 + r_lo] = src_scale[r1 * nb + b];
+                const uint8_t* sp0 = src_packed + r0 * rstride_p + b * 16;
+                const uint8_t* sp1 = src_packed + r1 * rstride_p + b * 16;
+                for (int64_t j = 0; j < 16; ++j) {
+                    const uint8_t v0 = sp0[j];
+                    const uint8_t v1 = sp1[j];
+                    const int64_t c_even = b * 32 + 2 * j;
+                    p_pack[c_even * 64 + r_lo]       = (uint8_t)((v0 & 0x0Fu) | ((v1 & 0x0Fu) << 4));
+                    p_pack[(c_even + 1) * 64 + r_lo] = (uint8_t)((v0 >> 4)    | ((v1 >> 4)    << 4));
+                }
+            }
+        }
+    }
+}
+
 }  // namespace nc_dq
 
 // ---- Clean-room Multi-Shard GGUF v2/v3 Reader ----

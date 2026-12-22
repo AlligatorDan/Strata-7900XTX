@@ -35,6 +35,7 @@ struct CpuExpertGroup {
     ExpertFmt fmt = ExpertFmt::MXFP4;
     NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
     NcQuantType w2_qtype = NcQuantType::MXFP4_OCP;
+    bool w2_colmajor = false;            // Split-64 piece-blocked column-major MXFP4 W2 for exact ReLU^2 zero-skipping
     const uint8_t* w1_packed = nullptr;  // MXFP4 w1, K-quant w1, or S_K w1 bytes
     const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for K-quant / S_K)
     const uint8_t* w2_packed = nullptr;  // MXFP4 w2, K-quant w2, or S_K w2 bytes
@@ -58,6 +59,7 @@ struct CpuExpertTask {
     const float*   latent_in = nullptr;
     float          weight    = 1.0f;
     int            token_idx = 0;
+    bool           w2_colmajor = false;
 };
 
 // Active CPU ISA name ("avx512-vnni", "avx512-f32", "avx2-fma", "neon", or "scalar")
@@ -158,6 +160,8 @@ private:
     bool has_mxfp4_groups_ = false;
     bool use_vnni_mxfp4_1tok_ = false;
     bool use_vnni_mxfp4_multi_ = false;
+    bool all_w2_colmajor_ = false;
+    bool has_w2_colmajor_ = false;
     int  dirty_merge_override_ = -1;
     int  cur_total_group_toks_ = 0;
     std::vector<strata::quant::sk::BlockQ8_1_G64> sk_x_q8_;
@@ -209,6 +213,12 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
                                    const float* x, int K, float out4[4]) noexcept;
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
+void nc_mxfp4_w2_colmajor_1tok_avx2_impl(const uint8_t* w2_piece_packed, const uint8_t* w2_piece_scale,
+                                         const float* inter, int I, float weight, float* dst128) noexcept;
+void nc_mxfp4_w2_colmajor_multi_tok_avx2_impl(const uint8_t* w2_piece_packed, const uint8_t* w2_piece_scale,
+                                              const float* const* inter_ptrs, const float* weights,
+                                              const int* tok_ids, int cnt, int I, int H,
+                                              int piece_row0, float* my_out) noexcept;
 
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
@@ -254,6 +264,21 @@ void nc_mxfp4_expert_fused_avx512_vnni_impl(const uint8_t* w1_packed, size_t w1_
                                             int H, int I, float clamp_scale,
                                             float* my_out,
                                             void* tls_scratch, size_t tls_scratch_bytes) noexcept;
+void nc_mxfp4_w2_colmajor_1tok_avx512_impl(const uint8_t* w2_piece_packed, const uint8_t* w2_piece_scale,
+                                           const float* inter, int I, float weight, float* dst128) noexcept;
+void nc_mxfp4_w2_colmajor_multi_tok_avx512_impl(const uint8_t* w2_piece_packed, const uint8_t* w2_piece_scale,
+                                                const float* const* inter_ptrs, const float* weights,
+                                                const int* tok_ids, int cnt, int I, int H,
+                                                int piece_row0, float* my_out) noexcept;
+size_t nc_mxfp4_expert_fused_colmajor_scratch_bytes(int H, int I) noexcept;
+void nc_mxfp4_expert_fused_colmajor_avx512_impl(const uint8_t* w1_packed, size_t w1_pstride,
+                                                const uint8_t* w1_scale,  size_t w1_sstride,
+                                                const uint8_t* w2_packed, const uint8_t* w2_scale,
+                                                const NcCpuActQ8_1* x_q8_all, size_t kq_per_H,
+                                                const int* tok_ids, const float* tok_wts, int cnt,
+                                                int H, int I, float clamp_scale,
+                                                float* my_out,
+                                                void* tls_scratch, size_t tls_scratch_bytes) noexcept;
 void nc_f32_reduce_add_avx512_impl(float* dst, const float* base, size_t stride,
                                    int n_srcs, size_t n) noexcept;
 void nc_f32_add_ptrs_avx512_impl(float* dst, const float* const* srcs,
