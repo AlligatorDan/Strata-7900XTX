@@ -1,10 +1,14 @@
 # Strata-7900XTX (`q4-turbo-gfx1100`)
 
-RX 7900 XTX (`gfx1100` / RDNA3 Wave32) optimized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), focused on **100% lossless 6-slot Qwen4-35B-A3B (`q4_lite`, Pure `Q6_K` Head)** with 256K elastic INT8 KV context (`8,192` GPU-resident KV tokens, `8,192` compacted prefill workspace, `--ple-io mmap`, `10,240/10,240` experts VRAM-resident with zero evictions, zero prefill expert-cache borrowing, and `~2.15 GiB` free VRAM), layer-major coalesced multi-slot prefill (`STRATA_LM_HIP`, `STRATA_COALESCE_PREFILL=6`), slim batch slots + in-slot follow-up reads (`STRATA_SLOT_SLIM=1`, `STRATA_KV_SHORT_FAST=1`, `STRATA_SLOT_READ=1`), MTP `1207` + step-by-step early stop (`STRATA_MTP_EARLY_STOP=1`, exact `STRATA_SPEC_PROB_GATE=top`) + coupled Gumbel / suffix-v3 speculative decoding, SSD conversation streaming with `WindowsSegmentPoolOs`, opt-in agent loop guards, and custom ROCm/HIP Wave32 kernels.
+RX 7900 XTX (`gfx1100` / RDNA3 Wave32, 24 GiB VRAM) + Ryzen 9 9900X (`~64 GB/s` DDR5, 64 GiB RAM, Windows 11 ROCm 7.2 HIP WDDM) optimized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (synced through **`v0.2.38` / Engine `0.1.90`**), covering three native `gfx1100` engines on one branch:
+
+1. **Mistral 5 NemoChonk-Nano-95B-A7B MXFP4 (`strata-nemochonk`, Phase 13 complete)** — 512K context, 4-slot hybrid Solo-MTP + Continuous Batching (`199.5 tok/s` B=4 @ 32K, `122.5` greedy / `117.0` sampled Solo MTP peak, `3,191` / `3,286 tok/s` 16K/32K prefill, `28.5 s` Direct-IO cold load, lazy BF16 GPU vision, 116-req 4-subagent E2E verified up to `410K` ctx).
+2. **Meta Muse-Glimmer 1.5 30B (`strata-glimmer`, `v0.2.38` + `gfx1100` HIP ports)** — 100% VRAM-resident 30B dense + DFlash-2 + zero-rocBLAS HIP GPU vision + 128K lossless SAM suffix + lossless `IQ3_S -> RP_Q4_IQ3S` repacking + Windows RDNA3 `chunk=512` fix + Direct-IO. See [docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md](docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md).
+3. **Qwen4-35B-A3B (`strata` `q4_lite`, Pure `Q6_K` Head, Engine `0.1.90`)** — 100% lossless 6-slot 256K elastic INT8 KV (`10,240/10,240` experts VRAM-resident, zero evictions, `~2.15 GiB` free VRAM), layer-major coalesced multi-slot prefill (`STRATA_LM_HIP`, `STRATA_COALESCE_PREFILL=6`), slim batch slots + in-slot reads, MTP `1207` + step-by-step early stop + coupled Gumbel / suffix-v3, SSD conversation streaming with `WindowsSegmentPoolOs`, opt-in agent loop guards, and Waves 1–12 / A–D + PRs `#10777/#10779/#10787/#10584/#10741/#10780/#10776`.
 
 ## Branch Layout
 
-- `q4-turbo-gfx1100` *(default)* — RX 7900 XTX (`gfx1100`) Wave 1–12 kernel stack, 6-slot HIP batching + layer-major coalesced prefill + in-slot reads, PR `#8894` Wave32 verify-window kernels, Waves A–D selective upstream integrations (including opt-in Wave32 cooperative GDN/HC, QSA-sparse MTP, 64-CTA top-4, 128K SAM, slim batch slots, and KV-short fast path), opt-in AVX-512 CPU offload paths, opt-in shell/read-only/OpenCode loop guards, and SSD-swap stack.
+- `q4-turbo-gfx1100` *(default)* — Unified RX 7900 XTX (`gfx1100`) branch: Mistral 5 NemoChonk Phase 13 (`engine/src/nemochonk/`), Meta Muse-Glimmer 1.5 (`engine/src/glimmer/` with `gfx1100` HIP fixes & GPU vision), Qwen4 `0.1.90` (`q4_lite` Wave 1–12 + Waves A–D + open HIP PR integrations), opt-in AVX-512 CPU offload paths, opt-in shell/read-only/OpenCode loop guards, and SSD-swap stack.
 - `main` — Clean mirror of `upstream/main` (`Niko1221/Strata`) for rebasing and upstream syncs.
 
 ## Key Additions Over `upstream/main`
@@ -352,6 +356,89 @@ Measured on RX 7900 XTX (`gfx1100`, 24 GiB VRAM, Windows 11, HIP `q4_lite`, `Qwe
 | `llama.cpp` Vulkan (`DFlash-2 n=3`, Q8 256K) | 106.8 | 146.5 | 201.6 | 151.6 t/s | 2,603 t/s |
 | Stock Strata (`0.1.75.2` IQ3_S baseline) | 159.3 | 186.5 | 191.7 | 179.2 t/s | 2,560 t/s |
 | **Strata-7900XTX (`0.1.75.2` DFlash-2)** | **171.4** | **246.9** | **369.1** | **262.4 t/s** | **6,109 t/s** |
+
+## Mistral 5 NemoChonk-Nano-95B-A7B MXFP4 (`strata-nemochonk`, Phase 13)
+
+Dedicated zero-GGML HIP + AVX-512 engine (`engine/src/nemochonk/`, commits through `ecfcc024a`) tuned for hybrid 24 GiB VRAM + 64 GiB DDR5 (`~64 GB/s`) on RX 7900 XTX + Ryzen 9 9900X:
+
+### Phase 9–13 Engineering Highlights (Default-ON on `gfx1100`, Zero Stale Env Overrides Needed)
+- **Logical VRAM Arena & 4K-Paged DSA KV (Phase 9B.4 / 11 / 12A):** Dynamic 4K-paged Q8_0 KV + Q8_0 indexer cache sharing VRAM with the resident expert cache (~4,558–4,630 / 14,848 experts resident, ~31%), bounded 4K MTP KV ring (`MTP_ARENA_MAX=64`), deferred arena refill, and in-place multi-slot prefix rewind.
+- **Single-Submission GPU<->CPU Decode Mailbox & Dedicated 10+1+1 Pinning (Phase 9B.2 / 12B / `2aaba159c`):** Lock-free coherent 64B-aligned GPU<->CPU cold-expert handoff with 10 physical Zen 5 decode workers + 1 dedicated GPU/HTTP host core + 1 OS spare core, pinned `h_argmax_id`, and compute-queue row scatter.
+- **Hybrid Split-64 Column-Major MXFP4 W2 (Phase 13A):** ReLU² produces ~84% exact-zero activations; CPU column-major zero-skip cuts `pool_compute` by **`-40.8%`**, paired with 3.5 µs GPU repack + row-major `unsafeAtomicAdd`.
+- **Native RDNA3 WMMA Chunked WY GDP Prefill, Dynamic `IDX_TILE` & 4×8 PCIe Staging Ring (Phase 10B / 10C / 13B / 13C):** Wave32 WMMA Chunked WY GDP prefill (**`1.93×`** kernel speedup, `1.678 -> 0.871 ms`), dynamic `IDX_TILE` (**`-34.9%`** `DsaIdxAttn` at PP16K, `688.8 -> 448.1 ms`), calibrated CPU/PCIe cold-expert prefill split + 4×8 staging ring (**`-76.6%`** `exposed_wait`, `1,705 -> 399.4 ms`), RDNA3 WMMA MQA decode, and 256-CTA F32 router GEMV.
+- **Windows Direct-IO GGUF Loader (`FILE_FLAG_NO_BUFFERING`, Phase 13C):** 4 MiB sector-aligned bounce reader bypasses the Windows Standby File Cache, cutting 52+ GB cold model load from **`66–82 s` -> `28.5 s`** (**`-60.9%`**) with zero pagefile eviction.
+- **Dynamic Any-Slot Solo MTP Handoff, Auto Decode Promo Cap (1/4) & Opt-In Confidence Early-Stop (Phase 11 / 13D):** Any active slot automatically switches to Solo MTP (`d=3` + lookup `3`) when concurrent streams drop to 1; automatic `step_promo_cap` (`1` solo, `4` batched `B>=2`) warms VRAM hit rate `63.4% -> 70.4%` in 128 steps (**`+19.5%`** on `B=4 32K`); opt-in `STRATA_NC_MTP_CONF_STOP=0.70` (`nc_argmax_conf_f32`) lifts greedy solo peak to `122.5 tok/s` (`-O` default OFF).
+
+### Building `strata-nemochonk` on Windows (ROCm 7.2 / HIP `gfx1100`)
+
+```powershell
+cmake -S engine/src/nemochonk -B build-nemochonk-gfx1100 -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DNEMOCHONK_HIP=ON `
+  -DSTRATA_BUILD_TESTS=ON `
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100
+
+cmake --build build-nemochonk-gfx1100 --target strata-nemochonk nc_unit_test
+```
+
+### Recommended RX 7900 XTX Production Config (`strata-nemochonk` Phase 13)
+
+All Phase 9B–13 optimizations are **default-ON** in the binary (leave `STRATA_NC_*` env vars unset; optionally set `STRATA_NC_MTP_CONF_STOP=0.70` for greedy-heavy solo coding). Launch via Windows Task Scheduler at **High** priority (`D:\llm\start-nemochonk.cmd batch4` or `solo`, backed by `D:\llm\nemochonk-scheduled.ps1`):
+
+**Batch-4 Hybrid Solo-MTP + Continuous Batching (`--parallel 4`, default OpenCode / multi-agent profile, port `8092`):**
+```powershell
+strata-nemochonk.exe `
+  --model D:\llm\models\models\nemochonk-nano-95b-mxfp4\NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-MTP.gguf `
+  --mmproj D:\llm\models\models\nemochonk-nano-95b-mxfp4\mmproj-BF16.gguf `
+  --expert-profile D:\llm\models\models\nemochonk-nano-95b-mxfp4\nemochonk-nano-95b-v2.eprof --freeze-eprof `
+  --served-model-name nemochonk-nano-95b --host 127.0.0.1 --port 8092 `
+  --ctx 524288 --parallel 4 --kv q8_0 --idx-kv q8_0 --chunk 8192 --promote 3 `
+  --mtp 1 --mtp-depth 3 --mtp-adaptive 1 --mtp-sample 1 --lookup 3 `
+  --reasoning low --temp 0.7 --top-p 0.95 --min-p 0.005
+```
+
+**Solo MTP 512K (`--parallel 1`, maximum single-stream VRAM residency):** identical flags with `--parallel 1`.
+
+### Verified Phase 13 Benchmarks (RX 7900 XTX 24 GB + Ryzen 9 9900X ~64 GB/s DDR5, `Q8_0` KV & Indexer, 512K Ctx)
+
+| Benchmark / Workload | Pre-12 / Phase 10 | Phase 13 Default | Phase 13 Opt-In / Notes |
+|---|---:|---:|---|
+| **Batch-4 Decode (`B=4 @ 32K`, 512 gen tok)** | `151.4 tok/s` *(Pre-12)* | **`199.5 tok/s`** (`49.9/str`) | `+31.8%` vs Pre-12 · `70.4%` VRAM hit (auto promo cap=4) |
+| **Batch-4 Decode (`B=4 @ 4K`, 512 gen tok)** | `151.4 tok/s` *(Pre-12)* | **`179.2 tok/s`** (`44.8/str`) | `+18.4%` vs Pre-12 |
+| **Solo MTP Decode Sampled (`t=0.7`, 2K / 4K / 16K)** | `— / 95.5 / 84.8` *(P10)* | **`117.0 / 99.1 / 95.7 tok/s`** | `103.9` mean · **`+12.9%` vs P10 @ 16K** |
+| **Solo MTP Decode Greedy (1K / 2K / 4K / 16K / 32K)** | — | **`99.1 / 103.6 / 92.7 / 92.1 / 97.3`** (`97.0` mean) | Opt-in `CONF_STOP=0.70`: **`122.5`** @ 2K, **`100.0`** @ 32K (`101.6` mean) |
+| **Solo Prefill Scaling (2K / 4K / 16K / 32K)** | `2,012 / 2,699 / 2,965 / —` *(P10)* | **`1,766 / 2,609 / 3,141 / 3,251 tok/s`** | Peak **`3,191`** @ 16K / **`3,286`** @ 32K (`B=4 32K`: **`3,128`**; matches Pyroclast 16K `3,155` on same PC) |
+| **Cold Model Load (52+ GB GGUF, Windows 11)** | `66–82 s` *(paged)* | **`28.5 s`** | **`-60.9%`** via Direct-IO (`FILE_FLAG_NO_BUFFERING`) |
+| **Live 4-Subagent OpenCode E2E (116 SSE Turns, 0 Errors)** | — | **`159.6 agg`** B=4 full-run (**`183.8`** `<80K`), **`139.8`** B=3, **`113.6`** B=2, **`84.4`** B=1 MTP | Reached **`410K`** single-slot / **`>1.1M`** combined live KV (`91.0 tok/s` solo MTP @ `405K`, `1,709 tok/s` mean / `828K` tok GPU prefill); `45/45` `nc_unit_test` + `VERIFY-BATCH-SPEC` PASS |
+
+---
+
+## Meta Muse-Glimmer 1.5 30B (`strata-glimmer`, `v0.2.38` + `gfx1100` HIP Ports)
+
+Native zero-rocBLAS Wave32 WMMA + DFlash-2 + GPU Vision engine (`engine/src/glimmer/`), running **100% VRAM-resident** on RX 7900 XTX (`24 GiB` GDDR6). See **[docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md](docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md)** for the full cross-engine engineering transfer analysis from NemoChonk, Qwen4, and Pyroclast.
+
+### `gfx1100` HIP Enhancements Over Upstream `v0.2.38`
+- **Windows RDNA3 Prefill Chunk Fix (`glimmer_planner.hpp`):** Added `512` to `kCandidates` (upstream set `wddm_chunk_cap=512` for RDNA3 but omitted `512` from `kCandidates={4096,2048,1024,256}`, silently dropping RX 7900 XTX to `chunk=256`) plus opt-in `GLIMMER_WDDM_CHUNK_CAP` for WDDM headroom A/B testing.
+- **Zero-rocBLAS HIP GPU Vision (`glimmer_vision_cuda.cu` -> HIP):** Ported upstream's zero-cuBLAS BF16 GEMM + 8-lane sub-warp ViT attention kernels directly to HIP (`STRATA_VISION_CUDA=1`) and enabled `GlimmerVisionMode::GpuLazy` in `glimmer_hip_engine.cu`.
+- **128K Exact Lossless SAM Suffix (`d06eb5951`), Opt-In `GLIMMER_BATCH_SYNC_CONSOLIDATE=1` (`1810bd0ed` HIP port), Opt-In `GLIMMER_DIRECT_IO=1` (`glimmer_gguf.hpp`), & SWA `kv_valid_end` Hardening (`b697e9227` + `213074c4d` HIP port).**
+
+### Building `strata-glimmer` on Windows (ROCm 7.2 / HIP `gfx1100`)
+
+```powershell
+cmake -S engine/src/glimmer -B build-glimmer-gfx1100 -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DSTRATA_ENABLE_HIP=ON `
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100
+
+cmake --build build-glimmer-gfx1100 --target strata-glimmer
+```
+
+### Downloaded Local Model Bundles (Verified via `strata-glimmer --info --kv`)
+- **Recommended (`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`, `12.51 GiB`):** `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` (`token_embd=BF16`, `output.weight=IQ4_XS`, **222** IQ* tensors = `6.67 GiB` covered by lossless zero-LUT `RP_Q2/RP_Q3/RP_Q4_IQ3S/RP_Q4_IQ3XXS` repacking) + `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (`1.53 GiB`) + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (`1.91 GiB`).
+- **Higher-Precision Reference (`Unbound IQ4_XS`, `14.16 GiB`):** `Muse-Glimmer-1.5-30B-Unbound-IQ4_XS.gguf` (`output.weight=Q6_K`, **365** uniform `IQ4_XS` tensors = `13.07 GiB`) + `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` (`2.76 GiB`) + `mmproj-Muse-Glimmer-1.5-30B-Unbound-BF16.gguf` (`3.59 GiB`).
+- **Benchmarks:** *(Pending same-day RX 7900 XTX ABBA runs once active GPU workload completes; will be recorded here and in `docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md`.)*
+
+---
 
 ## Syncing With Upstream
 
