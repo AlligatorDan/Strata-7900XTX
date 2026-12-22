@@ -421,7 +421,7 @@ static bool nc_gdp_wmma_enabled() {
 #if defined(STRATA_USE_HIP)
     static const bool on = []() {
         const char* s = std::getenv("STRATA_NC_GDP_WMMA");
-        if (!s || !s[0]) return true; // Phase 13C: 1.88x unit, -40.5% PP4K GdpConvRec, bit-exact parity
+        if (!s || !s[0]) return true; // Phase 13C: 1.93x unit, -40.5% PP4K GdpConvRec, cos=0.999988 parity
         return s[0] != '0';
     }();
     return on;
@@ -2689,6 +2689,7 @@ struct NcEngine::Impl {
         });
 
         cudaSetDevice(g.dev_id);
+        arena_commit_refill(g, E, /*wait_all=*/true);
         std::vector<NcSlotUpdateBatch> batches(g.arena_moes.size(), NcSlotUpdateBatch{});
         auto flush_batch = [&](size_t mi) {
             if (batches[mi].count > 0 && g.arena_moes[mi]->d_expert_to_slot != nullptr) {
@@ -2775,9 +2776,15 @@ struct NcEngine::Impl {
                 arena_warm_from_prompt(g, cfg.num_experts, warm_max);
             }
             g.arena_prefill_T_last = 0;
-        } else if (!g.arena_free_slots.empty() || !g.arena_evicted_stack.empty()) {
-            // Drain any in-flight or remaining async refills on step_mtp_impl & post-KV-growth steps!
-            arena_step_refill(g, cfg.num_experts, nc_arena_refill_step(), /*blocking_burst=*/false);
+        } else {
+            bool any_in_flight = false;
+            for (int i = 0; i < GpuCtx::ARENA_REFILL_RING; ++i) {
+                if (g.arena_refill[i].in_flight) { any_in_flight = true; break; }
+            }
+            if (any_in_flight || !g.arena_free_slots.empty() || !g.arena_evicted_stack.empty()) {
+                // Drain any in-flight or remaining async refills on step_mtp_impl & post-KV-growth steps!
+                arena_step_refill(g, cfg.num_experts, nc_arena_refill_step(), /*blocking_burst=*/false);
+            }
         }
     }
 
@@ -6475,10 +6482,11 @@ struct NcEngine::Impl {
         // Pace decode promotions (T<=6) to at most 1 expert per step, rotating the starting MoE layer
         // across steps so early layers do not starve later layers, and require the candidate to be hotter
         // than its victim unless the victim has been cold for > 128 clocks.
-        const int cur_moe_idx = promo_layer_seen++;
+        const bool is_mtp_moe = (&m == &mtp.moe);
+        const int cur_moe_idx = is_mtp_moe ? -1 : promo_layer_seen++;
         const int promo_cap = std::clamp(step_promo_cap, 1, 8);
         const int n_moe_tot = std::max(1, cfg.num_moe_layers);
-        const bool layer_turn_ok = (T >= 32) || (promo_cap >= n_moe_tot) ||
+        const bool layer_turn_ok = (T >= 32) || is_mtp_moe || (promo_cap >= n_moe_tot) ||
                                    (cur_moe_idx >= promo_layer_cursor) ||
                                    (promo_layer_cursor + promo_cap > n_moe_tot &&
                                     cur_moe_idx < (promo_layer_cursor + promo_cap) - n_moe_tot);

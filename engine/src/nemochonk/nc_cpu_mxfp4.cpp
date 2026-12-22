@@ -1927,6 +1927,32 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             const int ioff = grp_inter_off_[g_i];
 
             if (grp.fmt == ExpertFmt::MXFP4) {
+                if (grp.w2_colmajor && (H & 127) == 0 && (I & 31) == 0) {
+                    if ((r0 & 127) != 0) continue;
+                    const int pc = r0 >> 7;
+                    const size_t piece_pstride = static_cast<size_t>(I) * 64u;
+                    const size_t piece_sstride = static_cast<size_t>(I >> 5) * 128u;
+                    const uint8_t* p_pack = grp.w2_packed + static_cast<size_t>(pc) * piece_pstride;
+                    const uint8_t* p_scl  = grp.w2_scale  + static_cast<size_t>(pc) * piece_sstride;
+                    if (cnt == 1) {
+                        const float* inter = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                        mxfp4_w2_colmajor_1tok_dispatch(
+                            mxfp4_mode_, p_pack, p_scl, inter, I, grp_wts[0],
+                            my_out + static_cast<size_t>(grp_toks[0]) * static_cast<size_t>(H) + r0);
+                    } else {
+                        const float* inter_ptrs_buf[64];
+                        for (int t0 = 0; t0 < cnt; t0 += 64) {
+                            const int tc = std::min(64, cnt - t0);
+                            for (int m = 0; m < tc; ++m) {
+                                inter_ptrs_buf[m] = inter_buf_.data() + static_cast<size_t>(ioff + t0 + m) * I;
+                            }
+                            mxfp4_w2_colmajor_multi_tok_dispatch(
+                                mxfp4_mode_, p_pack, p_scl, inter_ptrs_buf, grp_wts + t0, grp_toks + t0,
+                                tc, I, H, r0, my_out);
+                        }
+                    }
+                    continue;
+                }
 #if defined(NC_HAVE_AVX512_TU)
                 const bool use_vnni_here = (cnt == 1) ? use_vnni_mxfp4_1tok_ : use_vnni_mxfp4_multi_;
                 if (use_vnni_here) {

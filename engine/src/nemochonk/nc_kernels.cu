@@ -9712,8 +9712,8 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped_r4(
                         w2_part_out[(int64_t)idx * latent_dim + row1] = s1 * wt;
                     } else {
                         const int tok = group_tok_ids[idx];
-                        atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row0], s0 * wt);
-                        atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row1], s1 * wt);
+                        nc_atomic_add_f32(&latent_accum[(int64_t)tok * latent_dim + row0], s0 * wt);
+                        nc_atomic_add_f32(&latent_accum[(int64_t)tok * latent_dim + row1], s1 * wt);
                     }
                 }
             }

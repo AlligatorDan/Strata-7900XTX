@@ -1476,36 +1476,38 @@ void nc_mxfp4_expert_fused_colmajor_avx512_impl(const uint8_t* w1_packed, size_t
         float*   w1_d1 = reinterpret_cast<float*>(ptr);   ptr += w1_d_b;
         float*   inter = reinterpret_cast<float*>(ptr);
 
-        const int tok = tok_ids[0];
-        for (int p = 0; p < hp; ++p) {
-            const NcCpuActQ8_1& a0 = x_q8_all[static_cast<size_t>(tok) * kq_per_H + 2 * p];
-            const NcCpuActQ8_1& a1 = x_q8_all[static_cast<size_t>(tok) * kq_per_H + 2 * p + 1];
-            const __m256i q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0.qs));
-            const __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1.qs));
-            w1_qs[p] = _mm512_inserti64x4(_mm512_castsi256_si512(q0), q1, 1);
-            w1_d0[p] = a0.d;
-            w1_d1[p] = a1.d;
-        }
-        alignas(64) float w1_tile_out[64];
-        for (int p_out = 0; p_out < ip; ++p_out) {
-            const int r0 = p_out * 64;
-            run_2rows_tile(1, w1_packed + static_cast<size_t>(r0) * w1_pstride, w1_pstride,
-                           w1_scale + static_cast<size_t>(r0) * w1_sstride, w1_sstride,
-                           w1_qs, w1_d0, w1_d1, hp, 64, prefetch_ahead, w1_tile_out, 64);
-            _mm512_store_ps(inter + r0 + 0,  clamped_relu2_avx512(_mm512_load_ps(w1_tile_out + 0),  clamp_scale));
-            _mm512_store_ps(inter + r0 + 16, clamped_relu2_avx512(_mm512_load_ps(w1_tile_out + 16), clamp_scale));
-            _mm512_store_ps(inter + r0 + 32, clamped_relu2_avx512(_mm512_load_ps(w1_tile_out + 32), clamp_scale));
-            _mm512_store_ps(inter + r0 + 48, clamped_relu2_avx512(_mm512_load_ps(w1_tile_out + 48), clamp_scale));
-        }
         const size_t piece_pstride = static_cast<size_t>(I) * 64u;
         const size_t piece_sstride = static_cast<size_t>(ib) * 128u;
-        float* dst_tok = my_out + static_cast<size_t>(tok) * static_cast<size_t>(H);
-        const float wt = tok_wts[0];
-        for (int pc = 0; pc < n_pieces; ++pc) {
-            nc_mxfp4_w2_colmajor_1tok_avx512_impl(
-                w2_packed + static_cast<size_t>(pc) * piece_pstride,
-                w2_scale  + static_cast<size_t>(pc) * piece_sstride,
-                inter, I, wt, dst_tok + pc * 128);
+        alignas(64) float w1_tile_out[64];
+        for (int t = 0; t < cnt; ++t) {
+            const int tok = tok_ids[t];
+            for (int p = 0; p < hp; ++p) {
+                const NcCpuActQ8_1& a0 = x_q8_all[static_cast<size_t>(tok) * kq_per_H + 2 * p];
+                const NcCpuActQ8_1& a1 = x_q8_all[static_cast<size_t>(tok) * kq_per_H + 2 * p + 1];
+                const __m256i q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0.qs));
+                const __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1.qs));
+                w1_qs[p] = _mm512_inserti64x4(_mm512_castsi256_si512(q0), q1, 1);
+                w1_d0[p] = a0.d;
+                w1_d1[p] = a1.d;
+            }
+            for (int p_out = 0; p_out < ip; ++p_out) {
+                const int r0 = p_out * 64;
+                run_2rows_tile(1, w1_packed + static_cast<size_t>(r0) * w1_pstride, w1_pstride,
+                               w1_scale + static_cast<size_t>(r0) * w1_sstride, w1_sstride,
+                               w1_qs, w1_d0, w1_d1, hp, 64, prefetch_ahead, w1_tile_out, 64);
+                _mm512_store_ps(inter + r0 + 0,  clamped_relu2_avx512(_mm512_load_ps(w1_tile_out + 0),  clamp_scale));
+                _mm512_store_ps(inter + r0 + 16, clamped_relu2_avx512(_mm512_load_ps(w1_tile_out + 16), clamp_scale));
+                _mm512_store_ps(inter + r0 + 32, clamped_relu2_avx512(_mm512_load_ps(w1_tile_out + 32), clamp_scale));
+                _mm512_store_ps(inter + r0 + 48, clamped_relu2_avx512(_mm512_load_ps(w1_tile_out + 48), clamp_scale));
+            }
+            float* dst_tok = my_out + static_cast<size_t>(tok) * static_cast<size_t>(H);
+            const float wt = tok_wts[t];
+            for (int pc = 0; pc < n_pieces; ++pc) {
+                nc_mxfp4_w2_colmajor_1tok_avx512_impl(
+                    w2_packed + static_cast<size_t>(pc) * piece_pstride,
+                    w2_scale  + static_cast<size_t>(pc) * piece_sstride,
+                    inter, I, wt, dst_tok + pc * 128);
+            }
         }
         return;
     }
