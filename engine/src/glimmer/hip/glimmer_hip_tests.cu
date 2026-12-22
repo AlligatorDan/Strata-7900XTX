@@ -657,6 +657,441 @@ void test_hip_iq3s_repack_parity() {
     std::printf("[PASS] test_hip_iq3s_repack_parity (T=1,4,8 exact lossless)\n");
 }
 
+void test_hip_paged_wmma_nvfp4_q8_parity() {
+    if (!hip_wmma::device_has_wmma()) {
+        std::printf("[SKIP] test_hip_paged_wmma_nvfp4_q8_parity (no WMMA)\n");
+        return;
+    }
+    constexpr int n_head = 32, n_kv = 2, head_dim = 128;
+    constexpr int n_slots = 4, page_size = 64, max_pages_per_slot = 8;
+    constexpr int total_phys_pages = n_slots * max_pages_per_slot;
+    constexpr int B = 4, V = 4, T = B * V, n_splits = 8;
+    constexpr int sw_win = 128, swa_cap = 160;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    std::mt19937 rng(20261222);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+
+    // Deterministic shuffled physical page table across 4 slots x 8 logical pages.
+    std::vector<int32_t> h_pt(n_slots * max_pages_per_slot);
+    for (int i = 0; i < total_phys_pages; ++i) h_pt[i] = i;
+    std::shuffle(h_pt.begin(), h_pt.end(), rng);
+
+    std::vector<float> h_q(static_cast<size_t>(T) * n_head * head_dim);
+    std::vector<float> h_gate(static_cast<size_t>(T) * n_head * head_dim);
+    for (float& v : h_q) v = dist(rng);
+    for (float& v : h_gate) v = dist(rng);
+
+    // 4 slots at distinct deep/mid positions with V=4 speculative rows each.
+    const int slot_pos0[B] = {195, 310, 61, 444};
+    std::vector<int32_t> h_sids(T), h_spos(T);
+    std::vector<int32_t> h_gslots(B), h_gpos0(B), h_grow0(B), h_glen(B);
+    for (int b = 0; b < B; ++b) {
+        h_gslots[b] = b;
+        h_gpos0[b] = slot_pos0[b];
+        h_grow0[b] = b * V;
+        h_glen[b] = V;
+        for (int v = 0; v < V; ++v) {
+            h_sids[b * V + v] = b;
+            h_spos[b * V + v] = slot_pos0[b] + v;
+        }
+    }
+
+    float *d_q = nullptr, *d_gate = nullptr, *d_out_ref = nullptr, *d_out_wmma = nullptr;
+    float *d_part_o = nullptr, *d_part_m = nullptr, *d_part_l = nullptr;
+    int32_t *d_pt = nullptr, *d_sids = nullptr, *d_spos = nullptr;
+    int32_t *d_gs = nullptr, *d_gp = nullptr, *d_gr = nullptr, *d_gl = nullptr;
+    CHECK_TRUE(hipMalloc(&d_q, h_q.size() * sizeof(float)) == hipSuccess, "malloc d_q");
+    CHECK_TRUE(hipMalloc(&d_gate, h_gate.size() * sizeof(float)) == hipSuccess, "malloc d_gate");
+    CHECK_TRUE(hipMalloc(&d_out_ref, h_q.size() * sizeof(float)) == hipSuccess, "malloc d_out_ref");
+    CHECK_TRUE(hipMalloc(&d_out_wmma, h_q.size() * sizeof(float)) == hipSuccess, "malloc d_out_wmma");
+    const size_t n_ml = static_cast<size_t>(T) * n_head * n_splits;
+    CHECK_TRUE(hipMalloc(&d_part_o, n_ml * head_dim * sizeof(float)) == hipSuccess, "malloc d_part_o");
+    CHECK_TRUE(hipMalloc(&d_part_m, n_ml * sizeof(float)) == hipSuccess, "malloc d_part_m");
+    CHECK_TRUE(hipMalloc(&d_part_l, n_ml * sizeof(float)) == hipSuccess, "malloc d_part_l");
+    CHECK_TRUE(hipMalloc(&d_pt, h_pt.size() * sizeof(int32_t)) == hipSuccess, "malloc d_pt");
+    CHECK_TRUE(hipMalloc(&d_sids, T * sizeof(int32_t)) == hipSuccess, "malloc d_sids");
+    CHECK_TRUE(hipMalloc(&d_spos, T * sizeof(int32_t)) == hipSuccess, "malloc d_spos");
+    CHECK_TRUE(hipMalloc(&d_gs, B * sizeof(int32_t)) == hipSuccess, "malloc d_gs");
+    CHECK_TRUE(hipMalloc(&d_gp, B * sizeof(int32_t)) == hipSuccess, "malloc d_gp");
+    CHECK_TRUE(hipMalloc(&d_gr, B * sizeof(int32_t)) == hipSuccess, "malloc d_gr");
+    CHECK_TRUE(hipMalloc(&d_gl, B * sizeof(int32_t)) == hipSuccess, "malloc d_gl");
+
+    CHECK_TRUE(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D q");
+    CHECK_TRUE(hipMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D gate");
+    CHECK_TRUE(hipMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D pt");
+    CHECK_TRUE(hipMemcpy(d_sids, h_sids.data(), T * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D sids");
+    CHECK_TRUE(hipMemcpy(d_spos, h_spos.data(), T * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D spos");
+    CHECK_TRUE(hipMemcpy(d_gs, h_gslots.data(), B * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D gs");
+    CHECK_TRUE(hipMemcpy(d_gp, h_gpos0.data(), B * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D gp");
+    CHECK_TRUE(hipMemcpy(d_gr, h_grow0.data(), B * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D gr");
+    CHECK_TRUE(hipMemcpy(d_gl, h_glen.data(), B * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D gl");
+
+    // Test Q8_0 (1), NVFP4 (5), Q4_1 (4) global paged KV + Q8_0 SWA ring + paged prefill!
+    for (int mode = 0; mode < 4; ++mode) {
+        const bool is_swa = (mode == 2);
+        const kernels::KvCacheFmt fmt = (mode == 1) ? kernels::KvCacheFmt::NvFp4
+                                      : (mode == 3) ? kernels::KvCacheFmt::Q4_1
+                                                    : kernels::KvCacheFmt::Q8_0;
+        const size_t row_bytes = (fmt == kernels::KvCacheFmt::NvFp4)
+                                     ? static_cast<size_t>(kernels::kv_nvfp4_stride(n_kv, head_dim))
+                                     : (fmt == kernels::KvCacheFmt::Q4_1)
+                                           ? static_cast<size_t>(kernels::kv_q4_1_stride(n_kv, head_dim))
+                                           : static_cast<size_t>(kernels::kv8_stride(n_kv, head_dim));
+        const size_t n_rows_kv = is_swa ? static_cast<size_t>(n_slots * swa_cap)
+                                        : static_cast<size_t>(total_phys_pages * page_size);
+        std::vector<uint8_t> h_k(n_rows_kv * row_bytes), h_v(n_rows_kv * row_bytes);
+        if (fmt == kernels::KvCacheFmt::Q8_0) {
+            std::uniform_int_distribution<int> qi(-60, 60);
+            for (size_t r = 0; r < n_rows_kv; ++r) {
+                uint8_t* rk = h_k.data() + r * row_bytes;
+                uint8_t* rv = h_v.data() + r * row_bytes;
+                for (int i = 0; i < n_kv * head_dim; ++i) {
+                    rk[i] = static_cast<uint8_t>(static_cast<int8_t>(qi(rng)));
+                    rv[i] = static_cast<uint8_t>(static_cast<int8_t>(qi(rng)));
+                }
+                const __half sc = __float2half(0.015f);
+                for (int g = 0; g < (n_kv * head_dim) / 32; ++g) {
+                    std::memcpy(rk + n_kv * head_dim + g * 2, &sc, 2);
+                    std::memcpy(rv + n_kv * head_dim + g * 2, &sc, 2);
+                }
+            }
+        } else if (fmt == kernels::KvCacheFmt::Q4_1) {
+            std::uniform_int_distribution<int> ni(0, 255);
+            const __half2 dm = __floats2half2_rn(0.06f, -0.45f);
+            for (size_t r = 0; r < n_rows_kv; ++r) {
+                uint8_t* rk = h_k.data() + r * row_bytes;
+                uint8_t* rv = h_v.data() + r * row_bytes;
+                for (int g = 0; g < (n_kv * head_dim) / 32; ++g) {
+                    std::memcpy(rk + g * 20, &dm, 4);
+                    std::memcpy(rv + g * 20, &dm, 4);
+                    for (int b = 4; b < 20; ++b) {
+                        rk[g * 20 + b] = static_cast<uint8_t>(ni(rng));
+                        rv[g * 20 + b] = static_cast<uint8_t>(ni(rng));
+                    }
+                }
+            }
+        } else {
+            // NVFP4: valid E4M3FN scales (0x38 = 1.0, 0x30 = 0.5) + random E2M1 nibbles
+            std::uniform_int_distribution<int> ni(0, 255);
+            for (size_t r = 0; r < n_rows_kv; ++r) {
+                uint8_t* rk = h_k.data() + r * row_bytes;
+                uint8_t* rv = h_v.data() + r * row_bytes;
+                for (int g = 0; g < (n_kv * head_dim) / 16; ++g) {
+                    rk[g * 9] = 0x28u; // 0.25
+                    rv[g * 9] = 0x28u;
+                    for (int b = 1; b < 9; ++b) {
+                        rk[g * 9 + b] = static_cast<uint8_t>(ni(rng));
+                        rv[g * 9 + b] = static_cast<uint8_t>(ni(rng));
+                    }
+                }
+            }
+        }
+        void *d_k = nullptr, *d_v = nullptr;
+        CHECK_TRUE(hipMalloc(&d_k, h_k.size()) == hipSuccess, "malloc d_k");
+        CHECK_TRUE(hipMalloc(&d_v, h_v.size()) == hipSuccess, "malloc d_v");
+        CHECK_TRUE(hipMemcpy(d_k, h_k.data(), h_k.size(), hipMemcpyHostToDevice) == hipSuccess, "H2D k");
+        CHECK_TRUE(hipMemcpy(d_v, h_v.data(), h_v.size(), hipMemcpyHostToDevice) == hipSuccess, "H2D v");
+
+        kernels::launch_gqa_paged_batched_decode(
+            fmt, d_q, d_k, d_v, d_gate, d_out_ref,
+            d_sids, d_spos, d_pt, max_pages_per_slot, page_size,
+            T, n_head, n_kv, head_dim, is_swa ? sw_win : 0, is_swa ? swa_cap : 0,
+            scale, false, nullptr);
+        CHECK_TRUE(hip_fa::launch_paged_flash_split_wmma(
+                       static_cast<int>(fmt), d_q, d_k, d_v, d_part_o, d_part_m, d_part_l,
+                       d_gs, d_gp, d_gr, d_gl, d_pt, max_pages_per_slot, page_size,
+                       B, n_head, n_kv, head_dim, is_swa ? sw_win : 0, is_swa ? swa_cap : 0,
+                       scale, n_splits, nullptr, n_splits),
+                   "launch_paged_flash_split_wmma failed");
+        kernels::launch_gqa_split_reduce(
+            d_part_o, d_part_m, d_part_l, d_out_wmma,
+            T, n_head, head_dim, n_splits, n_splits, nullptr,
+            nullptr, nullptr, nullptr, d_gate);
+        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sync paged split");
+
+        std::vector<float> ref(h_q.size()), got(h_q.size());
+        CHECK_TRUE(hipMemcpy(ref.data(), d_out_ref, ref.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H ref");
+        CHECK_TRUE(hipMemcpy(got.data(), d_out_wmma, got.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H wmma");
+        float max_err = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK_TRUE(std::isfinite(ref[i]) && std::isfinite(got[i]), "non-finite paged split output");
+            max_err = std::max(max_err, std::fabs(ref[i] - got[i]));
+        }
+        CHECK_TRUE(max_err < 3e-3f, "paged split WMMA mismatch mode=" + std::to_string(mode) +
+                                        " max_err=" + std::to_string(max_err));
+
+        // Also test single-slot paged WMMA prefill (T=16, slot=1, pos0=200) against scalar reference!
+        std::vector<int32_t> pf_sids(T, 1), pf_spos(T);
+        for (int t = 0; t < T; ++t) pf_spos[t] = 200 + t;
+        CHECK_TRUE(hipMemcpy(d_sids, pf_sids.data(), T * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D pf_sids");
+        CHECK_TRUE(hipMemcpy(d_spos, pf_spos.data(), T * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D pf_spos");
+        kernels::launch_gqa_paged_batched_decode(
+            fmt, d_q, d_k, d_v, d_gate, d_out_ref,
+            d_sids, d_spos, d_pt, max_pages_per_slot, page_size,
+            T, n_head, n_kv, head_dim, is_swa ? sw_win : 0, is_swa ? swa_cap : 0,
+            scale, false, nullptr);
+        CHECK_TRUE(hip_fa::launch_paged_flash_prefill_wmma(
+                       static_cast<int>(fmt), d_q, d_k, d_v, d_gate, d_out_wmma,
+                       1, 200, d_pt, max_pages_per_slot, page_size,
+                       T, n_head, n_kv, head_dim, is_swa ? sw_win : 0, is_swa ? swa_cap : 0,
+                       scale, nullptr),
+                   "launch_paged_flash_prefill_wmma failed");
+        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sync paged prefill");
+        CHECK_TRUE(hipMemcpy(ref.data(), d_out_ref, ref.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H pf ref");
+        CHECK_TRUE(hipMemcpy(got.data(), d_out_wmma, got.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H pf wmma");
+        float pf_err = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK_TRUE(std::isfinite(ref[i]) && std::isfinite(got[i]), "non-finite paged prefill output");
+            pf_err = std::max(pf_err, std::fabs(ref[i] - got[i]));
+        }
+        CHECK_TRUE(pf_err < 3e-3f, "paged prefill WMMA mismatch mode=" + std::to_string(mode) +
+                                       " max_err=" + std::to_string(pf_err));
+
+        // Restore B*V sids/spos for next mode iteration.
+        CHECK_TRUE(hipMemcpy(d_sids, h_sids.data(), T * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D restore sids");
+        CHECK_TRUE(hipMemcpy(d_spos, h_spos.data(), T * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D restore spos");
+        (void)hipFree(d_k);
+        (void)hipFree(d_v);
+    }
+
+    (void)hipFree(d_q); (void)hipFree(d_gate); (void)hipFree(d_out_ref); (void)hipFree(d_out_wmma);
+    (void)hipFree(d_part_o); (void)hipFree(d_part_m); (void)hipFree(d_part_l);
+    (void)hipFree(d_pt); (void)hipFree(d_sids); (void)hipFree(d_spos);
+    (void)hipFree(d_gs); (void)hipFree(d_gp); (void)hipFree(d_gr); (void)hipFree(d_gl);
+    std::printf("[PASS] test_hip_paged_wmma_nvfp4_q8_parity (Q8_0+NVFP4+SWA split & prefill < 3e-3)\n");
+}
+
+void test_hip_verify_batch_spec_gpu() {
+    constexpr int T = 5, vocab = 1024;
+    std::vector<float> h_logits(static_cast<size_t>(T) * vocab, -10.0f);
+    // Row 0: greedy match (argmax=77, draft=77 -> accept=1, id=77)
+    h_logits[0 * vocab + 77] = 5.0f;
+    // Row 1: greedy mismatch (argmax=123, draft=99 -> accept=0, id=123)
+    h_logits[1 * vocab + 123] = 6.0f;
+    h_logits[1 * vocab + 99] = 4.0f;
+    // Row 2: T=1.0 peaked at 200 (p > 0.9999), draft=200 -> accept=1, id=200
+    h_logits[2 * vocab + 200] = 20.0f;
+    // Row 3: T=1.0 peaked at 300/301, draft=500 (outside top_k=4 -> p=0) -> MUST reject & output 300 or 301
+    h_logits[3 * vocab + 300] = 8.0f;
+    h_logits[3 * vocab + 301] = 8.0f;
+    // Row 4: bonus row (draft=-1, T=1.0, top_k=2) -> accept=0, output in {400, 401}
+    h_logits[4 * vocab + 400] = 9.0f;
+    h_logits[4 * vocab + 401] = 9.0f;
+
+    kernels::BatchSpecVerifyParam h_p[T] = {
+        {0.0f, 1.0f, 0.0f, 0,   77,  0ULL},
+        {0.0f, 1.0f, 0.0f, 0,   99,  0ULL},
+        {1.0f, 0.95f, 0.0f, 64, 200, 1234567ULL},
+        {1.0f, 0.95f, 0.0f, 4,  500, 7654321ULL},
+        {1.0f, 0.95f, 0.0f, 2,  -1,  9999999ULL},
+    };
+
+    float* d_logits = nullptr;
+    kernels::BatchSpecVerifyParam* d_p = nullptr;
+    int32_t *d_ids = nullptr, *d_acc = nullptr;
+    CHECK_TRUE(hipMalloc(&d_logits, h_logits.size() * sizeof(float)) == hipSuccess, "malloc logits");
+    CHECK_TRUE(hipMalloc(&d_p, sizeof(h_p)) == hipSuccess, "malloc params");
+    CHECK_TRUE(hipMalloc(&d_ids, T * sizeof(int32_t)) == hipSuccess, "malloc ids");
+    CHECK_TRUE(hipMalloc(&d_acc, T * sizeof(int32_t)) == hipSuccess, "malloc acc");
+    CHECK_TRUE(hipMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D logits");
+    CHECK_TRUE(hipMemcpy(d_p, h_p, sizeof(h_p), hipMemcpyHostToDevice) == hipSuccess, "H2D params");
+
+    kernels::k_verify_batch_spec_gpu<<<T, 256, 0, nullptr>>>(d_logits, d_p, d_ids, d_acc, vocab, 1u);
+    CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sync verify_batch_spec");
+
+    int32_t h_ids[T] = {}, h_acc[T] = {};
+    CHECK_TRUE(hipMemcpy(h_ids, d_ids, sizeof(h_ids), hipMemcpyDeviceToHost) == hipSuccess, "D2H ids");
+    CHECK_TRUE(hipMemcpy(h_acc, d_acc, sizeof(h_acc), hipMemcpyDeviceToHost) == hipSuccess, "D2H acc");
+    (void)hipFree(d_logits); (void)hipFree(d_p); (void)hipFree(d_ids); (void)hipFree(d_acc);
+
+    CHECK_TRUE(h_ids[0] == 77 && h_acc[0] == 1, "row 0 greedy match failed");
+    CHECK_TRUE(h_ids[1] == 123 && h_acc[1] == 0, "row 1 greedy mismatch failed");
+    CHECK_TRUE(h_ids[2] == 200 && h_acc[2] == 1, "row 2 high-prob accept failed");
+    CHECK_TRUE(h_acc[3] == 0 && (h_ids[3] == 300 || h_ids[3] == 301), "row 3 zero-prob reject failed");
+    CHECK_TRUE(h_acc[4] == 0 && (h_ids[4] == 400 || h_ids[4] == 401), "row 4 bonus sample failed");
+    std::printf("[PASS] test_hip_verify_batch_spec_gpu (heterogeneous greedy + one-hot Leviathan exact)\n");
+}
+
+void test_hip_batched_dflash_kernels() {
+    constexpr int B = 4, M = 16, offer_k = 3, H = 256;
+    constexpr int T_df = B * M;
+    constexpr int K_tot = B * offer_k;
+    std::mt19937 rng(79001100);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    // 1. Verify block_m=16 conv boundary isolation + B*offer_k sliced RMSNorm compaction vs solo M=16!
+    std::vector<float> h_res(T_df * H), h_br(T_df * H), h_delta(T_df * 1664), h_base(4 * H), h_nw(H);
+    for (float& v : h_res) v = dist(rng);
+    for (float& v : h_br) v = dist(rng);
+    for (float& v : h_delta) v = dist(rng);
+    for (float& v : h_base) v = dist(rng);
+    for (float& v : h_nw) v = 0.8f + 0.2f * dist(rng);
+
+    float *d_res_b = nullptr, *d_res_s = nullptr, *d_br = nullptr, *d_delta = nullptr, *d_base = nullptr, *d_nw = nullptr;
+    float *d_norm_b = nullptr, *d_norm_s = nullptr;
+    CHECK_TRUE(hipMalloc(&d_res_b, h_res.size() * sizeof(float)) == hipSuccess, "malloc res_b");
+    CHECK_TRUE(hipMalloc(&d_res_s, h_res.size() * sizeof(float)) == hipSuccess, "malloc res_s");
+    CHECK_TRUE(hipMalloc(&d_br, h_br.size() * sizeof(float)) == hipSuccess, "malloc br");
+    CHECK_TRUE(hipMalloc(&d_delta, h_delta.size() * sizeof(float)) == hipSuccess, "malloc delta");
+    CHECK_TRUE(hipMalloc(&d_base, h_base.size() * sizeof(float)) == hipSuccess, "malloc base");
+    CHECK_TRUE(hipMalloc(&d_nw, h_nw.size() * sizeof(float)) == hipSuccess, "malloc nw");
+    CHECK_TRUE(hipMalloc(&d_norm_b, static_cast<size_t>(K_tot) * H * sizeof(float)) == hipSuccess, "malloc norm_b");
+    CHECK_TRUE(hipMalloc(&d_norm_s, static_cast<size_t>(M - 1) * H * sizeof(float)) == hipSuccess, "malloc norm_s");
+
+    CHECK_TRUE(hipMemcpy(d_res_b, h_res.data(), h_res.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D res_b");
+    CHECK_TRUE(hipMemcpy(d_res_s, h_res.data(), h_res.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D res_s");
+    CHECK_TRUE(hipMemcpy(d_br, h_br.data(), h_br.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D br");
+    CHECK_TRUE(hipMemcpy(d_delta, h_delta.data(), h_delta.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D delta");
+    CHECK_TRUE(hipMemcpy(d_base, h_base.data(), h_base.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D base");
+    CHECK_TRUE(hipMemcpy(d_nw, h_nw.data(), h_nw.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D nw");
+
+    kernels::launch_dflash_conv_add_rmsnorm_q8_1(
+        d_res_b, d_br, d_delta, d_base, d_nw, d_norm_b, nullptr,
+        T_df, H, 1, 1e-5f, nullptr, 0, M, offer_k);
+    CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sync batched conv");
+    std::vector<float> got_res(T_df * H), got_norm(K_tot * H);
+    CHECK_TRUE(hipMemcpy(got_res.data(), d_res_b, got_res.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H res_b");
+    CHECK_TRUE(hipMemcpy(got_norm.data(), d_norm_b, got_norm.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H norm_b");
+
+    std::vector<float> ref_res(M * H), ref_norm((M - 1) * H);
+    for (int b = 0; b < B; ++b) {
+        kernels::launch_dflash_conv_add_rmsnorm_q8_1(
+            d_res_s + static_cast<size_t>(b * M) * H,
+            d_br + static_cast<size_t>(b * M) * H,
+            d_delta + static_cast<size_t>(b * M) * 1664,
+            d_base, d_nw, d_norm_s, nullptr,
+            M, H, 1, 1e-5f, nullptr, 1, 0, 0);
+        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sync solo conv");
+        CHECK_TRUE(hipMemcpy(ref_res.data(), d_res_s + static_cast<size_t>(b * M) * H, ref_res.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H res_s");
+        CHECK_TRUE(hipMemcpy(ref_norm.data(), d_norm_s, ref_norm.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H norm_s");
+        for (int i = 0; i < M * H; ++i) {
+            CHECK_TRUE(got_res[static_cast<size_t>(b * M) * H + i] == ref_res[i],
+                       "batched conv res mismatch at slot " + std::to_string(b));
+        }
+        for (int r = 0; r < offer_k; ++r) {
+            for (int c = 0; c < H; ++c) {
+                CHECK_TRUE(got_norm[static_cast<size_t>(b * offer_k + r) * H + c] == ref_norm[static_cast<size_t>(r) * H + c],
+                           "batched sliced norm mismatch at slot " + std::to_string(b));
+            }
+        }
+    }
+    (void)hipFree(d_res_b); (void)hipFree(d_res_s); (void)hipFree(d_br);
+    (void)hipFree(d_delta); (void)hipFree(d_base); (void)hipFree(d_nw);
+    (void)hipFree(d_norm_b); (void)hipFree(d_norm_s);
+
+    // 2. Verify batched DFlash-2 GQA-4 split attention & RoPE KV write vs solo across B=4 independent slots!
+    constexpr int n_head = 32, n_kv = 8, head_dim = 128, dcap = 128, sw_win = 64, splits = 4;
+    const size_t slot_stride = static_cast<size_t>(dcap) * n_kv * head_dim;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    std::vector<float> h_q(static_cast<size_t>(T_df) * n_head * head_dim);
+    std::vector<float> h_k(static_cast<size_t>(T_df) * n_kv * head_dim);
+    std::vector<float> h_v(static_cast<size_t>(T_df) * n_kv * head_dim);
+    std::vector<float> h_qn(head_dim, 1.0f), h_kn(head_dim, 1.0f);
+    for (float& x : h_q) x = dist(rng);
+    for (float& x : h_k) x = dist(rng);
+    for (float& x : h_v) x = dist(rng);
+    const int df_pos[B] = {0, 17, 48, 83};
+    std::vector<__half> h_ck(static_cast<size_t>(B) * slot_stride);
+    std::vector<__half> h_cv(static_cast<size_t>(B) * slot_stride);
+    for (size_t i = 0; i < h_ck.size(); ++i) {
+        h_ck[i] = __float2half(dist(rng));
+        h_cv[i] = __float2half(dist(rng));
+    }
+
+    float *dq_b = nullptr, *dq_s = nullptr, *dk = nullptr, *dv = nullptr, *dqn = nullptr, *dkn = nullptr;
+    float *do_b = nullptr, *do_s = nullptr, *dpo = nullptr, *dpm = nullptr, *dpl = nullptr;
+    __half *dck_b = nullptr, *dcv_b = nullptr, *dck_s = nullptr, *dcv_s = nullptr;
+    int32_t *d_rs = nullptr, *d_rp = nullptr, *d_bs = nullptr, *d_bk = nullptr, *d_pos1 = nullptr, *d_kvl1 = nullptr;
+    const size_t n_ml = static_cast<size_t>(T_df) * n_head * splits;
+    CHECK_TRUE(hipMalloc(&dq_b, h_q.size() * sizeof(float)) == hipSuccess, "malloc dq_b");
+    CHECK_TRUE(hipMalloc(&dq_s, h_q.size() * sizeof(float)) == hipSuccess, "malloc dq_s");
+    CHECK_TRUE(hipMalloc(&dk, h_k.size() * sizeof(float)) == hipSuccess, "malloc dk");
+    CHECK_TRUE(hipMalloc(&dv, h_v.size() * sizeof(float)) == hipSuccess, "malloc dv");
+    CHECK_TRUE(hipMalloc(&dqn, head_dim * sizeof(float)) == hipSuccess, "malloc dqn");
+    CHECK_TRUE(hipMalloc(&dkn, head_dim * sizeof(float)) == hipSuccess, "malloc dkn");
+    CHECK_TRUE(hipMalloc(&do_b, h_q.size() * sizeof(float)) == hipSuccess, "malloc do_b");
+    CHECK_TRUE(hipMalloc(&do_s, static_cast<size_t>(M) * n_head * head_dim * sizeof(float)) == hipSuccess, "malloc do_s");
+    CHECK_TRUE(hipMalloc(&dpo, n_ml * head_dim * sizeof(float)) == hipSuccess, "malloc dpo");
+    CHECK_TRUE(hipMalloc(&dpm, n_ml * sizeof(float)) == hipSuccess, "malloc dpm");
+    CHECK_TRUE(hipMalloc(&dpl, n_ml * sizeof(float)) == hipSuccess, "malloc dpl");
+    CHECK_TRUE(hipMalloc(&dck_b, h_ck.size() * sizeof(__half)) == hipSuccess, "malloc dck_b");
+    CHECK_TRUE(hipMalloc(&dcv_b, h_cv.size() * sizeof(__half)) == hipSuccess, "malloc dcv_b");
+    CHECK_TRUE(hipMalloc(&dck_s, slot_stride * sizeof(__half)) == hipSuccess, "malloc dck_s");
+    CHECK_TRUE(hipMalloc(&dcv_s, slot_stride * sizeof(__half)) == hipSuccess, "malloc dcv_s");
+    CHECK_TRUE(hipMalloc(&d_rs, T_df * sizeof(int32_t)) == hipSuccess, "malloc d_rs");
+    CHECK_TRUE(hipMalloc(&d_rp, T_df * sizeof(int32_t)) == hipSuccess, "malloc d_rp");
+    CHECK_TRUE(hipMalloc(&d_bs, B * sizeof(int32_t)) == hipSuccess, "malloc d_bs");
+    CHECK_TRUE(hipMalloc(&d_bk, B * sizeof(int32_t)) == hipSuccess, "malloc d_bk");
+    CHECK_TRUE(hipMalloc(&d_pos1, sizeof(int32_t)) == hipSuccess, "malloc d_pos1");
+    CHECK_TRUE(hipMalloc(&d_kvl1, sizeof(int32_t)) == hipSuccess, "malloc d_kvl1");
+
+    std::vector<int32_t> h_rs(T_df), h_rp(T_df), h_bs(B), h_bk(B);
+    for (int b = 0; b < B; ++b) {
+        h_bs[b] = b;
+        h_bk[b] = df_pos[b] + M;
+        for (int m = 0; m < M; ++m) {
+            h_rs[b * M + m] = b;
+            h_rp[b * M + m] = df_pos[b] + m;
+        }
+    }
+    CHECK_TRUE(hipMemcpy(dq_b, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D qb");
+    CHECK_TRUE(hipMemcpy(dq_s, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D qs");
+    CHECK_TRUE(hipMemcpy(dk, h_k.data(), h_k.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D k");
+    CHECK_TRUE(hipMemcpy(dv, h_v.data(), h_v.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D v");
+    CHECK_TRUE(hipMemcpy(dqn, h_qn.data(), head_dim * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D qn");
+    CHECK_TRUE(hipMemcpy(dkn, h_kn.data(), head_dim * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D kn");
+    CHECK_TRUE(hipMemcpy(dck_b, h_ck.data(), h_ck.size() * sizeof(__half), hipMemcpyHostToDevice) == hipSuccess, "H2D ckb");
+    CHECK_TRUE(hipMemcpy(dcv_b, h_cv.data(), h_cv.size() * sizeof(__half), hipMemcpyHostToDevice) == hipSuccess, "H2D cvb");
+    CHECK_TRUE(hipMemcpy(d_rs, h_rs.data(), T_df * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D rs");
+    CHECK_TRUE(hipMemcpy(d_rp, h_rp.data(), T_df * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D rp");
+    CHECK_TRUE(hipMemcpy(d_bs, h_bs.data(), B * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D bs");
+    CHECK_TRUE(hipMemcpy(d_bk, h_bk.data(), B * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D bk");
+
+    kernels::k_qk_norm_rope_kv_batched_df<<<dim3(n_head + n_kv, T_df), head_dim / 2, 0, nullptr>>>(
+        dq_b, dk, dv, dqn, dkn, dck_b, dcv_b, d_rs, d_rp, slot_stride,
+        n_head, n_kv, head_dim, 1e-5f, 500000.0f, dcap, false);
+    kernels::k_gqa4_attention_fp16_split_batched_df_s1<false><<<dim3(n_kv, B * (M / 2), splits), 256, 0, nullptr>>>(
+        dq_b, dck_b, dcv_b, dpo, dpm, dpl, d_bs, d_bk, slot_stride,
+        M, n_head, n_kv, head_dim, sw_win, dcap, scale, splits, splits);
+    kernels::launch_gqa_split_reduce(dpo, dpm, dpl, do_b, T_df, n_head, head_dim, splits, splits, nullptr);
+    CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sync batched df attn");
+    std::vector<float> got_o(h_q.size()), ref_o(static_cast<size_t>(M) * n_head * head_dim);
+    CHECK_TRUE(hipMemcpy(got_o.data(), do_b, got_o.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H ob");
+
+    for (int b = 0; b < B; ++b) {
+        const int p0 = df_pos[b], kvl = df_pos[b] + M;
+        CHECK_TRUE(hipMemcpy(d_pos1, &p0, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D p0");
+        CHECK_TRUE(hipMemcpy(d_kvl1, &kvl, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "H2D kvl");
+        CHECK_TRUE(hipMemcpy(dck_s, h_ck.data() + static_cast<size_t>(b) * slot_stride, slot_stride * sizeof(__half), hipMemcpyHostToDevice) == hipSuccess, "H2D cks");
+        CHECK_TRUE(hipMemcpy(dcv_s, h_cv.data() + static_cast<size_t>(b) * slot_stride, slot_stride * sizeof(__half), hipMemcpyHostToDevice) == hipSuccess, "H2D cvs");
+        kernels::k_qk_norm_rope_kv<<<dim3(n_head + n_kv, M), head_dim / 2, 0, nullptr>>>(
+            dq_s + static_cast<size_t>(b * M) * n_head * head_dim,
+            dk + static_cast<size_t>(b * M) * n_kv * head_dim,
+            dv + static_cast<size_t>(b * M) * n_kv * head_dim,
+            dqn, dkn, dck_s, dcv_s, d_pos1, 4096, n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, dcap, false);
+        kernels::k_gqa4_attention_fp16_split_s1<false><<<dim3(n_kv, M / 2, splits), 256, 0, nullptr>>>(
+            dq_s + static_cast<size_t>(b * M) * n_head * head_dim,
+            dck_s, dcv_s, dpo, dpm, dpl, d_kvl1, M, n_head, n_kv, head_dim, sw_win, dcap, scale, splits, splits);
+        kernels::launch_gqa_split_reduce(dpo, dpm, dpl, do_s, M, n_head, head_dim, splits, splits, nullptr);
+        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sync solo df attn");
+        CHECK_TRUE(hipMemcpy(ref_o.data(), do_s, ref_o.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H os");
+        float max_e = 0.0f;
+        for (size_t i = 0; i < ref_o.size(); ++i) {
+            max_e = std::max(max_e, std::fabs(got_o[static_cast<size_t>(b * M) * n_head * head_dim + i] - ref_o[i]));
+        }
+        CHECK_TRUE(max_e < 1e-5f, "batched DFlash GQA-4 mismatch slot=" + std::to_string(b) + " err=" + std::to_string(max_e));
+    }
+
+    (void)hipFree(dq_b); (void)hipFree(dq_s); (void)hipFree(dk); (void)hipFree(dv);
+    (void)hipFree(dqn); (void)hipFree(dkn); (void)hipFree(do_b); (void)hipFree(do_s);
+    (void)hipFree(dpo); (void)hipFree(dpm); (void)hipFree(dpl);
+    (void)hipFree(dck_b); (void)hipFree(dcv_b); (void)hipFree(dck_s); (void)hipFree(dcv_s);
+    (void)hipFree(d_rs); (void)hipFree(d_rp); (void)hipFree(d_bs); (void)hipFree(d_bk);
+    (void)hipFree(d_pos1); (void)hipFree(d_kvl1);
+    std::printf("[PASS] test_hip_batched_dflash_kernels (B=4 conv/slice 0-ULP + GQA-4 split < 1e-5)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -683,6 +1118,9 @@ int main(int argc, char** argv) {
         {"test_hip_iq3s_repack_parity", true, &test_hip_iq3s_repack_parity},
         {"test_hip_batch_gpu_sample_parity", true, &test_hip_batch_gpu_sample_parity},
         {"test_hip_wmma_split_attn_parity", true, &test_hip_wmma_split_attn_parity},
+        {"test_hip_paged_wmma_nvfp4_q8_parity", true, &test_hip_paged_wmma_nvfp4_q8_parity},
+        {"test_hip_verify_batch_spec_gpu", true, &test_hip_verify_batch_spec_gpu},
+        {"test_hip_batched_dflash_kernels", true, &test_hip_batched_dflash_kernels},
     };
 
     int ran = 0, failed = 0, skipped = 0;

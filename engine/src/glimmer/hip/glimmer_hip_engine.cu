@@ -83,6 +83,7 @@ struct VmmBuffer {
         return true;
     }
 
+
     bool ensure_mapped(size_t need_bytes) {
         if (need_bytes <= mapped_bytes) return true;
         if (base == 0 || gran == 0) return false;
@@ -100,6 +101,7 @@ struct VmmBuffer {
         mapped_bytes = static_cast<size_t>(range.mapped_bytes());
         return true;
     }
+
 
     void release() {
         range.release();
@@ -455,6 +457,15 @@ struct DeviceWorkspace {
     int32_t* d_page_tables = nullptr;    // [parallel_slots * max_pages_per_slot]
     int32_t* d_slot_ids = nullptr;       // [64] fixed decode batch slot ids
     int32_t* d_slot_pos = nullptr;       // [64] fixed decode batch slot positions
+    int32_t* d_group_slots = nullptr;    // [64] grouped WMMA paged attention slot ids
+    int32_t* d_group_pos0 = nullptr;     // [64] grouped WMMA paged attention starting pos
+    int32_t* d_group_row0 = nullptr;     // [64] grouped WMMA paged attention starting Q row
+    int32_t* d_group_len = nullptr;      // [64] grouped WMMA paged attention row count (1..4)
+    int32_t* d_df_row_slots = nullptr;   // [max(128, kMaxChunk)] batched DFlash per-row slot id
+    int32_t* d_df_row_pos = nullptr;     // [max(128, kMaxChunk)] batched DFlash per-row abs pos
+    int32_t* d_df_batch_slots = nullptr; // [16] batched DFlash per-slot id
+    int32_t* d_df_batch_kv_len = nullptr;// [16] batched DFlash per-slot kv_len
+    int32_t* d_df_tap_src_rows = nullptr;// [64] compacted tap row indices
     int32_t* d_prefill_slot_ids = nullptr; // [kMaxChunk] paged prefill slot ids
     int32_t* d_prefill_slot_pos = nullptr; // [kMaxChunk] paged prefill positions
     int32_t* d_batch_argmax = nullptr;   // [64] fixed decode argmax output
@@ -655,6 +666,10 @@ struct BatchSlotRuntime {
     std::vector<int32_t> pen_hist;
     std::vector<int32_t> all_tokens; // prompt + generated tokens held in this slot
     int64_t swa_oldest = 0;          // earliest token still intact in this slot's SWA ring
+    SuffixDrafter suffix;            // per-slot 128K SAM suffix drafter (0 extra VRAM)
+    bool suffix_ready = false;
+    int df_pos = 0;                  // per-slot DFlash-2 KV ring position
+    bool df_ready = false;
 };
 
 } // namespace
@@ -732,7 +747,38 @@ struct GlimmerEngine::Impl {
     std::vector<BatchSlotRuntime> batch_slots_state;
     PinnedBuf<int32_t> h_slot_ids;
     PinnedBuf<int32_t> h_slot_pos;
+    PinnedBuf<int32_t> h_group_slots;
+    PinnedBuf<int32_t> h_group_pos0;
+    PinnedBuf<int32_t> h_group_row0;
+    PinnedBuf<int32_t> h_group_len;
     PinnedBuf<int32_t> h_batch_tokens;
+    kernels::BatchSpecVerifyParam* d_spec_params = nullptr;
+    int32_t* d_spec_accept = nullptr;
+    PinnedBuf<kernels::BatchSpecVerifyParam> h_spec_params;
+    PinnedBuf<int32_t> h_spec_accept;
+    int paged_wmma_split_mode = 2;   // GLIMMER_PAGED_WMMA_SPLIT: 0=off, 1=global, 2=global+SWA
+    int batch_draft_mode = 0;        // GLIMMER_BATCH_DRAFT: 0=off, 1=suffix, 2=dflash+suffix
+    int batch_spec_max_t = 16;       // GLIMMER_BATCH_SPEC_MAX_T: max total verify rows (16 or 32)
+    int batch_dflash_k_override = 0; // GLIMMER_BATCH_DFLASH_K: optional explicit offer_k (1..15)
+    int batch_df_m_override = 0;     // GLIMMER_BATCH_DF_M: optional DFlash block size M (even in 2..16)
+    int df_kv_slots_alloc = 1;       // number of per-slot DFlash-2 KV rings allocated
+    size_t df_slot_stride_elems = 0; // elements per slot per layer in df_cache_k/v
+    PinnedBuf<int32_t> h_df_row_slots;
+    PinnedBuf<int32_t> h_df_row_pos;
+    PinnedBuf<int32_t> h_df_batch_slots;
+    PinnedBuf<int32_t> h_df_batch_kv_len;
+    PinnedBuf<int32_t> h_df_tap_src_rows;
+    PinnedBuf<int32_t> h_df_anchors;
+    uint64_t batch_spec_rounds = 0;
+    uint64_t batch_spec_emitted = 0;
+    uint64_t batch_spec_offered = 0;
+    uint64_t batch_spec_accepted = 0;
+    uint64_t batch_spec_dflash_rounds = 0;
+    uint64_t batch_spec_suffix_rounds = 0;
+    double batch_prof_draft_s = 0.0;
+    double batch_prof_target_s = 0.0;
+    double batch_prof_taps_s = 0.0;
+    bool iq_repack_done = false;
     std::vector<int32_t> h_prefill_slot_ids;
     std::vector<int32_t> h_prefill_slot_pos;
 
@@ -855,6 +901,14 @@ struct GlimmerEngine::Impl {
     uint8_t graph_batch_greedy_state[kBatchBucketCount] = {};
     cudaGraphExec_t graph_batch_raw[kBatchBucketCount] = {};
     uint8_t graph_batch_raw_state[kBatchBucketCount] = {};
+    cudaGraphExec_t graph_batch_spec_greedy[2] = {};
+    uint8_t graph_batch_spec_greedy_state[2] = {};
+    cudaGraphExec_t graph_batch_spec_raw[2] = {};
+    uint8_t graph_batch_spec_raw_state[2] = {};
+    cudaGraphExec_t graph_draft_batch[8] = {};
+    uint8_t graph_draft_batch_state[8] = {};
+    int graph_draft_batch_k[8] = {};
+    int graph_draft_batch_m[8] = {};
     PinnedBuf<int32_t> h_df_anchor;
 
     struct CacheInvalidateGuard {
@@ -1084,6 +1138,26 @@ struct GlimmerEngine::Impl {
         if (const char* e = std::getenv("GLIMMER_TC16_BM"); e && *e) {
             const int v = std::atoi(e);
             if (v == 16 || v == 32 || v == 64) tc16_bm_mode = v;
+        }
+        if (const char* e = std::getenv("GLIMMER_PAGED_WMMA_SPLIT"); e && *e) {
+            paged_wmma_split_mode = std::clamp(std::atoi(e), 0, 2);
+        }
+        if (const char* e = std::getenv("GLIMMER_BATCH_DRAFT"); e && *e) {
+            if (std::strcmp(e, "suffix") == 0 || std::strcmp(e, "SUFFIX") == 0) batch_draft_mode = 1;
+            else if (std::strcmp(e, "dflash") == 0 || std::strcmp(e, "DFLASH") == 0) batch_draft_mode = 2;
+            else batch_draft_mode = std::clamp(std::atoi(e), 0, 2);
+        }
+        if (const char* e = std::getenv("GLIMMER_BATCH_SPEC_MAX_T"); e && *e) {
+            const int v = std::atoi(e);
+            if (v == 16 || v == 32) batch_spec_max_t = v;
+        }
+        if (const char* e = std::getenv("GLIMMER_BATCH_DFLASH_K"); e && *e) {
+            const int v = std::atoi(e);
+            if (v >= 1 && v <= 15) batch_dflash_k_override = v;
+        }
+        if (const char* e = std::getenv("GLIMMER_BATCH_DF_M"); e && *e) {
+            const int v = std::atoi(e);
+            if (v >= 2 && v <= 16) batch_df_m_override = (v + 1) & ~1;
         }
 
         // 1. Probe CUDA devices & Host RAM for whole-PC placement planning.
@@ -1370,8 +1444,12 @@ struct GlimmerEngine::Impl {
             draft_sw_win = (model.df_cfg.sliding_window > 0)
                                ? std::min(max_ctx, model.df_cfg.sliding_window)
                                : 0;
-            // Draft KV ring needs sliding_window + 32 (2080) to support fixed-T=16 CondLoop tap ingest safely.
-            compute_compact_ring_caps(max_ctx, draft_sw_win, 2 * kMaxDraft,
+            // Draft KV ring needs sliding_window + 32 (2080) solo, or +1024 (3072) in batched DFlash-2
+            // so prefix-reusing slots can clone intact 2048-tok DFlash rings even with long unique suffixes.
+            const int df_pad = (parallel_slots > 1 && model.num_gpus == 1 && batch_draft_mode >= 2)
+                                   ? 1024
+                                   : (2 * kMaxDraft);
+            compute_compact_ring_caps(max_ctx, draft_sw_win, df_pad,
                                       draft_kv_alloc_cap, draft_kv_ring_cap);
         }
 
@@ -1387,7 +1465,16 @@ struct GlimmerEngine::Impl {
         paged_batch_active = (parallel_slots > 1 && model.num_gpus == 1);
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
         if (paged_batch_active) {
-            batch_prefill_chunk = std::min(kMaxChunk, (parallel_slots >= 16) ? 64 : 256);
+            int default_bchunk = (parallel_slots >= 16) ? 64 : 256;
+            if (parallel_slots <= 4 && kMaxChunk >= 1024 && swa_kv_mode != KvMode::Fp16) {
+                default_bchunk = 1024;
+            } else if (parallel_slots <= 4 && kMaxChunk >= 512) {
+                default_bchunk = 512;
+            }
+            if (const char* e = std::getenv("GLIMMER_BATCH_PREFILL_CHUNK"); e && *e) {
+                default_bchunk = std::clamp(std::atoi(e), 64, kMaxChunk);
+            }
+            batch_prefill_chunk = std::min(kMaxChunk, default_bchunk);
             batch_swa_cap = (target_sw_win > 0 && target_sw_win + batch_prefill_chunk < max_ctx)
                                 ? (target_sw_win + batch_prefill_chunk)
                                 : max_ctx;
@@ -1537,11 +1624,15 @@ struct GlimmerEngine::Impl {
             // Logits, argmax, topk16, and DFlash-2 scratch
             const bool is_tail  = (d == model.num_gpus - 1);
             const bool is_draft = (model.df_cfg.enabled && d == model.draft_device);
+            const bool batched_df = (is_draft && paged_batch_active && batch_draft_mode >= 2);
+            const int max_df_batch = batched_df ? std::min(parallel_slots, 8) : 1;
+            const int max_df_rows = max_df_batch * kMaxDraft;
+            const int max_df_k_tot = batched_df ? 32 : 15;
             const int max_arg_rows = std::max(kMaxSoloVerify, max_logit_rows);
             if (is_tail || is_draft) {
                 w.logits = w.alloc<float>(static_cast<size_t>(max_logit_rows) * static_cast<size_t>(cfg.vocab_size));
                 const size_t topk_elems = std::max<size_t>(
-                    15u * 16u * 16u,
+                    static_cast<size_t>(max_df_k_tot) * 16u * 16u,
                     static_cast<size_t>(max_arg_rows) * 32u);
                 w.topk_part = w.alloc<kernels::DraftCand>(topk_elems);
             }
@@ -1555,30 +1646,40 @@ struct GlimmerEngine::Impl {
                 }
             }
             if (is_draft) {
-                w.topk_part_cnt = w.alloc<uint8_t>(15u * 16u);
+                w.topk_part_cnt = w.alloc<uint8_t>(static_cast<size_t>(max_df_k_tot) * 16u);
                 const auto& dc = model.df_cfg;
                 w.taps     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 5u * static_cast<size_t>(H));
                 w.df_ctx   = w.branch; // aliases Arena B
-                w.df_delta = w.alloc<float>(static_cast<size_t>(kMaxDraft) * 1664u);
-                w.df_prep  = w.alloc<float>(static_cast<size_t>(kMaxDraft) * static_cast<size_t>(H));
-                w.df_x     = w.alloc<float>(static_cast<size_t>(kMaxDraft) * static_cast<size_t>(H));
+                w.df_delta = w.alloc<float>(static_cast<size_t>(max_df_rows) * 1664u);
+                w.df_prep  = w.alloc<float>(static_cast<size_t>(max_df_rows) * static_cast<size_t>(H));
+                w.df_x     = w.alloc<float>(static_cast<size_t>(max_df_rows) * static_cast<size_t>(H));
                 w.df_mask_emb = w.alloc<float>(static_cast<size_t>(H));
-                w.df_norm  = w.alloc<float>(static_cast<size_t>(kMaxDraft) * static_cast<size_t>(H));
-                w.df_gate  = w.alloc<float>(15u * static_cast<size_t>(dc.selector_rank));
-                w.df_cands = w.alloc<kernels::DraftCand>(15u * 16u);
-                w.df_cand_cnt = w.alloc<uint8_t>(15u);
-                w.df_cand_q = w.alloc<float>(15u * 16u);
-                w.df_ids   = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
+                w.df_norm  = w.alloc<float>(static_cast<size_t>(max_df_rows) * static_cast<size_t>(H));
+                w.df_gate  = w.alloc<float>(static_cast<size_t>(max_df_k_tot) * static_cast<size_t>(dc.selector_rank));
+                w.df_cands = w.alloc<kernels::DraftCand>(static_cast<size_t>(max_df_k_tot) * 16u);
+                w.df_cand_cnt = w.alloc<uint8_t>(static_cast<size_t>(max_df_k_tot));
+                w.df_cand_q = w.alloc<float>(static_cast<size_t>(max_df_k_tot) * 16u);
+                w.df_ids   = w.alloc<int32_t>(static_cast<size_t>(std::max(kMaxSoloVerify, max_df_batch * 16)));
                 w.df_accept = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
-                w.df_anchor = w.alloc<int32_t>(1);
+                w.df_anchor = w.alloc<int32_t>(static_cast<size_t>(max_df_batch));
                 w.df_d_kv_len = w.alloc<int>(1);
+                df_kv_slots_alloc = batched_df ? parallel_slots : 1;
+                df_slot_stride_elems = static_cast<size_t>(draft_kv_alloc_cap) *
+                                       static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim);
                 w.df_cache_k.resize(static_cast<size_t>(dc.n_layers), nullptr);
                 w.df_cache_v.resize(static_cast<size_t>(dc.n_layers), nullptr);
                 for (int l = 0; l < dc.n_layers; ++l) {
-                    const size_t elems = static_cast<size_t>(draft_kv_alloc_cap) *
-                                         static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim);
+                    const size_t elems = static_cast<size_t>(df_kv_slots_alloc) * df_slot_stride_elems;
                     w.df_cache_k[static_cast<size_t>(l)] = w.alloc<__half>(elems);
                     w.df_cache_v[static_cast<size_t>(l)] = w.alloc<__half>(elems);
+                }
+                if (batched_df) {
+                    const size_t df_row_cap = static_cast<size_t>(std::max(128, kMaxChunk));
+                    w.d_df_row_slots = w.alloc<int32_t>(df_row_cap);
+                    w.d_df_row_pos = w.alloc<int32_t>(df_row_cap);
+                    w.d_df_batch_slots = w.alloc<int32_t>(16);
+                    w.d_df_batch_kv_len = w.alloc<int32_t>(16);
+                    w.d_df_tap_src_rows = w.alloc<int32_t>(64);
                 }
             }
 
@@ -1604,24 +1705,39 @@ struct GlimmerEngine::Impl {
                     static_cast<size_t>(parallel_slots) * static_cast<size_t>(max_pages_per_slot) * sizeof(int32_t)));
                 w.d_slot_ids         = w.alloc<int32_t>(64);
                 w.d_slot_pos         = w.alloc<int32_t>(64);
+                w.d_group_slots      = w.alloc<int32_t>(64);
+                w.d_group_pos0       = w.alloc<int32_t>(64);
+                w.d_group_row0       = w.alloc<int32_t>(64);
+                w.d_group_len        = w.alloc<int32_t>(64);
                 w.d_prefill_slot_ids = w.alloc<int32_t>(static_cast<size_t>(kMaxChunk));
                 w.d_prefill_slot_pos = w.alloc<int32_t>(static_cast<size_t>(kMaxChunk));
                 w.d_batch_argmax     = w.alloc<int32_t>(64);
+
+                // Repack IQ* matrices BEFORE greedy paged KV pool allocation while guaranteeing
+                // at least 1x max_ctx of global paged KV remains reserved.
+                const uint64_t bytes_per_page_all =
+                    static_cast<uint64_t>(std::max(1, n_global_layers)) * 2ull * 64ull *
+                    static_cast<uint64_t>(global_row_bytes);
+                const int64_t max_needed_pages =
+                    static_cast<int64_t>(parallel_slots) * static_cast<int64_t>(max_pages_per_slot);
+                target_gguf_path = opts.target_gguf;
+                if (!iq_repack_done) {
+                    const size_t min_ctx_kv_reserve =
+                        static_cast<size_t>(std::min<int64_t>(max_needed_pages, max_pages_per_slot)) *
+                        static_cast<size_t>(bytes_per_page_all);
+                    repack_iq_weights_on_gpu(min_ctx_kv_reserve);
+                    iq_repack_done = true;
+                }
 
                 // Size global physical page pool to fill remaining safe VRAM cleanly
                 // (preserving BitplaneHead + 1.5 GiB headroom when planner enabled it and min shared KV fits).
                 size_t free_b = 0, total_b = 0;
                 GLIMMER_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-                const uint64_t bytes_per_page_all =
-                    static_cast<uint64_t>(std::max(1, n_global_layers)) * 2ull * 64ull *
-                    static_cast<uint64_t>(global_row_bytes);
                 uint64_t reserve_b = std::min<uint64_t>(
                     plan.vram_safety_reserve_bytes,
                     (free_b > 256ull * kMiB) ? (free_b - 256ull * kMiB) : 0ull);
                 
                 const uint64_t avail_for_pages = (free_b > reserve_b) ? (free_b - reserve_b) : 0ull;
-                const int64_t max_needed_pages =
-                    static_cast<int64_t>(parallel_slots) * static_cast<int64_t>(max_pages_per_slot);
                 const int64_t avail_pages = static_cast<int64_t>(avail_for_pages / bytes_per_page_all);
                 total_phys_pages = std::min(max_needed_pages, avail_pages);
                 if (total_phys_pages < parallel_slots) {
@@ -1728,12 +1844,31 @@ struct GlimmerEngine::Impl {
         if (paged_batch_active) {
             h_slot_ids.alloc(64);
             h_slot_pos.alloc(64);
+            h_group_slots.alloc(64);
+            h_group_pos0.alloc(64);
+            h_group_row0.alloc(64);
+            h_group_len.alloc(64);
             h_batch_tokens.alloc(64);
+            h_spec_params.alloc(64);
+            h_spec_accept.alloc(64);
+            GLIMMER_CUDA_CHECK(cudaSetDevice(model.num_gpus - 1));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_spec_params, 64u * sizeof(kernels::BatchSpecVerifyParam)));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_spec_accept, 64u * sizeof(int32_t)));
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             h_prefill_slot_ids.resize(static_cast<size_t>(kMaxChunk));
             h_prefill_slot_pos.resize(static_cast<size_t>(kMaxChunk));
         }
         if (model.df_cfg.enabled) {
             h_df_anchor.alloc(1);
+            if (paged_batch_active && batch_draft_mode >= 2) {
+                const size_t df_row_cap = static_cast<size_t>(std::max(128, kMaxChunk));
+                h_df_row_slots.alloc(df_row_cap);
+                h_df_row_pos.alloc(df_row_cap);
+                h_df_batch_slots.alloc(16);
+                h_df_batch_kv_len.alloc(16);
+                h_df_tap_src_rows.alloc(64);
+                h_df_anchors.alloc(16);
+            }
             const int32_t mask_tok = model.df_cfg.mask_id;
             model.dequant_embeddings_to_f32(&mask_tok, 1, h_emb.get(), false);
             GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
@@ -1758,7 +1893,10 @@ struct GlimmerEngine::Impl {
 
         // 10b. Priority-ordered lossless VRAM-headroom IQ* -> fast zero-LUT block repacking (< 0.2s on GPU, 0 quality loss).
         target_gguf_path = opts.target_gguf;
-        repack_iq_weights_on_gpu();
+        if (!iq_repack_done) {
+            repack_iq_weights_on_gpu();
+            iq_repack_done = true;
+        }
 
         // 11. Populate EngineRuntimeInfo diagnostic summary.
         rt_info.arch_class = glimmer_arch_name(plan.arch);
@@ -1807,6 +1945,16 @@ struct GlimmerEngine::Impl {
             if (graph_batch_greedy[i]) { cudaGraphExecDestroy(graph_batch_greedy[i]); graph_batch_greedy[i] = nullptr; }
             if (graph_batch_raw[i])    { cudaGraphExecDestroy(graph_batch_raw[i]);    graph_batch_raw[i] = nullptr; }
         }
+        for (int i = 0; i < 2; ++i) {
+            if (graph_batch_spec_greedy[i]) { cudaGraphExecDestroy(graph_batch_spec_greedy[i]); graph_batch_spec_greedy[i] = nullptr; }
+            if (graph_batch_spec_raw[i])    { cudaGraphExecDestroy(graph_batch_spec_raw[i]);    graph_batch_spec_raw[i] = nullptr; }
+        }
+        for (int i = 0; i < 8; ++i) {
+            if (graph_draft_batch[i]) { cudaGraphExecDestroy(graph_draft_batch[i]); graph_draft_batch[i] = nullptr; }
+            graph_draft_batch_state[i] = 0;
+            graph_draft_batch_k[i] = 0;
+            graph_draft_batch_m[i] = 0;
+        }
         if (graph_draft) {
             cudaSetDevice(model.draft_device);
             cudaGraphExecDestroy(graph_draft);
@@ -1828,7 +1976,7 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    void repack_iq_weights_on_gpu() {
+    void repack_iq_weights_on_gpu(size_t extra_reserve_bytes = 0) {
         const char* env_off = std::getenv("GLIMMER_IQ_REPACK");
         if (env_off && env_off[0] == '0') return;
 
@@ -1886,9 +2034,10 @@ struct GlimmerEngine::Impl {
                 (void)cudaGetLastError();
                 continue;
             }
-            const size_t reserve = ws[d].is_uma
+            const size_t base_reserve = ws[d].is_uma
                 ? std::max<size_t>(4ull << 30, total_b / 8u)
                 : std::max<size_t>(768ull << 20, total_b / 16u);
+            const size_t reserve = base_reserve + extra_reserve_bytes;
             size_t budget = (free_b > reserve) ? (free_b - reserve) : 0u;
 
             for (auto& c : cands) {
@@ -2020,11 +2169,15 @@ struct GlimmerEngine::Impl {
             if (d_pen_freq) { cudaFree(d_pen_freq); d_pen_freq = nullptr; }
             if (d_pen_pres) { cudaFree(d_pen_pres); d_pen_pres = nullptr; }
             if (d_sample_params) { cudaFree(d_sample_params); d_sample_params = nullptr; }
+            if (d_spec_params)   { cudaFree(d_spec_params);   d_spec_params = nullptr; }
+            if (d_spec_accept)   { cudaFree(d_spec_accept);   d_spec_accept = nullptr; }
             pen_cap = 0;
             pen_param_cap = 0;
             sample_param_cap = 0;
         }
         h_sample_params.reset();
+        h_spec_params.reset();
+        h_spec_accept.reset();
         host_ffn_pool.reset();
         ev_op0.reset();
         ev_op1.reset();
@@ -2050,12 +2203,22 @@ struct GlimmerEngine::Impl {
         h_stage_res.reset();
         h_slot_ids.reset();
         h_slot_pos.reset();
+        h_group_slots.reset();
+        h_group_pos0.reset();
+        h_group_row0.reset();
+        h_group_len.reset();
         h_batch_tokens.reset();
         h_df_cands.reset();
         h_df_cand_cnt.reset();
         h_df_gate.reset();
         h_df_ids_sel.reset();
         h_df_cand_q_sel.reset();
+        h_df_row_slots.reset();
+        h_df_row_pos.reset();
+        h_df_batch_slots.reset();
+        h_df_batch_kv_len.reset();
+        h_df_tap_src_rows.reset();
+        h_df_anchors.reset();
         for (int d = 0; d < model.num_gpus; ++d) ws[d].free_all();
     }
 
@@ -3879,6 +4042,371 @@ struct GlimmerEngine::Impl {
         return true;
     }
 
+
+    void copy_slot_dflash_ring(int from_slot, int to_slot) {
+        if (from_slot == to_slot || !model.df_cfg.enabled || df_kv_slots_alloc <= 1) return;
+        if (from_slot < 0 || from_slot >= df_kv_slots_alloc || to_slot < 0 || to_slot >= df_kv_slots_alloc) return;
+        auto& w = ws[model.draft_device];
+        const auto& dc = model.df_cfg;
+        const size_t slot_bytes = df_slot_stride_elems * sizeof(__half);
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+        for (int l = 0; l < dc.n_layers; ++l) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.df_cache_k[static_cast<size_t>(l)] + static_cast<size_t>(to_slot) * df_slot_stride_elems,
+                w.df_cache_k[static_cast<size_t>(l)] + static_cast<size_t>(from_slot) * df_slot_stride_elems,
+                slot_bytes, cudaMemcpyDeviceToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.df_cache_v[static_cast<size_t>(l)] + static_cast<size_t>(to_slot) * df_slot_stride_elems,
+                w.df_cache_v[static_cast<size_t>(l)] + static_cast<size_t>(from_slot) * df_slot_stride_elems,
+                slot_bytes, cudaMemcpyDeviceToDevice, w.stream));
+        }
+    }
+
+    void ingest_draft_taps_slot(int slot, int T, int pos0) {
+        if (!model.df_cfg.enabled || T <= 0 || df_kv_slots_alloc <= 1) return;
+        const auto& dc = model.df_cfg;
+        auto& w = ws[model.draft_device];
+        const int dcap = draft_kv_ring_cap;
+        for (int i = 0; i < T; ++i) {
+            h_df_row_slots.get()[i] = slot;
+            h_df_row_pos.get()[i] = pos0 + i;
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_df_row_slots, h_df_row_slots.get(), static_cast<size_t>(T) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_df_row_pos, h_df_row_pos.get(), static_cast<size_t>(T) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        project(w, model.df_fc, w.taps, w.df_ctx, T, false);
+        kernels::launch_rmsnorm(
+            w.df_ctx, model.df_hidden_norm.d_ptr, w.df_ctx, T, dc.n_embd, dc.rms_eps, w.stream);
+        for (int l = 0; l < dc.n_layers; ++l) {
+            const auto& dl = model.df_layers[l];
+            project(w, dl.wk, w.df_ctx, w.k, T, l > 0);
+            project(w, dl.wv, w.df_ctx, w.v, T, true);
+            kernels::k_qk_norm_rope_kv_batched_df<<<
+                dim3(static_cast<unsigned>(dc.n_kv), static_cast<unsigned>(T)),
+                static_cast<unsigned>(dc.head_dim / 2), 0, w.stream>>>(
+                nullptr, w.k, w.v, dl.q_norm.d_ptr, dl.k_norm.d_ptr,
+                w.df_cache_k[l], w.df_cache_v[l],
+                w.d_df_row_slots, w.d_df_row_pos, df_slot_stride_elems,
+                dc.n_head, dc.n_kv, dc.head_dim, dc.rms_eps, dc.rope_base, dcap, false);
+        }
+    }
+
+    void ingest_draft_taps_batched(int T_exec, const int32_t* src_rows, const int32_t* slots,
+                                   const int32_t* abs_pos, int total_commit) {
+        if (!model.df_cfg.enabled || total_commit <= 0 || df_kv_slots_alloc <= 1) return;
+        const auto& dc = model.df_cfg;
+        const int H = model.cfg.n_embd;
+        auto& w = ws[model.draft_device];
+        const int dcap = draft_kv_ring_cap;
+
+        for (int i = 0; i < total_commit; ++i) {
+            h_df_tap_src_rows.get()[i] = src_rows[i];
+            h_df_row_slots.get()[i] = slots[i];
+            h_df_row_pos.get()[i] = abs_pos[i];
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_df_tap_src_rows, h_df_tap_src_rows.get(), static_cast<size_t>(total_commit) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_df_row_slots, h_df_row_slots.get(), static_cast<size_t>(total_commit) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_df_row_pos, h_df_row_pos.get(), static_cast<size_t>(total_commit) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+
+        const int row_floats = 5 * H;
+        float* compact_taps = w.taps + static_cast<size_t>(T_exec) * static_cast<size_t>(row_floats);
+        kernels::k_compact_f32_rows<<<
+            dim3(static_cast<unsigned>(((row_floats >> 2) + 255) / 256), static_cast<unsigned>(total_commit)),
+            256, 0, w.stream>>>(w.taps, compact_taps, w.d_df_tap_src_rows, row_floats);
+
+        project(w, model.df_fc, compact_taps, w.df_ctx, total_commit, false);
+        kernels::launch_rmsnorm(
+            w.df_ctx, model.df_hidden_norm.d_ptr, w.df_ctx, total_commit, dc.n_embd, dc.rms_eps, w.stream);
+        for (int l = 0; l < dc.n_layers; ++l) {
+            const auto& dl = model.df_layers[l];
+            project(w, dl.wk, w.df_ctx, w.k, total_commit, l > 0);
+            project(w, dl.wv, w.df_ctx, w.v, total_commit, true);
+            kernels::k_qk_norm_rope_kv_batched_df<<<
+                dim3(static_cast<unsigned>(dc.n_kv), static_cast<unsigned>(total_commit)),
+                static_cast<unsigned>(dc.head_dim / 2), 0, w.stream>>>(
+                nullptr, w.k, w.v, dl.q_norm.d_ptr, dl.k_norm.d_ptr,
+                w.df_cache_k[l], w.df_cache_v[l],
+                w.d_df_row_slots, w.d_df_row_pos, df_slot_stride_elems,
+                dc.n_head, dc.n_kv, dc.head_dim, dc.rms_eps, dc.rope_base, dcap, false);
+        }
+    }
+
+    void draft_propose_batched_body_gpu(DeviceWorkspace& w, int B_df, int M, int offer_k,
+                                        bool gpu_anchor_emb, bool gpu_sel_in_graph) {
+        const auto& dc = model.df_cfg;
+        const auto& cfg = model.cfg;
+        const int T_df = B_df * M;
+        const int K_tot = B_df * offer_k;
+        const int H = dc.n_embd;
+        const int I = dc.n_ff;
+        const int dsw = draft_sw_win;
+        const int dcap = draft_kv_ring_cap;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(dc.head_dim));
+        const int df_splits = (T_df <= 32) ? 8 : 4;
+        const bool can_q8_df = (T_df <= 64);
+
+        if (gpu_anchor_emb) {
+            kernels::launch_gather_embed_f32(
+                d_emb_table, model.tok_embd.qtype, w.df_anchor, w.res,
+                B_df, H, cfg.vocab_size, w.stream, /*rms_norm=*/false, 0.0f);
+        }
+        kernels::k_init_df_x_batched<<<
+            dim3(static_cast<unsigned>(((H >> 2) + 255) / 256), static_cast<unsigned>(B_df)),
+            256, 0, w.stream>>>(w.res, w.df_mask_emb, w.df_x, M, H);
+        kernels::launch_rmsnorm(w.df_x, model.df_layers[0].attn_norm.d_ptr, w.df_norm, T_df, H, dc.rms_eps, w.stream);
+
+        for (int l = 0; l < dc.n_layers; ++l) {
+            const auto& dl = model.df_layers[l];
+            project(w, dl.attn_conv_proj, w.df_norm, w.df_delta, T_df, false);
+            const bool qkv_quant = can_q8_df && !is_float_qtype(dl.wq.qtype) && !is_float_qtype(dl.wk.qtype) &&
+                                   !is_float_qtype(dl.wv.qtype) && ((H & 31) == 0) &&
+                                   !dl.wq.nvfp4_prepacked && !dl.wk.nvfp4_prepacked && !dl.wv.nvfp4_prepacked;
+            kernels::launch_dflash_conv_q8_1(
+                w.df_norm, w.df_delta, dl.attn_conv_base.d_ptr,
+                qkv_quant ? nullptr : w.df_prep,
+                qkv_quant ? reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1) : nullptr,
+                T_df, H, 0, w.stream, M);
+            if (qkv_quant) {
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+
+            project(w, dl.wq, w.df_prep, w.q, T_df, qkv_quant);
+            project(w, dl.wk, w.df_prep, w.k, T_df, qkv_quant);
+            project(w, dl.wv, w.df_prep, w.v, T_df, qkv_quant);
+
+            kernels::k_qk_norm_rope_kv_batched_df<<<
+                dim3(static_cast<unsigned>(dc.n_head + dc.n_kv), static_cast<unsigned>(T_df)),
+                static_cast<unsigned>(dc.head_dim / 2), 0, w.stream>>>(
+                w.q, w.k, w.v, dl.q_norm.d_ptr, dl.k_norm.d_ptr,
+                w.df_cache_k[l], w.df_cache_v[l],
+                w.d_df_row_slots, w.d_df_row_pos, df_slot_stride_elems,
+                dc.n_head, dc.n_kv, dc.head_dim, dc.rms_eps, dc.rope_base, dcap, false);
+
+            const dim3 df_g1(static_cast<unsigned>(dc.n_kv),
+                             static_cast<unsigned>(B_df * ((M + 1) / 2)),
+                             static_cast<unsigned>(df_splits));
+            if (use_fast_exp2) {
+                kernels::k_gqa4_attention_fp16_split_batched_df_s1<true><<<df_g1, 256, 0, w.stream>>>(
+                    w.q, w.df_cache_k[l], w.df_cache_v[l],
+                    w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                    w.d_df_batch_slots, w.d_df_batch_kv_len, df_slot_stride_elems,
+                    M, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, attn_scale, df_splits, df_splits);
+            } else {
+                kernels::k_gqa4_attention_fp16_split_batched_df_s1<false><<<df_g1, 256, 0, w.stream>>>(
+                    w.q, w.df_cache_k[l], w.df_cache_v[l],
+                    w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                    w.d_df_batch_slots, w.d_df_batch_kv_len, df_slot_stride_elems,
+                    M, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, attn_scale, df_splits, df_splits);
+            }
+            kernels::launch_gqa_split_reduce(
+                w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                T_df, dc.n_head, dc.head_dim, df_splits, df_splits, w.stream);
+
+            project(w, dl.wo, w.attn_out, w.branch, T_df, false);
+            kernels::launch_dflash_conv_add_rmsnorm_q8_1(
+                w.df_x, w.branch, w.df_delta, dl.attn_conv_base.d_ptr,
+                dl.ffn_norm.d_ptr, w.df_norm, nullptr, T_df, H, 1, dc.rms_eps, w.stream, 0, M, 0);
+
+            project(w, dl.ffn_conv_proj, w.df_norm, w.df_delta, T_df, false);
+            const bool gu_quant = can_q8_df && !is_float_qtype(dl.wffn_gate.qtype) && !is_float_qtype(dl.wffn_up.qtype) &&
+                                  ((H & 31) == 0) &&
+                                  !dl.wffn_gate.nvfp4_prepacked && !dl.wffn_up.nvfp4_prepacked;
+            kernels::launch_dflash_conv_q8_1(
+                w.df_norm, w.df_delta, dl.ffn_conv_base.d_ptr,
+                gu_quant ? nullptr : w.df_prep,
+                gu_quant ? reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1) : nullptr,
+                T_df, H, 0, w.stream, M);
+            if (gu_quant) {
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+
+            project(w, dl.wffn_gate, w.df_prep, w.ffn_g, T_df, gu_quant);
+            project(w, dl.wffn_up, w.df_prep, w.ffn_u, T_df, gu_quant);
+
+            const bool dn_quant = can_q8_df && !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
+                                  !dl.wffn_down.nvfp4_prepacked;
+            if (dn_quant) {
+                kernels::launch_swiglu_quant_q8_1(
+                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T_df * I, false, w.stream);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            } else {
+                kernels::k_swiglu_inplace<<<(((T_df * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
+                    w.ffn_g, w.ffn_u, T_df * I);
+            }
+            project(w, dl.wffn_down, w.ffn_act, w.branch, T_df, dn_quant);
+
+            const bool last_df = (l == dc.n_layers - 1);
+            const float* next_nw = last_df ? model.df_output_norm.d_ptr
+                                           : model.df_layers[l + 1].attn_norm.d_ptr;
+            const bool lm_q8 = last_df && !is_float_qtype(model.output_weight_draft.qtype) &&
+                               !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
+            kernels::launch_dflash_conv_add_rmsnorm_q8_1(
+                w.df_x, w.branch, w.df_delta, dl.ffn_conv_base.d_ptr,
+                next_nw, w.df_norm,
+                lm_q8 ? reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1) : nullptr,
+                T_df, H, 1, dc.rms_eps, w.stream, 0, M, last_df ? offer_k : 0);
+            if (lm_q8) {
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+        }
+
+        // Score ONLY K_tot = B_df * offer_k rows through the 202K LM head + selector!
+        const bool reuse_lm_q8 = !is_float_qtype(model.output_weight_draft.qtype) &&
+                                 !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
+        project(w, model.output_weight_draft, w.df_norm, w.logits, K_tot, reuse_lm_q8);
+        kernels::launch_logits_epilogue_topk16(
+            w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
+            K_tot, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream);
+        project(w, model.df_sel_hidden, w.df_norm, w.df_gate, K_tot, false);
+        if (gpu_sel_in_graph) {
+            kernels::k_dflash_selector_chain_batched<<<static_cast<unsigned>(B_df), 512, 0, w.stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
+                w.df_cands, w.df_gate, w.df_ids, w.df_anchor,
+                offer_k, dc.selector_rank, cfg.vocab_size, w.df_cand_cnt);
+        }
+    }
+
+    // Propose offer_k draft tokens per slot across B_df active slots in ONE batched DFlash-2 forward pass.
+    // Writes [B_df * (offer_k + 1)] IDs into out_ids (out_ids[b*(offer_k+1) + 0] == anchors[b]).
+    bool draft_propose_batched(const std::vector<int>& slots,
+                               const std::vector<int>& df_pos,
+                               const std::vector<int32_t>& anchors,
+                               int offer_k,
+                               std::vector<int32_t>& out_ids) {
+        const auto& dc = model.df_cfg;
+        const int B_df = static_cast<int>(slots.size());
+        const int min_even_m = ((offer_k + 1) + 1) & ~1;
+        // Default M targets T_df = B_df * M <= 16 (keeps Q4_K draft locked on the ~4.3ms BM=16 WMMA tile!).
+        const int auto_m = std::clamp(((16 / std::max(1, B_df)) & ~1), min_even_m, dc.block_size);
+        const int M = (batch_df_m_override > 0)
+                          ? std::clamp(batch_df_m_override, min_even_m, dc.block_size)
+                          : auto_m;
+        const int T_df = B_df * M;
+        const int K_tot = B_df * offer_k;
+        const int H = dc.n_embd;
+        if (!dc.enabled || B_df < 1 || B_df > 8 || offer_k < 1 || offer_k > 15 || K_tot > 32) return false;
+
+        auto& w = ws[model.draft_device];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+
+        for (int b = 0; b < B_df; ++b) {
+            h_df_anchors.get()[b] = anchors[static_cast<size_t>(b)];
+            h_df_batch_slots.get()[b] = slots[static_cast<size_t>(b)];
+            h_df_batch_kv_len.get()[b] = df_pos[static_cast<size_t>(b)] + M;
+            for (int m = 0; m < M; ++m) {
+                h_df_row_slots.get()[b * M + m] = slots[static_cast<size_t>(b)];
+                h_df_row_pos.get()[b * M + m] = df_pos[static_cast<size_t>(b)] + m;
+            }
+        }
+        const bool gpu_anchor_emb = can_gpu_embed() && model.num_gpus == 1;
+        const bool gpu_sel_in_graph = !model.selector_on_host;
+
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.df_anchor, h_df_anchors.get(), static_cast<size_t>(B_df) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_df_batch_slots, h_df_batch_slots.get(), static_cast<size_t>(B_df) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_df_batch_kv_len, h_df_batch_kv_len.get(), static_cast<size_t>(B_df) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_df_row_slots, h_df_row_slots.get(), static_cast<size_t>(T_df) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_df_row_pos, h_df_row_pos.get(), static_cast<size_t>(T_df) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        if (!gpu_anchor_emb) {
+            wait_h_emb();
+            model.dequant_embeddings_to_f32(anchors.data(), B_df, h_emb.get(), false);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.res, h_emb.get(), static_cast<size_t>(B_df) * static_cast<size_t>(H) * sizeof(float),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
+            h_emb_busy = true;
+            h_emb_busy_dev = model.draft_device;
+        }
+
+        auto run_body = [&]() {
+            draft_propose_batched_body_gpu(w, B_df, M, offer_k, gpu_anchor_emb, gpu_sel_in_graph);
+        };
+        const int gidx = B_df - 1;
+        if (!prof_ops_active && gpu_anchor_emb && gpu_sel_in_graph && gidx >= 0 && gidx < 8) {
+            if (graph_draft_batch[gidx] &&
+                (graph_draft_batch_k[gidx] != offer_k || graph_draft_batch_m[gidx] != M)) {
+                cudaGraphExecDestroy(graph_draft_batch[gidx]);
+                graph_draft_batch[gidx] = nullptr;
+                graph_draft_batch_state[gidx] = 0;
+            }
+            graph_draft_batch_k[gidx] = offer_k;
+            graph_draft_batch_m[gidx] = M;
+            if (!run_or_capture_graph(model.draft_device, w.stream, graph_draft_batch[gidx],
+                                      graph_draft_batch_state[gidx], run_body, nullptr, /*warmup_first=*/true)) {
+                run_body();
+            }
+        } else {
+            run_body();
+        }
+
+        out_ids.resize(static_cast<size_t>(B_df) * static_cast<size_t>(offer_k + 1));
+        if (gpu_sel_in_graph) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_out_ids.get(), w.df_ids, out_ids.size() * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            std::memcpy(out_ids.data(), h_out_ids.get(), out_ids.size() * sizeof(int32_t));
+        } else if (host_selector.ready() && K_tot <= 15) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_df_cands.get(), w.df_cands, static_cast<size_t>(K_tot) * 16u * sizeof(kernels::DraftCand),
+                cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_df_cand_cnt.get(), w.df_cand_cnt, static_cast<size_t>(K_tot) * sizeof(uint8_t),
+                cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_df_gate.get(), w.df_gate, static_cast<size_t>(K_tot) * static_cast<size_t>(dc.selector_rank) * sizeof(float),
+                cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            // Pad single-slot chain15 call per batch item (takes first offer_k entries).
+            std::vector<kernels::DraftCand> tmp_cands(15u * 16u);
+            std::vector<uint8_t> tmp_cnt(15u, 0);
+            std::vector<float> tmp_gate(15u * static_cast<size_t>(dc.selector_rank), 0.0f);
+            for (int b = 0; b < B_df; ++b) {
+                std::fill(tmp_cnt.begin(), tmp_cnt.end(), 0);
+                std::memcpy(tmp_cands.data(), h_df_cands.get() + static_cast<size_t>(b * offer_k) * 16u,
+                            static_cast<size_t>(offer_k) * 16u * sizeof(kernels::DraftCand));
+                std::memcpy(tmp_cnt.data(), h_df_cand_cnt.get() + static_cast<size_t>(b * offer_k),
+                            static_cast<size_t>(offer_k) * sizeof(uint8_t));
+                std::memcpy(tmp_gate.data(), h_df_gate.get() + static_cast<size_t>(b * offer_k) * static_cast<size_t>(dc.selector_rank),
+                            static_cast<size_t>(offer_k) * static_cast<size_t>(dc.selector_rank) * sizeof(float));
+                host_selector.select_chain15(
+                    tmp_cands.data(), tmp_gate.data(),
+                    h_df_ids_sel.get(), h_df_cand_q_sel.get(),
+                    anchors[static_cast<size_t>(b)], tmp_cnt.data());
+                std::memcpy(out_ids.data() + static_cast<size_t>(b * (offer_k + 1)),
+                            h_df_ids_sel.get(), static_cast<size_t>(offer_k + 1) * sizeof(int32_t));
+            }
+        } else {
+            return false;
+        }
+        return true;
+    }
+
     void copy_slot_swa_prefix(int from_slot, int to_slot, int n_tokens) {
         if (from_slot == to_slot || n_tokens <= 0) return;
         auto& w = ws[0];
@@ -3903,9 +4431,10 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    // Core single-GPU paged forward body used for BOTH paged prefill (T tokens of 1 slot) and batched decode (B slots).
+    // Core single-GPU paged forward body used for BOTH paged prefill (T tokens of 1 slot) and batched decode/verify.
     void forward_paged_body(int B, const int32_t* d_sids, const int32_t* d_spos,
-                            LogitMode logit_mode, bool capture_taps, bool is_batched_decode) {
+                            LogitMode logit_mode, bool capture_taps, bool is_batched_decode,
+                            int n_attn_groups = 0, int prefill_slot = -1, int prefill_pos0 = -1) {
         auto& w = ws[0];
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
@@ -4007,11 +4536,46 @@ struct GlimmerEngine::Impl {
                 cfg.rms_eps, cfg.rope_base, is_local, swa_cap, w.stream);
 
             // Paged/SWA batched GQA attention WITH fused attn_gate sigmoid multiplication!
-            kernels::launch_gqa_paged_batched_decode(
-                lfmt, w.q, ck, cv, w.attn_gate, w.attn_out,
-                d_sids, d_spos, w.d_page_tables, max_pages_per_slot, 64,
-                B, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                sw_win, swa_cap, attn_scale, use_fast_exp2, w.stream);
+            const bool gqa16_std = (cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128);
+            bool attn_done = false;
+            if (prefill_slot >= 0 && B >= 16 && paged_wmma_split_mode > 0 && w.has_wmma && gqa16_std) {
+                attn_done = hip_fa::launch_paged_flash_prefill_wmma(
+                    static_cast<int>(lfmt), w.q, ck, cv, w.attn_gate, w.attn_out,
+                    prefill_slot, prefill_pos0, w.d_page_tables, max_pages_per_slot, 64,
+                    B, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, swa_cap, attn_scale, w.stream);
+            } else if (n_attn_groups > 0 && w.has_wmma && gqa16_std && w.kv_part_o != nullptr &&
+                       ((paged_wmma_split_mode >= 2) || (paged_wmma_split_mode == 1 && !is_local))) {
+                const size_t row_floats = static_cast<size_t>(B) * static_cast<size_t>(cfg.n_head) *
+                                          static_cast<size_t>(cfg.head_dim);
+                const int max_sp_fit = (row_floats > 0)
+                                           ? static_cast<int>(w.kv_part_o_floats / row_floats)
+                                           : 0;
+                const int want_sp = is_local ? std::min(kv_splits_t16, 8)
+                                             : ((B <= 16) ? kv_splits_t16 : 16);
+                const int num_sp = std::min(max_sp_fit, want_sp);
+                if (num_sp >= 1) {
+                    attn_done = hip_fa::launch_paged_flash_split_wmma(
+                        static_cast<int>(lfmt), w.q, ck, cv,
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                        w.d_group_slots, w.d_group_pos0, w.d_group_row0, w.d_group_len,
+                        w.d_page_tables, max_pages_per_slot, 64,
+                        n_attn_groups, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                        sw_win, swa_cap, attn_scale, num_sp, w.stream, num_sp);
+                    if (attn_done) {
+                        kernels::launch_gqa_split_reduce(
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                            B, cfg.n_head, cfg.head_dim, num_sp, num_sp, w.stream,
+                            nullptr, nullptr, nullptr, w.attn_gate);
+                    }
+                }
+            }
+            if (!attn_done) {
+                kernels::launch_gqa_paged_batched_decode(
+                    lfmt, w.q, ck, cv, w.attn_gate, w.attn_out,
+                    d_sids, d_spos, w.d_page_tables, max_pages_per_slot, 64,
+                    B, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                    sw_win, swa_cap, attn_scale, use_fast_exp2, w.stream);
+            }
 
             // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1!
             project(w, lw.wo, w.attn_out, w.branch, B, false, is_batched_decode);
@@ -4080,9 +4644,11 @@ struct GlimmerEngine::Impl {
         h_emb_busy_dev = 0;
 
         forward_paged_body(T, w.d_prefill_slot_ids, w.d_prefill_slot_pos,
-                           logit_mode, capture_taps, /*is_batched_decode=*/false);
+                           logit_mode, capture_taps, /*is_batched_decode=*/false,
+                           /*n_attn_groups=*/0, /*prefill_slot=*/slot, /*prefill_pos0=*/pos0);
         return true;
     }
+
 
     bool forward_paged_embeddings_slot(int slot, const float* emb_f32, int T, int pos0,
                                        LogitMode logit_mode, bool capture_taps, std::string& err) {
@@ -4104,9 +4670,11 @@ struct GlimmerEngine::Impl {
             w.res, emb_f32, static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
             cudaMemcpyHostToDevice, w.stream));
         forward_paged_body(T, w.d_prefill_slot_ids, w.d_prefill_slot_pos,
-                           logit_mode, capture_taps, /*is_batched_decode=*/false);
+                           logit_mode, capture_taps, /*is_batched_decode=*/false,
+                           /*n_attn_groups=*/0, /*prefill_slot=*/slot, /*prefill_pos0=*/pos0);
         return true;
     }
+
 
     void release_solo_paged_slot0() {
         if (!paged_batch_active) return;
@@ -4140,6 +4708,9 @@ struct GlimmerEngine::Impl {
         if (slot < 0 || slot >= parallel_slots) return;
         auto& st = batch_slots_state[static_cast<size_t>(slot)];
         st.active = false;
+        st.suffix_ready = false;
+        st.df_ready = false;
+        st.df_pos = 0;
         st.pen_hist.clear();
         if (paged_batch_active) {
             // Defer physical page release until post-sync fence so in-flight GPU ops never race.
@@ -4257,7 +4828,9 @@ struct GlimmerEngine::Impl {
 
         int reused = 0;
         int best_src_slot = -1;
-        // Search active/retained slots for longest prefix with BOTH valid global pages and intact SWA ring.
+        int64_t copied_swa_oldest = 0;
+        // Search active/retained slots for longest prefix with BOTH valid global pages and intact SWA window.
+        // Works for arbitrarily long prefixes (up to 512K) as long as the trailing target_sw_win SWA tokens are intact.
         const int max_share_lim = n_prompt - 1; // Always run at least the final prompt token to emit exact logits.
         for (int s = 0; s < parallel_slots; ++s) {
             if (s == slot) continue;
@@ -4266,18 +4839,23 @@ struct GlimmerEngine::Impl {
             if (cand_kv_len <= 0) continue;
             const int cand_lim = std::min(max_share_lim, cand_kv_len);
             if (cand_lim <= reused) continue;
-            // Verify source SWA ring still holds [0..cand_lim-1] un-evicted (safe for exact SWA attention!).
-            if (cand.swa_oldest > 0) continue;
             int m = 0;
             while (m < cand_lim && cand.all_tokens[static_cast<size_t>(m)] == prompt_ids[static_cast<size_t>(m)]) ++m;
-            if (m <= reused || m > batch_swa_cap) continue;
+            if (m <= reused) continue;
+            // Verify source SWA ring still holds [max(0, m - target_sw_win) .. m - 1] un-evicted!
+            const int64_t need_swa_from = (target_sw_win > 0)
+                                              ? std::max<int64_t>(0, static_cast<int64_t>(m) - target_sw_win)
+                                              : 0;
+            if (cand.swa_oldest > need_swa_from) continue;
             // Verify source slot has mapped global pages for the matched prefix.
             const int64_t need_pages = (m + 63) / 64;
             if (kv_pool.active_pages[static_cast<size_t>(s)] < need_pages) continue;
             reused = m;
             best_src_slot = s;
+            copied_swa_oldest = cand.swa_oldest;
         }
 
+        bool copied_df_ring = false;
         if (reused > 0 && best_src_slot >= 0) {
             int64_t shared_pages = 0;
             std::string share_err;
@@ -4285,10 +4863,23 @@ struct GlimmerEngine::Impl {
                 upload_slot_page_table_range(slot, 0, shared_pages - 1);
                 if (best_src_slot != slot) {
                     copy_slot_swa_prefix(best_src_slot, slot, reused);
+                    if (batch_draft_mode >= 2 && model.df_cfg.enabled && df_kv_slots_alloc > 1) {
+                        const auto& src_st = batch_slots_state[static_cast<size_t>(best_src_slot)];
+                        const int64_t src_df_oldest = std::max<int64_t>(
+                            0, static_cast<int64_t>(src_st.df_pos) - draft_kv_ring_cap);
+                        const int64_t need_df_from = (draft_sw_win > 0)
+                            ? std::max<int64_t>(0, static_cast<int64_t>(reused) - draft_sw_win)
+                            : 0;
+                        if (src_st.df_ready && src_df_oldest <= need_df_from) {
+                            copy_slot_dflash_ring(best_src_slot, slot);
+                            copied_df_ring = true;
+                        }
+                    }
                 }
                 out_reused_tokens = reused;
             } else {
                 reused = 0;
+                copied_swa_oldest = 0;
             }
         }
         if (reused == 0) {
@@ -4300,12 +4891,26 @@ struct GlimmerEngine::Impl {
 
         const bool pen_on = opts.penalties_active();
         const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
+        const bool seed_df_taps = (batch_draft_mode >= 2 && model.df_cfg.enabled && df_kv_slots_alloc > 1);
+        // Only capture DFlash-2 taps within the trailing draft_sw_win (2048) prompt tokens:
+        // earlier tokens in a 512K prompt would be immediately evicted from the 2048-token DFlash-2 window!
+        const int df_tap_start = (draft_sw_win > 0 && n_prompt > draft_sw_win)
+                                     ? (n_prompt - draft_sw_win)
+                                     : 0;
+        // If a prefix-sharing slot could not clone an intact source DFlash ring, roll back reused to df_tap_start
+        // (at most 2048 tokens) so the slot still gets a 100% exact seeded DFlash-2 KV ring.
+        if (seed_df_taps && !copied_df_ring && reused > df_tap_start) {
+            reused = df_tap_start;
+            out_reused_tokens = reused;
+        }
+        const bool df_taps_complete = seed_df_taps && (reused <= df_tap_start || copied_df_ring);
         // Split [reused .. n_prompt-2] (prefill chunks) and [n_prompt-1] (T=1) so Slot 0 and
         // prefix-reusing Slots 1..N evaluate the final prompt token through the exact same T=1 path.
         const int prefix_end = (reused < n_prompt - 1) ? (n_prompt - 1) : reused;
         for (int off = reused; off < prefix_end; off += batch_prefill_chunk) {
             const int chunk = std::min(batch_prefill_chunk, prefix_end - off);
-            if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
+            const bool want_taps = df_taps_complete && (off + chunk > df_tap_start);
+            if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, want_taps, out_err)) {
                 kv_pool.release_from(slot, 0, batch_fence);
                 GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
@@ -4314,12 +4919,16 @@ struct GlimmerEngine::Impl {
                 st.pos = 0;
                 st.swa_oldest = 0;
                 st.active = false;
+                st.df_ready = false;
                 return false;
+            }
+            if (want_taps) {
+                ingest_draft_taps_slot(slot, chunk, off);
             }
         }
         {
             const LogitMode lm = greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw;
-            if (!forward_paged_tokens_slot(slot, prompt_ids.data() + (n_prompt - 1), 1, n_prompt - 1, lm, false, out_err)) {
+            if (!forward_paged_tokens_slot(slot, prompt_ids.data() + (n_prompt - 1), 1, n_prompt - 1, lm, df_taps_complete, out_err)) {
                 kv_pool.release_from(slot, 0, batch_fence);
                 GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
@@ -4328,7 +4937,11 @@ struct GlimmerEngine::Impl {
                 st.pos = 0;
                 st.swa_oldest = 0;
                 st.active = false;
+                st.df_ready = false;
                 return false;
+            }
+            if (df_taps_complete) {
+                ingest_draft_taps_slot(slot, 1, n_prompt - 1);
             }
         }
 
@@ -4353,7 +4966,9 @@ struct GlimmerEngine::Impl {
         }
 
         st.all_tokens = prompt_ids;
-        st.swa_oldest = std::max<int64_t>(0, static_cast<int64_t>(n_prompt) - batch_swa_cap);
+        st.swa_oldest = std::max<int64_t>(
+            copied_swa_oldest,
+            std::max<int64_t>(0, static_cast<int64_t>(n_prompt) - batch_swa_cap));
         out_first_token = tok;
         out_prompt_ms = (now_sec() - t0) * 1000.0;
 
@@ -4367,8 +4982,18 @@ struct GlimmerEngine::Impl {
             st.last_token = tok;
             st.decode_start_s = now_sec();
             st.all_tokens.push_back(tok);
+            if (use_suffix && batch_draft_mode >= 1) {
+                st.suffix.reset(prompt_ids, tok);
+                st.suffix_ready = true;
+            } else {
+                st.suffix_ready = false;
+            }
+            st.df_pos = n_prompt;
+            st.df_ready = df_taps_complete;
         } else {
             st.active = false;
+            st.suffix_ready = false;
+            st.df_ready = false;
             kv_pool.release_from(slot, 0, batch_fence);
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
@@ -4377,6 +5002,7 @@ struct GlimmerEngine::Impl {
         }
         return true;
     }
+
 
     bool batch_step_impl(std::vector<BatchSlotStep>& out_steps) {
         out_steps.clear();
@@ -4428,6 +5054,22 @@ struct GlimmerEngine::Impl {
             return true;
         }
 
+        // Batched speculative verify fast paths:
+        //   Tier 3 (mode>=2): Unified Batched DFlash-2 (B=1..8, incl. dynamic any-slot solo V=16 handoff) + Suffix fast-skip.
+        //   Tier 2 (mode==1): Batched 128K SAM Suffix drafting (0 MiB extra VRAM).
+        if (batch_draft_mode >= 2 && model.df_cfg.enabled && df_kv_slots_alloc > 1 &&
+            !has_cpu_ffn && static_cast<int>(active.size()) <= 8) {
+            if (try_batch_step_spec_dflash(active, out_steps)) {
+                return true;
+            }
+        }
+        if (batch_draft_mode >= 1 && use_suffix && !has_cpu_ffn &&
+            static_cast<int>(active.size()) <= 8) {
+            if (try_batch_step_spec_suffix(active, out_steps)) {
+                return true;
+            }
+        }
+
         // Single-GPU multi-request batched decode (B in 1..64) with Bucketed CUDA Graphs {1, 2, 4, 8, 16, 32, 64}!
         auto& w = ws[0];
         const int B_actual = static_cast<int>(active.size());
@@ -4462,6 +5104,10 @@ struct GlimmerEngine::Impl {
             step_slots.push_back(s);
             h_slot_ids.get()[lane] = s;
             h_slot_pos.get()[lane] = st.pos;
+            h_group_slots.get()[lane] = s;
+            h_group_pos0.get()[lane] = st.pos;
+            h_group_row0.get()[lane] = lane;
+            h_group_len.get()[lane] = 1;
             if (gpu_emb) {
                 h_tok_ids.get()[lane] = st.last_token;
             } else {
@@ -4480,6 +5126,10 @@ struct GlimmerEngine::Impl {
         for (int i = B_run; i < B_exec; ++i) {
             h_slot_ids.get()[i] = -1;
             h_slot_pos.get()[i] = -1;
+            h_group_slots.get()[i] = -1;
+            h_group_pos0.get()[i] = -1;
+            h_group_row0.get()[i] = i;
+            h_group_len.get()[i] = 1;
             if (gpu_emb) {
                 h_tok_ids.get()[i] = -1;
             } else {
@@ -4495,6 +5145,18 @@ struct GlimmerEngine::Impl {
             cudaMemcpyHostToDevice, w.stream));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
             w.d_slot_pos, h_slot_pos.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_group_slots, h_group_slots.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_group_pos0, h_group_pos0.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_group_row0, h_group_row0.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_group_len, h_group_len.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
             cudaMemcpyHostToDevice, w.stream));
         if (gpu_emb) {
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
@@ -4519,7 +5181,8 @@ struct GlimmerEngine::Impl {
                     d_emb_table, model.tok_embd.qtype, w.d_tok_ids, w.res,
                     B_exec, H, cfg.vocab_size, w.stream, /*rms_norm=*/true, cfg.rms_eps);
             }
-            forward_paged_body(B_exec, w.d_slot_ids, w.d_slot_pos, lm, false, /*is_batched_decode=*/true);
+            forward_paged_body(B_exec, w.d_slot_ids, w.d_slot_pos, lm, false,
+                               /*is_batched_decode=*/true, /*n_attn_groups=*/B_exec);
         };
         if (!prof_ops_active && !has_cpu_ffn && exec_bidx >= 0) {
             cudaGraphExec_t& g_exec = all_greedy_no_pen ? graph_batch_greedy[exec_bidx] : graph_batch_raw[exec_bidx];
@@ -4671,6 +5334,8 @@ struct GlimmerEngine::Impl {
             st.last_token = tok;
             st.all_tokens.push_back(tok);
             if (st.opts.penalties_active()) st.pen_hist.push_back(tok);
+            if (use_suffix && st.suffix_ready) st.suffix.commit(1, &tok, -1);
+            if (batch_draft_mode >= 2) st.df_ready = false; // V=1 non-spec step did not capture taps
 
             const bool hit_eos = (tok == cfg.eos_id || tok == cfg.eot_id);
             const bool hit_len = (st.generated >= st.max_tokens) || (st.pos >= max_ctx);
@@ -4684,6 +5349,8 @@ struct GlimmerEngine::Impl {
                 step.finished = true;
                 step.finish_reason = hit_eos ? "stop" : "length";
                 st.active = false;
+                st.suffix_ready = false;
+                st.df_ready = false;
                 kv_pool.release_from(s, 0, batch_fence);
                 st.all_tokens.clear();
                 st.pen_hist.clear();
@@ -4692,6 +5359,744 @@ struct GlimmerEngine::Impl {
         }
         return true;
     }
+
+
+    // Batched speculative verify with per-slot 128K SAM Suffix drafting (T_tot <= batch_spec_max_t).
+    // Returns true if speculative step executed (at least 1 slot had drafts), false to fall back to V=1 batch step.
+    bool try_batch_step_spec_suffix(const std::vector<int>& active, std::vector<BatchSlotStep>& out_steps) {
+        const auto& cfg = model.cfg;
+        const int H = cfg.n_embd;
+        const int B_actual = static_cast<int>(active.size());
+        if (B_actual < 1 || B_actual > 8) return false;
+
+        const int max_t = std::min(batch_spec_max_t, std::min(64, max_logit_rows));
+        int per_slot_cap = 1;
+        if (max_t >= 32) {
+            per_slot_cap = (B_actual == 1) ? 32 : (B_actual == 2 ? 16 : (B_actual <= 4 ? 8 : 4));
+        } else {
+            per_slot_cap = (B_actual == 1) ? 16 : (B_actual == 2 ? 8 : (B_actual <= 4 ? 4 : 2));
+        }
+
+        struct SlotPlan {
+            int slot = -1;
+            int row0 = 0;
+            int V = 1;
+            int tentative_cursor = -1;
+            std::vector<int32_t> toks; // [V]: toks[0]=last_token, toks[1..V-1]=drafts
+        };
+        std::vector<SlotPlan> plans;
+        plans.reserve(static_cast<size_t>(B_actual));
+        bool any_draft = false;
+
+        for (int i = 0; i < B_actual; ++i) {
+            const int s = active[static_cast<size_t>(i)];
+            auto& st = batch_slots_state[static_cast<size_t>(s)];
+            const int rem_gen = st.max_tokens - st.generated;
+            const int rem_ctx = max_ctx - st.pos;
+            const int cap_v = std::min({per_slot_cap, std::max(1, rem_gen), std::max(1, rem_ctx)});
+
+            SlotPlan pl;
+            pl.slot = s;
+            pl.toks.push_back(st.last_token);
+            if (st.suffix_ready && cap_v >= 2) {
+                const SuffixPeekResult sp = st.suffix.peek_result(st.last_token, cap_v);
+                if (sp.has_draft() && sp.draft_len >= 1) {
+                    const int nd = std::min(cap_v - 1, sp.draft_len);
+                    for (int d = 0; d < nd; ++d) {
+                        pl.toks.push_back(sp.draft_tokens[static_cast<size_t>(d)]);
+                    }
+                    pl.V = 1 + nd;
+                    pl.tentative_cursor = sp.tentative_cursor;
+                    any_draft = true;
+                }
+            }
+            plans.push_back(std::move(pl));
+        }
+        if (!any_draft) return false;
+
+        // Prepare pages per slot (retrying V=1 if speculative pages hit pool ceiling), build row & group metadata.
+        auto& w = ws[0];
+        const bool gpu_emb = can_gpu_embed();
+        if (gpu_emb) wait_h_tok();
+        else wait_h_emb();
+
+        bool all_greedy_no_pen = true;
+        std::vector<SlotPlan> run_plans;
+        run_plans.reserve(plans.size());
+        int T_tot = 0;
+        int n_groups = 0;
+
+        for (auto& pl : plans) {
+            auto& st = batch_slots_state[static_cast<size_t>(pl.slot)];
+            std::string perr;
+            if (!prepare_slot_pages(pl.slot, st.pos, pl.V, perr)) {
+                if (pl.V > 1) {
+                    pl.V = 1;
+                    pl.toks.resize(1);
+                    pl.tentative_cursor = -1;
+                }
+                if (!prepare_slot_pages(pl.slot, st.pos, 1, perr)) {
+                    BatchSlotStep step;
+                    step.slot = pl.slot;
+                    step.token_id = cfg.eos_id;
+                    step.finished = true;
+                    step.finish_reason = "length";
+                    step.generated = st.generated;
+                    step.decode_ms = (now_sec() - st.decode_start_s) * 1000.0;
+                    out_steps.push_back(std::move(step));
+                    batch_cancel_impl(pl.slot);
+                    continue;
+                }
+            }
+            pl.row0 = T_tot;
+            for (int v = 0; v < pl.V; ++v) {
+                const int r = T_tot + v;
+                h_slot_ids.get()[r] = pl.slot;
+                h_slot_pos.get()[r] = st.pos + v;
+                if (gpu_emb) {
+                    h_tok_ids.get()[r] = pl.toks[static_cast<size_t>(v)];
+                } else {
+                    model.dequant_embeddings_to_f32(&pl.toks[static_cast<size_t>(v)], 1,
+                                                    h_emb.get() + static_cast<size_t>(r) * static_cast<size_t>(H));
+                }
+            }
+            for (int v0 = 0; v0 < pl.V; v0 += 4) {
+                const int glen = std::min(4, pl.V - v0);
+                h_group_slots.get()[n_groups] = pl.slot;
+                h_group_pos0.get()[n_groups]  = st.pos + v0;
+                h_group_row0.get()[n_groups]  = T_tot + v0;
+                h_group_len.get()[n_groups]   = glen;
+                ++n_groups;
+            }
+            T_tot += pl.V;
+            if (st.opts.temperature > 0.0f || st.opts.penalties_active()) {
+                all_greedy_no_pen = false;
+            }
+            run_plans.push_back(std::move(pl));
+        }
+        if (run_plans.empty()) return !out_steps.empty();
+
+        const bool use_graph16 = (T_tot <= 16 && n_groups <= 12 && !prof_ops_active);
+        const int T_exec = use_graph16 ? 16 : T_tot;
+        const int n_groups_exec = use_graph16 ? 12 : n_groups;
+        for (int r = T_tot; r < T_exec; ++r) {
+            h_slot_ids.get()[r] = -1;
+            h_slot_pos.get()[r] = -1;
+            if (gpu_emb) {
+                h_tok_ids.get()[r] = -1;
+            } else {
+                std::memset(h_emb.get() + static_cast<size_t>(r) * static_cast<size_t>(H),
+                            0, static_cast<size_t>(H) * sizeof(float));
+            }
+        }
+        for (int r = T_tot; r < T_exec && n_groups < n_groups_exec; r += 4) {
+            const int glen = std::min(4, T_exec - r);
+            h_group_slots.get()[n_groups] = -1;
+            h_group_pos0.get()[n_groups]  = -1;
+            h_group_row0.get()[n_groups]  = r;
+            h_group_len.get()[n_groups]   = glen;
+            ++n_groups;
+        }
+        while (n_groups < n_groups_exec) {
+            h_group_slots.get()[n_groups] = -1;
+            h_group_pos0.get()[n_groups]  = -1;
+            h_group_row0.get()[n_groups]  = 0;
+            h_group_len.get()[n_groups]   = 0;
+            ++n_groups;
+        }
+
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_slot_ids, h_slot_ids.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_slot_pos, h_slot_pos.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_group_slots, h_group_slots.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_group_pos0, h_group_pos0.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_group_row0, h_group_row0.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_group_len, h_group_len.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        if (gpu_emb) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
+            h_tok_busy = true;
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.res, h_emb.get(), static_cast<size_t>(T_exec) * static_cast<size_t>(H) * sizeof(float),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
+            h_emb_busy = true;
+            h_emb_busy_dev = 0;
+        }
+
+        const LogitMode lm = all_greedy_no_pen ? LogitMode::AllGreedyArgmax : LogitMode::AllRaw;
+        auto run_body = [&]() {
+            if (gpu_emb) {
+                kernels::launch_gather_embed_f32(
+                    d_emb_table, model.tok_embd.qtype, w.d_tok_ids, w.res,
+                    T_exec, H, cfg.vocab_size, w.stream, /*rms_norm=*/true, cfg.rms_eps);
+            }
+            forward_paged_body(T_exec, w.d_slot_ids, w.d_slot_pos, lm, /*capture_taps=*/false,
+                               /*is_batched_decode=*/true, /*n_attn_groups=*/n_groups_exec);
+        };
+        if (use_graph16) {
+            cudaGraphExec_t& g_exec = all_greedy_no_pen ? graph_batch_spec_greedy[0] : graph_batch_spec_raw[0];
+            uint8_t& g_state = all_greedy_no_pen ? graph_batch_spec_greedy_state[0] : graph_batch_spec_raw_state[0];
+            if (!run_or_capture_graph(0, w.stream, g_exec, g_state, run_body, nullptr, /*warmup_first=*/true)) {
+                run_body();
+            }
+        } else {
+            run_body();
+        }
+
+        // Verify all T_tot rows with zero logit D2H!
+        if (all_greedy_no_pen) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_batch_tokens.get(), w.d_batch_argmax,
+                static_cast<size_t>(T_tot) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            for (const auto& pl : run_plans) {
+                for (int v = 0; v < pl.V; ++v) {
+                    const int r = pl.row0 + v;
+                    h_spec_accept.get()[r] = (v < pl.V - 1 &&
+                                              h_batch_tokens.get()[r] == pl.toks[static_cast<size_t>(v + 1)])
+                                                 ? 1 : 0;
+                }
+            }
+        } else {
+            const int td = model.num_gpus - 1;
+            auto& tw = ws[td];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+            for (const auto& pl : run_plans) {
+                auto& st = batch_slots_state[static_cast<size_t>(pl.slot)];
+                if (st.opts.penalties_active()) {
+                    apply_penalties_gpu(pl.row0, pl.V, st.pen_hist, pl.toks.data(), st.opts);
+                }
+                for (int v = 0; v < pl.V; ++v) {
+                    auto& p = h_spec_params.get()[pl.row0 + v];
+                    p.inv_temp = (st.opts.temperature > 0.0f)
+                                     ? (1.0f / std::max(1e-5f, st.opts.temperature))
+                                     : 0.0f;
+                    p.top_p = st.opts.top_p;
+                    p.min_p = st.opts.min_p;
+                    p.top_k = st.opts.top_k;
+                    p.draft_tok = (v < pl.V - 1) ? pl.toks[static_cast<size_t>(v + 1)] : -1;
+                    p.seed = (st.opts.temperature > 0.0f) ? st.rng() : 0ULL;
+                }
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_spec_params, h_spec_params.get(),
+                static_cast<size_t>(T_tot) * sizeof(kernels::BatchSpecVerifyParam),
+                cudaMemcpyHostToDevice, tw.stream));
+            kernels::k_verify_batch_spec_gpu<<<static_cast<unsigned>(T_tot), 256, 0, tw.stream>>>(
+                tw.logits, d_spec_params, tw.argmax_ids, d_spec_accept, cfg.vocab_size, ++gpu_sample_step);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_batch_tokens.get(), tw.argmax_ids,
+                static_cast<size_t>(T_tot) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, tw.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_spec_accept.get(), d_spec_accept,
+                static_cast<size_t>(T_tot) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, tw.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+        }
+
+        // Commit accepted tokens + bonus token per slot (implicit zero-cost KV rollback for rejected tail).
+        const uint64_t prev_fence = batch_fence++;
+        kv_pool.complete_release(prev_fence);
+        ++batch_spec_rounds;
+
+        std::vector<int32_t> slot_emitted;
+        slot_emitted.reserve(32);
+        for (const auto& pl : run_plans) {
+            auto& st = batch_slots_state[static_cast<size_t>(pl.slot)];
+            int accepted = 0;
+            while (accepted < pl.V - 1 && h_spec_accept.get()[pl.row0 + accepted] != 0) {
+                ++accepted;
+            }
+            const int commit_n = accepted + 1;
+            const int old_pos = st.pos;
+            const int64_t evicted = static_cast<int64_t>(old_pos + pl.V) - batch_swa_cap;
+            if (evicted > st.swa_oldest) st.swa_oldest = evicted;
+
+            batch_spec_offered += static_cast<uint64_t>(pl.V - 1);
+            batch_spec_accepted += static_cast<uint64_t>(accepted);
+            batch_spec_emitted += static_cast<uint64_t>(commit_n);
+            ++batch_spec_suffix_rounds;
+
+            slot_emitted.clear();
+            bool finished_slot = false;
+            for (int i = 0; i < commit_n; ++i) {
+                const int32_t tok = (i < accepted)
+                                        ? pl.toks[static_cast<size_t>(i + 1)]
+                                        : h_batch_tokens.get()[pl.row0 + accepted];
+                st.pos += 1;
+                st.generated += 1;
+                st.last_token = tok;
+                st.all_tokens.push_back(tok);
+                slot_emitted.push_back(tok);
+                if (st.opts.penalties_active()) st.pen_hist.push_back(tok);
+
+                const bool hit_eos = (tok == cfg.eos_id || tok == cfg.eot_id);
+                const bool hit_len = (st.generated >= st.max_tokens) || (st.pos >= max_ctx);
+
+                BatchSlotStep step;
+                step.slot = pl.slot;
+                step.token_id = tok;
+                step.generated = st.generated;
+                step.decode_ms = (now_sec() - st.decode_start_s) * 1000.0;
+                if (hit_eos || hit_len) {
+                    step.finished = true;
+                    step.finish_reason = hit_eos ? "stop" : "length";
+                    st.active = false;
+                    st.suffix_ready = false;
+                    st.df_ready = false;
+                    kv_pool.release_from(pl.slot, 0, batch_fence);
+                    st.all_tokens.clear();
+                    st.pen_hist.clear();
+                    finished_slot = true;
+                }
+                out_steps.push_back(std::move(step));
+                if (finished_slot) break;
+            }
+            if (!finished_slot && use_suffix && st.suffix_ready && !slot_emitted.empty()) {
+                const int next_cur = (pl.V > 1 && accepted >= 1 && pl.tentative_cursor >= 0)
+                                         ? (pl.tentative_cursor + static_cast<int>(slot_emitted.size()))
+                                         : -1;
+                st.suffix.commit(static_cast<int>(slot_emitted.size()), slot_emitted.data(), next_cur);
+            }
+        }
+        return true;
+    }
+
+    // Unified Batched DFlash-2 + Suffix fast-skip speculative decode across B=1..8 active slots.
+    //   B=1 -> offer_k=15 (V=16, dynamic any-slot solo handoff!)
+    //   B=2 -> offer_k=7  (V=8,  T=16)
+    //   B=3..4 -> offer_k=3 (V=4, T=16) [or offer_k=7 -> T=32 if GLIMMER_BATCH_SPEC_MAX_T=32]
+    //   B=5..8 -> offer_k=1 (V=2, T=16) [or offer_k=3 -> T=32 if GLIMMER_BATCH_SPEC_MAX_T=32]
+    bool try_batch_step_spec_dflash(const std::vector<int>& active, std::vector<BatchSlotStep>& out_steps) {
+        const auto& cfg = model.cfg;
+        const int H = cfg.n_embd;
+        const int B_actual = static_cast<int>(active.size());
+        if (B_actual < 1 || B_actual > 8 || !model.df_cfg.enabled || df_kv_slots_alloc <= 1) return false;
+
+        const int max_t = std::min(batch_spec_max_t, std::min(64, max_logit_rows));
+        int default_k = 1;
+        if (B_actual == 1) {
+            default_k = std::min(draft_offer_k, 15);
+        } else if (B_actual == 2) {
+            default_k = (max_t >= 32) ? 15 : 7;
+        } else if (B_actual <= 4) {
+            default_k = (max_t >= 32) ? 7 : 3;
+        } else {
+            default_k = (max_t >= 32) ? 3 : 1;
+        }
+        int offer_k = (batch_dflash_k_override > 0) ? batch_dflash_k_override : default_k;
+        // Clamp offer_k so B_actual * (offer_k + 1) <= max_t and B_actual * offer_k <= 32 (topk scratch cap).
+        offer_k = std::min(offer_k, std::max(0, (max_t / B_actual) - 1));
+        offer_k = std::min(offer_k, 32 / B_actual);
+        offer_k = std::min(offer_k, model.df_cfg.block_size - 1);
+        if (offer_k < 1) return false;
+
+        // Check per-slot readiness & remaining token/ctx budgets.
+        std::vector<int> df_slots;
+        std::vector<int> df_pos_vec;
+        std::vector<int32_t> df_anchors;
+        df_slots.reserve(static_cast<size_t>(B_actual));
+        df_pos_vec.reserve(static_cast<size_t>(B_actual));
+        df_anchors.reserve(static_cast<size_t>(B_actual));
+
+        struct SlotPlan {
+            int slot = -1;
+            int row0 = 0;
+            int V = 1;
+            int cap_v = 1;
+            int tentative_cursor = -1;
+            bool from_suffix = false;
+            bool df_ready = false;
+            std::vector<int32_t> toks;
+        };
+        std::vector<SlotPlan> plans;
+        plans.reserve(static_cast<size_t>(B_actual));
+
+        bool all_strong_suffix = (use_suffix && B_actual >= 1);
+        bool any_can_spec = false;
+        for (int i = 0; i < B_actual; ++i) {
+            const int s = active[static_cast<size_t>(i)];
+            auto& st = batch_slots_state[static_cast<size_t>(s)];
+            const int rem_gen = std::max(1, st.max_tokens - st.generated);
+            const int rem_ctx = std::max(1, max_ctx - st.pos);
+            const int cap_v = std::min({offer_k + 1, rem_gen, rem_ctx});
+
+            SlotPlan pl;
+            pl.slot = s;
+            pl.cap_v = cap_v;
+            pl.df_ready = st.df_ready;
+            pl.toks.push_back(st.last_token);
+
+            bool slot_strong_suf = false;
+            if (use_suffix && st.suffix_ready && cap_v >= 2) {
+                const SuffixPeekResult sp = st.suffix.peek_result(st.last_token, cap_v);
+                const int min_ctx_req = (B_actual == 1) ? suffix_min_dflash : 4;
+                if (sp.has_draft() && sp.draft_len >= std::min(offer_k, cap_v - 1) &&
+                    sp.matched_ctx_len >= min_ctx_req) {
+                    const int nd = std::min(cap_v - 1, sp.draft_len);
+                    for (int d = 0; d < nd; ++d) pl.toks.push_back(sp.draft_tokens[static_cast<size_t>(d)]);
+                    pl.V = 1 + nd;
+                    pl.tentative_cursor = sp.tentative_cursor;
+                    pl.from_suffix = true;
+                    slot_strong_suf = true;
+                    any_can_spec = true;
+                }
+            }
+            if (!slot_strong_suf) {
+                all_strong_suffix = false;
+                if (cap_v >= 2 && st.df_ready) {
+                    df_slots.push_back(s);
+                    df_pos_vec.push_back(st.df_pos);
+                    df_anchors.push_back(st.last_token);
+                    any_can_spec = true;
+                }
+            }
+            plans.push_back(std::move(pl));
+        }
+        if (!any_can_spec) return false;
+
+        const bool prof = prof_rounds;
+        const double t0 = prof ? now_sec() : 0.0;
+
+        // Run ONE batched DFlash-2 forward pass for all slots that did not take the strong Suffix fast-skip!
+        bool used_dflash = false;
+        if (!all_strong_suffix && !df_slots.empty()) {
+            std::vector<int32_t> df_out;
+            if (draft_propose_batched(df_slots, df_pos_vec, df_anchors, offer_k, df_out)) {
+                used_dflash = true;
+                int df_i = 0;
+                for (auto& pl : plans) {
+                    if (!pl.from_suffix && pl.cap_v >= 2 && pl.df_ready) {
+                        const int base = df_i * (offer_k + 1);
+                        const int nd = std::min(offer_k, pl.cap_v - 1);
+                        pl.toks.resize(1);
+                        for (int d = 0; d < nd; ++d) {
+                            pl.toks.push_back(df_out[static_cast<size_t>(base + 1 + d)]);
+                        }
+                        pl.V = 1 + nd;
+                        ++df_i;
+                    }
+                }
+            }
+        }
+        const double t1 = prof ? now_sec() : 0.0;
+
+        // Stage target verify rows + grouped WMMA attention metadata.
+        auto& w = ws[0];
+        const bool gpu_emb = can_gpu_embed();
+        if (gpu_emb) wait_h_tok();
+        else wait_h_emb();
+
+        bool all_greedy_no_pen = true;
+        std::vector<SlotPlan> run_plans;
+        run_plans.reserve(plans.size());
+        int T_tot = 0;
+        int n_groups = 0;
+
+        for (auto& pl : plans) {
+            auto& st = batch_slots_state[static_cast<size_t>(pl.slot)];
+            std::string perr;
+            if (!prepare_slot_pages(pl.slot, st.pos, pl.V, perr)) {
+                if (pl.V > 1) {
+                    pl.V = 1;
+                    pl.toks.resize(1);
+                    pl.tentative_cursor = -1;
+                }
+                if (!prepare_slot_pages(pl.slot, st.pos, 1, perr)) {
+                    BatchSlotStep step;
+                    step.slot = pl.slot;
+                    step.token_id = cfg.eos_id;
+                    step.finished = true;
+                    step.finish_reason = "length";
+                    step.generated = st.generated;
+                    step.decode_ms = (now_sec() - st.decode_start_s) * 1000.0;
+                    out_steps.push_back(std::move(step));
+                    batch_cancel_impl(pl.slot);
+                    continue;
+                }
+            }
+            pl.row0 = T_tot;
+            for (int v = 0; v < pl.V; ++v) {
+                const int r = T_tot + v;
+                h_slot_ids.get()[r] = pl.slot;
+                h_slot_pos.get()[r] = st.pos + v;
+                if (gpu_emb) {
+                    h_tok_ids.get()[r] = pl.toks[static_cast<size_t>(v)];
+                } else {
+                    model.dequant_embeddings_to_f32(&pl.toks[static_cast<size_t>(v)], 1,
+                                                    h_emb.get() + static_cast<size_t>(r) * static_cast<size_t>(H));
+                }
+            }
+            for (int v0 = 0; v0 < pl.V; v0 += 4) {
+                const int glen = std::min(4, pl.V - v0);
+                h_group_slots.get()[n_groups] = pl.slot;
+                h_group_pos0.get()[n_groups]  = st.pos + v0;
+                h_group_row0.get()[n_groups]  = T_tot + v0;
+                h_group_len.get()[n_groups]   = glen;
+                ++n_groups;
+            }
+            T_tot += pl.V;
+            if (st.opts.temperature > 0.0f || st.opts.penalties_active()) {
+                all_greedy_no_pen = false;
+            }
+            run_plans.push_back(std::move(pl));
+        }
+        if (run_plans.empty()) return !out_steps.empty();
+
+        const bool use_graph16 = (T_tot <= 16 && n_groups <= 12 && !prof_ops_active);
+        const int T_exec = use_graph16 ? 16 : T_tot;
+        const int n_groups_exec = use_graph16 ? 12 : n_groups;
+        for (int r = T_tot; r < T_exec; ++r) {
+            h_slot_ids.get()[r] = -1;
+            h_slot_pos.get()[r] = -1;
+            if (gpu_emb) {
+                h_tok_ids.get()[r] = -1;
+            } else {
+                std::memset(h_emb.get() + static_cast<size_t>(r) * static_cast<size_t>(H),
+                            0, static_cast<size_t>(H) * sizeof(float));
+            }
+        }
+        for (int r = T_tot; r < T_exec && n_groups < n_groups_exec; r += 4) {
+            const int glen = std::min(4, T_exec - r);
+            h_group_slots.get()[n_groups] = -1;
+            h_group_pos0.get()[n_groups]  = -1;
+            h_group_row0.get()[n_groups]  = r;
+            h_group_len.get()[n_groups]   = glen;
+            ++n_groups;
+        }
+        while (n_groups < n_groups_exec) {
+            h_group_slots.get()[n_groups] = -1;
+            h_group_pos0.get()[n_groups]  = -1;
+            h_group_row0.get()[n_groups]  = 0;
+            h_group_len.get()[n_groups]   = 0;
+            ++n_groups;
+        }
+
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_slot_ids, h_slot_ids.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_slot_pos, h_slot_pos.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_group_slots, h_group_slots.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_group_pos0, h_group_pos0.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_group_row0, h_group_row0.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_group_len, h_group_len.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        if (gpu_emb) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
+            h_tok_busy = true;
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.res, h_emb.get(), static_cast<size_t>(T_exec) * static_cast<size_t>(H) * sizeof(float),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
+            h_emb_busy = true;
+            h_emb_busy_dev = 0;
+        }
+
+        // Capture hidden-state taps inside the target verify pass so DFlash-2 stays 100% synced!
+        const LogitMode lm = all_greedy_no_pen ? LogitMode::AllGreedyArgmax : LogitMode::AllRaw;
+        auto run_body = [&]() {
+            if (gpu_emb) {
+                kernels::launch_gather_embed_f32(
+                    d_emb_table, model.tok_embd.qtype, w.d_tok_ids, w.res,
+                    T_exec, H, cfg.vocab_size, w.stream, /*rms_norm=*/true, cfg.rms_eps);
+            }
+            forward_paged_body(T_exec, w.d_slot_ids, w.d_slot_pos, lm, /*capture_taps=*/true,
+                               /*is_batched_decode=*/true, /*n_attn_groups=*/n_groups_exec);
+        };
+        if (use_graph16) {
+            cudaGraphExec_t& g_exec = all_greedy_no_pen ? graph_batch_spec_greedy[1] : graph_batch_spec_raw[1];
+            uint8_t& g_state = all_greedy_no_pen ? graph_batch_spec_greedy_state[1] : graph_batch_spec_raw_state[1];
+            if (!run_or_capture_graph(0, w.stream, g_exec, g_state, run_body, nullptr, /*warmup_first=*/true)) {
+                run_body();
+            }
+        } else {
+            run_body();
+        }
+
+        // Verify all T_tot rows with zero logit D2H!
+        if (all_greedy_no_pen) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_batch_tokens.get(), w.d_batch_argmax,
+                static_cast<size_t>(T_tot) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            for (const auto& pl : run_plans) {
+                for (int v = 0; v < pl.V; ++v) {
+                    const int r = pl.row0 + v;
+                    h_spec_accept.get()[r] = (v < pl.V - 1 &&
+                                              h_batch_tokens.get()[r] == pl.toks[static_cast<size_t>(v + 1)])
+                                                 ? 1 : 0;
+                }
+            }
+        } else {
+            const int td = model.num_gpus - 1;
+            auto& tw = ws[td];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+            for (const auto& pl : run_plans) {
+                auto& st = batch_slots_state[static_cast<size_t>(pl.slot)];
+                if (st.opts.penalties_active()) {
+                    apply_penalties_gpu(pl.row0, pl.V, st.pen_hist, pl.toks.data(), st.opts);
+                }
+                for (int v = 0; v < pl.V; ++v) {
+                    auto& p = h_spec_params.get()[pl.row0 + v];
+                    p.inv_temp = (st.opts.temperature > 0.0f)
+                                     ? (1.0f / std::max(1e-5f, st.opts.temperature))
+                                     : 0.0f;
+                    p.top_p = st.opts.top_p;
+                    p.min_p = st.opts.min_p;
+                    p.top_k = st.opts.top_k;
+                    p.draft_tok = (v < pl.V - 1) ? pl.toks[static_cast<size_t>(v + 1)] : -1;
+                    p.seed = (st.opts.temperature > 0.0f) ? st.rng() : 0ULL;
+                }
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_spec_params, h_spec_params.get(),
+                static_cast<size_t>(T_tot) * sizeof(kernels::BatchSpecVerifyParam),
+                cudaMemcpyHostToDevice, tw.stream));
+            kernels::k_verify_batch_spec_gpu<<<static_cast<unsigned>(T_tot), 256, 0, tw.stream>>>(
+                tw.logits, d_spec_params, tw.argmax_ids, d_spec_accept, cfg.vocab_size, ++gpu_sample_step);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_batch_tokens.get(), tw.argmax_ids,
+                static_cast<size_t>(T_tot) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, tw.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_spec_accept.get(), d_spec_accept,
+                static_cast<size_t>(T_tot) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, tw.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+        }
+        const double t2 = prof ? now_sec() : 0.0;
+
+        // Collect committed tap rows across active slots and ingest them into each slot's DFlash-2 KV ring!
+        const uint64_t prev_fence = batch_fence++;
+        kv_pool.complete_release(prev_fence);
+        ++batch_spec_rounds;
+        if (used_dflash) ++batch_spec_dflash_rounds;
+        else ++batch_spec_suffix_rounds;
+
+        int32_t tap_src[64], tap_slots[64], tap_pos[64];
+        int tap_count = 0;
+
+        std::vector<int32_t> slot_emitted;
+        slot_emitted.reserve(32);
+        for (const auto& pl : run_plans) {
+            auto& st = batch_slots_state[static_cast<size_t>(pl.slot)];
+            int accepted = 0;
+            while (accepted < pl.V - 1 && h_spec_accept.get()[pl.row0 + accepted] != 0) {
+                ++accepted;
+            }
+            const int commit_n = accepted + 1;
+            const int old_pos = st.pos;
+            const int64_t evicted = static_cast<int64_t>(old_pos + pl.V) - batch_swa_cap;
+            if (evicted > st.swa_oldest) st.swa_oldest = evicted;
+
+            batch_spec_offered += static_cast<uint64_t>(pl.V - 1);
+            batch_spec_accepted += static_cast<uint64_t>(accepted);
+
+            slot_emitted.clear();
+            bool finished_slot = false;
+            int emitted_n = 0;
+            for (int i = 0; i < commit_n; ++i) {
+                const int32_t tok = (i < accepted)
+                                        ? pl.toks[static_cast<size_t>(i + 1)]
+                                        : h_batch_tokens.get()[pl.row0 + accepted];
+                st.pos += 1;
+                st.generated += 1;
+                st.last_token = tok;
+                st.all_tokens.push_back(tok);
+                slot_emitted.push_back(tok);
+                ++emitted_n;
+                if (st.opts.penalties_active()) st.pen_hist.push_back(tok);
+
+                const bool hit_eos = (tok == cfg.eos_id || tok == cfg.eot_id);
+                const bool hit_len = (st.generated >= st.max_tokens) || (st.pos >= max_ctx);
+
+                BatchSlotStep step;
+                step.slot = pl.slot;
+                step.token_id = tok;
+                step.generated = st.generated;
+                step.decode_ms = (now_sec() - st.decode_start_s) * 1000.0;
+                if (hit_eos || hit_len) {
+                    step.finished = true;
+                    step.finish_reason = hit_eos ? "stop" : "length";
+                    st.active = false;
+                    st.suffix_ready = false;
+                    st.df_ready = false;
+                    kv_pool.release_from(pl.slot, 0, batch_fence);
+                    st.all_tokens.clear();
+                    st.pen_hist.clear();
+                    finished_slot = true;
+                }
+                out_steps.push_back(std::move(step));
+                if (finished_slot) break;
+            }
+            batch_spec_emitted += static_cast<uint64_t>(emitted_n);
+            if (!finished_slot) {
+                if (st.df_ready) {
+                    for (int i = 0; i < emitted_n && tap_count < 64; ++i) {
+                        tap_src[tap_count] = pl.row0 + i;
+                        tap_slots[tap_count] = pl.slot;
+                        tap_pos[tap_count] = st.df_pos + i;
+                        ++tap_count;
+                    }
+                    st.df_pos += emitted_n;
+                }
+                if (use_suffix && st.suffix_ready && !slot_emitted.empty()) {
+                    const int next_cur = (pl.from_suffix && accepted >= 1 && pl.tentative_cursor >= 0)
+                                             ? (pl.tentative_cursor + static_cast<int>(slot_emitted.size()))
+                                             : -1;
+                    st.suffix.commit(static_cast<int>(slot_emitted.size()), slot_emitted.data(), next_cur);
+                }
+            }
+        }
+
+        if (tap_count > 0) {
+            ingest_draft_taps_batched(T_exec, tap_src, tap_slots, tap_pos, tap_count);
+            if (prof) {
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[model.draft_device].stream));
+            }
+        }
+        if (prof) {
+            const double t3 = now_sec();
+            batch_prof_draft_s += (t1 - t0);
+            batch_prof_target_s += (t2 - t1);
+            batch_prof_taps_s += (t3 - t2);
+        }
+        return true;
+    }
+
 
     bool run_batch_benchmark_impl(const std::vector<std::vector<int32_t>>& prompts, int max_tokens,
                                   const SampleOptions& opts,
@@ -4733,6 +6138,15 @@ struct GlimmerEngine::Impl {
         std::vector<double> step_times_ms;
         step_times_ms.reserve(static_cast<size_t>(max_tokens));
         int64_t decode_toks = 0;
+        const uint64_t spec_rounds0 = batch_spec_rounds;
+        const uint64_t spec_emitted0 = batch_spec_emitted;
+        const uint64_t spec_off0 = batch_spec_offered;
+        const uint64_t spec_acc0 = batch_spec_accepted;
+        const uint64_t spec_df0 = batch_spec_dflash_rounds;
+        const uint64_t spec_sf0 = batch_spec_suffix_rounds;
+        const double prof_d0 = batch_prof_draft_s;
+        const double prof_t0 = batch_prof_target_s;
+        const double prof_p0 = batch_prof_taps_s;
         const double t_dec0 = now_sec();
         std::vector<BatchSlotStep> steps;
         while (batch_active_count_impl() > 0) {
@@ -4748,6 +6162,30 @@ struct GlimmerEngine::Impl {
             }
         }
         out_decode_s = now_sec() - t_dec0;
+        const uint64_t d_spec_r = batch_spec_rounds - spec_rounds0;
+        if (d_spec_r > 0) {
+            const uint64_t d_em = batch_spec_emitted - spec_emitted0;
+            const uint64_t d_off = batch_spec_offered - spec_off0;
+            const uint64_t d_acc = batch_spec_accepted - spec_acc0;
+            const uint64_t d_df = batch_spec_dflash_rounds - spec_df0;
+            const uint64_t d_sf = batch_spec_suffix_rounds - spec_sf0;
+            std::fprintf(stderr,
+                         "[glimmer] batch_spec: rounds=%llu(df=%llu,suf=%llu) offered=%llu accepted=%llu (%.1f%%, %.2f tok/slot/spec_round)\n",
+                         static_cast<unsigned long long>(d_spec_r),
+                         static_cast<unsigned long long>(d_df),
+                         static_cast<unsigned long long>(d_sf),
+                         static_cast<unsigned long long>(d_off),
+                         static_cast<unsigned long long>(d_acc),
+                         d_off > 0 ? (100.0 * static_cast<double>(d_acc) / static_cast<double>(d_off)) : 0.0,
+                         (C > 0 && d_spec_r > 0) ? (static_cast<double>(d_em) / (static_cast<double>(C) * static_cast<double>(d_spec_r))) : 0.0);
+            if (prof_rounds) {
+                std::fprintf(stderr,
+                             "[glimmer] batch_spec_profile: avg_draft=%.2fms avg_target=%.2fms avg_taps=%.2fms\n",
+                             1000.0 * (batch_prof_draft_s - prof_d0) / static_cast<double>(d_spec_r),
+                             1000.0 * (batch_prof_target_s - prof_t0) / static_cast<double>(d_spec_r),
+                             1000.0 * (batch_prof_taps_s - prof_p0) / static_cast<double>(d_spec_r));
+            }
+        }
         out_agg_tok_s = (decode_toks > 0 && out_decode_s > 0.0)
                             ? (static_cast<double>(decode_toks) / out_decode_s)
                             : 0.0;
@@ -4762,6 +6200,7 @@ struct GlimmerEngine::Impl {
         }
         return true;
     }
+
 };
 
 // ============================================================================
@@ -5396,7 +6835,8 @@ std::vector<int32_t> GlimmerEngine::generate(
         ++stats.rounds;
         if (on_delta && !on_delta({tok})) return false;
         return true;
-    };
+    }
+;
 
     const int max_wide_w = (greedy_fast && impl_->use_bitplane_head && cfg.logit_scale > 0.0f)
                                ? Impl::kMaxSoloVerify
