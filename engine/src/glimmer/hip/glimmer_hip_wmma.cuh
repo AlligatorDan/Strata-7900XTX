@@ -1266,7 +1266,13 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
         prefetch_wave_weights<BBYTES>(wbuf, w_ptrs, static_cast<size_t>(ch_start) * static_cast<size_t>(BBYTES), lane);
         stage_xq(ch_start);
         commit_wave_weights<BBYTES, W_STRIDE>(s_w[wave], wbuf, lane);
-        hip_dev::lds_barrier();
+        if constexpr (NWAVES > 1) {
+            hip_dev::lds_barrier();
+        } else {
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+        }
 
         for (int ch = ch_start; ch < ch_end; ++ch) {
             const bool has_next = (ch + 1 < ch_end);
@@ -1277,10 +1283,22 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
             eval_sb256_lds<QT, NT>(reinterpret_cast<const uint8_t*>(s_w[wave][l16]),
                                    acc, s_xq, s_dx, s_xs32, s_xs16, l16, hi);
             if (has_next) {
-                hip_dev::lds_barrier();
+                if constexpr (NWAVES > 1) {
+                    hip_dev::lds_barrier();
+                } else {
+                    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+                    __builtin_amdgcn_wave_barrier();
+                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+                }
                 stage_xq(ch + 1);
                 commit_wave_weights<BBYTES, W_STRIDE>(s_w[wave], wbuf, lane);
-                hip_dev::lds_barrier();
+                if constexpr (NWAVES > 1) {
+                    hip_dev::lds_barrier();
+                } else {
+                    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+                    __builtin_amdgcn_wave_barrier();
+                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+                }
             }
         }
     }
@@ -1661,7 +1679,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q64(
 #endif
 }
 
-__global__ void __launch_bounds__(256) k_hip_splitk_reduce(
+static __global__ void __launch_bounds__(256) k_hip_splitk_reduce(
     const float* __restrict__ partials, float* __restrict__ out,
     int total_elems, int n_splits) {
     const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
@@ -2026,8 +2044,12 @@ inline bool launch_q256(const uint8_t* W, const Q81Block* X, float* Y,
     if (T <= 16) {
         // NWAVES=4 (64 rows/WG, XQ_ITERS=1 -> minimal xq traffic!) + Split-K (chunks>=12 covers K=3840=15!).
         // Tiny N<=512 (wk/wv) uses NWAVES=1 (BN=16) so 256 rows -> 16*4=64 blocks instead of 4!
+        static const int min_splitk_chunks = []() {
+            const char* e = std::getenv("GLIMMER_WMMA_SPLITK_WO");
+            return (e && std::atoi(e) != 0) ? 16 : 24;
+        }();
         int n_splits = 1;
-        if (!FusedSiLUMul && splitk_scratch != nullptr && chunks >= 24) {
+        if (!FusedSiLUMul && splitk_scratch != nullptr && chunks >= min_splitk_chunks) {
             if (N <= 512) n_splits = 4;
             else if (N <= 4096) n_splits = 4;
             else if (N <= 6656) n_splits = 4;

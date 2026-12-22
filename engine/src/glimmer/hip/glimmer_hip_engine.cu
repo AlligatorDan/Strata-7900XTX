@@ -530,7 +530,7 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
     }
     struct Cand { int id; float p; };
     std::vector<Cand> cands;
-    cands.reserve(opts.top_k > 0 ? std::min(opts.top_k, vocab) : 256);
+    cands.reserve(static_cast<size_t>(vocab));
 
     float max_l = logits[0];
     for (int i = 1; i < vocab; ++i) max_l = std::max(max_l, logits[i]);
@@ -690,6 +690,10 @@ struct GlimmerEngine::Impl {
     bool use_fast_exp2 = false;
     bool disable_tc16 = false;
     bool use_batch_sync_consolidate = false;
+    bool use_gpu_sample = false;
+    int attn_wmma_split_mode = 0; // 0=off, 1=global T=2..16, 2=global+SWA T=2..16
+    int suffix_min_dflash = 4;    // min suffix draft width to preempt DFlash-2
+    uint32_t gpu_sample_step = 0;
     bool use_fp8_prefill = false;
     bool use_nvfp4_prefill = true;
     bool use_suffix = true;
@@ -788,6 +792,9 @@ struct GlimmerEngine::Impl {
     float* d_pen_pres = nullptr;
     size_t pen_cap = 0;
     int pen_param_cap = 0;
+    kernels::BatchSampleParam* d_sample_params = nullptr;
+    int sample_param_cap = 0;
+    PinnedBuf<kernels::BatchSampleParam> h_sample_params;
     std::vector<int32_t> h_pen_rows;
     std::vector<int32_t> h_pen_ids;
     std::vector<int32_t> h_pen_cnts;
@@ -1039,6 +1046,15 @@ struct GlimmerEngine::Impl {
                         std::atoi(std::getenv("GLIMMER_NO_TC16")) != 0)),
           use_batch_sync_consolidate(std::getenv("GLIMMER_BATCH_SYNC_CONSOLIDATE") != nullptr &&
                                      std::atoi(std::getenv("GLIMMER_BATCH_SYNC_CONSOLIDATE")) != 0),
+          use_gpu_sample(std::getenv("GLIMMER_GPU_SAMPLE") != nullptr &&
+                         std::atoi(std::getenv("GLIMMER_GPU_SAMPLE")) != 0),
+          attn_wmma_split_mode(std::getenv("GLIMMER_ATTN_WMMA_SPLIT") != nullptr
+                                   ? std::atoi(std::getenv("GLIMMER_ATTN_WMMA_SPLIT"))
+                                   : 0),
+          suffix_min_dflash((std::getenv("GLIMMER_SUFFIX_MIN_DFLASH") != nullptr &&
+                             std::atoi(std::getenv("GLIMMER_SUFFIX_MIN_DFLASH")) > 0)
+                                ? std::atoi(std::getenv("GLIMMER_SUFFIX_MIN_DFLASH"))
+                                : 4),
           draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
                             ? opts.draft_offer_k
                             : 15),
@@ -1995,7 +2011,7 @@ struct GlimmerEngine::Impl {
         }
         destroy_captured_graphs();
         h_df_anchor.reset();
-        if (d_pen_rows || d_pen_ids || d_pen_cnts || d_pen_rep || d_pen_freq || d_pen_pres) {
+        if (d_pen_rows || d_pen_ids || d_pen_cnts || d_pen_rep || d_pen_freq || d_pen_pres || d_sample_params) {
             cudaSetDevice(model.num_gpus - 1);
             if (d_pen_rows) { cudaFree(d_pen_rows); d_pen_rows = nullptr; }
             if (d_pen_ids)  { cudaFree(d_pen_ids);  d_pen_ids = nullptr; }
@@ -2003,9 +2019,12 @@ struct GlimmerEngine::Impl {
             if (d_pen_rep)  { cudaFree(d_pen_rep);  d_pen_rep = nullptr; }
             if (d_pen_freq) { cudaFree(d_pen_freq); d_pen_freq = nullptr; }
             if (d_pen_pres) { cudaFree(d_pen_pres); d_pen_pres = nullptr; }
+            if (d_sample_params) { cudaFree(d_sample_params); d_sample_params = nullptr; }
             pen_cap = 0;
             pen_param_cap = 0;
+            sample_param_cap = 0;
         }
+        h_sample_params.reset();
         host_ffn_pool.reset();
         ev_op0.reset();
         ev_op1.reset();
@@ -2579,6 +2598,20 @@ struct GlimmerEngine::Impl {
                 static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
                 w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
                 sw_win, kv_cap, attn_scale, w.stream)) {
+            return;
+        }
+
+        // 2b. Opt-in Wave32 FP16 WMMA Split-KV GQA-16 (T = 2..16 verify/decode; GLIMMER_ATTN_WMMA_SPLIT=1 global, 2 all).
+        const bool want_wmma_split = (attn_wmma_split_mode >= 2) || (attn_wmma_split_mode == 1 && sw_win == 0);
+        if (want_wmma_split && do_split && T >= 2 && w.has_wmma &&
+            hip_fa::launch_flash_split_wmma(
+                static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr,
+                w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                sw_win, kv_cap, attn_scale, splits, w.stream, splits)) {
+            kernels::launch_gqa_split_reduce(
+                w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
             return;
         }
 
@@ -3392,6 +3425,19 @@ struct GlimmerEngine::Impl {
                     w.logits + static_cast<size_t>(row_idx) * static_cast<size_t>(model.cfg.vocab_size),
                     w.argmax_ids, model.cfg.vocab_size);
             }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids, sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            return h_out_ids.get()[0];
+        }
+        if (use_gpu_sample) {
+            const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
+            const uint64_t step_seed = rng();
+            kernels::k_verify_leviathan<<<1, 256, 0, w.stream>>>(
+                w.logits + static_cast<size_t>(row_idx) * static_cast<size_t>(model.cfg.vocab_size),
+                nullptr, nullptr, nullptr, w.argmax_ids, nullptr,
+                model.cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
+                step_seed, ++gpu_sample_step);
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids, sizeof(int32_t),
                                                cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
@@ -4492,6 +4538,49 @@ struct GlimmerEngine::Impl {
                 static_cast<size_t>(B_run) * sizeof(int32_t),
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        } else if (use_gpu_sample) {
+            const int td = model.num_gpus - 1;
+            auto& tw = ws[td];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+            bool any_pen = false;
+            for (int i = 0; i < B_run; ++i) {
+                const int s = step_slots[static_cast<size_t>(i)];
+                if (batch_slots_state[static_cast<size_t>(s)].opts.penalties_active()) {
+                    any_pen = true;
+                    break;
+                }
+            }
+            if (any_pen) {
+                apply_penalties_batch_step_gpu(step_slots, B_run);
+            }
+            if (B_run > sample_param_cap) {
+                if (d_sample_params) { cudaFree(d_sample_params); d_sample_params = nullptr; }
+                const int cap = std::max(B_run, std::max(parallel_slots, 16));
+                GLIMMER_CUDA_CHECK(cudaMalloc(&d_sample_params, static_cast<size_t>(cap) * sizeof(kernels::BatchSampleParam)));
+                h_sample_params.alloc(static_cast<size_t>(cap));
+                sample_param_cap = cap;
+            }
+            for (int i = 0; i < B_run; ++i) {
+                const int s = step_slots[static_cast<size_t>(i)];
+                auto& st = batch_slots_state[static_cast<size_t>(s)];
+                auto& p = h_sample_params.get()[i];
+                p.inv_temp = (st.opts.temperature > 0.0f) ? (1.0f / std::max(1e-5f, st.opts.temperature)) : 0.0f;
+                p.top_p = st.opts.top_p;
+                p.min_p = st.opts.min_p;
+                p.top_k = st.opts.top_k;
+                p.seed = (st.opts.temperature > 0.0f) ? st.rng() : 0ULL;
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_sample_params, h_sample_params.get(),
+                static_cast<size_t>(B_run) * sizeof(kernels::BatchSampleParam),
+                cudaMemcpyHostToDevice, tw.stream));
+            kernels::k_sample_batch_gpu<<<static_cast<unsigned>(B_run), 256, 0, tw.stream>>>(
+                tw.logits, d_sample_params, tw.argmax_ids, cfg.vocab_size, ++gpu_sample_step);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_batch_tokens.get(), tw.argmax_ids,
+                static_cast<size_t>(B_run) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, tw.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
         } else if (use_batch_sync_consolidate) {
             const int td = model.num_gpus - 1;
             auto& tw = ws[td];
@@ -5337,7 +5426,9 @@ std::vector<int32_t> GlimmerEngine::generate(
             if (suffix_active && max_allowed_width >= 2) {
                 sp = impl_->suffix.peek_result(tok, std::min(64, max_allowed_width));
             }
-            if (sp.can_wide64() && rem_gen >= 32 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
+            const bool allow_wide_suf = (impl_->suffix_min_dflash <= 4) ||
+                                        (sp.matched_ctx_len >= impl_->suffix_min_dflash);
+            if (allow_wide_suf && sp.can_wide64() && rem_gen >= 32 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
                 // Wide-64 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
                 draft_ids.resize(64u);
                 draft_ids[0] = tok;
@@ -5349,7 +5440,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                 for (int i = copy_n; i < 63; ++i) draft_ids[static_cast<size_t>(1 + i)] = pad_tok;
                 from_suffix = true;
                 ++stats.suffix_rounds;
-            } else if (sp.can_wide32() && rem_gen >= 16 && pos + 32 <= impl_->max_ctx && max_allowed_width >= 32) {
+            } else if (allow_wide_suf && sp.can_wide32() && rem_gen >= 16 && pos + 32 <= impl_->max_ctx && max_allowed_width >= 32) {
                 // Wide-32 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
                 draft_ids.resize(32u);
                 draft_ids[0] = tok;
@@ -5364,7 +5455,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             } else if (sp.has_draft()) {
                 const int w_suf = SuffixDrafter::adaptive_width(
                     1 + sp.draft_len, std::min(rem_ctx, impl_->model.df_cfg.block_size));
-                if (w_suf >= 4) {
+                if (w_suf >= impl_->suffix_min_dflash) {
                     draft_ids.resize(static_cast<size_t>(w_suf));
                     draft_ids[0] = tok;
                     for (int i = 1; i < w_suf; ++i) {

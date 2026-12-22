@@ -4,6 +4,7 @@
 // and --filter <substring> to run targeted tests.
 
 #include "glimmer_hip_compat.hpp"
+#include "glimmer_hip_flash_attn.cuh"
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_quant.cuh"
 #include "../glimmer_gguf.hpp"
@@ -200,33 +201,60 @@ void test_hip_vision_parity() {
     for (auto& v : w_bf16) v = f32_to_bf16_u16(dist(rng));
     for (auto& v : x) v = dist(rng);
 
+    std::vector<float> y_bf16_ref(static_cast<size_t>(T) * N, 0.0f);
     for (int t = 0; t < T; ++t) {
         for (int o = 0; o < N; ++o) {
             double acc = 0.0;
+            double acc_bf16 = 0.0;
             for (int k = 0; k < K; ++k) {
-                acc += static_cast<double>(bf16_u16_to_f32_host(w_bf16[static_cast<size_t>(o) * K + k])) *
-                       static_cast<double>(x[static_cast<size_t>(t) * K + k]);
+                const double wv = static_cast<double>(bf16_u16_to_f32_host(w_bf16[static_cast<size_t>(o) * K + k]));
+                const double xv = static_cast<double>(x[static_cast<size_t>(t) * K + k]);
+                const double xv_bf16 = static_cast<double>(bf16_u16_to_f32_host(f32_to_bf16_u16(x[static_cast<size_t>(t) * K + k])));
+                acc += wv * xv;
+                acc_bf16 += wv * xv_bf16;
             }
             y_ref[static_cast<size_t>(t) * N + o] = static_cast<float>(acc);
+            y_bf16_ref[static_cast<size_t>(t) * N + o] = static_cast<float>(acc_bf16);
         }
     }
 
+    // 3a-i: Wave32 WMMA + streaming mode (zero permanent cache)
+    vision_cuda::clear_cache();
+    set_env_var("GLIMMER_VISION_WMMA", "1");
+    set_env_var("GLIMMER_VISION_STREAM", "1");
     const void* key = w_bf16.data();
     CHECK_TRUE(vision_cuda::linear_bf16(key, w_bf16.data(), K, N, x.data(), y_gpu.data(), T, false),
-               "vision_cuda::linear_bf16 returned false");
-    CHECK_TRUE(vision_cuda::has_cached_weight(key), "Expected weight cache hit after linear_bf16");
-    float max_err = 0.0f;
+               "vision_cuda::linear_bf16 (WMMA+stream) returned false");
+    CHECK_TRUE(!vision_cuda::has_cached_weight(key), "Expected no cache entry under GLIMMER_VISION_STREAM=1");
+    float max_err_wmma = 0.0f;
     for (size_t i = 0; i < y_gpu.size(); ++i) {
-        max_err = std::max(max_err, std::fabs(y_gpu[i] - y_ref[i]));
+        max_err_wmma = std::max(max_err_wmma, std::fabs(y_gpu[i] - y_bf16_ref[i]));
     }
-    CHECK_TRUE(max_err < 1e-4f, "linear_bf16 max_err=" + std::to_string(max_err));
+    CHECK_TRUE(max_err_wmma < 2e-3f, "linear_bf16 WMMA max_err=" + std::to_string(max_err_wmma));
 
-    // Staged X reuse call
+    // 3a-ii: Cached mode + staged X reuse
+    set_env_var("GLIMMER_VISION_STREAM", "0");
+    CHECK_TRUE(vision_cuda::linear_bf16(key, w_bf16.data(), K, N, x.data(), y_gpu.data(), T, false),
+               "vision_cuda::linear_bf16 (WMMA+cache) returned false");
+    CHECK_TRUE(vision_cuda::has_cached_weight(key), "Expected weight cache hit after cached linear_bf16");
     std::vector<float> y_gpu2(static_cast<size_t>(T) * N, 0.0f);
     CHECK_TRUE(vision_cuda::linear_bf16(key, nullptr, K, N, x.data(), y_gpu2.data(), T, true),
                "vision_cuda::linear_bf16 staged call returned false");
     CHECK_TRUE(std::memcmp(y_gpu.data(), y_gpu2.data(), y_gpu.size() * sizeof(float)) == 0,
                "staged linear_bf16 mismatch");
+
+    // 3a-iii: Scalar fallback parity against FP32 reference
+    set_env_var("GLIMMER_VISION_WMMA", "0");
+    std::vector<float> y_scalar(static_cast<size_t>(T) * N, 0.0f);
+    CHECK_TRUE(vision_cuda::linear_bf16(key, nullptr, K, N, x.data(), y_scalar.data(), T, true),
+               "vision_cuda::linear_bf16 scalar fallback returned false");
+    float max_err = 0.0f;
+    for (size_t i = 0; i < y_scalar.size(); ++i) {
+        max_err = std::max(max_err, std::fabs(y_scalar[i] - y_ref[i]));
+    }
+    CHECK_TRUE(max_err < 1e-4f, "linear_bf16 scalar max_err=" + std::to_string(max_err));
+    set_env_var("GLIMMER_VISION_WMMA", "");
+    set_env_var("GLIMMER_VISION_STREAM", "");
 
     // 3b. attention_heads parity (D=72, non-power-of-two <= 128, n_head=6, P=45)
     constexpr int P = 45;
@@ -278,7 +306,203 @@ void test_hip_vision_parity() {
 
     vision_cuda::clear_cache();
     CHECK_TRUE(!vision_cuda::has_cached_weight(key), "Expected cache empty after clear_cache");
-    std::printf("[PASS] test_hip_vision_parity (gemm_err=%.2e attn_err=%.2e)\n", max_err, attn_err);
+    std::printf("[PASS] test_hip_vision_parity (wmma_err=%.2e scalar_err=%.2e attn_err=%.2e)\n",
+                max_err_wmma, max_err, attn_err);
+}
+
+// 6. GPU: Zero-D2H heterogeneous batched sampler (k_sample_batch_gpu) parity & determinism.
+void test_hip_batch_gpu_sample_parity() {
+    constexpr int B = 4;
+    constexpr int V = 8192;
+    std::vector<float> h_logits(static_cast<size_t>(B) * V, -10.0f);
+
+    // Row 0 (greedy): tie at 7.5 between id=512 and id=1024 + NaN at id=17 -> must pick lowest id=512.
+    h_logits[0 * V + 17] = std::numeric_limits<float>::quiet_NaN();
+    h_logits[0 * V + 512] = 7.5f;
+    h_logits[0 * V + 1024] = 7.5f;
+    h_logits[0 * V + 333] = 7.25f;
+
+    // Row 1 (Top-64 sampled): 4 hot tokens {100, 200, 300, 400} carry >99.99% mass.
+    h_logits[1 * V + 100] = 9.0f;
+    h_logits[1 * V + 200] = 8.8f;
+    h_logits[1 * V + 300] = 8.6f;
+    h_logits[1 * V + 400] = 8.4f;
+
+    // Row 2 (Top-8 + min_p=0.5): only token 777 (10.0) and 778 (9.6) survive min_p=0.5 at T=1.0.
+    h_logits[2 * V + 777] = 10.0f;
+    h_logits[2 * V + 778] = 9.6f;
+    h_logits[2 * V + 779] = 8.0f; // exp(-2.0) = 0.135 < 0.5 -> pruned
+
+    // Row 3 (general top_k=0, top_p=0.9 fallback): 2 hot tokens {4095, 4096}.
+    h_logits[3 * V + 4095] = 11.0f;
+    h_logits[3 * V + 4096] = 10.9f;
+
+    std::vector<kernels::BatchSampleParam> h_params(B);
+    h_params[0] = {0.0f, 1.0f, 0.0f, 0, 0ULL};
+    h_params[1] = {1.0f, 0.95f, 0.0f, 64, 0x123456789ABCDEF0ULL};
+    h_params[2] = {1.0f, 1.0f, 0.5f, 8, 0xCAFEBABE11223344ULL};
+    h_params[3] = {1.0f, 0.9f, 0.0f, 0, 0x0F0E0D0C0B0A0908ULL};
+
+    float* d_logits = nullptr;
+    kernels::BatchSampleParam* d_params = nullptr;
+    int32_t* d_out = nullptr;
+    CHECK_TRUE(hipMalloc(&d_logits, h_logits.size() * sizeof(float)) == hipSuccess, "hipMalloc d_logits");
+    CHECK_TRUE(hipMalloc(&d_params, h_params.size() * sizeof(kernels::BatchSampleParam)) == hipSuccess, "hipMalloc d_params");
+    CHECK_TRUE(hipMalloc(&d_out, B * sizeof(int32_t)) == hipSuccess, "hipMalloc d_out");
+    CHECK_TRUE(hipMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D logits");
+    CHECK_TRUE(hipMemcpy(d_params, h_params.data(), h_params.size() * sizeof(kernels::BatchSampleParam), hipMemcpyHostToDevice) == hipSuccess, "H2D params");
+
+    int32_t out1[B] = {}, out2[B] = {};
+    kernels::k_sample_batch_gpu<<<B, 256>>>(d_logits, d_params, d_out, V, 7u);
+    CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sync 1");
+    CHECK_TRUE(hipMemcpy(out1, d_out, sizeof(out1), hipMemcpyDeviceToHost) == hipSuccess, "D2H 1");
+
+    // Exact determinism check on identical seed + step_idx
+    kernels::k_sample_batch_gpu<<<B, 256>>>(d_logits, d_params, d_out, V, 7u);
+    CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sync 2");
+    CHECK_TRUE(hipMemcpy(out2, d_out, sizeof(out2), hipMemcpyDeviceToHost) == hipSuccess, "D2H 2");
+    for (int i = 0; i < B; ++i) {
+        CHECK_TRUE(out1[i] == out2[i], "non-deterministic row " + std::to_string(i));
+    }
+
+    // Support & greedy verification across 64 distinct step indices
+    int seen_row1 = 0, seen_row2 = 0, seen_row3 = 0;
+    for (uint32_t step = 0; step < 64u; ++step) {
+        kernels::k_sample_batch_gpu<<<B, 256>>>(d_logits, d_params, d_out, V, step);
+        CHECK_TRUE(hipMemcpy(out1, d_out, sizeof(out1), hipMemcpyDeviceToHost) == hipSuccess, "D2H sweep");
+        CHECK_TRUE(out1[0] == 512, "row 0 greedy tie-break/NaN failed: got " + std::to_string(out1[0]));
+        CHECK_TRUE(out1[1] == 100 || out1[1] == 200 || out1[1] == 300 || out1[1] == 400,
+                   "row 1 Top-64 out of support: got " + std::to_string(out1[1]));
+        CHECK_TRUE(out1[2] == 777 || out1[2] == 778,
+                   "row 2 min_p=0.5 failed to prune 779: got " + std::to_string(out1[2]));
+        CHECK_TRUE(out1[3] == 4095 || out1[3] == 4096,
+                   "row 3 general top_p=0.9 out of support: got " + std::to_string(out1[3]));
+        if (out1[1] == 100) seen_row1 |= 1; else if (out1[1] == 200) seen_row1 |= 2;
+        else if (out1[1] == 300) seen_row1 |= 4; else if (out1[1] == 400) seen_row1 |= 8;
+        if (out1[2] == 777) seen_row2 |= 1; else if (out1[2] == 778) seen_row2 |= 2;
+        if (out1[3] == 4095) seen_row3 |= 1; else if (out1[3] == 4096) seen_row3 |= 2;
+    }
+    CHECK_TRUE(seen_row1 == 0xF && seen_row2 == 0x3 && seen_row3 == 0x3,
+               "expected stochastic coverage across all hot tokens");
+
+    (void)hipFree(d_logits);
+    (void)hipFree(d_params);
+    (void)hipFree(d_out);
+    std::printf("[PASS] test_hip_batch_gpu_sample_parity (greedy tie/NaN + Top-64 + min_p + general top_p)\n");
+}
+
+// 7. GPU: Split-KV Wave32 FP16 WMMA GQA-16 parity vs scalar Split-KV (FP16 & Q8_0, global + SWA).
+void test_hip_wmma_split_attn_parity() {
+    if (!hip_wmma::device_has_wmma(0)) {
+        std::printf("[SKIP] test_hip_wmma_split_attn_parity (no WMMA)\n");
+        return;
+    }
+    constexpr int T = 16;
+    constexpr int n_head = 32;
+    constexpr int n_kv = 2;
+    constexpr int D = 128;
+    constexpr int pos0 = 500;
+    constexpr int kv_len = pos0 + T;
+    constexpr int splits = 8;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+    std::vector<float> h_q(static_cast<size_t>(T) * n_head * D);
+    std::vector<__half> h_k(static_cast<size_t>(kv_len) * n_kv * D);
+    std::vector<__half> h_v(static_cast<size_t>(kv_len) * n_kv * D);
+    for (auto& x : h_q) x = dist(rng);
+    for (auto& x : h_k) x = __float2half(dist(rng));
+    for (auto& x : h_v) x = __float2half(dist(rng));
+
+    // Also build Q8_0 KV cache [n_kv*D int8 qs][n_kv*D/32 fp16 scales] per row.
+    constexpr int q8_row_bytes = n_kv * D + (n_kv * D / 32) * 2;
+    std::vector<int8_t> h_k8(static_cast<size_t>(kv_len) * q8_row_bytes);
+    std::vector<int8_t> h_v8(static_cast<size_t>(kv_len) * q8_row_bytes);
+    auto quant_kv_row = [&](const __half* src, int8_t* dst) {
+        for (int g = 0; g < (n_kv * D) / 32; ++g) {
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(__half2float(src[g * 32 + j])));
+            const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+            const __half sch = __float2half(sc);
+            const float inv = (amax > 0.0f) ? (1.0f / __half2float(sch)) : 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                int qv = static_cast<int>(std::lrintf(__half2float(src[g * 32 + j]) * inv));
+                dst[g * 32 + j] = static_cast<int8_t>(std::max(-127, std::min(127, qv)));
+            }
+            std::memcpy(dst + n_kv * D + g * 2, &sch, 2);
+        }
+    };
+    for (int p = 0; p < kv_len; ++p) {
+        quant_kv_row(h_k.data() + static_cast<size_t>(p) * n_kv * D, h_k8.data() + static_cast<size_t>(p) * q8_row_bytes);
+        quant_kv_row(h_v.data() + static_cast<size_t>(p) * n_kv * D, h_v8.data() + static_cast<size_t>(p) * q8_row_bytes);
+    }
+
+    float *d_q = nullptr, *d_out_ref = nullptr, *d_out_wmma = nullptr;
+    float *d_po = nullptr, *d_pm = nullptr, *d_pl = nullptr;
+    __half *d_k = nullptr, *d_v = nullptr;
+    int8_t *d_k8 = nullptr, *d_v8 = nullptr;
+    int *d_pos = nullptr;
+    const size_t n_ml = static_cast<size_t>(T) * n_head * splits;
+    CHECK_TRUE(hipMalloc(&d_q, h_q.size() * sizeof(float)) == hipSuccess, "malloc d_q");
+    CHECK_TRUE(hipMalloc(&d_k, h_k.size() * sizeof(__half)) == hipSuccess, "malloc d_k");
+    CHECK_TRUE(hipMalloc(&d_v, h_v.size() * sizeof(__half)) == hipSuccess, "malloc d_v");
+    CHECK_TRUE(hipMalloc(&d_k8, h_k8.size()) == hipSuccess, "malloc d_k8");
+    CHECK_TRUE(hipMalloc(&d_v8, h_v8.size()) == hipSuccess, "malloc d_v8");
+    CHECK_TRUE(hipMalloc(&d_out_ref, h_q.size() * sizeof(float)) == hipSuccess, "malloc d_out_ref");
+    CHECK_TRUE(hipMalloc(&d_out_wmma, h_q.size() * sizeof(float)) == hipSuccess, "malloc d_out_wmma");
+    CHECK_TRUE(hipMalloc(&d_po, n_ml * D * sizeof(float)) == hipSuccess, "malloc d_po");
+    CHECK_TRUE(hipMalloc(&d_pm, n_ml * sizeof(float)) == hipSuccess, "malloc d_pm");
+    CHECK_TRUE(hipMalloc(&d_pl, n_ml * sizeof(float)) == hipSuccess, "malloc d_pl");
+    CHECK_TRUE(hipMalloc(&d_pos, sizeof(int)) == hipSuccess, "malloc d_pos");
+
+    CHECK_TRUE(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "H2D q");
+    CHECK_TRUE(hipMemcpy(d_k, h_k.data(), h_k.size() * sizeof(__half), hipMemcpyHostToDevice) == hipSuccess, "H2D k");
+    CHECK_TRUE(hipMemcpy(d_v, h_v.data(), h_v.size() * sizeof(__half), hipMemcpyHostToDevice) == hipSuccess, "H2D v");
+    CHECK_TRUE(hipMemcpy(d_k8, h_k8.data(), h_k8.size(), hipMemcpyHostToDevice) == hipSuccess, "H2D k8");
+    CHECK_TRUE(hipMemcpy(d_v8, h_v8.data(), h_v8.size(), hipMemcpyHostToDevice) == hipSuccess, "H2D v8");
+    CHECK_TRUE(hipMemcpy(d_pos, &pos0, sizeof(int), hipMemcpyHostToDevice) == hipSuccess, "H2D pos");
+
+    std::vector<float> o_ref(h_q.size()), o_wmma(h_q.size());
+    float worst_fp16 = 0.0f, worst_q8 = 0.0f;
+    const dim3 g1(n_kv, (T + 1) / 2, splits);
+
+    for (int sw_win : {0, 256}) {
+        // FP16 KV
+        kernels::k_gqa_attention_fp16_split_s1<2, false><<<g1, 256>>>(
+            d_q, d_k, d_v, d_po, d_pm, d_pl, d_pos, T, n_head, n_kv, D, sw_win, 0, true, scale, splits);
+        kernels::launch_gqa_split_reduce(d_po, d_pm, d_pl, d_out_ref, T, n_head, D, splits, splits, nullptr);
+        CHECK_TRUE(hip_fa::launch_flash_split_wmma(
+            0, d_q, d_k, d_v, d_po, d_pm, d_pl, d_pos, T, n_head, n_kv, D, sw_win, 0, scale, splits, nullptr, splits),
+            "launch_flash_split_wmma fp16");
+        kernels::launch_gqa_split_reduce(d_po, d_pm, d_pl, d_out_wmma, T, n_head, D, splits, splits, nullptr);
+        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sync fp16");
+        CHECK_TRUE(hipMemcpy(o_ref.data(), d_out_ref, o_ref.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H ref");
+        CHECK_TRUE(hipMemcpy(o_wmma.data(), d_out_wmma, o_wmma.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H wmma");
+        for (size_t i = 0; i < o_ref.size(); ++i) worst_fp16 = std::max(worst_fp16, std::fabs(o_ref[i] - o_wmma[i]));
+
+        // Q8_0 KV
+        kernels::k_gqa_attention_q8_split_s1<2, false><<<g1, 256>>>(
+            d_q, d_k8, d_v8, d_po, d_pm, d_pl, d_pos, T, n_head, n_kv, D, sw_win, 0, true, scale, splits);
+        kernels::launch_gqa_split_reduce(d_po, d_pm, d_pl, d_out_ref, T, n_head, D, splits, splits, nullptr);
+        CHECK_TRUE(hip_fa::launch_flash_split_wmma(
+            1, d_q, d_k8, d_v8, d_po, d_pm, d_pl, d_pos, T, n_head, n_kv, D, sw_win, 0, scale, splits, nullptr, splits),
+            "launch_flash_split_wmma q8");
+        kernels::launch_gqa_split_reduce(d_po, d_pm, d_pl, d_out_wmma, T, n_head, D, splits, splits, nullptr);
+        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sync q8");
+        CHECK_TRUE(hipMemcpy(o_ref.data(), d_out_ref, o_ref.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H ref q8");
+        CHECK_TRUE(hipMemcpy(o_wmma.data(), d_out_wmma, o_wmma.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "D2H wmma q8");
+        for (size_t i = 0; i < o_ref.size(); ++i) worst_q8 = std::max(worst_q8, std::fabs(o_ref[i] - o_wmma[i]));
+    }
+    CHECK_TRUE(worst_fp16 < 2e-3f, "fp16 wmma split err=" + std::to_string(worst_fp16));
+    CHECK_TRUE(worst_q8 < 2e-3f, "q8 wmma split err=" + std::to_string(worst_q8));
+
+    (void)hipFree(d_q); (void)hipFree(d_k); (void)hipFree(d_v); (void)hipFree(d_k8); (void)hipFree(d_v8);
+    (void)hipFree(d_out_ref); (void)hipFree(d_out_wmma);
+    (void)hipFree(d_po); (void)hipFree(d_pm); (void)hipFree(d_pl); (void)hipFree(d_pos);
+    std::printf("[PASS] test_hip_wmma_split_attn_parity (T=16 global+SWA fp16_err=%.2e q8_err=%.2e)\n",
+                worst_fp16, worst_q8);
 }
 
 // 4. GPU: GLIMMER_BATCH_SYNC_CONSOLIDATE k_apply_penalties_sparse_per_row 0-ULP parity.
@@ -457,6 +681,8 @@ int main(int argc, char** argv) {
         {"test_hip_vision_parity", true, &test_hip_vision_parity},
         {"test_hip_per_row_penalties_parity", true, &test_hip_per_row_penalties_parity},
         {"test_hip_iq3s_repack_parity", true, &test_hip_iq3s_repack_parity},
+        {"test_hip_batch_gpu_sample_parity", true, &test_hip_batch_gpu_sample_parity},
+        {"test_hip_wmma_split_attn_parity", true, &test_hip_wmma_split_attn_parity},
     };
 
     int ran = 0, failed = 0, skipped = 0;
