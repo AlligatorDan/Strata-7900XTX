@@ -1658,12 +1658,10 @@ void test_hip_wddm_guard_and_unshared_attn_parity() {
     }
 #if defined(_WIN32)
     if (strata::glimmer::hip_compat::wddm_budget_active(0)) {
-        strata::glimmer::hip_compat::WddmVramSnapshot snap{};
-        if (!strata::glimmer::hip_compat::wddm_query_vram(0, raw_total, snap) || !snap.has_dxgi || snap.budget == 0) {
-            throw std::runtime_error("wddm_query_vram failed on active Windows discrete GPU");
-        }
-        if (snap.has_adapter && snap.adapter_limit == 0) {
-            throw std::runtime_error("wddm_query_vram adapter_limit == 0");
+        uint64_t wddm_budget = 0, wddm_usage = 0;
+        if (!strata::glimmer::hip_compat::query_wddm_local_vram(raw_total, wddm_budget, wddm_usage) ||
+            wddm_budget == 0) {
+            throw std::runtime_error("query_wddm_local_vram failed on active Windows discrete GPU");
         }
     }
 #endif

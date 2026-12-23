@@ -193,21 +193,6 @@ __host__ __device__ __forceinline__ uint16_t glimmer_hip_bf16_as_u16(__hip_bfloa
 
 namespace strata::glimmer::hip_compat {
 
-struct WddmVramSnapshot {
-    uint64_t budget = 0;
-    uint64_t usage = 0;
-    uint64_t adapter_limit = 0;
-    uint64_t adapter_used = 0;
-    uint64_t other_used = 0;
-    size_t safe_budget = 0;
-    size_t phys_cap = 0;
-    size_t eff_free = 0;
-    size_t margin_b = 0;
-    size_t phys_margin_b = 0;
-    bool has_dxgi = false;
-    bool has_adapter = false;
-};
-
 inline bool wddm_budget_enabled() {
 #if defined(_WIN32)
     static const bool on = []() {
@@ -235,278 +220,87 @@ inline bool wddm_budget_active(int dev = 0) {
 #endif
 }
 
+// Windows WDDM VRAM budget guard: hipMemGetInfo on WDDM can overestimate free VRAM when
+// the desktop compositor or other processes hold VRAM, risking silent WDDM system-RAM spill.
+// Dynamically queries DXGI IDXGIAdapter3::QueryVideoMemoryInfo (zero link dependency on dxgi.lib)
+// and returns the conservative minimum of hipMemGetInfo and DXGI local VRAM budget.
+inline bool query_wddm_local_vram(size_t total_hint, uint64_t& out_budget, uint64_t& out_usage) {
+    out_budget = 0;
+    out_usage = 0;
 #if defined(_WIN32)
-namespace detail {
-
-// Query adapter-wide dedicated VRAM across ALL Windows processes via gdi32.dll!D3DKMTQueryStatistics
-// (same kernel interface backing Task Manager and PerfMon '\GPU Adapter Memory(*)\Dedicated Usage').
-// Unlike IDXGIAdapter3::QueryVideoMemoryInfo (which reports per-process CurrentUsage against a soft
-// Budget), this sees desktop apps (DWM, browser, Radeon Software, IDE) holding dedicated GDDR6.
-inline bool query_adapter_dedicated_vram(LUID luid, uint64_t total_hint_bytes,
-                                         uint64_t* limit_bytes, uint64_t* used_bytes) {
-    if (!limit_bytes || !used_bytes) return false;
-#if defined(_M_X64) || defined(__x86_64__)
-    using FnQueryStats = LONG(WINAPI*)(void*);
-    static HMODULE gdi32 = LoadLibraryW(L"gdi32.dll");
-    static const FnQueryStats fn = gdi32
-        ? reinterpret_cast<FnQueryStats>(reinterpret_cast<void*>(GetProcAddress(gdi32, "D3DKMTQueryStatistics")))
-        : nullptr;
-    if (!fn) return false;
-
-    // Windows x64 WDK ABI-frozen D3DKMT_QUERYSTATISTICS layout:
-    //   +0:   Type (uint32_t: 0 = ADAPTER, 3 = SEGMENT)
-    //   +4:   AdapterLuid (LUID, 8B)
-    //   +16:  hProcess (HANDLE, 8B)
-    //   +24:  QueryResult (776B union)
-    //   +800: QueryElement (QuerySegment.SegmentId at +800, uint32_t)
-    alignas(8) uint8_t buf[2048];
-    auto read_u32 = [&](size_t off) -> uint32_t {
-        uint32_t v = 0;
-        std::memcpy(&v, buf + off, sizeof(v));
-        return v;
-    };
-    auto read_u64 = [&](size_t off) -> uint64_t {
-        uint64_t v = 0;
-        std::memcpy(&v, buf + off, sizeof(v));
-        return v;
-    };
-    auto write_u32 = [&](size_t off, uint32_t v) {
-        std::memcpy(buf + off, &v, sizeof(v));
-    };
-
-    std::memset(buf, 0, sizeof(buf));
-    write_u32(0, 0u);  // D3DKMT_QUERYSTATISTICS_ADAPTER
-    std::memcpy(buf + 4, &luid, sizeof(luid));
-    if (fn(buf) != 0) return false;
-
-    const uint32_t nb_segments = read_u32(24);
-    if (nb_segments == 0 || nb_segments > 64) return false;
-
-    uint64_t ded_limit = 0;
-    uint64_t ded_used = 0;
-    for (uint32_t s = 0; s < nb_segments; ++s) {
-        std::memset(buf, 0, sizeof(buf));
-        write_u32(0, 3u);  // D3DKMT_QUERYSTATISTICS_SEGMENT
-        std::memcpy(buf + 4, &luid, sizeof(luid));
-        write_u32(800, s);
-        if (fn(buf) != 0) continue;
-        // D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION at +24:
-        //   +0:  CommitLimit (uint64_t)
-        //   +8:  BytesCommitted (uint64_t)
-        //   +16: BytesResident (uint64_t)
-        //   +40: Aperture (uint32_t: 0 = dedicated local VRAM, 1 = system/aperture)
-        const uint64_t seg_limit = read_u64(24 + 0);
-        const uint64_t seg_comm  = read_u64(24 + 8);
-        const uint64_t seg_res   = read_u64(24 + 16);
-        const uint32_t aperture  = read_u32(24 + 40);
-        if (aperture == 0 && seg_limit > 0) {
-            ded_limit += seg_limit;
-            ded_used  += (seg_res > seg_comm) ? seg_res : seg_comm;
-        }
-    }
-    if (ded_limit == 0) return false;
-    if (total_hint_bytes > 0 && (ded_limit > total_hint_bytes * 2u || ded_used > ded_limit * 2u)) {
+    int dev = 0;
+    hipDeviceProp_t prop{};
+    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess ||
+        prop.integrated != 0) {
         return false;
     }
-    *limit_bytes = ded_limit;
-    *used_bytes = ded_used;
-    return true;
-#else
-    (void)luid; (void)total_hint_bytes;
-    return false;
-#endif
-}
-
-struct WddmAdapterEntry {
-    IDXGIAdapter3* adapter = nullptr;
-    LUID luid{};
-    bool has_luid = false;
-};
-
-inline WddmAdapterEntry get_wddm_adapter_entry(int dev, size_t total_hint_bytes) {
-    constexpr int kMaxDevices = 16;
-    static std::mutex mu;
-    static WddmAdapterEntry entries[kMaxDevices] = {};
-    static bool tried[kMaxDevices] = {};
-    if (dev < 0 || dev >= kMaxDevices) return {};
-    std::lock_guard<std::mutex> lock(mu);
-    if (tried[dev]) return entries[dev];
-    tried[dev] = true;
-
-    hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
-        (void)hipGetLastError();
-        return {};
-    }
-    LUID luid{};
-    std::memcpy(&luid, prop.luid, sizeof(luid));
-    entries[dev].luid = luid;
-    entries[dev].has_luid = (luid.LowPart != 0 || luid.HighPart != 0);
-
+    const char* env_off = std::getenv("STRATA_WDDM_BUDGET");
+    if (env_off != nullptr && env_off[0] == '0') return false;
     using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-    static HMODULE dxgi_mod = LoadLibraryW(L"dxgi.dll");
-    const auto create_factory = dxgi_mod
-        ? reinterpret_cast<CreateFactoryFn>(reinterpret_cast<void*>(GetProcAddress(dxgi_mod, "CreateDXGIFactory1")))
-        : nullptr;
+    static HMODULE dxgi_mod = LoadLibraryA("dxgi.dll");
+    if (!dxgi_mod) return false;
+    auto create_factory = reinterpret_cast<CreateFactoryFn>(
+        GetProcAddress(dxgi_mod, "CreateDXGIFactory1"));
+    if (!create_factory) return false;
     IDXGIFactory4* factory = nullptr;
-    if (!create_factory || FAILED(create_factory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || !factory) {
-        return entries[dev];
+    if (!SUCCEEDED(create_factory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || !factory) {
+        return false;
     }
-
-    IDXGIAdapter3* ad3 = nullptr;
-    if (entries[dev].has_luid) {
-        if (FAILED(factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&ad3)))) {
-            ad3 = nullptr;
+    bool ok = false;
+    IDXGIAdapter1* best_adapter = nullptr;
+    SIZE_T best_vram = 0;
+    const size_t t = (total_hint > 0) ? total_hint : static_cast<size_t>(prop.totalGlobalMem);
+    for (UINT i = 0;; ++i) {
+        IDXGIAdapter1* ad = nullptr;
+        if (factory->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
+        if (!ad) continue;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(ad->GetDesc1(&desc)) &&
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+            desc.VendorId == 0x1002u) {
+            const size_t dv = static_cast<size_t>(desc.DedicatedVideoMemory);
+            const size_t diff = (dv > t) ? (dv - t) : (t - dv);
+            const size_t best_diff = (best_vram > t) ? (best_vram - t) : (t - best_vram);
+            if (!best_adapter || diff < best_diff) {
+                if (best_adapter) best_adapter->Release();
+                best_adapter = ad;
+                best_vram = dv;
+                continue;
+            }
         }
+        ad->Release();
     }
-    if (!ad3) {
-        // Fallback: match AMD discrete adapter by closest DedicatedVideoMemory.
-        IDXGIAdapter1* best_adapter = nullptr;
-        SIZE_T best_vram = 0;
-        LUID best_luid{};
-        for (UINT i = 0;; ++i) {
-            IDXGIAdapter1* ad = nullptr;
-            if (factory->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
-            if (!ad) continue;
-            DXGI_ADAPTER_DESC1 desc{};
-            if (SUCCEEDED(ad->GetDesc1(&desc)) &&
-                (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
-                desc.VendorId == 0x1002u) {
-                const size_t dv = static_cast<size_t>(desc.DedicatedVideoMemory);
-                const size_t diff = (dv > total_hint_bytes) ? (dv - total_hint_bytes) : (total_hint_bytes - dv);
-                const size_t best_diff = (best_vram > total_hint_bytes) ? (best_vram - total_hint_bytes) : (total_hint_bytes - best_vram);
-                if (!best_adapter || diff < best_diff) {
-                    if (best_adapter) best_adapter->Release();
-                    best_adapter = ad;
-                    best_vram = dv;
-                    best_luid = desc.AdapterLuid;
-                    continue;
-                }
+    if (best_adapter) {
+        IDXGIAdapter3* ad3 = nullptr;
+        if (SUCCEEDED(best_adapter->QueryInterface(
+                __uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&ad3))) && ad3) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+            if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
+                out_budget = static_cast<uint64_t>(vmi.Budget);
+                out_usage = static_cast<uint64_t>(vmi.CurrentUsage);
+                ok = true;
             }
-            ad->Release();
+            ad3->Release();
         }
-        if (best_adapter) {
-            if (FAILED(best_adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&ad3)))) {
-                ad3 = nullptr;
-            }
-            if (!entries[dev].has_luid && (best_luid.LowPart != 0 || best_luid.HighPart != 0)) {
-                entries[dev].luid = best_luid;
-                entries[dev].has_luid = true;
-            }
-            best_adapter->Release();
-        }
+        best_adapter->Release();
     }
     factory->Release();
-    entries[dev].adapter = ad3;
-    return entries[dev];
-}
-
-}  // namespace detail
-#endif
-
-inline bool wddm_query_vram(int dev, size_t total_hint_bytes, WddmVramSnapshot& out) {
-    out = WddmVramSnapshot{};
-#if defined(_WIN32)
-    if (!wddm_budget_enabled()) return false;
-    hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, dev) != hipSuccess || prop.integrated != 0) {
-        (void)hipGetLastError();
-        return false;
-    }
-    const detail::WddmAdapterEntry entry = detail::get_wddm_adapter_entry(dev, total_hint_bytes);
-    DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
-    if (!entry.adapter ||
-        FAILED(entry.adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi)) ||
-        vmi.Budget == 0) {
-        return false;
-    }
-    static const size_t margin_b = []() {
-        const char* v = std::getenv("STRATA_WDDM_MARGIN_MB");
-        const long long mb = (v && v[0]) ? std::atoll(v) : 1792LL;
-        return (mb > 0) ? (static_cast<size_t>(mb) << 20) : size_t(0);
-    }();
-    static const size_t phys_margin_b = []() {
-        const char* v = std::getenv("STRATA_WDDM_PHYS_MARGIN_MB");
-        const long long mb = (v && v[0]) ? std::atoll(v) : 1280LL;
-        const size_t pm = (mb > 0) ? (static_cast<size_t>(mb) << 20) : size_t(0);
-        return (pm < margin_b) ? pm : margin_b;
-    }();
-    out.has_dxgi = true;
-    out.budget = vmi.Budget;
-    out.usage = vmi.CurrentUsage;
-    out.margin_b = margin_b;
-    out.phys_margin_b = phys_margin_b;
-    out.safe_budget = (vmi.Budget > margin_b) ? static_cast<size_t>(vmi.Budget - margin_b) : 0u;
-    size_t eff = (out.safe_budget > static_cast<size_t>(vmi.CurrentUsage))
-                     ? (out.safe_budget - static_cast<size_t>(vmi.CurrentUsage))
-                     : 0u;
-
-    uint64_t ad_lim = 0, ad_used = 0;
-    if (entry.has_luid &&
-        detail::query_adapter_dedicated_vram(entry.luid, static_cast<uint64_t>(total_hint_bytes), &ad_lim, &ad_used)) {
-        out.has_adapter = true;
-        out.adapter_limit = ad_lim;
-        out.adapter_used = ad_used;
-        const uint64_t used_all = (ad_used > vmi.CurrentUsage) ? ad_used : vmi.CurrentUsage;
-        out.other_used = (used_all > vmi.CurrentUsage) ? (used_all - vmi.CurrentUsage) : 0ull;
-        const uint64_t reserve = used_all + static_cast<uint64_t>(phys_margin_b);
-        const size_t phys_free = (ad_lim > reserve) ? static_cast<size_t>(ad_lim - reserve) : 0u;
-        const uint64_t cap_u64 = (ad_lim > out.other_used + static_cast<uint64_t>(phys_margin_b))
-                                     ? (ad_lim - out.other_used - static_cast<uint64_t>(phys_margin_b))
-                                     : 0ull;
-        out.phys_cap = static_cast<size_t>(cap_u64);
-        if (eff > phys_free) eff = phys_free;
-    }
-    out.eff_free = eff;
-    return true;
+    return ok;
 #else
-    (void)dev; (void)total_hint_bytes;
+    (void)total_hint;
     return false;
 #endif
 }
 
-// Windows WDDM VRAM budget guard: hipMemGetInfo on WDDM counts only this process's allocations,
-// missing DWM/desktop apps holding dedicated GDDR6 (risking silent WDDM system-RAM spill over PCIe).
-// Combines per-process DXGI IDXGIAdapter3::QueryVideoMemoryInfo with adapter-wide
-// gdi32.dll!D3DKMTQueryStatistics (zero extra link deps) and keeps physical GDDR6 headroom.
 inline hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     size_t f = 0, t = 0;
     const hipError_t err = hipMemGetInfo(&f, &t);
     if (err != hipSuccess) return err;
-#if defined(_WIN32)
-    int dev = 0;
-    if (hipGetDevice(&dev) == hipSuccess) {
-        WddmVramSnapshot snap{};
-        if (wddm_query_vram(dev, t, snap)) {
-            static std::atomic<bool> said{false};
-            if (!said.exchange(true)) {
-                if (snap.has_adapter) {
-                    std::fprintf(stderr,
-                                 "[glimmer] WDDM VRAM guard: budget=%llu/%llu MiB (safe=%llu MiB, margin=%llu MiB; "
-                                 "adapter ded=%llu/%llu MiB, other apps=%llu MiB, phys_cap=%llu MiB, phys_margin=%llu MiB)\n",
-                                 static_cast<unsigned long long>(snap.budget >> 20),
-                                 static_cast<unsigned long long>(t >> 20),
-                                 static_cast<unsigned long long>(snap.safe_budget >> 20),
-                                 static_cast<unsigned long long>(snap.margin_b >> 20),
-                                 static_cast<unsigned long long>(snap.adapter_used >> 20),
-                                 static_cast<unsigned long long>(snap.adapter_limit >> 20),
-                                 static_cast<unsigned long long>(snap.other_used >> 20),
-                                 static_cast<unsigned long long>(snap.phys_cap >> 20),
-                                 static_cast<unsigned long long>(snap.phys_margin_b >> 20));
-                } else {
-                    std::fprintf(stderr,
-                                 "[glimmer] WDDM VRAM guard: budget=%llu/%llu MiB (safe=%llu MiB, margin=%llu MiB; "
-                                 "STRATA_WDDM_BUDGET=0: off, STRATA_WDDM_MARGIN_MB=N)\n",
-                                 static_cast<unsigned long long>(snap.budget >> 20),
-                                 static_cast<unsigned long long>(t >> 20),
-                                 static_cast<unsigned long long>(snap.safe_budget >> 20),
-                                 static_cast<unsigned long long>(snap.margin_b >> 20));
-                }
-            }
-            if (snap.eff_free < f) f = snap.eff_free;
-        }
+    uint64_t budget = 0, usage = 0;
+    if (query_wddm_local_vram(t, budget, usage)) {
+        const uint64_t avail = (budget > usage) ? (budget - usage) : 0ull;
+        if (avail < f) f = static_cast<size_t>(avail);
     }
-#endif
     if (free_bytes) *free_bytes = f;
     if (total_bytes) *total_bytes = t;
     return hipSuccess;

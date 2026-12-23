@@ -853,6 +853,7 @@ struct GpuCtx {
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
     cublasHandle_t cublas = nullptr;
+    void* d_cublas_ws = nullptr;
     std::vector<void*> allocs;
 
     // Reusable scratch for FP8/K-quant prefill dequant (sm_80+) OR Turing sm_75 FP16 TC prefill fallback
@@ -1384,6 +1385,7 @@ struct GpuCtx {
         d_gdp_rb_entries_slot.clear();
         n_gdp_rb_entries = 0;
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
+        if (d_cublas_ws) { cudaFree(d_cublas_ws); d_cublas_ws = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     }
@@ -1854,7 +1856,7 @@ struct NcEngine::Impl {
     }
 
     static bool map_dsa_to_tokens(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, int tokens,
-                                  NcStats* stats, std::string& err) {
+                                  NcStats* stats, size_t reserve_bytes, std::string& err) {
         const uint64_t gran = dc.k_vmm.granularity();
         const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
         const size_t idx_row_b = (dc.idx_kv_type == NcIdxKvType::Q8_0)
@@ -1864,6 +1866,15 @@ struct NcEngine::Impl {
         const int64_t cv = kv_chunks_for_bytes(tokens, kv_row_b, gran);
         const int64_t ci = kv_chunks_for_bytes(tokens, idx_row_b, gran);
         auto take_fn = [&]() -> uint64_t {
+            // During runtime elastic KV growth (stats != nullptr), preserve --vram-reserve-gb headroom
+            // for cuBLAS / CUDA runtime by borrowing from elastic_exp_vmm BEFORE draining free VRAM to zero (#10711).
+            if (stats != nullptr && reserve_bytes > 0) {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb < reserve_bytes + (size_t)gran) {
+                    uint64_t bh = borrow_expert_chunk(g, *stats);
+                    if (bh != 0) return bh;
+                }
+            }
             uint64_t h = nc_vmm_chunk_new(g.dev_id, gran);
             if (h != 0) return h;
             return stats ? borrow_expert_chunk(g, *stats) : 0;
@@ -1945,7 +1956,7 @@ struct NcEngine::Impl {
         dc.idx_k_cache = reinterpret_cast<void*>(dc.idx_vmm.base());
         dc.idx_k_scale = (dc.idx_kv_type == NcIdxKvType::Q8_0) ? reinterpret_cast<__half*>(dc.idx_sc_vmm.base()) : nullptr;
         const int init_tok = std::min(opts.max_ctx, std::max(256, opts.kv_init_tokens));
-        if (!map_dsa_to_tokens(g, dc, cfg, init_tok, nullptr, err)) return false;
+        if (!map_dsa_to_tokens(g, dc, cfg, init_tok, nullptr, 0, err)) return false;
         g.elastic_dsas.push_back(&dc);
         g.kv_mapped_tokens = std::max(g.kv_mapped_tokens, init_tok);
         return true;
@@ -2850,11 +2861,12 @@ struct NcEngine::Impl {
         if (!opts.elastic) return true;
         const int step = std::max(1024, opts.kv_init_tokens);
         const int target = std::min(opts.max_ctx, ((need_tokens + step - 1) / step) * step);
+        const size_t reserve_bytes = std::max<size_t>(256ULL << 20, (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0));
         for (auto& g : gpus) {
             if (g.elastic_dsas.empty() || target <= g.kv_mapped_tokens) continue;
             drain_elastic_gpu(g);
             for (DsaCache* dc : g.elastic_dsas) {
-                if (!map_dsa_to_tokens(g, *dc, cfg, target, &stats, err)) return false;
+                if (!map_dsa_to_tokens(g, *dc, cfg, target, &stats, reserve_bytes, err)) return false;
             }
             g.kv_mapped_tokens = target;
         }
@@ -7192,6 +7204,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.copy_stream, cudaStreamNonBlocking));
         if (cublasCreate(&g.cublas) != CUBLAS_STATUS_SUCCESS) { err = "cublasCreate failed"; return false; }
         cublasSetMathMode(g.cublas, CUBLAS_DEFAULT_MATH);
+#if !defined(STRATA_USE_HIP)
+        // Reserve a fixed 32 MiB cuBLAS workspace up front so runtime elastic KV growth never causes
+        // on-demand cuBLAS workspace cudaMalloc failures for new prefill shapes (#10711).
+        if (cudaMalloc(&g.d_cublas_ws, 32u << 20) == cudaSuccess) {
+            cublasSetWorkspace(g.cublas, g.d_cublas_ws, 32u << 20);
+        } else {
+            cudaGetLastError();
+            g.d_cublas_ws = nullptr;
+        }
+#endif
         // h_promo_ring is allocated after MoE layer metadata is loaded (to match max per-layer m.eb.total())
     }
 
@@ -7473,7 +7495,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         g.idx_topk_scratch_stride = nc_dsa_topk_scratch_row_u32(opts.max_ctx);
         if (!(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>((size_t)g.idx_topk_scratch_slots * g.idx_topk_scratch_stride, err))) return false;
         if (!(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmix_perm * cfg_.dsa_topk, err))) return false;
-        const size_t max_split_slots = std::max<size_t>((size_t)Tmix_perm, 64u);
+        const size_t max_split_slots = std::max<size_t>((size_t)Tmix_perm, 256u);
         if (!(g.d_attn_split_o  = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * cfg_.head_dim, err))) return false;
         if (!(g.d_attn_split_ml = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * 2, err))) return false;
 

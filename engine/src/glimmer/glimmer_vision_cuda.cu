@@ -1,24 +1,20 @@
 // SPDX-License-Identifier: MIT
-// engine/src/glimmer/glimmer_vision_cuda.cu - Cleanroom zero-cuBLAS/zero-rocBLAS Vision encoder kernels
-// DXGI-headroom-aware BF16 weight cache + transient streaming buffer (zero WDDM spill) +
-// Wave32 BF16 WMMA GEMM (HIP gfx11/gfx12) with scalar tiled fallback +
-// 16-key LDS-tiled 1-pass online-softmax ViT multi-head attention, with strict OOM fallback to CPU.
+// engine/src/glimmer/glimmer_vision_cuda.cu - Cleanroom zero-cuBLAS CUDA Vision encoder kernels
+// Persistent BF16 weight cache (high-VRAM) + automatic low-VRAM streaming mode +
+// 64x64 register-tiled BF16 GEMM + single-pass online-softmax ViT multi-head attention,
+// with strict OOM/error fallback to the CPU path.
 
 #include "glimmer_vision_cuda.hpp"
 
-#ifdef STRATA_USE_HIP
-#include "hip/glimmer_hip_compat.hpp"
-#include "hip/glimmer_hip_wmma.cuh"
-#else
 #include <cuda_runtime.h>
-#endif
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace strata::glimmer::vision_cuda {
 
@@ -26,18 +22,16 @@ namespace {
 
 std::mutex g_vis_mu;
 std::unordered_map<const void*, uint16_t*> g_wcache;
-uint16_t* g_tmp_w = nullptr;
-size_t g_tmp_w_cap = 0;
+uint16_t* g_w_stream = nullptr;
+size_t g_w_stream_cap = 0;
+bool g_used_streaming = false;
 
 float* g_xd = nullptr;
-uint16_t* g_x_bf16 = nullptr;
 float* g_yd = nullptr;
 size_t g_xcap = 0;
-size_t g_x_bf16_cap = 0;
 size_t g_ycap = 0;
 const float* g_staged_x = nullptr;
 size_t g_staged_n = 0;
-bool g_x_bf16_valid = false;
 
 float* g_qd = nullptr;
 float* g_kd = nullptr;
@@ -48,52 +42,58 @@ size_t g_kcap = 0;
 size_t g_vcap = 0;
 size_t g_ocap = 0;
 
+#ifdef _WIN32
+constexpr size_t kStreamReserveBytes  = 384ull << 20;
+constexpr size_t kPersistReserveBytes = 1536ull << 20;
+#else
+constexpr size_t kStreamReserveBytes  = 192ull << 20;
+constexpr size_t kPersistReserveBytes = 1024ull << 20;
+#endif
+
 __device__ __forceinline__ float bf16_u16_to_f32(uint16_t h) {
     return __uint_as_float(static_cast<uint32_t>(h) << 16);
 }
 
-__device__ __forceinline__ uint16_t f32_to_bf16_rne_dev(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7FFFu + lsb;
-    return static_cast<uint16_t>(u >> 16);
-}
-
-__global__ void k_f32_to_bf16_vis(const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + threadIdx.x;
-    if (i < n) dst[i] = f32_to_bf16_rne_dev(src[i]);
-}
-
-// Scalar tiled fallback: y[t][o] = sum_k x[t][k] * bf16_w[o][k], 32x32 output tiles with K=32 staged in SMEM.
+// y[t][o] = sum_k x[t][k] * bf16_w[o][k], 64x64 output tiles (4x4 per thread, 256 threads), TK=32.
 __global__ void __launch_bounds__(256) bf16_gemm_tiled(
     const uint16_t* __restrict__ W,
     const float* __restrict__ x,
     float* __restrict__ y,
     int K, int N, int T) {
-    constexpr int TO = 32;
-    constexpr int TT = 32;
+    constexpr int TO = 64;
+    constexpr int TT = 64;
     constexpr int TK = 32;
-    __shared__ float sw[TO][TK];
-    __shared__ float sx[TT][TK];
+    __shared__ float sw[TO][TK + 1];
+    __shared__ float sx[TT][TK + 1];
 
     const int o0 = static_cast<int>(blockIdx.y) * TO;
     const int t0 = static_cast<int>(blockIdx.x) * TT;
-    const int r = static_cast<int>(threadIdx.x) >> 5;   // 8 warps -> o = r + 8*oi
-    const int l = static_cast<int>(threadIdx.x) & 31;   // 32 lanes -> t = t0 + l
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    const int tid = static_cast<int>(threadIdx.x);
+    const int tx = tid & 15;   // 16 lanes along O (coalesced stores)
+    const int ty = tid >> 4;   // 16 lanes along T
+
+    float acc[4][4];
+#pragma unroll
+    for (int ti = 0; ti < 4; ++ti) {
+#pragma unroll
+        for (int oi = 0; oi < 4; ++oi) {
+            acc[ti][oi] = 0.f;
+        }
+    }
 
     for (int k0 = 0; k0 < K; k0 += TK) {
-        for (int i = static_cast<int>(threadIdx.x); i < TO * TK; i += static_cast<int>(blockDim.x)) {
-            const int o = i / TK;
-            const int kk = i % TK;
+#pragma unroll
+        for (int i = tid; i < TO * TK; i += 256) {
+            const int o = i >> 5;
+            const int kk = i & 31;
             sw[o][kk] = (o0 + o < N && k0 + kk < K)
                             ? bf16_u16_to_f32(W[static_cast<size_t>(o0 + o) * static_cast<size_t>(K) + k0 + kk])
                             : 0.f;
         }
-        for (int i = static_cast<int>(threadIdx.x); i < TT * TK; i += static_cast<int>(blockDim.x)) {
-            const int t = i / TK;
-            const int kk = i % TK;
+#pragma unroll
+        for (int i = tid; i < TT * TK; i += 256) {
+            const int t = i >> 5;
+            const int kk = i & 31;
             sx[t][kk] = (t0 + t < T && k0 + kk < K)
                             ? x[static_cast<size_t>(t0 + t) * static_cast<size_t>(K) + k0 + kk]
                             : 0.f;
@@ -101,114 +101,40 @@ __global__ void __launch_bounds__(256) bf16_gemm_tiled(
         __syncthreads();
 
 #pragma unroll
-        for (int oi = 0; oi < 4; ++oi) {
-            const int o = r + 8 * oi;
-            float a = 0.f;
+        for (int kk = 0; kk < TK; ++kk) {
+            float xv[4];
+            float wv[4];
 #pragma unroll
-            for (int kk = 0; kk < TK; ++kk) {
-                a = fmaf(sw[o][kk], sx[l][kk], a);
+            for (int ti = 0; ti < 4; ++ti) xv[ti] = sx[ti * 16 + ty][kk];
+#pragma unroll
+            for (int oi = 0; oi < 4; ++oi) wv[oi] = sw[oi * 16 + tx][kk];
+#pragma unroll
+            for (int ti = 0; ti < 4; ++ti) {
+#pragma unroll
+                for (int oi = 0; oi < 4; ++oi) {
+                    acc[ti][oi] = fmaf(xv[ti], wv[oi], acc[ti][oi]);
+                }
             }
-            acc[oi] += a;
         }
         __syncthreads();
     }
 
-    const int t = t0 + l;
-    if (t < T) {
 #pragma unroll
-        for (int oi = 0; oi < 4; ++oi) {
-            const int o = o0 + r + 8 * oi;
-            if (o < N) {
-                y[static_cast<size_t>(t) * static_cast<size_t>(N) + o] = acc[oi];
+    for (int ti = 0; ti < 4; ++ti) {
+        const int t = t0 + ti * 16 + ty;
+        if (t < T) {
+            float* yrow = y + static_cast<size_t>(t) * static_cast<size_t>(N);
+#pragma unroll
+            for (int oi = 0; oi < 4; ++oi) {
+                const int o = o0 + oi * 16 + tx;
+                if (o < N) yrow[o] = acc[ti][oi];
             }
         }
     }
 }
 
-// 16-key LDS-tiled 1-pass online-softmax ViT bidirectional multi-head self-attention:
-// 32 queries per 256-thread block (8 lanes/query) share each 16-key K/V tile in LDS (16 KiB),
-// cutting global K/V traffic by ~96x vs the 3-pass non-tiled kernel while preserving <1e-5 parity.
-__global__ void __launch_bounds__(256) attn_heads_tiled_online_kernel(
-    const float* __restrict__ Q,
-    const float* __restrict__ K,
-    const float* __restrict__ V,
-    float* __restrict__ O,
-    int P, int H, int D, float scale) {
-    constexpr int LQ = 8;
-    constexpr int E = 16;
-    constexpr int BK = 16;
-    __shared__ float sK[BK][128];
-    __shared__ float sV[BK][128];
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & (LQ - 1);
-    const int t = static_cast<int>(blockIdx.x) * (256 / LQ) + (tid / LQ);
-    const bool active = (t < P);
-    const int tt = active ? t : 0;
-    const int d0 = static_cast<int>(blockIdx.y) * D;
-    const float* qp = Q + static_cast<size_t>(tt) * static_cast<size_t>(H) + d0;
-
-    float q[E];
-    float o[E];
-#pragma unroll
-    for (int i = 0; i < E; ++i) {
-        q[i] = (lane + LQ * i < D) ? qp[lane + LQ * i] : 0.f;
-        o[i] = 0.f;
-    }
-
-    float mx = -INFINITY;
-    float sum = 0.f;
-
-    for (int s0 = 0; s0 < P; s0 += BK) {
-        const int cur_k = min(BK, P - s0);
-        // Cooperatively stage [cur_k, D] of K and V into LDS (256 threads, coalesced along d).
-        for (int idx = tid; idx < cur_k * D; idx += 256) {
-            const int j = idx / D;
-            const int dd = idx - j * D;
-            const size_t goff = static_cast<size_t>(s0 + j) * static_cast<size_t>(H) + d0 + dd;
-            sK[j][dd] = K[goff];
-            sV[j][dd] = V[goff];
-        }
-        __syncthreads();
-
-        for (int j = 0; j < cur_k; ++j) {
-            float dot_s = 0.f;
-#pragma unroll
-            for (int i = 0; i < E; ++i) {
-                const int dd = lane + LQ * i;
-                if (dd < D) dot_s = fmaf(q[i], sK[j][dd], dot_s);
-            }
-#pragma unroll
-            for (int off = LQ / 2; off > 0; off >>= 1) {
-                dot_s += __shfl_xor_sync(0xffffffffu, dot_s, off, LQ);
-            }
-            const float score = dot_s * scale;
-            const float new_mx = fmaxf(mx, score);
-            const float rescale = (mx == -INFINITY) ? 0.f : expf(mx - new_mx);
-            const float p = expf(score - new_mx);
-            sum = sum * rescale + p;
-            mx = new_mx;
-#pragma unroll
-            for (int i = 0; i < E; ++i) {
-                const int dd = lane + LQ * i;
-                if (dd < D) o[i] = fmaf(p, sV[j][dd], o[i] * rescale);
-            }
-        }
-        __syncthreads();
-    }
-
-    if (active) {
-        const float inv = (sum > 0.f) ? (1.0f / sum) : 0.f;
-        float* op = O + static_cast<size_t>(tt) * static_cast<size_t>(H) + d0;
-#pragma unroll
-        for (int i = 0; i < E; ++i) {
-            const int dd = lane + LQ * i;
-            if (dd < D) op[dd] = o[i] * inv;
-        }
-    }
-}
-
-// Legacy 3-pass attention kernel (selectable via GLIMMER_VISION_ATTN_V2=0 for ABBA comparisons).
+// One ViT encoder layer's bidirectional multi-head self-attention (single-pass online softmax):
+// 8-lane sub-warp owns one (head, query), splitting head_dim <= 128 across 8 lanes x 16 elems.
 __global__ void __launch_bounds__(256) attn_heads_kernel(
     const float* __restrict__ Q,
     const float* __restrict__ K,
@@ -246,43 +172,55 @@ __global__ void __launch_bounds__(256) attn_heads_kernel(
         return s * scale;
     };
 
-    float mx = -INFINITY;
-    for (int s = 0; s < P; ++s) {
-        const float d = dot(K + static_cast<size_t>(s) * static_cast<size_t>(H) + d0);
-        if (d > mx) mx = d;
-    }
+    float mx = -3.402823466e+38f;
     float sum = 0.f;
     for (int s = 0; s < P; ++s) {
-        sum += expf(dot(K + static_cast<size_t>(s) * static_cast<size_t>(H) + d0) - mx);
-    }
-    const float inv = (sum > 0.f) ? (1.0f / sum) : 0.0f;
-    for (int s = 0; s < P; ++s) {
-        const float w = expf(dot(K + static_cast<size_t>(s) * static_cast<size_t>(H) + d0) - mx) * inv;
+        const float d = dot(K + static_cast<size_t>(s) * static_cast<size_t>(H) + d0);
+        const float mx_new = fmaxf(mx, d);
+        const float alpha = (mx > -1e30f) ? expf(mx - mx_new) : 0.f;
+        const float w = expf(d - mx_new);
+        sum = sum * alpha + w;
         const float* row = V + static_cast<size_t>(s) * static_cast<size_t>(H) + d0;
 #pragma unroll
         for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) o[i] = fmaf(w, row[lane + LQ * i], o[i]);
+            if (lane + LQ * i < D) {
+                o[i] = fmaf(w, row[lane + LQ * i], o[i] * alpha);
+            }
         }
+        mx = mx_new;
     }
 
+    const float inv = (sum > 0.f) ? (1.0f / sum) : 0.0f;
     if (active) {
         float* op = O + static_cast<size_t>(tt) * static_cast<size_t>(H) + d0;
 #pragma unroll
         for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) op[lane + LQ * i] = o[i];
+            if (lane + LQ * i < D) op[lane + LQ * i] = o[i] * inv;
         }
     }
 }
 
-template <typename T>
-bool grow_dev_buf(T*& p, size_t& cap, size_t need) {
+size_t query_free_vram() {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return free_b;
+}
+
+bool grow_f32_buf(float*& p, size_t& cap, size_t need, size_t reserve_bytes) {
     if (need <= cap) return true;
+    const size_t bytes = need * sizeof(float);
+    const size_t old_bytes = cap * sizeof(float);
+    const size_t free_b = query_free_vram();
+    if (free_b + old_bytes < bytes + reserve_bytes) return false;
     if (p) {
         (void)cudaFree(p);
         p = nullptr;
         cap = 0;
     }
-    if (cudaMalloc(&p, need * sizeof(T)) != cudaSuccess) {
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {
         (void)cudaGetLastError();
         p = nullptr;
         cap = 0;
@@ -292,33 +230,45 @@ bool grow_dev_buf(T*& p, size_t& cap, size_t need) {
     return true;
 }
 
-bool vision_wmma_enabled() {
-#ifdef STRATA_USE_HIP
-    if (const char* e = std::getenv("GLIMMER_VISION_WMMA"); e && *e) {
-        return std::atoi(e) != 0;
+bool grow_u16_buf(uint16_t*& p, size_t& cap, size_t need, size_t reserve_bytes) {
+    if (need <= cap) return true;
+    const size_t bytes = need * sizeof(uint16_t);
+    const size_t old_bytes = cap * sizeof(uint16_t);
+    const size_t free_b = query_free_vram();
+    if (free_b + old_bytes < bytes + reserve_bytes) return false;
+    if (p) {
+        (void)cudaFree(p);
+        p = nullptr;
+        cap = 0;
     }
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        p = nullptr;
+        cap = 0;
+        return false;
+    }
+    cap = need;
     return true;
-#else
-    return false;
-#endif
 }
 
-bool vision_attn_v2_enabled() {
-    if (const char* e = std::getenv("GLIMMER_VISION_ATTN_V2"); e && *e) {
-        return std::atoi(e) != 0;
-    }
-    return true;
+void free_attn_scratch_locked() {
+    if (g_qd) { (void)cudaFree(g_qd); g_qd = nullptr; g_qcap = 0; }
+    if (g_kd) { (void)cudaFree(g_kd); g_kd = nullptr; g_kcap = 0; }
+    if (g_vd) { (void)cudaFree(g_vd); g_vd = nullptr; g_vcap = 0; }
+    if (g_od) { (void)cudaFree(g_od); g_od = nullptr; g_ocap = 0; }
 }
 
-// -1 = auto (cache only while >= 1024 MiB physical VRAM stays free; otherwise stream through g_tmp_w)
-//  0 = always cache (legacy behavior)
-//  1 = always stream through g_tmp_w (0 permanent weight VRAM)
-int vision_stream_mode() {
-    if (const char* e = std::getenv("GLIMMER_VISION_STREAM"); e && *e) {
-        if (std::strcmp(e, "0") == 0) return 0;
-        if (std::strcmp(e, "1") == 0) return 1;
-    }
-    return -1;
+void free_gemm_scratch_locked() {
+    if (g_w_stream) { (void)cudaFree(g_w_stream); g_w_stream = nullptr; g_w_stream_cap = 0; }
+    if (g_xd) { (void)cudaFree(g_xd); g_xd = nullptr; g_xcap = 0; }
+    if (g_yd) { (void)cudaFree(g_yd); g_yd = nullptr; g_ycap = 0; }
+    g_staged_x = nullptr;
+    g_staged_n = 0;
+}
+
+void free_scratch_locked() {
+    free_gemm_scratch_locked();
+    free_attn_scratch_locked();
 }
 
 } // namespace
@@ -336,30 +286,21 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
     std::lock_guard<std::mutex> lock(g_vis_mu);
     (void)cudaSetDevice(0);
 
-    const uint16_t* w_dev = nullptr;
+    const uint16_t* d_w = nullptr;
     auto wit = g_wcache.find(cache_key);
     if (wit != g_wcache.end()) {
-        w_dev = wit->second;
+        d_w = wit->second;
     } else {
         if (!w_bf16_host) return false;
         const size_t wn = static_cast<size_t>(n_in) * static_cast<size_t>(n_out);
         const size_t wbytes = wn * sizeof(uint16_t);
-        const int smode = vision_stream_mode();
-        bool try_cache = (smode == 0);
-        if (smode == -1) {
-            size_t free_b = 0, total_b = 0;
-            constexpr size_t kReserveBytes = 1024ULL << 20;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                free_b > wbytes + kReserveBytes) {
-                try_cache = true;
-            }
-        }
-        if (try_cache) {
+        const size_t free_b = query_free_vram();
+        if (!g_used_streaming && free_b >= wbytes + kPersistReserveBytes) {
             uint16_t* d = nullptr;
             if (cudaMalloc(&d, wbytes) == cudaSuccess) {
                 if (cudaMemcpy(d, w_bf16_host, wbytes, cudaMemcpyHostToDevice) == cudaSuccess) {
                     wit = g_wcache.emplace(cache_key, d).first;
-                    w_dev = d;
+                    d_w = wit->second;
                 } else {
                     (void)cudaFree(d);
                     (void)cudaGetLastError();
@@ -368,68 +309,83 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
                 (void)cudaGetLastError();
             }
         }
-        if (!w_dev) {
-            // Stream through reusable single-layer GPU buffer (zero WDDM spill, zero silent CPU fallback).
-            if (!grow_dev_buf(g_tmp_w, g_tmp_w_cap, wn)) return false;
-            if (cudaMemcpy(g_tmp_w, w_bf16_host, wbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (!d_w) {
+            // Low-VRAM streaming mode: single reusable BF16 weight buffer (~28 MiB max), freed after encode.
+            g_used_streaming = true;
+            if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
+                free_attn_scratch_locked();
+                if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
+                    return false;
+                }
+            }
+            if (cudaMemcpy(g_w_stream, w_bf16_host, wbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                 (void)cudaGetLastError();
                 return false;
             }
-            w_dev = g_tmp_w;
+            d_w = g_w_stream;
         }
     }
 
-    const size_t xn = static_cast<size_t>(T) * static_cast<size_t>(n_in);
-    const size_t yn = static_cast<size_t>(T) * static_cast<size_t>(n_out);
-    if (xn > g_xcap) {
+    // Choose T_chunk so X + Y staging fits safely within available VRAM headroom.
+    int t_chunk = T;
+    const size_t full_xy_bytes = static_cast<size_t>(T) * static_cast<size_t>(n_in + n_out) * sizeof(float);
+    const size_t cur_xy_bytes = (g_xcap + g_ycap) * sizeof(float);
+    const size_t free_b = query_free_vram();
+    const size_t avail_for_xy = (free_b + cur_xy_bytes > kStreamReserveBytes)
+                                    ? (free_b + cur_xy_bytes - kStreamReserveBytes)
+                                    : 0u;
+    if (full_xy_bytes > avail_for_xy || (g_used_streaming && full_xy_bytes > (96ull << 20))) {
+        const size_t target_bytes = std::min(avail_for_xy, static_cast<size_t>(64ull << 20));
+        const size_t row_bytes = static_cast<size_t>(n_in + n_out) * sizeof(float);
+        if (target_bytes < row_bytes * 64u) {
+            t_chunk = static_cast<int>(target_bytes / row_bytes);
+        } else {
+            t_chunk = static_cast<int>((target_bytes / row_bytes) & ~63u);
+        }
+        t_chunk = std::clamp(t_chunk, 1, T);
+    }
+
+    const size_t xn_chunk = static_cast<size_t>(t_chunk) * static_cast<size_t>(n_in);
+    const size_t yn_chunk = static_cast<size_t>(t_chunk) * static_cast<size_t>(n_out);
+    if (xn_chunk > g_xcap) {
         g_staged_x = nullptr;
         g_staged_n = 0;
-        g_x_bf16_valid = false;
-        if (!grow_dev_buf(g_xd, g_xcap, xn)) return false;
+        if (!grow_f32_buf(g_xd, g_xcap, xn_chunk, kStreamReserveBytes)) return false;
     }
-    if (!grow_dev_buf(g_yd, g_ycap, yn)) return false;
+    if (!grow_f32_buf(g_yd, g_ycap, yn_chunk, kStreamReserveBytes)) return false;
 
-    const bool hit_staged = (x_staged && x_host == g_staged_x && xn == g_staged_n);
-    if (!hit_staged) {
-        if (cudaMemcpy(g_xd, x_host, xn * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-            g_staged_x = nullptr;
-            g_staged_n = 0;
-            g_x_bf16_valid = false;
+    for (int t0 = 0; t0 < T; t0 += t_chunk) {
+        const int cur_t = std::min(t_chunk, T - t0);
+        const size_t xn = static_cast<size_t>(cur_t) * static_cast<size_t>(n_in);
+        const size_t yn = static_cast<size_t>(cur_t) * static_cast<size_t>(n_out);
+        const float* x_src = x_host + static_cast<size_t>(t0) * static_cast<size_t>(n_in);
+        float* y_dst = y_host + static_cast<size_t>(t0) * static_cast<size_t>(n_out);
+
+        const bool reuse_staged = (t_chunk == T && x_staged && x_src == g_staged_x && xn == g_staged_n);
+        if (!reuse_staged) {
+            if (cudaMemcpy(g_xd, x_src, xn * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                g_staged_x = nullptr;
+                g_staged_n = 0;
+                (void)cudaGetLastError();
+                return false;
+            }
+            if (t_chunk == T) {
+                g_staged_x = x_src;
+                g_staged_n = xn;
+            } else {
+                g_staged_x = nullptr;
+                g_staged_n = 0;
+            }
+        }
+
+        const dim3 grid(static_cast<unsigned>((cur_t + 63) / 64),
+                        static_cast<unsigned>((n_out + 63) / 64));
+        bf16_gemm_tiled<<<grid, 256>>>(d_w, g_xd, g_yd, n_in, n_out, cur_t);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        if (cudaMemcpy(y_dst, g_yd, yn * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
             (void)cudaGetLastError();
             return false;
         }
-        g_staged_x = x_host;
-        g_staged_n = xn;
-        g_x_bf16_valid = false;
-    }
-
-    bool launched_wmma = false;
-#ifdef STRATA_USE_HIP
-    if (vision_wmma_enabled()) {
-        static const bool dev_wmma = hip_wmma::device_has_wmma(0);
-        if (dev_wmma && grow_dev_buf(g_x_bf16, g_x_bf16_cap, xn)) {
-            if (!g_x_bf16_valid) {
-                const unsigned blocks = static_cast<unsigned>((xn + 255u) / 256u);
-                k_f32_to_bf16_vis<<<blocks, 256>>>(g_xd, g_x_bf16, xn);
-                if (cudaGetLastError() != cudaSuccess) return false;
-                g_x_bf16_valid = true;
-            }
-            launched_wmma = hip_wmma::gemm_bf16(
-                reinterpret_cast<const __hip_bfloat16*>(g_x_bf16),
-                reinterpret_cast<const __hip_bfloat16*>(w_dev),
-                g_yd, T, n_out, n_in, n_out, 1.0f, nullptr, true);
-        }
-    }
-#endif
-    if (!launched_wmma) {
-        const dim3 grid(static_cast<unsigned>((T + 31) / 32), static_cast<unsigned>((n_out + 31) / 32));
-        bf16_gemm_tiled<<<grid, 256>>>(w_dev, g_xd, g_yd, n_in, n_out, T);
-        if (cudaGetLastError() != cudaSuccess) return false;
-    }
-
-    if (cudaMemcpy(y_host, g_yd, yn * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
     }
     return true;
 }
@@ -444,32 +400,110 @@ bool attention_heads(const float* q_host, const float* k_host,
     std::lock_guard<std::mutex> lock(g_vis_mu);
     (void)cudaSetDevice(0);
 
-    const size_t n = static_cast<size_t>(P) * static_cast<size_t>(H);
-    if (!grow_dev_buf(g_qd, g_qcap, n) || !grow_dev_buf(g_kd, g_kcap, n) ||
-        !grow_dev_buf(g_vd, g_vcap, n) || !grow_dev_buf(g_od, g_ocap, n)) {
-        return false;
+    const size_t full_n = static_cast<size_t>(P) * static_cast<size_t>(H);
+    const size_t full_bytes = 4u * full_n * sizeof(float);
+    const size_t cur_bytes = (g_qcap + g_kcap + g_vcap + g_ocap) * sizeof(float);
+    const size_t free_b = query_free_vram();
+    const size_t avail = (free_b + cur_bytes > kStreamReserveBytes)
+                             ? (free_b + cur_bytes - kStreamReserveBytes)
+                             : 0u;
+
+    int heads_chunk = n_head;
+    if (full_bytes > avail) {
+        const size_t per_head_bytes = 4u * static_cast<size_t>(P) * static_cast<size_t>(D) * sizeof(float);
+        size_t avail_retry = avail;
+        if (avail_retry < per_head_bytes) {
+            free_gemm_scratch_locked();
+            const size_t free2 = query_free_vram();
+            avail_retry = (free2 + cur_bytes > kStreamReserveBytes)
+                              ? (free2 + cur_bytes - kStreamReserveBytes)
+                              : 0u;
+        }
+        if (avail_retry < per_head_bytes) return false;
+        heads_chunk = std::clamp(static_cast<int>(avail_retry / per_head_bytes), 1, n_head);
     }
-    if (cudaMemcpy(g_qd, q_host, n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(g_kd, k_host, n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(g_vd, v_host, n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
+
     constexpr int LQ = 8;
     constexpr int kThreads = 256;
     constexpr int kPerBlock = kThreads / LQ;
-    const dim3 grid(static_cast<unsigned>((P + kPerBlock - 1) / kPerBlock), static_cast<unsigned>(n_head));
-    if (vision_attn_v2_enabled()) {
-        attn_heads_tiled_online_kernel<<<grid, kThreads>>>(g_qd, g_kd, g_vd, g_od, P, H, D, scale);
-    } else {
+
+    if (heads_chunk == n_head) {
+        if (!grow_f32_buf(g_qd, g_qcap, full_n, kStreamReserveBytes) ||
+            !grow_f32_buf(g_kd, g_kcap, full_n, kStreamReserveBytes) ||
+            !grow_f32_buf(g_vd, g_vcap, full_n, kStreamReserveBytes) ||
+            !grow_f32_buf(g_od, g_ocap, full_n, kStreamReserveBytes)) {
+            return false;
+        }
+        if (cudaMemcpy(g_qd, q_host, full_n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(g_kd, k_host, full_n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(g_vd, v_host, full_n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        const dim3 grid(static_cast<unsigned>((P + kPerBlock - 1) / kPerBlock), static_cast<unsigned>(n_head));
         attn_heads_kernel<<<grid, kThreads>>>(g_qd, g_kd, g_vd, g_od, P, H, D, scale);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        if (cudaMemcpy(out_host, g_od, full_n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return true;
     }
-    if (cudaGetLastError() != cudaSuccess) return false;
-    if (cudaMemcpy(out_host, g_od, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        (void)cudaGetLastError();
+
+    // Tight-VRAM head-chunked path (~6.3 MiB per head for P=4096, D=96).
+    g_used_streaming = true;
+    const size_t chunk_h = static_cast<size_t>(heads_chunk) * static_cast<size_t>(D);
+    const size_t chunk_n = static_cast<size_t>(P) * chunk_h;
+    if (!grow_f32_buf(g_qd, g_qcap, chunk_n, kStreamReserveBytes) ||
+        !grow_f32_buf(g_kd, g_kcap, chunk_n, kStreamReserveBytes) ||
+        !grow_f32_buf(g_vd, g_vcap, chunk_n, kStreamReserveBytes) ||
+        !grow_f32_buf(g_od, g_ocap, chunk_n, kStreamReserveBytes)) {
         return false;
     }
+    std::vector<float> hq(chunk_n), hk(chunk_n), hv(chunk_n), ho(chunk_n);
+    for (int h0 = 0; h0 < n_head; h0 += heads_chunk) {
+        const int hc = std::min(heads_chunk, n_head - h0);
+        const int cur_h = hc * D;
+        const size_t cur_n = static_cast<size_t>(P) * static_cast<size_t>(cur_h);
+        const size_t src_off = static_cast<size_t>(h0) * static_cast<size_t>(D);
+        for (int p = 0; p < P; ++p) {
+            const size_t sbase = static_cast<size_t>(p) * static_cast<size_t>(H) + src_off;
+            const size_t dbase = static_cast<size_t>(p) * static_cast<size_t>(cur_h);
+            std::memcpy(hq.data() + dbase, q_host + sbase, static_cast<size_t>(cur_h) * sizeof(float));
+            std::memcpy(hk.data() + dbase, k_host + sbase, static_cast<size_t>(cur_h) * sizeof(float));
+            std::memcpy(hv.data() + dbase, v_host + sbase, static_cast<size_t>(cur_h) * sizeof(float));
+        }
+        if (cudaMemcpy(g_qd, hq.data(), cur_n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(g_kd, hk.data(), cur_n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(g_vd, hv.data(), cur_n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        const dim3 grid(static_cast<unsigned>((P + kPerBlock - 1) / kPerBlock), static_cast<unsigned>(hc));
+        attn_heads_kernel<<<grid, kThreads>>>(g_qd, g_kd, g_vd, g_od, P, cur_h, D, scale);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        if (cudaMemcpy(ho.data(), g_od, cur_n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        for (int p = 0; p < P; ++p) {
+            const size_t dbase = static_cast<size_t>(p) * static_cast<size_t>(H) + src_off;
+            const size_t sbase = static_cast<size_t>(p) * static_cast<size_t>(cur_h);
+            std::memcpy(out_host + dbase, ho.data() + sbase, static_cast<size_t>(cur_h) * sizeof(float));
+        }
+    }
     return true;
+}
+
+void end_image_encode() {
+    std::lock_guard<std::mutex> lock(g_vis_mu);
+    if (g_used_streaming) {
+        free_scratch_locked();
+        g_used_streaming = false;
+    } else {
+        g_staged_x = nullptr;
+        g_staged_n = 0;
+    }
 }
 
 void clear_cache() {
@@ -478,17 +512,8 @@ void clear_cache() {
         if (kv.second) (void)cudaFree(kv.second);
     }
     g_wcache.clear();
-    if (g_tmp_w) { (void)cudaFree(g_tmp_w); g_tmp_w = nullptr; g_tmp_w_cap = 0; }
-    if (g_xd) { (void)cudaFree(g_xd); g_xd = nullptr; g_xcap = 0; }
-    if (g_x_bf16) { (void)cudaFree(g_x_bf16); g_x_bf16 = nullptr; g_x_bf16_cap = 0; }
-    if (g_yd) { (void)cudaFree(g_yd); g_yd = nullptr; g_ycap = 0; }
-    if (g_qd) { (void)cudaFree(g_qd); g_qd = nullptr; g_qcap = 0; }
-    if (g_kd) { (void)cudaFree(g_kd); g_kd = nullptr; g_kcap = 0; }
-    if (g_vd) { (void)cudaFree(g_vd); g_vd = nullptr; g_vcap = 0; }
-    if (g_od) { (void)cudaFree(g_od); g_od = nullptr; g_ocap = 0; }
-    g_staged_x = nullptr;
-    g_staged_n = 0;
-    g_x_bf16_valid = false;
+    free_scratch_locked();
+    g_used_streaming = false;
 }
 
 } // namespace strata::glimmer::vision_cuda

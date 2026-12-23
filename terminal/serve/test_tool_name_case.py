@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serve.frontend import OutputParser  # noqa: E402
+from serve.frontend import OutputParser, _AliasMap  # noqa: E402
 
 
 def tool(name, *params):
@@ -133,7 +133,7 @@ class ToolNameCase(unittest.TestCase):
                 calls, text_out, parser, _ = run(raw, OPENCODE, stream_tools, fold=False)
                 self.assertEqual((calls, parser.unread, parser.unread_names), ([], 1, ["Bash"]))
                 self.assertIn("<function=Bash>", text_out)
-                self.assertIs(type(parser.aliases), dict)
+                self.assertIs(type(parser.aliases), _AliasMap)
 
     def test_the_setting(self):
         from serve.server_parts.http_api import tool_name_case_setting

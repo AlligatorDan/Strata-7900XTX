@@ -311,9 +311,16 @@ QWEN4_PACK_SHA256 = "b7db0283da0ac68ee28a338876ca71216af285f958b65a2e5af6d4352d6
 QWEN4_CONVERTED_NAME = "qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
 QWEN4_CONVERTED_BYTES = 222655488
 QWEN4_CONVERTED_SHA256 = "af02d7e35c0f6f48124096cd695a823e15ae10e3c3770e63493dc8475ab946c3"
-# Packs made before 0.2.37 have no `cfg causal 1` line in their index; their tensors are the same bytes, so an installed one stays valid (#10718).
-QWEN4_PACK_SHA256S = (QWEN4_PACK_SHA256, "0396fbc9a0569ec33e3890408491ccb1dc7e5c2fc5e771a58763293beed21d29")
-QWEN4_CONVERTED_SHA256S = (QWEN4_CONVERTED_SHA256, "5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b")
+# Packs built before 0.2.37 omit `cfg causal 1` in the DF2P index header; tensor payloads are byte-identical,
+# so already-installed packs remain valid while freshly packed output must match the new SHA-256 (#10718).
+QWEN4_PACK_SHA256_ACCEPTED = (
+    QWEN4_PACK_SHA256,
+    "0396fbc9a0569ec33e3890408491ccb1dc7e5c2fc5e771a58763293beed21d29",
+)
+QWEN4_CONVERTED_SHA256_ACCEPTED = (
+    QWEN4_CONVERTED_SHA256,
+    "5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b",
+)
 QWEN4_PACK_TARGET = {"hidden": 2048, "vocab": 248320, "taps": (19, 23, 27, 31, 35)}
 QWEN4_TAP = "block-input"
 QWEN4_DRAFTER_MIB = {"dflash2": 580, "dflash2_selq4": 405}
@@ -810,12 +817,12 @@ def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256
     """Is the converted pack here and exactly the pinned bytes? A file of another size is refused at once; the SHA-256 (about a second) is checked when the
     file is new to us, and the answer is kept in a small marker beside it (size, time, hash) so a start reads one tiny file, not 340 MB. A missing, short,
     changed or corrupt file is simply "no": the Q4_0 pack with the bf16 selector is used. Reads only; nothing is written when the marker cannot be.
-    ``sha256``: one hash, or a tuple when more than one version of the pack is good."""
+    ``sha256`` may be a single hex digest or a tuple of accepted digests."""
     if not data_dir:
         return False
     want_size = CONVERTED_BYTES if size is None else size
     want_sha = CONVERTED_SHA256 if sha256 is None else sha256
-    good = (want_sha,) if isinstance(want_sha, str) else want_sha
+    accepted = (want_sha,) if isinstance(want_sha, str) else want_sha
     path = Path(data_dir) / FOLDER / (name or CONVERTED_NAME)
     try:
         stat = path.stat()
@@ -824,12 +831,12 @@ def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256
         marker = path.with_name(path.name + ".ok")
         try:
             known = json.loads(marker.read_text(encoding="utf-8"))
-            if known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256") in good:
+            if known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256") in accepted:
                 return True
         except (OSError, ValueError):
             pass
         found = sha256_of(path)
-        if found not in good:
+        if found not in accepted:
             return False
         try:
             marker.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": found}), encoding="utf-8")
@@ -1148,11 +1155,11 @@ def qwen4_converted_path(data_dir: str | Path) -> Path:
 
 
 def qwen4_pack_ok(data_dir: str | Path | None) -> bool:
-    return converted_ok(data_dir, size=QWEN4_PACK_BYTES, sha256=QWEN4_PACK_SHA256S, name=QWEN4_PACK_NAME)
+    return converted_ok(data_dir, size=QWEN4_PACK_BYTES, sha256=QWEN4_PACK_SHA256_ACCEPTED, name=QWEN4_PACK_NAME)
 
 
 def qwen4_converted_ok(data_dir: str | Path | None) -> bool:
-    return converted_ok(data_dir, size=QWEN4_CONVERTED_BYTES, sha256=QWEN4_CONVERTED_SHA256S, name=QWEN4_CONVERTED_NAME)
+    return converted_ok(data_dir, size=QWEN4_CONVERTED_BYTES, sha256=QWEN4_CONVERTED_SHA256_ACCEPTED, name=QWEN4_CONVERTED_NAME)
 
 
 #: #10459: Qwen4-35B-A3B DFlash2 Q4_0 selector codebooks (`--q4_0-selector`) save ~174 MiB VRAM but cost
@@ -1545,7 +1552,6 @@ _MARK_FILE = b"--mtp-draft-vocab FILE (or --mtp DIR"
 _MARK_SYCL_FILE = b"--mtp-draft-vocab FILE  opt-in:"
 _MARK_DIR = b"--spec 2 or more and --mtp DIR (for DIR/draft_vocab.bin)"
 _MARK_FALLBACK = b"--draft-fallback"
-_MARK_DRAFT_TAP = b"--draft-tap"
 _forms: dict[tuple[str, int, int], str | None] = {}
 _taps_known: dict[tuple[str, int, int], bool] = {}
 
@@ -2662,7 +2668,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
                       mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
                       vocab_here=vocab is not None, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib,
                       slots_none=slots_draft_nothing(args, slots), pack=named_pack, tap=tap,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
-                      mtp_dropped=batch_mtp_dropped(args, slots, stages), engine=engine)                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line
+                      mtp_dropped=batch_mtp_dropped(args, slots, stages))                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line
     pack = None
     fallback_tuned = False                                    # the tuned pack stands in for a missing stock pack (#5810): the stock pack's conf, not the tuned pack's measured one
     if decision.drafter == "dflash2":
