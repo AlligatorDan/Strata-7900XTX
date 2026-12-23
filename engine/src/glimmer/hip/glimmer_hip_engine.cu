@@ -5782,6 +5782,7 @@ struct GlimmerEngine::Impl {
         int best_src_slot = -1;
         bool best_src_has_df = false;
         int64_t copied_swa_oldest = 0;
+        int64_t copied_df_oldest = 0;
         const int max_share_lim = n_prompt - 1;
         for (int s = 0; s < parallel_slots; ++s) {
             const auto& cand = batch_slots_state[static_cast<size_t>(s)];
@@ -5801,6 +5802,7 @@ struct GlimmerEngine::Impl {
             if (kv_pool.active_pages[static_cast<size_t>(s)] < need_pages) continue;
 
             bool cand_has_df = false;
+            int64_t cand_df_oldest = 0;
             if (use_dflash && cand.df_ready && cand.df_pos >= m) {
                 const int64_t src_df_oldest = std::max<int64_t>(
                     0, static_cast<int64_t>(cand.df_pos) - draft_kv_ring_cap);
@@ -5808,6 +5810,7 @@ struct GlimmerEngine::Impl {
                     ? std::max<int64_t>(0, static_cast<int64_t>(m) - draft_sw_win)
                     : 0;
                 cand_has_df = (src_df_oldest <= need_df_from);
+                if (cand_has_df) cand_df_oldest = src_df_oldest;
             }
             const bool better =
                 (m > reused) ||
@@ -5818,6 +5821,7 @@ struct GlimmerEngine::Impl {
             best_src_slot = s;
             best_src_has_df = cand_has_df;
             copied_swa_oldest = cand.swa_oldest;
+            copied_df_oldest = cand_df_oldest;
         }
 
         if (st.retained && (best_src_slot != slot || reused + 256 < st.pos)) {
@@ -5863,6 +5867,7 @@ struct GlimmerEngine::Impl {
                                                      ? std::max<int64_t>(0, static_cast<int64_t>(match_toks) - draft_sw_win)
                                                      : 0;
                     copied_df_ring = (snap_df_oldest <= need_df_from);
+                    if (copied_df_ring) copied_df_oldest = snap_df_oldest;
                 }
                 reused = match_toks;
                 copied_swa_oldest = std::max<int64_t>(0, static_cast<int64_t>(snap.snap_pos) - snap.swa_count);
@@ -5927,9 +5932,7 @@ struct GlimmerEngine::Impl {
             return 0;
         }
         target_swa_oldest = copied_swa_oldest;
-        draft_kv_oldest = (use_dflash && copied_df_ring)
-                              ? std::max<int64_t>(0, static_cast<int64_t>(reused) - draft_kv_ring_cap)
-                              : 0;
+        draft_kv_oldest = (use_dflash && copied_df_ring) ? copied_df_oldest : 0;
         draft_kv_valid_from = (use_dflash && copied_df_ring) ? 0 : static_cast<int64_t>(reused);
         return reused;
     }
@@ -5957,12 +5960,18 @@ struct GlimmerEngine::Impl {
         if (g_copy > 0) {
             st.all_tokens.insert(st.all_tokens.end(), generated.begin(), generated.begin() + g_copy);
         }
+        const int ring_hwm = std::max(pos, valid_kv_len);
+        const int64_t df_hwm = std::max<int64_t>(
+            ring_hwm,
+            (draft_kv_ring_cap > 0 && draft_kv_oldest > 0)
+                ? (draft_kv_oldest + draft_kv_ring_cap)
+                : static_cast<int64_t>(ring_hwm));
         st.pos = valid_kv_len;
-        st.df_pos = valid_kv_len;
+        st.df_pos = static_cast<int>(df_hwm);
         st.df_ready = use_dflash;
         st.swa_oldest = std::max<int64_t>(
             target_swa_oldest,
-            std::max<int64_t>(0, static_cast<int64_t>(valid_kv_len) - batch_swa_cap));
+            std::max<int64_t>(0, static_cast<int64_t>(ring_hwm) - batch_swa_cap));
         const int64_t keep_pages = (static_cast<int64_t>(valid_kv_len) + 63) / 64;
         if (kv_pool.active_pages[0] > keep_pages) {
             kv_pool.release_from(0, keep_pages, batch_fence);

@@ -1929,6 +1929,50 @@ void test_hip_stochastic_leviathan_and_split_top64() {
         }
     }
 
+    // A4: Sparse (< K finite logits, rest NaN / -INF) split-tail padding invariance
+    for (int bg_mode = 0; bg_mode < 2; ++bg_mode) {
+        const float bg_val = (bg_mode == 0) ? std::numeric_limits<float>::quiet_NaN() : -INFINITY;
+        std::vector<float> h_sparse(static_cast<size_t>(vocab), bg_val);
+        const int finite_ids[5] = {7, 4099, 80123, 150001, vocab - 3};
+        const float finite_vals[5] = {1.5f, 2.25f, 2.25f, 0.75f, -3.0f};
+        for (int i = 0; i < 5; ++i) h_sparse[static_cast<size_t>(finite_ids[i])] = finite_vals[i];
+        (void)hipMemcpy(d_logits, h_sparse.data(), static_cast<size_t>(vocab) * sizeof(float), hipMemcpyHostToDevice);
+        k_top64_s1<<<dim3(splits, 1), 256>>>(d_logits, d_part, vocab, top_k, splits);
+        (void)hipDeviceSynchronize();
+        std::vector<DraftCand> h_part(static_cast<size_t>(splits) * 64u);
+        (void)hipMemcpy(h_part.data(), d_part, h_part.size() * sizeof(DraftCand), hipMemcpyDeviceToHost);
+        const int n4 = vocab >> 2;
+        for (int sp = 0; sp < splits; ++sp) {
+            const int lo = ((n4 * sp) / splits) << 2;
+            const int hi = ((n4 * (sp + 1)) / splits) << 2;
+            for (int j = 0; j < 64; ++j) {
+                const DraftCand c = h_part[static_cast<size_t>(sp) * 64u + j];
+                if (c.id != 0x7fffffff && (c.id < lo || c.id >= hi)) {
+                    throw std::runtime_error("k_top64_s1 admitted out-of-split padded id=" + std::to_string(c.id) +
+                                             " in split " + std::to_string(sp));
+                }
+                if (bg_mode == 0 && c.score == -INFINITY && c.id != 0x7fffffff) {
+                    throw std::runtime_error("k_top64_s1 admitted spurious -INF padded id=" + std::to_string(c.id) +
+                                             " in NaN-sparse split " + std::to_string(sp));
+                }
+            }
+        }
+        // Also verify 1-stage vs 2-stage output match on both NaN-sparse and -INF-sparse rows
+        k_verify_leviathan<<<1, 256>>>(d_logits, d_draft, nullptr, nullptr, d_out1, d_acc1,
+                                       vocab, inv_temp, top_k, top_p, min_p, seed + 19u + bg_mode, step_idx);
+        k_verify_leviathan_s2<<<1, 256>>>(d_part, d_draft, nullptr, nullptr, d_out2, d_acc2,
+                                          vocab, inv_temp, top_k, top_p, min_p, seed + 19u + bg_mode, step_idx, splits);
+        (void)hipDeviceSynchronize();
+        int32_t so1 = -1, sa1 = -1, so2 = -1, sa2 = -1;
+        (void)hipMemcpy(&so1, d_out1, sizeof(int32_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(&sa1, d_acc1, sizeof(int32_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(&so2, d_out2, sizeof(int32_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(&sa2, d_acc2, sizeof(int32_t), hipMemcpyDeviceToHost);
+        if (so1 != so2 || sa1 != sa2) {
+            throw std::runtime_error("2-stage sparse (<K finite) Leviathan mismatch bg_mode=" + std::to_string(bg_mode));
+        }
+    }
+
     (void)hipFree(d_logits); (void)hipFree(d_draft); (void)hipFree(d_cands);
     (void)hipFree(d_cq); (void)hipFree(d_part); (void)hipFree(d_out1);
     (void)hipFree(d_acc1); (void)hipFree(d_out2); (void)hipFree(d_acc2); (void)hipFree(d_bparams);

@@ -6041,10 +6041,11 @@ __global__ void __launch_bounds__(256) k_top64_s1(
         const float4* lr4 = reinterpret_cast<const float4*>(lr);
         for (int base = lo4; base < hi4; base += 256) {
             const int i4 = base + tid;
-            const float4 v4 = (i4 < hi4)
+            const bool in_range = (i4 < hi4);
+            const float4 v4 = in_range
                 ? __ldg(lr4 + i4)
                 : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
-            const int id0 = i4 << 2;
+            const int id0 = in_range ? (i4 << 2) : vocab;
             feed_val(v4.x, id0);
             feed_val(v4.y, id0 + 1);
             feed_val(v4.z, id0 + 2);
@@ -6055,8 +6056,9 @@ __global__ void __launch_bounds__(256) k_top64_s1(
         const int hi = (vocab * (sp + 1)) / splits;
         for (int base = lo; base < hi; base += 256) {
             const int i = base + tid;
-            const float v = (i < hi) ? __ldg(lr + i) : -INFINITY;
-            feed_val(v, i);
+            const bool in_range = (i < hi);
+            const float v = in_range ? __ldg(lr + i) : -INFINITY;
+            feed_val(v, in_range ? i : vocab);
         }
     }
     __syncthreads();
