@@ -8,8 +8,7 @@ RX 7900 XTX (`gfx1100` / RDNA3 Wave32, 24 GiB VRAM) + Ryzen 9 9900X (`~64 GB/s` 
 
 ## Branch Layout
 
-- `q4-turbo-gfx1100` *(default)* — Unified RX 7900 XTX (`gfx1100`) branch: Mistral 5 NemoChonk Phase 13 (`engine/src/nemochonk/`), Meta Muse-Glimmer 1.5 (`engine/src/glimmer/` with `gfx1100` HIP fixes & GPU vision), Qwen4 `0.1.90` (`q4_lite` Wave 1–12 + Waves A–D + open HIP PR integrations), opt-in AVX-512 CPU offload paths, opt-in shell/read-only/OpenCode loop guards, and SSD-swap stack.
-- `main` — Clean mirror of `upstream/main` (`Niko1221/Strata`) for rebasing and upstream syncs.
+- `q4-turbo-gfx1100` *(sole default branch)* — Unified RX 7900 XTX (`gfx1100`) branch: Mistral 5 NemoChonk Phase 13 (`engine/src/nemochonk/`), Meta Muse-Glimmer 1.5 Phases G1–G4 (`engine/src/glimmer/` with `gfx1100` HIP fixes & GPU vision), Qwen4 `0.1.90` (`q4_lite` Wave 1–12 + Waves A–D + open HIP PR integrations), opt-in AVX-512 CPU offload paths, opt-in shell/read-only/OpenCode loop guards, and SSD-swap stack.
 
 ## Key Additions Over `upstream/main`
 
@@ -502,6 +501,5 @@ cmake --build build-glimmer-gfx1100 --target strata-glimmer glimmer_hip_tests gl
 
 ```bash
 git fetch upstream
-git checkout main && git merge --ff-only upstream/main
-git checkout q4-turbo-gfx1100 && git rebase main
+git checkout q4-turbo-gfx1100 && git merge upstream/main
 ```
