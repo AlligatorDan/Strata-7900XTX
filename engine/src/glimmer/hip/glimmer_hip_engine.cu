@@ -1357,7 +1357,10 @@ struct GlimmerEngine::Impl {
             if (!vision->load(mmproj_path, verr)) {
                 throw std::runtime_error("Failed to load --mmproj: " + verr);
             }
-            const bool vision_gpu = (plan.vision_mode == GlimmerVisionMode::GpuLazy);
+            const char* vs_env = std::getenv("GLIMMER_VISION_STREAM");
+            const bool vision_stream_opt = (vs_env != nullptr && std::atoi(vs_env) != 0);
+            const bool vision_gpu = (plan.vision_mode == GlimmerVisionMode::GpuLazy) ||
+                                    (opts.vision_mode == VisionDeviceMode::Auto && vision_stream_opt);
             vision->set_use_gpu(vision_gpu);
             std::fprintf(stderr, "[glimmer] vision mmproj loaded on %s: %s (image_size=%d, proj_dim=%d)\n",
                          vision_gpu ? "GPU (zero-rocBLAS HIP BF16, CPU fallback)" : "CPU/RAM (0 VRAM)",
@@ -5981,10 +5984,12 @@ struct GlimmerEngine::Impl {
 
     void release_solo_paged_slot0() {
         if (!paged_batch_active) return;
-        for (int s = 0; s < parallel_slots; ++s) {
-            drop_slot_completely(s, /*sync_release=*/(s == parallel_slots - 1));
+        // Solo prefill/multimodal ops only write to slot 0; preserve slot 0's prior retained prefix
+        // in Radix+SWA snapshots and keep sibling slots 1..parallel_slots-1 warm.
+        if (batch_slots_state[0].retained) {
+            snapshot_slot_tail_to_host(0);
         }
-        swa_snapshots.clear();
+        drop_slot_completely(0, /*sync_release=*/true);
     }
 
     int solo_prefill_chunk_cap() const noexcept {
