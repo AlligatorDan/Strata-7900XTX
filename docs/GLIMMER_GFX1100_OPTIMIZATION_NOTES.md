@@ -73,11 +73,11 @@ During our Phase 9–13 NemoChonk investigation, we cloned, built, and benchmark
 
 Once GPU testing is cleared, execute interleaved ABBA benchmarks on BOTH downloaded Glimmer 1.5 bundles:
 
-1. **Bundle A (Recommended default candidate):** `D:\llm\models\models\glimmer-1.5-gsq-rco-iq3_s`
+1. **Bundle A (Recommended default candidate):** ISTA-DASLab `GSQ-RCO-IQ3_S`
    - Target: `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` (`12.52 GiB`)
    - Draft: `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (`1.53 GiB`)
    - Vision: `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (`1.91 GiB`)
-2. **Bundle B (Higher-precision reference):** `D:\llm\models\models\unbound-glimmer-1.5-iq4_xs`
+2. **Bundle B (Higher-precision reference):** Unbound `IQ4_XS`
    - Target: `Muse-Glimmer-1.5-30B-Unbound-IQ4_XS.gguf` (`14.17 GiB`)
    - Draft: `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` (`2.76 GiB`)
    - Vision: `mmproj-Muse-Glimmer-1.5-30B-Unbound-BF16.gguf` (`3.59 GiB`)
