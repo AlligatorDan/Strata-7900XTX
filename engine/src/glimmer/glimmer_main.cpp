@@ -103,10 +103,13 @@ public:
         q_.pop_front();
         return true;
     }
-    void drain_async_batch_ctl(std::vector<int>& out_bstop_slots) {
+    void drain_async_batch_ctl(std::vector<int>& out_bstop_slots, bool* out_stop_seen = nullptr) {
         std::lock_guard<std::mutex> lk(m_);
         for (auto it = q_.begin(); it != q_.end();) {
             if (*it == "BYIELD" || it->rfind("BYIELD ", 0) == 0) {
+                it = q_.erase(it);
+            } else if (*it == "STOP" && out_stop_seen != nullptr) {
+                *out_stop_seen = true;
                 it = q_.erase(it);
             } else if (it->rfind("BSTOP ", 0) == 0) {
                 const char* p = it->c_str() + 6;
@@ -670,13 +673,38 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 int reused = 0;
                 std::string berr;
 #if defined(STRATA_GLIMMER_HIP)
-                auto on_slice = [&](int done_toks, int total_toks, double elapsed_ms) {
+                bool admit_cancelled = false;
+                {
+                    // Drain any STOP/BSTOP already queued before prefill begins so an already-disconnected
+                    // client aborts immediately without blocking the control line.
+                    std::vector<int> pre_stops;
+                    bool pre_stop_seen = false;
+                    in->drain_async_batch_ctl(pre_stops, &pre_stop_seen);
+                    for (int s : pre_stops) {
+                        if (s == r.slot) admit_cancelled = true;
+                        else cancel_slot(s, "cancel");
+                    }
+                    if (pre_stop_seen) admit_cancelled = true;
+                }
+                if (admit_cancelled) {
+                    std::printf("DONE 0 %d 0.0 0.0 cancel 0 0 0\n", static_cast<int>(r.ids.size()));
+                    std::printf("BADM %d 0\n", r.slot);
+                    std::fflush(stdout);
+                    continue;
+                }
+                auto on_slice = [&](int done_toks, int total_toks, double elapsed_ms) -> bool {
+                    std::vector<int> stops;
+                    bool stop_seen = false;
+                    in->drain_async_batch_ctl(stops, &stop_seen);
+                    for (int s : stops) {
+                        if (s == r.slot) admit_cancelled = true;
+                        else cancel_slot(s, "cancel");
+                    }
+                    if (stop_seen) admit_cancelled = true;
+                    if (admit_cancelled) return false;
                     std::printf("PP %d %d %.1f\n", done_toks, total_toks, elapsed_ms);
                     std::fflush(stdout);
-                    std::vector<int> stops;
-                    in->drain_async_batch_ctl(stops);
-                    for (int s : stops) cancel_slot(s, "cancel");
-                    if (!interleave_prefill || engine.batch_active_count() <= 0) return;
+                    if (!interleave_prefill || engine.batch_active_count() <= 0) return true;
                     const int rem = std::max(0, total_toks - done_toks);
                     const int n_dec = (interleave_steps_override > 0)
                                           ? interleave_steps_override
@@ -687,9 +715,29 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                         if (!engine.batch_step(steps)) break;
                         emit_batch_steps(steps);
                     }
+                    // Re-check for STOP/BSTOP that arrived during the interleaved decode steps.
+                    stops.clear();
+                    stop_seen = false;
+                    in->drain_async_batch_ctl(stops, &stop_seen);
+                    for (int s : stops) {
+                        if (s == r.slot) admit_cancelled = true;
+                        else cancel_slot(s, "cancel");
+                    }
+                    if (stop_seen) admit_cancelled = true;
+                    return !admit_cancelled;
                 };
                 const bool admitted = engine.batch_admit(
                     r.slot, r.ids, r.max_new, r.smp, first_tok, done, prompt_ms, reused, berr, on_slice);
+                if (!admitted && admit_cancelled) {
+                    if (reused > 0) {
+                        std::printf("RESUME %d\n", reused);
+                    }
+                    std::printf("DONE 0 %d %.1f 0.0 cancel 0 0 %d\n",
+                                static_cast<int>(r.ids.size()), prompt_ms, reused);
+                    std::printf("BADM %d 0\n", r.slot);
+                    std::fflush(stdout);
+                    continue;
+                }
 #else
                 const bool admitted = engine.batch_admit(
                     r.slot, r.ids, r.max_new, r.smp, first_tok, done, prompt_ms, reused, berr);

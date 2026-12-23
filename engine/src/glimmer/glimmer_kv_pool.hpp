@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -422,6 +423,109 @@ struct SharedKvPageCore {
         return inserted;
     }
 
+    // Compute rolling Radix hash keys for all full logical pages in `tokens`.
+    void compute_prefix_keys(const int32_t* tokens, int64_t n_tokens,
+                             std::vector<KvPageHashKey>& out_keys,
+                             const uint64_t* page_image_digests = nullptr) const {
+        out_keys.clear();
+        if (!tokens || n_tokens < page_size) return;
+        const int64_t n_full = std::min<int64_t>(n_tokens / page_size, max_pages_per_slot);
+        out_keys.reserve(static_cast<size_t>(n_full));
+        uint64_t parent_h = 0;
+        for (int64_t p = 0; p < n_full; ++p) {
+            const uint64_t img_d = page_image_digests ? page_image_digests[p] : 0ull;
+            const uint64_t tok_h = fnv1a_hash_tokens(tokens + p * page_size, page_size);
+            out_keys.push_back(KvPageHashKey{parent_h, tok_h, img_d});
+            parent_h = mix_image_digest(parent_h ^ tok_h, img_d);
+        }
+    }
+
+    // Exact count of unique physical pages currently referenced by any slot in `slot_mask`
+    // (plus optionally any VRAM-resident Radix pages matching `extra_vram_keys`).
+    int64_t count_pinned_pages(const std::vector<uint8_t>& slot_mask,
+                               const std::vector<KvPageHashKey>* extra_vram_keys = nullptr) const {
+        if (total_pages <= 0) return 0;
+        std::vector<uint8_t> seen(static_cast<size_t>(total_pages), 0u);
+        int64_t count = 0;
+        const int lim = std::min<int>(max_slots, static_cast<int>(slot_mask.size()));
+        for (int s = 0; s < lim; ++s) {
+            if (!slot_mask[static_cast<size_t>(s)]) continue;
+            const int64_t act = active_pages[static_cast<size_t>(s)];
+            const int32_t* pt = slot_pt(s);
+            for (int64_t p = 0; p < act; ++p) {
+                const int32_t phys = pt[p];
+                if (phys >= 0 && static_cast<int64_t>(phys) < total_pages && !seen[static_cast<size_t>(phys)]) {
+                    seen[static_cast<size_t>(phys)] = 1u;
+                    ++count;
+                }
+            }
+        }
+        if (extra_vram_keys) {
+            for (const auto& k : *extra_vram_keys) {
+                auto it = radix_map.find(k);
+                if (it != radix_map.end()) {
+                    const int32_t phys = it->second;
+                    if (phys >= 0 && static_cast<int64_t>(phys) < total_pages && !seen[static_cast<size_t>(phys)]) {
+                        seen[static_cast<size_t>(phys)] = 1u;
+                        ++count;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    // Bind a single VRAM-resident Radix page `key` to `(slot, logical_page)` (must be currently unmapped).
+    // Returns physical page id >= 0 on hit, or -1 on miss/invalid.
+    int32_t bind_cached_page(int slot, int64_t logical_page, const KvPageHashKey& key) {
+        if (slot < 0 || slot >= max_slots || logical_page < 0 || logical_page >= max_pages_per_slot) return -1;
+        auto it = radix_map.find(key);
+        if (it == radix_map.end()) return -1;
+        int32_t* pt = slot_pt(slot);
+        if (pt[logical_page] >= 0) return -1;
+        const int32_t phys = it->second;
+        pt[logical_page] = phys;
+        ++refcount[static_cast<size_t>(phys)];
+        phys_lru[static_cast<size_t>(phys)] = ++radix_lru_clock;
+        if (logical_page + 1 > active_pages[static_cast<size_t>(slot)]) {
+            active_pages[static_cast<size_t>(slot)] = logical_page + 1;
+        }
+        ++radix_hits;
+        return phys;
+    }
+
+    // Allocate 1 free VRAM page for `(slot, logical_page)`, register it in `radix_map` under `key`
+    // (refcount = 2: 1 slot ref + 1 Radix cache pin), and return its physical page id (or -1 if none free).
+    // Caller fills VRAM K/V bytes for the returned `phys` before dispatching GPU attention.
+    int32_t alloc_and_cache_page(int slot, int64_t logical_page, const KvPageHashKey& key,
+                                 bool& out_was_cached) {
+        out_was_cached = false;
+        if (slot < 0 || slot >= max_slots || logical_page < 0 || logical_page >= max_pages_per_slot) return -1;
+        if (radix_map.find(key) != radix_map.end()) {
+            const int32_t existing = bind_cached_page(slot, logical_page, key);
+            if (existing >= 0) out_was_cached = true;
+            return existing;
+        }
+        int32_t* pt = slot_pt(slot);
+        if (pt[logical_page] >= 0 || free_list.empty()) return -1;
+        const int32_t phys = free_list.back();
+        free_list.pop_back();
+        pt[logical_page] = phys;
+        radix_map.emplace(key, phys);
+        phys_key[static_cast<size_t>(phys)] = key;
+        phys_cached[static_cast<size_t>(phys)] = 1u;
+        phys_lru[static_cast<size_t>(phys)] = ++radix_lru_clock;
+        phys_page_idx[static_cast<size_t>(phys)] = static_cast<int32_t>(logical_page);
+        refcount[static_cast<size_t>(phys)] = 2u; // 1 slot ref + 1 Radix cache pin
+        ++used_pages;
+        if (used_pages > peak_used_pages) peak_used_pages = used_pages;
+        ++alloc_ops;
+        if (logical_page + 1 > active_pages[static_cast<size_t>(slot)]) {
+            active_pages[static_cast<size_t>(slot)] = logical_page + 1;
+        }
+        return phys;
+    }
+
     // Read-only count of full cached Radix pages matching `tokens` (zero mutation to any slot).
     int64_t count_radix_prefix(const int32_t* tokens, int64_t n_tokens,
                                const uint64_t* page_image_digests = nullptr) const {
@@ -481,7 +585,11 @@ struct SharedKvPageCore {
     // Evict unreferenced Radix cache entries (refcount == 1, owned only by cache) until `need_pages` free.
     // Evicts oldest-LRU first, and within the same conversation/LRU stamp evicts highest logical page index
     // first (tail-first) so shared system/tool prefixes and early prefix chains are never punctured.
-    int64_t evict_idle_cached(int64_t need_pages, uint64_t defer_fence = 0) {
+    // Optional `on_evict(key, phys, logical_page_idx, lru_stamp)` runs BEFORE freeing `phys` so callers
+    // can spill evicted VRAM pages into Tier-1 host RAM before they are overwritten.
+    int64_t evict_idle_cached(
+        int64_t need_pages, uint64_t defer_fence = 0,
+        const std::function<void(const KvPageHashKey&, int32_t, int32_t, uint64_t)>& on_evict = nullptr) {
         if (need_pages <= 0 || free_pages() >= need_pages) return 0;
         std::vector<int32_t> victims;
         victims.reserve(radix_map.size());
@@ -507,7 +615,11 @@ struct SharedKvPageCore {
             const int64_t avail = free_pages() + (defer_fence > 0 ? freed : 0);
             if (avail >= need_pages) break;
             if (refcount[static_cast<size_t>(phys)] != 1u || !phys_cached[static_cast<size_t>(phys)]) continue;
-            radix_map.erase(phys_key[static_cast<size_t>(phys)]);
+            const KvPageHashKey key = phys_key[static_cast<size_t>(phys)];
+            const int32_t page_idx = phys_page_idx[static_cast<size_t>(phys)];
+            const uint64_t lru = phys_lru[static_cast<size_t>(phys)];
+            if (on_evict) on_evict(key, phys, page_idx, lru);
+            radix_map.erase(key);
             phys_cached[static_cast<size_t>(phys)] = 0u;
             drop_phys_ref(phys, defer_fence);
             ++freed;

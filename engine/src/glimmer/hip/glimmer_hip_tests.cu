@@ -2247,6 +2247,92 @@ void test_kv_pool_radix_lru_tail_eviction() {
     std::printf("[PASS] test_kv_pool_radix_lru_tail_eviction (tail-first LRU, read-only count, deferred bound)\n");
 }
 
+void test_kv_pool_ram_swap_and_pin_accounting() {
+    using namespace strata::glimmer;
+    SharedKvPageCore pool;
+    // 10 physical pages total, 4 slots, up to 16 pages/slot, 64 tok/page.
+    pool.init(/*n_pages=*/10, /*n_slots=*/4, /*max_pages_slot=*/16, /*ps=*/64);
+
+    auto make_prompt = [](int tag, int n_pages) {
+        std::vector<int32_t> tok(static_cast<size_t>(n_pages) * 64u);
+        for (size_t i = 0; i < tok.size(); ++i) {
+            tok[i] = (i < 128u) ? static_cast<int32_t>(100 + i) : static_cast<int32_t>(tag * 10000 + i);
+        }
+        return tok;
+    };
+
+    const auto chatA = make_prompt(1, 5); // 2 shared + 3 unique = 5 pages
+    const auto chatB = make_prompt(2, 5); // 2 shared + 3 unique = 5 pages
+    const auto chatC = make_prompt(3, 5); // 2 shared + 3 unique = 5 pages
+
+    // Fill slot 0 (chatA: 5 pages) and slot 1 (chatB: shares 2 pages + 3 unique = 8 pages total used).
+    CHECK_TRUE(pool.prepare_write(0, 0, static_cast<int64_t>(chatA.size()), 0).ok, "chatA alloc failed");
+    CHECK_TRUE(pool.publish_radix_prefix(0, chatA.data(), static_cast<int64_t>(chatA.size())) == 5, "chatA publish");
+    CHECK_TRUE(pool.match_and_bind_radix_prefix(1, chatB.data(), static_cast<int64_t>(chatB.size())) == 2,
+               "chatB should share 2 prefix pages");
+    CHECK_TRUE(pool.prepare_write(1, 128, static_cast<int64_t>(chatB.size()) - 128, 0).ok, "chatB tail alloc failed");
+    CHECK_TRUE(pool.publish_radix_prefix(1, chatB.data(), static_cast<int64_t>(chatB.size())) == 3, "chatB publish");
+
+    // Verify count_pinned_pages deduplicates the 2 shared prefix pages across active slots 0 and 1!
+    std::vector<uint8_t> mask01 = {1u, 1u, 0u, 0u};
+    CHECK_TRUE(pool.count_pinned_pages(mask01) == 8, "pinned count for slots 0+1 must deduplicate to 8");
+    // Up-front OOM feasibility check: slot 2 wants 3 unique pages while slots 0+1 pin 8/10 -> 8 + 3 = 11 > 10!
+    CHECK_TRUE(pool.count_pinned_pages(mask01) + 3 > pool.total_pages, "up-front OOM check must detect 8+3>10");
+
+    // Now simulate slot 0 going idle (pages stay cached in Radix with refcount=1 on unique tail 2..4),
+    // and slot 2 needing 3 unique pages -> evict_idle_cached spills chatA's tail pages to simulated Tier-1 RAM!
+    pool.release_from(0, 0, 0);
+    std::unordered_map<KvPageHashKey, int32_t, KvPageHashKeyHasher> ram_pages;
+    std::vector<int32_t> evicted_order;
+    const int64_t evicted = pool.evict_idle_cached(
+        3, 0, [&](const KvPageHashKey& key, int32_t phys, int32_t page_idx, uint64_t /*lru*/) {
+            ram_pages[key] = page_idx;
+            evicted_order.push_back(page_idx);
+            CHECK_TRUE(phys >= 0 && pool.refcount[static_cast<size_t>(phys)] == 1u, "on_evict must run before free");
+        });
+    CHECK_TRUE(evicted == 1, "free=2 -> need=3 should evict exactly 1 page");
+    CHECK_TRUE(evicted_order.size() == 1 && evicted_order[0] == 4, "must spill deepest tail page 4 first");
+    CHECK_TRUE(pool.match_and_bind_radix_prefix(2, chatC.data(), static_cast<int64_t>(chatC.size())) == 2,
+               "chatC should share 2 prefix pages");
+    CHECK_TRUE(pool.prepare_write(2, 128, static_cast<int64_t>(chatC.size()) - 128, 0).ok, "chatC tail alloc failed");
+    CHECK_TRUE(pool.publish_radix_prefix(2, chatC.data(), static_cast<int64_t>(chatC.size())) == 3, "chatC publish");
+    CHECK_TRUE(pool.free_pages() == 0, "all 10 pages now used (2 shared + 3 chatB + 3 chatC + 2 idle chatA)");
+
+    // Slot 1 goes idle too, and chatA returns on slot 0 needing Pass 1 (4 VRAM hits) + Pass 2 (1 RAM restore)!
+    pool.release_from(1, 0, 0);
+    std::vector<KvPageHashKey> keysA;
+    pool.compute_prefix_keys(chatA.data(), static_cast<int64_t>(chatA.size()), keysA);
+    CHECK_TRUE(keysA.size() == 5, "compute_prefix_keys must produce 5 keys");
+    // Pass 1: bind VRAM-resident pages 0..3 first (pins refcount >= 2 so Pass 2 cannot self-evict them!)
+    int vram_bound = 0;
+    for (int64_t p = 0; p < 5; ++p) {
+        if (pool.bind_cached_page(0, p, keysA[static_cast<size_t>(p)]) >= 0) ++vram_bound;
+    }
+    CHECK_TRUE(vram_bound == 4, "Pass 1 must bind 4 VRAM-resident pages of chatA");
+    // Pass 2: evict 1 idle page from chatB (spilling it to RAM), then alloc_and_cache_page for chatA page 4!
+    CHECK_TRUE(pool.evict_idle_cached(1, 0, [&](const KvPageHashKey& key, int32_t, int32_t page_idx, uint64_t) {
+        ram_pages[key] = page_idx;
+    }) == 1, "Pass 2 eviction should free 1 page from idle chatB");
+    bool was_cached = false;
+    const int32_t restored_phys = pool.alloc_and_cache_page(0, 4, keysA[4], was_cached);
+    CHECK_TRUE(restored_phys >= 0 && !was_cached, "alloc_and_cache_page must allocate fresh phys for RAM restore");
+    CHECK_TRUE(pool.refcount[static_cast<size_t>(restored_phys)] == 2u, "restored page must have refcount=2 (slot+radix)");
+    CHECK_TRUE(pool.active_pages[0] == 5, "slot 0 active_pages must be 5 after restore");
+    CHECK_TRUE(pool.count_radix_prefix(chatA.data(), static_cast<int64_t>(chatA.size())) == 5,
+               "chatA must now have all 5 pages back in VRAM Radix");
+    CHECK_TRUE(pool.used_pages + static_cast<int64_t>(pool.free_list.size()) == pool.total_pages,
+               "pool conservation invariant must hold");
+
+    // Clean release verification: releasing all slots + evicting all idle pages returns 10/10 free pages.
+    pool.release_from(0, 0, 0);
+    pool.release_from(2, 0, 0);
+    pool.evict_idle_cached(10, 0);
+    CHECK_TRUE(pool.free_pages() == 10 && pool.used_pages == 0 && pool.radix_map.empty(),
+               "full drain must reclaim all 10 pages with zero leaks");
+
+    std::printf("[PASS] test_kv_pool_ram_swap_and_pin_accounting (pin dedup, on_evict RAM spill, 2-pass restore, 0 leaks)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2269,6 +2355,7 @@ int main(int argc, char** argv) {
         {"test_planner_win_rdna3_chunk", false, &test_planner_win_rdna3_chunk},
         {"test_direct_io_unaligned_parity", false, &test_direct_io_unaligned_parity},
         {"test_kv_pool_radix_lru_tail_eviction", false, &test_kv_pool_radix_lru_tail_eviction},
+        {"test_kv_pool_ram_swap_and_pin_accounting", false, &test_kv_pool_ram_swap_and_pin_accounting},
         {"test_hip_vision_parity", true, &test_hip_vision_parity},
         {"test_hip_per_row_penalties_parity", true, &test_hip_per_row_penalties_parity},
         {"test_hip_iq3s_repack_parity", true, &test_hip_iq3s_repack_parity},
