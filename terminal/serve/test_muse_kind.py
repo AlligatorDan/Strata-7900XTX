@@ -239,6 +239,49 @@ class ServeParityTest(unittest.TestCase):
         finally:
             tempfile.mkstemp = orig_mkstemp
 
+    def test_muse_pick_slot_routes_stripped_reasoning_turn2_and_preserves_siblings(self):
+        from serve import server
+        eng = object.__new__(server.StrataEngine)
+        eng.muse_engine = True
+        eng.batch = 4
+        eng.slot_order = [0, 1, 2, 3]
+        eng.slot_busy = [False] * 4
+        eng.slot_held = [[] for _ in range(4)]
+        eng.slot_prompt = [[] for _ in range(4)]
+        eng.slot_used = [0.0] * 4
+        eng.slot_gs = 0
+        eng.slot_groups = 1
+        eng.slot_group = [0] * 4
+        eng.info = {}
+
+        sys_toks = list(range(1, 2001))
+        prompt_a1 = sys_toks + [10001, 10002, 10003, 200005, 200006]  # ends with <|start|>assistant
+        prompt_title = [50001, 50002, 50003, 50004]
+        eng.slot_prompt[0] = list(prompt_a1)
+        eng.slot_held[0] = prompt_a1 + [90001] * 1500                # raw stream with reasoning
+        eng.slot_used[0] = 100.0
+        eng.slot_prompt[1] = list(prompt_title)
+        eng.slot_held[1] = prompt_title + [90002] * 10
+        eng.slot_used[1] = 101.0
+
+        # Turn 2 of Chat A with reasoning stripped diverges right at len(prompt_a1)-1: must return to slot 0!
+        prompt_a2 = prompt_a1[:-1] + [200006, 70001, 70002, 70003]
+        self.assertEqual(eng.pick_slot(prompt_a2), 0)
+
+        # Brand-new Subagent B sharing only sys_toks must take EMPTY slot 2 (not clobber Chat A on slot 0)!
+        prompt_b1 = sys_toks + [30001, 30002, 30003]
+        self.assertEqual(eng.pick_slot(prompt_b1), 2)
+
+        # When all 4 slots hold distinct chats, each Turn 2 returns to its own slot.
+        prompt_c1 = sys_toks + [40001, 40002, 40003]
+        prompt_d1 = sys_toks + [50001, 50002, 50003]
+        for s, p in ((2, prompt_b1), (3, prompt_c1), (1, prompt_d1)):
+            eng.slot_prompt[s] = list(p)
+            eng.slot_held[s] = p + [90000 + s] * 500
+        self.assertEqual(eng.pick_slot(prompt_b1[:-1] + [888, 889]), 2)
+        self.assertEqual(eng.pick_slot(prompt_c1[:-1] + [888, 889]), 3)
+        self.assertEqual(eng.pick_slot(prompt_d1[:-1] + [888, 889]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

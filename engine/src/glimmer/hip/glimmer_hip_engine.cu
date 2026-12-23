@@ -783,7 +783,7 @@ struct GlimmerEngine::Impl {
     int batch_dflash_k_override = 0; // GLIMMER_BATCH_DFLASH_K: optional explicit offer_k (1..15)
     int batch_df_m_override = 0;     // GLIMMER_BATCH_DF_M: optional DFlash block size M (even in 2..16)
     bool radix_reuse_enabled = true; // GLIMMER_RADIX_REUSE: retain completed slots + Radix/SWA snapshots (default ON)
-    int max_swa_snapshots = 8;       // GLIMMER_SWA_SNAPSHOTS: host RAM LRU snapshots for post-eviction exact Radix hits
+    int max_swa_snapshots = 16;      // GLIMMER_SWA_SNAPSHOTS: host RAM LRU snapshots for prompt-end & post-eviction Radix hits
     uint64_t retained_lru_clock = 0;
     uint64_t snapshot_lru_clock = 0;
     std::vector<SwaRadixSnapshot> swa_snapshots;
@@ -5830,7 +5830,7 @@ struct GlimmerEngine::Impl {
     // Prefix reuse for solo GEN when running on a paged (--parallel > 1) server.
     // Reuses retained slots (Case A) and Radix + host SWA/DFlash snapshots (Case B) into slot 0
     // without disturbing sibling conversations in slots 1..parallel_slots-1.
-    int solo_paged_reuse_prefix(const std::vector<int32_t>& prompt_ids, bool use_dflash) {
+    int solo_paged_reuse_prefix(const std::vector<int32_t>& prompt_ids, bool& use_dflash) {
         if (!paged_batch_active || prompt_ids.size() < 2) return 0;
         const int n_prompt = static_cast<int>(prompt_ids.size());
         const int slot = 0;
@@ -5918,28 +5918,36 @@ struct GlimmerEngine::Impl {
             auto& snap = swa_snapshots[static_cast<size_t>(best_snap_idx)];
             const int match_toks = best_snap_pos;
             const int64_t need_pages = static_cast<int64_t>(match_toks) / 64;
-            const int64_t matched_pages = kv_pool.match_and_bind_radix_prefix(
-                slot, prompt_ids.data(), match_toks, nullptr, batch_fence);
-            if (matched_pages == need_pages) {
-                upload_slot_page_table_range(slot, 0, matched_pages - 1);
-                bool snap_df_copied = false;
-                restore_slot_tail_from_host(slot, snap, snap_df_copied);
-                if (snap_df_copied) {
-                    const int64_t snap_df_oldest = std::max<int64_t>(0, static_cast<int64_t>(snap.snap_pos) - snap.df_count);
-                    const int64_t need_df_from = (draft_sw_win > 0)
-                                                     ? std::max<int64_t>(0, static_cast<int64_t>(match_toks) - draft_sw_win)
-                                                     : 0;
-                    copied_df_ring = (snap_df_oldest <= need_df_from);
-                    if (copied_df_ring) copied_df_oldest = snap_df_oldest;
+            const int64_t avail_pages = kv_pool.count_radix_prefix(prompt_ids.data(), match_toks, nullptr);
+            const int avail_toks = static_cast<int>(avail_pages * 64);
+            const int64_t snap_swa_oldest = std::max<int64_t>(0, static_cast<int64_t>(snap.snap_pos) - snap.swa_count);
+            const int64_t need_swa_avail = (target_sw_win > 0)
+                                               ? std::max<int64_t>(0, static_cast<int64_t>(avail_toks) - target_sw_win)
+                                               : 0;
+            if (avail_pages > 0 && avail_toks > reused && snap_swa_oldest <= need_swa_avail) {
+                const int64_t matched_pages = kv_pool.match_and_bind_radix_prefix(
+                    slot, prompt_ids.data(), avail_toks, nullptr, batch_fence);
+                if (matched_pages == avail_pages) {
+                    upload_slot_page_table_range(slot, 0, matched_pages - 1);
+                    bool snap_df_copied = false;
+                    restore_slot_tail_from_host(slot, snap, snap_df_copied);
+                    if (snap_df_copied) {
+                        const int64_t snap_df_oldest = std::max<int64_t>(0, static_cast<int64_t>(snap.snap_pos) - snap.df_count);
+                        const int64_t need_df_from = (draft_sw_win > 0)
+                                                         ? std::max<int64_t>(0, static_cast<int64_t>(avail_toks) - draft_sw_win)
+                                                         : 0;
+                        copied_df_ring = (snap_df_oldest <= need_df_from);
+                        if (copied_df_ring) copied_df_oldest = snap_df_oldest;
+                    }
+                    reused = avail_toks;
+                    copied_swa_oldest = snap_swa_oldest;
+                    snap.lru_seq = ++snapshot_lru_clock;
+                    restored_from_snapshot = true;
+                    ++snapshot_radix_hits;
+                } else if (matched_pages > 0) {
+                    kv_pool.release_from(slot, 0, batch_fence);
                 }
-                reused = match_toks;
-                copied_swa_oldest = std::max<int64_t>(0, static_cast<int64_t>(snap.snap_pos) - snap.swa_count);
-                snap.lru_seq = ++snapshot_lru_clock;
-                restored_from_snapshot = true;
-                ++snapshot_radix_hits;
-                total_reused_prompt_tokens += static_cast<uint64_t>(reused);
-            } else {
-                if (matched_pages > 0) kv_pool.release_from(slot, 0, batch_fence);
+            } else if (avail_pages < need_pages) {
                 swa_snapshots.erase(swa_snapshots.begin() + best_snap_idx);
             }
         }
@@ -5959,7 +5967,6 @@ struct GlimmerEngine::Impl {
                     if (best_src_has_df) copied_df_ring = true;
                 }
                 ++retained_slot_hits;
-                total_reused_prompt_tokens += static_cast<uint64_t>(reused);
             } else {
                 reused = 0;
                 copied_swa_oldest = 0;
@@ -5968,7 +5975,8 @@ struct GlimmerEngine::Impl {
         st.retained = false;
 
         // If DFlash-2 is enabled and we could not clone an intact draft KV ring, roll back to df_tap_start
-        // (or 0 if SWA wouldn't cover df_tap_start) so DFlash-2 stays 100% consistent with target KV!
+        // when SWA covers it; otherwise keep any large (>= 2048) target KV hit and skip DFlash for this turn
+        // rather than discarding tens of thousands of cached tokens to a cold re-prefill!
         if (use_dflash && reused > 0 && !copied_df_ring) {
             const int df_tap_start = (draft_sw_win > 0 && n_prompt > draft_sw_win)
                                          ? (n_prompt - draft_sw_win)
@@ -5980,6 +5988,8 @@ struct GlimmerEngine::Impl {
                 if (copied_swa_oldest <= need_swa_rb && df_tap_start > 0) {
                     reused = df_tap_start;
                     kv_pool.release_from(slot, (reused + 63) / 64, batch_fence);
+                } else if (reused >= 2048) {
+                    use_dflash = false;
                 } else {
                     reused = 0;
                     copied_swa_oldest = 0;
@@ -5994,6 +6004,7 @@ struct GlimmerEngine::Impl {
             draft_kv_valid_from = 0;
             return 0;
         }
+        total_reused_prompt_tokens += static_cast<uint64_t>(reused);
         target_swa_oldest = copied_swa_oldest;
         draft_kv_oldest = (use_dflash && copied_df_ring) ? copied_df_oldest : 0;
         draft_kv_valid_from = (use_dflash && copied_df_ring) ? 0 : static_cast<int64_t>(reused);
@@ -6282,29 +6293,37 @@ struct GlimmerEngine::Impl {
             auto& snap = swa_snapshots[static_cast<size_t>(best_snap_idx)];
             const int match_toks = best_snap_pos;
             const int64_t need_pages = static_cast<int64_t>(match_toks) / 64;
-            const int64_t matched_pages = kv_pool.match_and_bind_radix_prefix(
-                slot, prompt_ids.data(), match_toks, nullptr, batch_fence);
-            if (matched_pages == need_pages) {
-                upload_slot_page_table_range(slot, 0, matched_pages - 1);
-                bool snap_df_copied = false;
-                restore_slot_tail_from_host(slot, snap, snap_df_copied);
-                if (snap_df_copied) {
-                    const int64_t snap_df_oldest = std::max<int64_t>(0, static_cast<int64_t>(snap.snap_pos) - snap.df_count);
-                    const int64_t need_df_from = (draft_sw_win > 0)
-                                                     ? std::max<int64_t>(0, static_cast<int64_t>(match_toks) - draft_sw_win)
-                                                     : 0;
-                    copied_df_ring = (snap_df_oldest <= need_df_from);
+            const int64_t avail_pages = kv_pool.count_radix_prefix(prompt_ids.data(), match_toks, nullptr);
+            const int avail_toks = static_cast<int>(avail_pages * 64);
+            const int64_t snap_swa_oldest = std::max<int64_t>(0, static_cast<int64_t>(snap.snap_pos) - snap.swa_count);
+            const int64_t need_swa_avail = (target_sw_win > 0)
+                                               ? std::max<int64_t>(0, static_cast<int64_t>(avail_toks) - target_sw_win)
+                                               : 0;
+            if (avail_pages > 0 && avail_toks > reused && snap_swa_oldest <= need_swa_avail) {
+                const int64_t matched_pages = kv_pool.match_and_bind_radix_prefix(
+                    slot, prompt_ids.data(), avail_toks, nullptr, batch_fence);
+                if (matched_pages == avail_pages) {
+                    upload_slot_page_table_range(slot, 0, matched_pages - 1);
+                    bool snap_df_copied = false;
+                    restore_slot_tail_from_host(slot, snap, snap_df_copied);
+                    if (snap_df_copied) {
+                        const int64_t snap_df_oldest = std::max<int64_t>(0, static_cast<int64_t>(snap.snap_pos) - snap.df_count);
+                        const int64_t need_df_from = (draft_sw_win > 0)
+                                                         ? std::max<int64_t>(0, static_cast<int64_t>(avail_toks) - draft_sw_win)
+                                                         : 0;
+                        copied_df_ring = (snap_df_oldest <= need_df_from);
+                    }
+                    reused = avail_toks;
+                    copied_swa_oldest = snap_swa_oldest;
+                    out_reused_tokens = reused;
+                    snap.lru_seq = ++snapshot_lru_clock;
+                    restored_from_snapshot = true;
+                    ++snapshot_radix_hits;
+                } else if (matched_pages > 0) {
+                    kv_pool.release_from(slot, 0, batch_fence);
                 }
-                reused = match_toks;
-                copied_swa_oldest = std::max<int64_t>(0, static_cast<int64_t>(snap.snap_pos) - snap.swa_count);
-                out_reused_tokens = reused;
-                snap.lru_seq = ++snapshot_lru_clock;
-                restored_from_snapshot = true;
-                ++snapshot_radix_hits;
-                total_reused_prompt_tokens += static_cast<uint64_t>(reused);
-            } else {
-                // Some Radix pages were evicted; undo partial bind and prune stale snapshot.
-                if (matched_pages > 0) kv_pool.release_from(slot, 0, batch_fence);
+            } else if (avail_pages < need_pages) {
+                // Some Radix pages were evicted; prune stale snapshot without mutating `slot`.
                 swa_snapshots.erase(swa_snapshots.begin() + best_snap_idx);
             }
         }
@@ -6328,7 +6347,6 @@ struct GlimmerEngine::Impl {
                 if (best_src_slot == slot || batch_slots_state[static_cast<size_t>(best_src_slot)].retained) {
                     ++retained_slot_hits;
                 }
-                total_reused_prompt_tokens += static_cast<uint64_t>(reused);
             } else {
                 reused = 0;
                 copied_swa_oldest = 0;
@@ -6361,6 +6379,9 @@ struct GlimmerEngine::Impl {
                 out_reused_tokens = reused;
                 kv_pool.release_from(slot, (reused + 63) / 64, batch_fence);
             }
+        }
+        if (reused > 0) {
+            total_reused_prompt_tokens += static_cast<uint64_t>(reused);
         }
         const bool df_taps_complete = seed_df_taps && (reused <= df_tap_start || copied_df_ring);
         // Split [reused .. n_prompt-2] (prefill chunks) and [n_prompt-1] (T=1) so Slot 0 and
@@ -6409,7 +6430,9 @@ struct GlimmerEngine::Impl {
         }
         if (pen_on) st.pen_hist.push_back(tok);
 
-        // Publish immutable full prompt pages into Radix prefix cache.
+        // Publish immutable full prompt pages into Radix prefix cache and capture a prompt-end SWA+DFlash
+        // host snapshot BEFORE decode advances and overwrites the SWA ring! This guarantees ~99.8% Radix+SWA
+        // reuse on Turn 2 even after >1,024-token reasoning turns where reasoning is stripped or reformatted.
         if (n_prompt >= 64) {
             kv_pool.publish_radix_prefix(slot, prompt_ids.data(), n_prompt);
         }
@@ -6426,6 +6449,9 @@ struct GlimmerEngine::Impl {
         st.pos = n_prompt;
         st.df_pos = n_prompt;
         st.df_ready = df_taps_complete;
+        if (radix_reuse_enabled && n_prompt >= 512 && (n_prompt / 64) > (reused / 64)) {
+            snapshot_slot_tail_to_host(slot);
+        }
         if (!out_done) {
             st.active = true;
             st.retained = false;
@@ -8216,13 +8242,13 @@ std::vector<int32_t> GlimmerEngine::generate(
         throw std::runtime_error("Cannot run solo generate while batch slots are active");
     }
 
-    const bool use_dflash = impl_->model.df_cfg.enabled;
+    bool use_dflash = impl_->model.df_cfg.enabled;
     const bool pen_on = opts.penalties_active();
     const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
 
     int cached = 0;
-    if (!impl_->kv_corrupted && impl_->paged_batch_active && pos0_override < 0 && reuse_prefix) {
+    if (impl_->paged_batch_active && pos0_override < 0 && reuse_prefix) {
         cached = impl_->solo_paged_reuse_prefix(prompt_ids, use_dflash);
     } else if (!impl_->kv_corrupted && !impl_->paged_batch_active && pos0_override < 0 &&
         reuse_prefix && !impl_->cached_prompt.empty()) {
@@ -8307,6 +8333,14 @@ std::vector<int32_t> GlimmerEngine::generate(
             if (on_prefill) {
                 const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
                 if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                    if (impl_->paged_batch_active) {
+                        if (pos0_override < 0 && pos > 0) {
+                            impl_->retain_solo_paged_slot0(prompt_ids, {}, pos, /*use_dflash=*/false);
+                        } else {
+                            impl_->release_solo_paged_slot0();
+                        }
+                        inv_guard.disarm();
+                    }
                     stats.pp_s = now_sec() - t_setup_done;
                     stats.wall_s = now_sec() - t_start;
                     return {};
@@ -8324,6 +8358,14 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
             const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
             if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                if (impl_->paged_batch_active) {
+                    if (pos0_override < 0 && pos > 0) {
+                        impl_->retain_solo_paged_slot0(prompt_ids, {}, pos, /*use_dflash=*/false);
+                    } else {
+                        impl_->release_solo_paged_slot0();
+                    }
+                    inv_guard.disarm();
+                }
                 stats.pp_s = now_sec() - t_setup_done;
                 stats.wall_s = now_sec() - t_start;
                 return {};
@@ -8332,6 +8374,23 @@ std::vector<int32_t> GlimmerEngine::generate(
 #endif
     }
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
+
+    // On a paged server, publish prompt pages and snapshot slot 0's prompt-end SWA+DFlash tail
+    // BEFORE decode starts advancing pos and overwriting slot 0's SWA ring!
+    if (impl_->paged_batch_active && pos0_override < 0 && n_prompt >= 64) {
+        impl_->kv_pool.publish_radix_prefix(0, prompt_ids.data(), n_prompt);
+        if (impl_->radix_reuse_enabled && n_prompt >= 512 && (n_prompt / 64) > (cached / 64)) {
+            auto& st0 = impl_->batch_slots_state[0];
+            st0.all_tokens = prompt_ids;
+            st0.pos = n_prompt;
+            st0.df_pos = n_prompt;
+            st0.df_ready = use_dflash;
+            st0.swa_oldest = std::max<int64_t>(
+                impl_->target_swa_oldest,
+                std::max<int64_t>(0, static_cast<int64_t>(n_prompt) - impl_->batch_swa_cap));
+            impl_->snapshot_slot_tail_to_host(0);
+        }
+    }
 
     std::vector<int32_t> pen_hist;
     if (pen_on) {

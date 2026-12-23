@@ -2698,6 +2698,12 @@ class StrataEngine:
                         if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[0])] == self.slot_prompt[0]):
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
                         solo_leg = (list(prompt), len(out), self.gen)
+                    elif getattr(self, "muse_engine", False) and self.batch and not has_muse_images:
+                        # Paged Glimmer solo GEN writes slot 0 and retains it (and snapshots prior slot 0 to Radix+SWA).
+                        self.slot_held[0] = []
+                        self.slot_used[0] = time.time()
+                        self.slot_prompt[0] = list(prompt)
+                        solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -3174,6 +3180,17 @@ class StrataEngine:
             # token in front of that turn (#7241): the next request keeps the history, not the old level turn
             ck = self.slot_prompt[b]
             n = inkling_dialect.ckpt_position(ck, getattr(self, "tail_role_token", -1))
+            if n >= 1 and len(prompt) > n and prompt[:n] == ck[:n]:
+                return n
+            return 0
+        if getattr(self, "muse_engine", False):
+            # Muse Glimmer re-renders assistant turns with per-channel <|start|>assistant headers (and clients
+            # often strip reasoning_content), so Turn 2 diverges at the prior prompt's end rather than continuing
+            # the raw generated stream `h`. Match the retained prompt-end snapshot so Turn 2 returns to its own
+            # slot, while brand-new subagents sharing only the system prompt take empty or LRU slots instead of
+            # clobbering sibling chats (paged Glimmer shares system prefixes zero-copy across slots).
+            ck = self.slot_prompt[b] if b < len(self.slot_prompt) else []
+            n = len(ck) - 1
             if n >= 1 and len(prompt) > n and prompt[:n] == ck[:n]:
                 return n
             return 0

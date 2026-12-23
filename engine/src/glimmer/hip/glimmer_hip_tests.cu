@@ -8,6 +8,7 @@
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_quant.cuh"
 #include "../glimmer_gguf.hpp"
+#include "../glimmer_kv_pool.hpp"
 #include "../glimmer_planner.hpp"
 #include "../glimmer_vision_cuda.hpp"
 
@@ -2166,6 +2167,86 @@ void test_hip_stochastic_leviathan_and_split_top64() {
                 vocab, emp_acc, theory_acc, p_ref[0], max_p_err);
 }
 
+void test_kv_pool_radix_lru_tail_eviction() {
+    // Verify tail-first / LRU Radix eviction, non-mutating count_radix_prefix(), and deferred-fence bounding.
+    SharedKvPageCore pool;
+    pool.init(/*n_pages=*/12, /*n_slots=*/4, /*max_pages_slot=*/16, /*ps=*/64);
+
+    auto make_seq = [](int base_id, int suffix_id, int n_pages) {
+        std::vector<int32_t> toks(static_cast<size_t>(n_pages) * 64u);
+        for (int p = 0; p < n_pages; ++p) {
+            for (int i = 0; i < 64; ++i) {
+                toks[static_cast<size_t>(p) * 64u + i] = (p < 2) ? (base_id + p * 100 + i)
+                                                                  : (suffix_id + p * 100 + i);
+            }
+        }
+        return toks;
+    };
+
+    const auto chatA = make_seq(1000, 2000, 4); // pages 0..1 shared sys, 2..3 A-specific
+    const auto chatB = make_seq(1000, 3000, 4); // pages 0..1 shared sys, 2..3 B-specific
+    const auto chatC = make_seq(5000, 6000, 4); // completely disjoint chat C (older after refresh)
+
+    // Admit & publish chatA on slot 0, then release slot 0 (pages stay pinned in Radix, refcount == 1).
+    auto prepA = pool.prepare_write(0, 0, static_cast<int64_t>(chatA.size()));
+    CHECK_TRUE(prepA.ok, "prepare_write chatA failed");
+    CHECK_TRUE(pool.publish_radix_prefix(0, chatA.data(), static_cast<int64_t>(chatA.size())) == 4,
+               "publish chatA should insert 4 pages");
+    pool.release_from(0, 0);
+
+    // Admit & publish chatC on slot 1, then release slot 1.
+    auto prepC = pool.prepare_write(1, 0, static_cast<int64_t>(chatC.size()));
+    CHECK_TRUE(prepC.ok, "prepare_write chatC failed");
+    CHECK_TRUE(pool.publish_radix_prefix(1, chatC.data(), static_cast<int64_t>(chatC.size())) == 4,
+               "publish chatC should insert 4 pages");
+    pool.release_from(1, 0);
+
+    // Bind chatB's shared prefix (pages 0..1) on slot 2: refreshes pages 0..1 LRU above chatC!
+    CHECK_TRUE(pool.count_radix_prefix(chatB.data(), static_cast<int64_t>(chatB.size())) == 2,
+               "count_radix_prefix(chatB) should see 2 shared pages");
+    CHECK_TRUE(pool.active_pages[2] == 0, "count_radix_prefix must not mutate slot 2");
+    CHECK_TRUE(pool.match_and_bind_radix_prefix(2, chatB.data(), static_cast<int64_t>(chatB.size())) == 2,
+               "match_and_bind(chatB) should bind 2 shared pages");
+    auto prepB = pool.prepare_write(2, 128, 128);
+    CHECK_TRUE(prepB.ok, "prepare_write chatB tail failed");
+    CHECK_TRUE(pool.publish_radix_prefix(2, chatB.data(), static_cast<int64_t>(chatB.size())) == 2,
+               "publish chatB should insert 2 new tail pages");
+    pool.release_from(2, 0);
+
+    // Pool now has 10 cached pages (2 free): chatA tail [2,3] (oldest LRU), chatC [0..3] (mid LRU),
+    // shared [0,1] + chatB tail [2,3] (newest LRU).
+    CHECK_TRUE(pool.free_pages() == 2, "expected 2 free pages before eviction");
+
+    // Evict until 3 free (needs 1 page): MUST evict chatA's deepest tail page 3 first, keeping chatA page 2!
+    CHECK_TRUE(pool.evict_idle_cached(3, 0) == 1, "expected exactly 1 page evicted");
+    CHECK_TRUE(pool.count_radix_prefix(chatA.data(), static_cast<int64_t>(chatA.size())) == 3,
+               "tail-first eviction must preserve chatA pages 0..2 when 1 page evicted");
+    CHECK_TRUE(pool.count_radix_prefix(chatC.data(), static_cast<int64_t>(chatC.size())) == 4,
+               "newer chatC must stay intact");
+    CHECK_TRUE(pool.count_radix_prefix(chatB.data(), static_cast<int64_t>(chatB.size())) == 4,
+               "newest chatB must stay intact");
+
+    // Evict until 6 free (needs 3 more pages): evicts chatA page 2, then chatC pages 3 and 2 (tail-first)!
+    CHECK_TRUE(pool.evict_idle_cached(6, 0) == 3, "expected 3 more pages evicted");
+    CHECK_TRUE(pool.count_radix_prefix(chatA.data(), static_cast<int64_t>(chatA.size())) == 2,
+               "chatA shared prefix 0..1 must survive");
+    CHECK_TRUE(pool.count_radix_prefix(chatC.data(), static_cast<int64_t>(chatC.size())) == 2,
+               "chatC pages 0..1 must survive tail-first eviction of pages 3..2");
+    CHECK_TRUE(pool.count_radix_prefix(chatB.data(), static_cast<int64_t>(chatB.size())) == 4,
+               "chatB must stay completely intact");
+
+    // Deferred fence eviction must stop at need_pages instead of draining the whole cache.
+    CHECK_TRUE(pool.evict_idle_cached(8, /*defer_fence=*/7) == 2,
+               "deferred eviction should queue exactly 2 pages to reach need=8 from free=6");
+    CHECK_TRUE(pool.pending_release_pages == 2, "expected 2 pending deferred pages");
+    CHECK_TRUE(pool.count_radix_prefix(chatB.data(), static_cast<int64_t>(chatB.size())) == 4,
+               "deferred eviction must not drain newest chatB");
+    CHECK_TRUE(pool.complete_release(7) == 2 && pool.free_pages() == 8,
+               "complete_release(7) should reclaim exactly 2 pages");
+
+    std::printf("[PASS] test_kv_pool_radix_lru_tail_eviction (tail-first LRU, read-only count, deferred bound)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2187,6 +2268,7 @@ int main(int argc, char** argv) {
     const Case cases[] = {
         {"test_planner_win_rdna3_chunk", false, &test_planner_win_rdna3_chunk},
         {"test_direct_io_unaligned_parity", false, &test_direct_io_unaligned_parity},
+        {"test_kv_pool_radix_lru_tail_eviction", false, &test_kv_pool_radix_lru_tail_eviction},
         {"test_hip_vision_parity", true, &test_hip_vision_parity},
         {"test_hip_per_row_penalties_parity", true, &test_hip_per_row_penalties_parity},
         {"test_hip_iq3s_repack_parity", true, &test_hip_iq3s_repack_parity},

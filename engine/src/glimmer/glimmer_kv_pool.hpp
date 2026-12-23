@@ -115,6 +115,9 @@ struct SharedKvPageCore {
     std::unordered_map<KvPageHashKey, int32_t, KvPageHashKeyHasher> radix_map;
     std::vector<KvPageHashKey> phys_key;
     std::vector<uint8_t> phys_cached;     // 1 if pinned in radix_map with a cache refcount
+    std::vector<uint64_t> phys_lru;       // monotonic access stamp for LRU/tail-first eviction
+    std::vector<int32_t> phys_page_idx;   // logical page index where phys was cached
+    uint64_t radix_lru_clock = 0;
 
     // Telemetry
     int64_t used_pages = 0;
@@ -149,6 +152,9 @@ struct SharedKvPageCore {
         radix_map.clear();
         phys_key.assign(static_cast<size_t>(total_pages), KvPageHashKey{});
         phys_cached.assign(static_cast<size_t>(total_pages), 0u);
+        phys_lru.assign(static_cast<size_t>(total_pages), 0ull);
+        phys_page_idx.assign(static_cast<size_t>(total_pages), 0);
+        radix_lru_clock = 0;
 
         used_pages = 0;
         peak_used_pages = 0;
@@ -389,6 +395,7 @@ struct SharedKvPageCore {
         const int64_t n_full = n_tokens / page_size;
         const int32_t* pt = slot_pt(slot);
         int64_t inserted = 0;
+        const uint64_t stamp = ++radix_lru_clock;
         uint64_t parent_h = 0;
         for (int64_t p = 0; p < n_full; ++p) {
             const int32_t phys = pt[p];
@@ -396,18 +403,41 @@ struct SharedKvPageCore {
             const uint64_t img_d = page_image_digests ? page_image_digests[p] : 0ull;
             const uint64_t tok_h = fnv1a_hash_tokens(tokens + p * page_size, page_size);
             const KvPageHashKey key{parent_h, tok_h, img_d};
-            if (radix_map.find(key) == radix_map.end()) {
+            auto it = radix_map.find(key);
+            if (it == radix_map.end()) {
                 if (!phys_cached[static_cast<size_t>(phys)]) {
                     radix_map.emplace(key, phys);
                     phys_key[static_cast<size_t>(phys)] = key;
                     phys_cached[static_cast<size_t>(phys)] = 1u;
+                    phys_lru[static_cast<size_t>(phys)] = stamp;
+                    phys_page_idx[static_cast<size_t>(phys)] = static_cast<int32_t>(p);
                     ++refcount[static_cast<size_t>(phys)]; // cache pin reference
                     ++inserted;
                 }
+            } else {
+                phys_lru[static_cast<size_t>(it->second)] = stamp;
             }
             parent_h = mix_image_digest(parent_h ^ tok_h, img_d);
         }
         return inserted;
+    }
+
+    // Read-only count of full cached Radix pages matching `tokens` (zero mutation to any slot).
+    int64_t count_radix_prefix(const int32_t* tokens, int64_t n_tokens,
+                               const uint64_t* page_image_digests = nullptr) const {
+        if (!tokens || n_tokens < page_size) return 0;
+        const int64_t n_full = std::min<int64_t>(n_tokens / page_size, max_pages_per_slot);
+        uint64_t parent_h = 0;
+        int64_t matched = 0;
+        for (int64_t p = 0; p < n_full; ++p) {
+            const uint64_t img_d = page_image_digests ? page_image_digests[p] : 0ull;
+            const uint64_t tok_h = fnv1a_hash_tokens(tokens + p * page_size, page_size);
+            const KvPageHashKey key{parent_h, tok_h, img_d};
+            if (radix_map.find(key) == radix_map.end()) break;
+            ++matched;
+            parent_h = mix_image_digest(parent_h ^ tok_h, img_d);
+        }
+        return matched;
     }
 
     // Match longest cached Radix prefix for `tokens` on `slot` (with image-digest safety).
@@ -434,7 +464,11 @@ struct SharedKvPageCore {
             parent_h = mix_image_digest(parent_h ^ tok_h, img_d);
         }
         if (matched.empty()) return 0;
-        for (int32_t phys : matched) ++refcount[static_cast<size_t>(phys)];
+        const uint64_t stamp = ++radix_lru_clock;
+        for (int32_t phys : matched) {
+            ++refcount[static_cast<size_t>(phys)];
+            phys_lru[static_cast<size_t>(phys)] = stamp;
+        }
         release_from(slot, 0, defer_fence);
         int32_t* pt = slot_pt(slot);
         for (size_t p = 0; p < matched.size(); ++p) pt[p] = matched[p];
@@ -445,22 +479,40 @@ struct SharedKvPageCore {
     }
 
     // Evict unreferenced Radix cache entries (refcount == 1, owned only by cache) until `need_pages` free.
+    // Evicts oldest-LRU first, and within the same conversation/LRU stamp evicts highest logical page index
+    // first (tail-first) so shared system/tool prefixes and early prefix chains are never punctured.
     int64_t evict_idle_cached(int64_t need_pages, uint64_t defer_fence = 0) {
-        if (need_pages <= 0) return 0;
-        int64_t freed = 0;
-        for (auto it = radix_map.begin(); it != radix_map.end() && free_pages() < need_pages;) {
-            const int32_t phys = it->second;
+        if (need_pages <= 0 || free_pages() >= need_pages) return 0;
+        std::vector<int32_t> victims;
+        victims.reserve(radix_map.size());
+        for (const auto& kv : radix_map) {
+            const int32_t phys = kv.second;
             if (phys >= 0 && static_cast<size_t>(phys) < refcount.size() &&
                 refcount[static_cast<size_t>(phys)] == 1u) {
-                phys_cached[static_cast<size_t>(phys)] = 0u;
-                it = radix_map.erase(it);
-                drop_phys_ref(phys, defer_fence);
-                ++freed;
-                ++evict_ops;
-                ++evicted_pages;
-            } else {
-                ++it;
+                victims.push_back(phys);
             }
+        }
+        if (victims.empty()) return 0;
+        std::sort(victims.begin(), victims.end(), [this](int32_t a, int32_t b) {
+            const uint64_t la = phys_lru[static_cast<size_t>(a)];
+            const uint64_t lb = phys_lru[static_cast<size_t>(b)];
+            if (la != lb) return la < lb;
+            const int32_t pa = phys_page_idx[static_cast<size_t>(a)];
+            const int32_t pb = phys_page_idx[static_cast<size_t>(b)];
+            if (pa != pb) return pa > pb;
+            return a > b;
+        });
+        int64_t freed = 0;
+        for (int32_t phys : victims) {
+            const int64_t avail = free_pages() + (defer_fence > 0 ? freed : 0);
+            if (avail >= need_pages) break;
+            if (refcount[static_cast<size_t>(phys)] != 1u || !phys_cached[static_cast<size_t>(phys)]) continue;
+            radix_map.erase(phys_key[static_cast<size_t>(phys)]);
+            phys_cached[static_cast<size_t>(phys)] = 0u;
+            drop_phys_ref(phys, defer_fence);
+            ++freed;
+            ++evict_ops;
+            ++evicted_pages;
         }
         return freed;
     }
