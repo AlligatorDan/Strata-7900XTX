@@ -964,7 +964,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         const std::vector<int32_t>* pen_prompt_ptr = nullptr;
         int gen_pos0 = r.pos0_override;
         int prior_pp_done = 0;
+        int done_prompt_tokens = static_cast<int>(r.ids.size());
         double prep_ms = 0.0;
+#if defined(STRATA_GLIMMER_HIP)
+        bool use_mm_cache_gen = false;
+        std::vector<int32_t> mm_full_cache_ids;
+        int mm_reused_tokens = 0;
+        bool mm_use_dflash = true;
+#endif
         struct ReqInvalidateGuard {
             GlimmerEngine& eng;
             bool active = false;
@@ -997,6 +1004,190 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     if (id != kPatchId && id != kImgId) text_hist.push_back(id);
                 }
                 pen_prompt_ptr = &text_hist;
+#if defined(STRATA_GLIMMER_HIP)
+                if (r.pos0_override < 0) {
+                    struct MmSeg {
+                        bool is_image = false;
+                        std::vector<int32_t> tokens;
+                        std::string image_path;
+                        int start_pos = 0;
+                        int n_tokens = 0;
+                    };
+                    std::vector<MmSeg> segs;
+                    std::vector<int32_t> cur_text;
+                    bool inspect_err = false;
+                    std::string verr;
+                    size_t img_idx = 0;
+                    int total_mm_tokens = 0;
+                    mm_full_cache_ids.reserve(r.ids.size() + r.images.size() * 1024u);
+
+                    auto flush_text = [&]() {
+                        if (cur_text.empty()) return;
+                        MmSeg s;
+                        s.is_image = false;
+                        s.start_pos = total_mm_tokens;
+                        s.n_tokens = static_cast<int>(cur_text.size());
+                        mm_full_cache_ids.insert(mm_full_cache_ids.end(), cur_text.begin(), cur_text.end());
+                        total_mm_tokens += s.n_tokens;
+                        s.tokens = std::move(cur_text);
+                        cur_text.clear();
+                        segs.push_back(std::move(s));
+                    };
+                    auto push_image = [&](const std::string& ipath) -> bool {
+                        uint64_t ihash = 0;
+                        int n_img = 0;
+                        if (!engine.inspect_image_for_cache(ipath, ihash, n_img, verr) || n_img <= 0) {
+                            return false;
+                        }
+                        MmSeg s;
+                        s.is_image = true;
+                        s.image_path = ipath;
+                        s.start_pos = total_mm_tokens;
+                        s.n_tokens = n_img;
+                        for (int j = 0; j < n_img; ++j) {
+                            mm_full_cache_ids.push_back(engine.image_token_cache_id(ihash, j));
+                        }
+                        total_mm_tokens += n_img;
+                        segs.push_back(std::move(s));
+                        return true;
+                    };
+
+                    for (size_t i = 0; i < r.ids.size(); ++i) {
+                        if ((r.ids[i] == kPatchId || r.ids[i] == kImgId) && img_idx < r.images.size()) {
+                            if (cur_text.empty() || cur_text.back() != kImgStartId) {
+                                cur_text.push_back(kImgStartId);
+                            }
+                            flush_text();
+                            if (!push_image(r.images[img_idx++])) {
+                                inspect_err = true;
+                                break;
+                            }
+                            if (i + 1 >= r.ids.size() || r.ids[i + 1] != kImgEndId) {
+                                cur_text.push_back(kImgEndId);
+                            }
+                        } else {
+                            cur_text.push_back(r.ids[i]);
+                        }
+                    }
+                    if (!inspect_err && img_idx == 0) {
+                        // Fallback: no placeholder token present; prepend image 0 before prompt text.
+                        std::vector<int32_t> raw_text = std::move(cur_text);
+                        cur_text.clear();
+                        cur_text.push_back(kImgStartId);
+                        flush_text();
+                        if (!push_image(r.images[0])) {
+                            inspect_err = true;
+                        } else {
+                            cur_text.push_back(kImgEndId);
+                            cur_text.insert(cur_text.end(), raw_text.begin(), raw_text.end());
+                        }
+                    }
+                    if (inspect_err) {
+                        std::printf("ERR %s\n", verr.empty() ? "failed to inspect image" : verr.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    if (cur_text.empty()) {
+                        cur_text.push_back(kImgEndId);
+                    }
+                    flush_text();
+
+                    if (static_cast<int64_t>(total_mm_tokens) + r.max_new > capacity) {
+                        std::printf("ERR the prompt with image tokens and its %d new tokens need %lld of %d context positions\n",
+                                    r.max_new,
+                                    static_cast<long long>(total_mm_tokens) + r.max_new,
+                                    capacity);
+                        std::fflush(stdout);
+                        continue;
+                    }
+
+                    // Match & bind cached multimodal prefix (retained slot, Radix + SWA/DFlash snapshot + Tier-1 RAM swap,
+                    // or solo cached_prompt) BEFORE encoding or prefilling any image!
+                    mm_reused_tokens = engine.prepare_multimodal_prefix(
+                        mm_full_cache_ids, r.max_new, r.cache_prompt, mm_use_dflash);
+                    if (mm_reused_tokens > 0) {
+                        std::printf("RESUME %d\n", mm_reused_tokens);
+                        std::fflush(stdout);
+                        emit_pp(mm_reused_tokens, total_mm_tokens, mm_reused_tokens);
+                    }
+
+                    bool img_err = false;
+                    bool img_cancelled = false;
+                    int cur_pos = mm_reused_tokens;
+                    const size_t n_prefix_segs = segs.size() - 1; // Final segment is always text tail for generate_multimodal.
+                    for (size_t si = 0; si < n_prefix_segs; ++si) {
+                        const auto& seg = segs[si];
+                        const int seg_end = seg.start_pos + seg.n_tokens;
+                        if (seg_end <= mm_reused_tokens) continue; // Fully covered by cached KV prefix!
+                        if (control()) { img_cancelled = true; break; }
+                        const int skip = std::max(0, mm_reused_tokens - seg.start_pos);
+                        const int run_pos0 = seg.start_pos + skip;
+                        const int run_n = seg.n_tokens - skip;
+                        img_inv_guard.arm();
+                        if (!seg.is_image) {
+                            engine.prefill_tokens_mm(
+                                seg.tokens.data() + skip, run_n, run_pos0,
+                                total_mm_tokens, mm_use_dflash,
+                                [&](int cdone, int /*ctotal*/) -> bool {
+                                    cur_pos = run_pos0 + cdone;
+                                    if (control()) return false;
+                                    emit_pp(cur_pos, total_mm_tokens, mm_reused_tokens);
+                                    return !control();
+                                });
+                            if (cancelled) { img_cancelled = true; break; }
+                            cur_pos = seg_end;
+                        } else {
+                            int actual_n_img = 0;
+                            if (!engine.encode_and_ingest_image_slice(
+                                    seg.image_path, run_pos0, skip, actual_n_img, verr,
+                                    [&](int cdone, int /*ctotal*/) -> bool {
+                                        cur_pos = run_pos0 + cdone;
+                                        if (control()) return false;
+                                        emit_pp(cur_pos, total_mm_tokens, mm_reused_tokens);
+                                        return !control();
+                                    },
+                                    control, total_mm_tokens, mm_use_dflash)) {
+                                if (cancelled) {
+                                    img_cancelled = true;
+                                    break;
+                                }
+                                std::printf("ERR %s\n", verr.c_str());
+                                std::fflush(stdout);
+                                img_err = true;
+                                break;
+                            }
+                            if (cancelled) { img_cancelled = true; break; }
+                            if (actual_n_img != seg.n_tokens) {
+                                std::printf("ERR image token count changed during encode (%d vs %d)\n",
+                                            actual_n_img, seg.n_tokens);
+                                std::fflush(stdout);
+                                img_err = true;
+                                break;
+                            }
+                            cur_pos = seg_end;
+                        }
+                    }
+                    if (img_cancelled) {
+                        engine.preserve_multimodal_partial(mm_full_cache_ids, cur_pos);
+                        img_inv_guard.disarm();
+                        std::printf("DONE 0 %d %.1f 0.0 cancel 0 0 %d\n",
+                                    total_mm_tokens, req_elapsed_ms(), mm_reused_tokens);
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    if (img_err) continue;
+
+                    const auto& tail_seg = segs.back();
+                    const int tail_skip = std::max(0, mm_reused_tokens - tail_seg.start_pos);
+                    gen_ids.assign(tail_seg.tokens.begin() + tail_skip, tail_seg.tokens.end());
+                    gen_pos0 = tail_seg.start_pos + tail_skip;
+                    prior_pp_done = gen_pos0;
+                    done_prompt_tokens = total_mm_tokens;
+                    use_mm_cache_gen = true;
+                    prep_ms = req_elapsed_ms();
+                } else
+#endif
+                {
                 int cur_pos = (r.pos0_override >= 0) ? r.pos0_override : 0;
                 size_t img_idx = 0;
                 std::vector<int32_t> seg;
@@ -1120,8 +1311,49 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     continue;
                 }
                 prep_ms = req_elapsed_ms();
+                }
             }
             bool emitted_resume = false;
+#if defined(STRATA_GLIMMER_HIP)
+            if (use_mm_cache_gen && mm_reused_tokens > 0) {
+                emitted_resume = true;
+            }
+            auto on_delta_cb = [&](const std::vector<int32_t>& delta) -> bool {
+                if (control()) return false;
+                if (!emitted_resume && stats.cached_tokens > 0) {
+                    std::printf("RESUME %d\n", stats.cached_tokens);
+                    emitted_resume = true;
+                }
+                for (int32_t id : delta) {
+                    std::printf("T %d\n", static_cast<int>(id));
+                    ++produced;
+                    if (!r.ignore_eos && (id == cfg.eos_id || id == cfg.eot_id)) {
+                        hit_eos = true;
+                    }
+                }
+                std::fflush(stdout);
+                return !control();
+            };
+            auto on_prefill_cb = [&](int done, int total, double /*elapsed_ms*/) -> bool {
+                if (control()) return false;
+                if (!emitted_resume && stats.cached_tokens > 0) {
+                    std::printf("RESUME %d\n", stats.cached_tokens);
+                    emitted_resume = true;
+                }
+                emit_pp(prior_pp_done + done, prior_pp_done + total, stats.cached_tokens);
+                return !control();
+            };
+            if (use_mm_cache_gen) {
+                // generate_multimodal has its own CacheInvalidateGuard and preserves partial prefill / decode retention.
+                img_inv_guard.disarm();
+                engine.generate_multimodal(
+                    gen_ids, mm_full_cache_ids, gen_pos0, mm_reused_tokens, mm_use_dflash,
+                    r.max_new, r.smp, stats, on_delta_cb, on_prefill_cb, pen_prompt_ptr);
+            } else {
+                engine.generate(gen_ids, r.max_new, r.smp, r.images.empty() && r.cache_prompt, stats,
+                                on_delta_cb, gen_pos0, on_prefill_cb, pen_prompt_ptr);
+            }
+#else
             engine.generate(gen_ids, r.max_new, r.smp, r.images.empty() && r.cache_prompt, stats,
                 [&](const std::vector<int32_t>& delta) -> bool {
                     if (control()) return false;
@@ -1148,6 +1380,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     emit_pp(prior_pp_done + done, prior_pp_done + total, stats.cached_tokens);
                     return !control();
                 }, pen_prompt_ptr);
+#endif
 
             if (!cancelled) img_inv_guard.disarm();
 
@@ -1161,7 +1394,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                          : (stats.pp_s * 1000.0);
             const double decode_ms = stats.decode_s * 1000.0;
             std::printf("DONE %lld %d %.1f %.1f %s %d %d %d\n",
-                        produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish,
+                        produced, done_prompt_tokens, prompt_ms, decode_ms, finish,
                         stats.drafts_accepted, stats.drafts_offered, stats.cached_tokens);
         } catch (const CudaError&) {
             throw;

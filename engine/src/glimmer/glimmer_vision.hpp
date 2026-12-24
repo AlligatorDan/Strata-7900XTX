@@ -33,6 +33,9 @@ public:
     int patch_size() const { return patch_size_; }
     int merge_size() const { return merge_size_; }
 
+    // Fast header-only prediction of projected token count without decoding pixels or running ViT.
+    bool predict_image_tokens(const std::string& image_path, int& out_tokens, std::string& err) const;
+
     // Encode a PNG/JPEG/BMP image file into [n_tokens, proj_dim] float32 embeddings.
     // Optional `should_cancel` callback is polled periodically; if it returns true, encoding
     // aborts cleanly with err="cancelled" and returns false.

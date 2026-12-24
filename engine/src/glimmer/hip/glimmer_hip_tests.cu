@@ -11,6 +11,7 @@
 #include "../glimmer_kv_pool.hpp"
 #include "../glimmer_planner.hpp"
 #include "../glimmer_vision_cuda.hpp"
+#include "../nc_image_ids.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -2333,6 +2334,125 @@ void test_kv_pool_ram_swap_and_pin_accounting() {
     std::printf("[PASS] test_kv_pool_ram_swap_and_pin_accounting (pin dedup, on_evict RAM spill, 2-pass restore, 0 leaks)\n");
 }
 
+void test_multimodal_kv_cache_ids_and_ram_swap() {
+    // Verify multimodal cache identity & KV pool invariants:
+    //  1) nc_image_id(hash, j, vocab) is strictly >= vocab (never collides with real text tokens [0..vocab-1])
+    //     and differs across distinct image hashes & token positions.
+    //  2) GlimmerKvPool Radix prefix matching with multimodal cache_ids:
+    //     - Same images Turn 2 -> 100% page hit (zero re-encode/prefill).
+    //     - Different image at same position -> stops cleanly at image boundary (zero false aliasing).
+    //     - Text-only prompt -> matches shared text prefix before first image and stops cleanly at image boundary.
+    //     - Eviction to Tier-1 RAM + 2-pass restore preserves exact multimodal page mapping.
+    //  3) NcImageCache budget behavior: small budget (< N_imgs) thrashes to 0% LRU hit rate,
+    //     while ample budget (>= N_imgs) achieves 100% hit rate across repeat turns.
+    constexpr int kVocab = 202048;
+    const uint64_t h_imgA = nc_bytes_hash("screenshot_turn1_A_900x2000", 27);
+    const uint64_t h_imgB = nc_bytes_hash("screenshot_turn1_B_1080x1920", 28);
+    const uint64_t h_imgC = nc_bytes_hash("screenshot_modified_C_900x2000", 30);
+
+    for (int j = 0; j < 256; ++j) {
+        const int32_t idA = static_cast<int32_t>(nc_image_id(h_imgA, j, kVocab));
+        const int32_t idB = static_cast<int32_t>(nc_image_id(h_imgB, j, kVocab));
+        const int32_t idC = static_cast<int32_t>(nc_image_id(h_imgC, j, kVocab));
+        CHECK_TRUE(idA >= kVocab && idB >= kVocab && idC >= kVocab, "image cache id must be >= vocab");
+        CHECK_TRUE(idA != idB && idA != idC && idB != idC, "distinct images must produce distinct cache ids");
+    }
+
+    // Build multimodal prompt Turn 1: [128 text] + [128 imgA] + [64 text] + [128 imgB] + [64 text] = 512 tokens (8 pages)
+    auto make_mm_prompt = [&](uint64_t h1, uint64_t h2, int extra_tail_toks) {
+        std::vector<int32_t> ids;
+        ids.reserve(512 + static_cast<size_t>(extra_tail_toks));
+        for (int i = 0; i < 128; ++i) ids.push_back(100 + i);
+        for (int j = 0; j < 128; ++j) ids.push_back(static_cast<int32_t>(nc_image_id(h1, j, kVocab)));
+        for (int i = 0; i < 64; ++i)  ids.push_back(500 + i);
+        for (int j = 0; j < 128; ++j) ids.push_back(static_cast<int32_t>(nc_image_id(h2, j, kVocab)));
+        for (int i = 0; i < 64 + extra_tail_toks; ++i) ids.push_back(900 + i);
+        return ids;
+    };
+
+    const auto mm_turn1 = make_mm_prompt(h_imgA, h_imgB, 0);    // 512 toks = 8 pages
+    const auto mm_turn2 = make_mm_prompt(h_imgA, h_imgB, 96);   // 608 toks (first 512 match!)
+    const auto mm_diff2 = make_mm_prompt(h_imgA, h_imgC, 96);   // img2 changed at tok 320 (page 5) -> matches 5 pages!
+    std::vector<int32_t> text_only(320);
+    for (int i = 0; i < 128; ++i) text_only[static_cast<size_t>(i)] = 100 + i;
+    for (int i = 128; i < 320; ++i) text_only[static_cast<size_t>(i)] = 2000 + i; // real text (< vocab)
+
+    SharedKvPageCore pool;
+    pool.init(/*n_pages=*/10, /*n_slots=*/4, /*max_pages_slot=*/32, /*ps=*/64);
+    CHECK_TRUE(pool.prepare_write(0, 0, static_cast<int64_t>(mm_turn1.size()), 0).ok, "mm_turn1 alloc");
+    CHECK_TRUE(pool.publish_radix_prefix(0, mm_turn1.data(), static_cast<int64_t>(mm_turn1.size())) == 8,
+               "mm_turn1 must publish 8 pages");
+
+    // Same-image Turn 2 matches all 8 pages (512 tokens) -> 0 images re-encoded!
+    CHECK_TRUE(pool.count_radix_prefix(mm_turn2.data(), static_cast<int64_t>(mm_turn2.size())) == 8,
+               "mm_turn2 must hit all 8 multimodal pages");
+    // Changed 2nd image matches only first 5 pages (text[0..127] + imgA[128..255] + text[256..319])!
+    CHECK_TRUE(pool.count_radix_prefix(mm_diff2.data(), static_cast<int64_t>(mm_diff2.size())) == 5,
+               "mm_diff2 must stop cleanly before changed imgB at page 5");
+    // Text-only prompt shares pages 0..1 (tokens 0..127) and stops cleanly before imgA at page 2!
+    CHECK_TRUE(pool.count_radix_prefix(text_only.data(), static_cast<int64_t>(text_only.size())) == 2,
+               "text-only prompt must match only shared text prefix before imgA");
+
+    // Evict slot 0 to idle (8 pages cached, 2 free -> requesting need=6 spills 4 tail pages to simulated Tier-1 RAM),
+    // then verify 2-pass restore brings all 8 multimodal pages back intact!
+    pool.release_from(0, 0, 0);
+    std::unordered_map<KvPageHashKey, int32_t, KvPageHashKeyHasher> ram_swap;
+    CHECK_TRUE(pool.evict_idle_cached(6, 0, [&](const KvPageHashKey& key, int32_t, int32_t page_idx, uint64_t) {
+        ram_swap[key] = page_idx;
+    }) == 4, "must spill 4 idle multimodal tail pages to RAM");
+    CHECK_TRUE(ram_swap.size() == 4, "4 multimodal pages recorded in RAM swap");
+
+    std::vector<KvPageHashKey> mm_keys;
+    pool.compute_prefix_keys(mm_turn2.data(), 512, mm_keys);
+    CHECK_TRUE(mm_keys.size() == 8, "mm_turn2 prefix has 8 keys");
+    int vram_hits = 0, ram_hits = 0;
+    for (int64_t p = 0; p < 8; ++p) {
+        if (pool.bind_cached_page(0, p, mm_keys[static_cast<size_t>(p)]) >= 0) {
+            ++vram_hits;
+        } else {
+            CHECK_TRUE(ram_swap.find(mm_keys[static_cast<size_t>(p)]) != ram_swap.end(),
+                       "missing VRAM multimodal page must exist in RAM swap");
+            bool was_cached = false;
+            const int32_t phys = pool.alloc_and_cache_page(0, p, mm_keys[static_cast<size_t>(p)], was_cached);
+            CHECK_TRUE(phys >= 0 && !was_cached, "multimodal RAM restore alloc failed");
+            ++ram_hits;
+        }
+    }
+    CHECK_TRUE(vram_hits == 4 && ram_hits == 4, "expected 4 VRAM hits + 4 RAM restores");
+    CHECK_TRUE(pool.count_radix_prefix(mm_turn2.data(), 512) == 8, "all 8 multimodal pages restored to Radix");
+    pool.release_from(0, 0, 0);
+    pool.evict_idle_cached(10, 0);
+    CHECK_TRUE(pool.free_pages() == 10 && pool.used_pages == 0, "multimodal pool drain must leak 0 pages");
+
+    // Verify NcImageCache Belady thrashing vs ample budget: 54 images of 1000 bf16 elems = 2000 B each.
+    {
+        constexpr int kNumImgs = 54;
+        std::vector<uint16_t> dummy(1000, 0x3C00u);
+        NcImageCache small_cache;
+        small_cache.budget = 39u * dummy.size() * sizeof(uint16_t); // holds 39 < 54
+        NcImageCache ample_cache;
+        ample_cache.budget = 100u * dummy.size() * sizeof(uint16_t); // holds 100 >= 54
+
+        for (int i = 0; i < kNumImgs; ++i) {
+            const uint64_t h = nc_bytes_hash(reinterpret_cast<const char*>(&i), sizeof(i));
+            small_cache.put(h, dummy, 1, /*persist=*/false);
+            ample_cache.put(h, dummy, 1, /*persist=*/false);
+        }
+        int small_hits = 0, ample_hits = 0;
+        for (int i = 0; i < kNumImgs; ++i) {
+            const uint64_t h = nc_bytes_hash(reinterpret_cast<const char*>(&i), sizeof(i));
+            if (small_cache.get(h)) ++small_hits;
+            else small_cache.put(h, dummy, 1, /*persist=*/false);
+            if (ample_cache.get(h)) ++ample_hits;
+            else ample_cache.put(h, dummy, 1, /*persist=*/false);
+        }
+        CHECK_TRUE(small_hits == 0, "under-sized LRU cache (<54 imgs) exhibits 0% hit rate (Belady thrashing)");
+        CHECK_TRUE(ample_hits == kNumImgs, "ample image cache (>=54 imgs) must achieve 100% hit rate");
+    }
+
+    std::printf("[PASS] test_multimodal_kv_cache_ids_and_ram_swap (id isolation, 8/8 hit, diff-img stop, RAM swap, Belady vs ample cache)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2356,6 +2476,7 @@ int main(int argc, char** argv) {
         {"test_direct_io_unaligned_parity", false, &test_direct_io_unaligned_parity},
         {"test_kv_pool_radix_lru_tail_eviction", false, &test_kv_pool_radix_lru_tail_eviction},
         {"test_kv_pool_ram_swap_and_pin_accounting", false, &test_kv_pool_ram_swap_and_pin_accounting},
+        {"test_multimodal_kv_cache_ids_and_ram_swap", false, &test_multimodal_kv_cache_ids_and_ram_swap},
         {"test_hip_vision_parity", true, &test_hip_vision_parity},
         {"test_hip_per_row_penalties_parity", true, &test_hip_per_row_penalties_parity},
         {"test_hip_iq3s_repack_parity", true, &test_hip_iq3s_repack_parity},

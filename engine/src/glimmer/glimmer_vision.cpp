@@ -1364,6 +1364,25 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
     return true;
 }
 
+bool GlimmerVision::predict_image_tokens(const std::string& image_path, int& out_tokens, std::string& err) const {
+    if (!loaded_) { err = "vision encoder not loaded"; return false; }
+    int img_w = 0, img_h = 0, img_c = 0;
+    if (!stbi_info(image_path.c_str(), &img_w, &img_h, &img_c) || img_w <= 0 || img_h <= 0) {
+        err = "failed to inspect image header: " + image_path;
+        return false;
+    }
+    const int P = impl_->patch_size;
+    const int M = impl_->merge_size;
+    const int align = P * M;
+    const int req = std::max(img_w, img_h);
+    const int S = std::max(align * 8, std::min(impl_->image_size, ((req + align - 1) / align) * align));
+    const int grid = S / P;
+    const int nx = grid / M;
+    const int ny = grid / M;
+    out_tokens = nx * ny;
+    return out_tokens > 0;
+}
+
 bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err,
                                       const std::function<bool()>& should_cancel) const {
     if (!loaded_) { err = "vision encoder not loaded"; return false; }

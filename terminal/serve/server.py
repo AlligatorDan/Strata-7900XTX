@@ -2698,12 +2698,13 @@ class StrataEngine:
                         if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[0])] == self.slot_prompt[0]):
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
                         solo_leg = (list(prompt), len(out), self.gen)
-                    elif getattr(self, "muse_engine", False) and self.batch and not has_muse_images:
+                    elif getattr(self, "muse_engine", False) and self.batch:
                         # Paged Glimmer solo GEN writes slot 0 and retains it (and snapshots prior slot 0 to Radix+SWA).
                         self.slot_held[0] = []
                         self.slot_used[0] = time.time()
-                        self.slot_prompt[0] = list(prompt)
-                        solo_leg = (list(prompt), len(out), self.gen)
+                        self.slot_prompt[0] = [] if has_muse_images else list(prompt)
+                        if not has_muse_images:
+                            solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -2763,6 +2764,8 @@ class StrataEngine:
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if has_muse_images:
+                        if getattr(self, "muse_engine", False) and self.batch and len(self.slot_used):
+                            self.slot_used[0] = time.time()
                         return
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         yielded_legs.append(self.last)
@@ -8284,6 +8287,8 @@ class Service:
                                 # Inkling's and Ling-3.2-Air's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
                                 # counts those (the prompt it really read): that is the prompt_tokens a client is told
                                 image_prompt_tokens = int(last.get("prompt_tokens") or 0)
+                                if getattr(self, "muse", False) and image_prompt_tokens > seen:
+                                    seen = image_prompt_tokens
                             record = ({
                                 "id": request_id,
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False

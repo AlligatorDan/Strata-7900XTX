@@ -723,6 +723,12 @@ struct GlimmerEngine::Impl {
     bool mmproj_keep_ram = true;
     std::unique_ptr<GlimmerVision> vision;
     NcImageCache image_cache;
+    struct MultimodalGenContext {
+        const std::vector<int32_t>* full_cache_ids = nullptr;
+        int pre_reused_tokens = 0;
+        bool allow_dflash = true;
+    };
+    MultimodalGenContext mm_gen_ctx{};
 
     int kMaxChunk = 256;
     int kv_splits_t1 = 64;
@@ -8286,6 +8292,375 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
     return true;
 }
 
+bool GlimmerEngine::inspect_image_for_cache(const std::string& image_path, uint64_t& out_hash,
+                                            int& out_tokens, std::string& err) const {
+    out_hash = 0;
+    out_tokens = 0;
+    if (!impl_->vision || !impl_->vision->loaded()) {
+        err = "no_mmproj";
+        return false;
+    }
+    if (!nc_file_hash(image_path, out_hash)) {
+        err = "failed to read image: " + image_path;
+        return false;
+    }
+    auto it = impl_->image_cache.map.find(out_hash);
+    if (it != impl_->image_cache.map.end() && it->second.tokens > 0) {
+        out_tokens = it->second.tokens;
+        return true;
+    }
+    return impl_->vision->predict_image_tokens(image_path, out_tokens, err);
+}
+
+int32_t GlimmerEngine::image_token_cache_id(uint64_t hash, int token_idx) const {
+    return static_cast<int32_t>(nc_image_id(hash, token_idx, impl_->model.cfg.vocab_size));
+}
+
+int GlimmerEngine::prepare_multimodal_prefix(const std::vector<int32_t>& cache_ids,
+                                             int max_tokens_hint, bool reuse_prefix,
+                                             bool& out_use_dflash) {
+    if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
+        throw std::runtime_error("Cannot run solo multimodal prefix reuse while batch slots are active");
+    }
+    out_use_dflash = impl_->model.df_cfg.enabled;
+    const int n_total = static_cast<int>(cache_ids.size());
+    int reused = 0;
+    if (reuse_prefix && n_total >= 2) {
+        if (impl_->paged_batch_active) {
+            reused = impl_->solo_paged_reuse_prefix(cache_ids, out_use_dflash);
+        } else if (!impl_->kv_corrupted && !impl_->cached_prompt.empty()) {
+            const int lim = std::min(n_total - 1, static_cast<int>(impl_->cached_prompt.size()));
+            while (reused < lim &&
+                   impl_->cached_prompt[static_cast<size_t>(reused)] == cache_ids[static_cast<size_t>(reused)]) {
+                ++reused;
+            }
+            if (reused > 0 && impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0) {
+                const int64_t earliest_target = std::max<int64_t>(
+                    0, static_cast<int64_t>(reused) + 1 - impl_->target_sw_win);
+                if (earliest_target < impl_->target_swa_oldest) reused = 0;
+            }
+            if (reused > 0 && out_use_dflash) {
+                const int64_t earliest_df = (impl_->draft_sw_win > 0)
+                    ? std::max<int64_t>(0, static_cast<int64_t>(n_total) + impl_->model.df_cfg.block_size - impl_->draft_sw_win)
+                    : 0;
+                const int64_t df_floor = std::max(impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
+                if (earliest_df < df_floor) {
+                    if (reused >= 2048) {
+                        out_use_dflash = false;
+                    } else {
+                        reused = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    impl_->cached_prompt.clear();
+    if (reused == 0) {
+        if (impl_->paged_batch_active) {
+            impl_->release_solo_paged_slot0();
+        }
+        impl_->target_swa_oldest = 0;
+        impl_->draft_kv_oldest = 0;
+        impl_->draft_kv_valid_from = 0;
+        impl_->kv_valid_end = 0;
+        impl_->kv_corrupted = false;
+    } else {
+        impl_->kv_valid_end = reused;
+        impl_->kv_corrupted = false;
+        std::fprintf(stderr, "[glimmer] multimodal prefix reuse: reused=%d/%d tokens (%.1f%%, dflash=%d)\n",
+                     reused, n_total, 100.0 * static_cast<double>(reused) / static_cast<double>(n_total),
+                     out_use_dflash ? 1 : 0);
+    }
+    const int need_toks = n_total + std::max(0, max_tokens_hint) +
+                          (out_use_dflash ? impl_->model.df_cfg.block_size : 0);
+    impl_->ensure_kv_mapped(need_toks);
+    return reused;
+}
+
+void GlimmerEngine::prefill_tokens_mm(const int32_t* token_ids, int T, int pos0,
+                                      int total_prompt_tokens, bool use_dflash,
+                                      const std::function<bool(int done, int total)>& on_chunk) {
+    if (T <= 0 || !token_ids) return;
+    if (pos0 < 0) throw std::invalid_argument("prefill_tokens_mm pos0 must be >= 0");
+    if (pos0 > 0) {
+        if (impl_->kv_corrupted) {
+            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+        }
+        if (pos0 > impl_->kv_valid_end) {
+            throw std::runtime_error("prefill_tokens_mm pos0 gap exceeds initialized KV extent");
+        }
+        if (impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0 &&
+            std::max<int64_t>(0, static_cast<int64_t>(pos0) + 1 - impl_->target_sw_win) < impl_->target_swa_oldest) {
+            throw std::runtime_error("prefill_tokens_mm pos0 needs SWA keys older than the live ring");
+        }
+    }
+    if (pos0 + T > impl_->max_ctx) {
+        throw std::runtime_error("prefill_tokens_mm exceeds max_context");
+    }
+    if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
+        throw std::runtime_error("Cannot run solo prefill_tokens_mm while batch slots are active");
+    }
+    Impl::CacheInvalidateGuard inv_guard(impl_.get());
+    impl_->cached_prompt.clear();
+    if (pos0 == 0) {
+        impl_->release_solo_paged_slot0();
+        impl_->target_swa_oldest = 0;
+        impl_->draft_kv_oldest = 0;
+        impl_->draft_kv_valid_from = 0;
+        impl_->kv_valid_end = 0;
+    }
+    impl_->ensure_kv_mapped(pos0 + T);
+    const bool df_on = use_dflash && impl_->model.df_cfg.enabled;
+    const int df_span = std::max(impl_->draft_sw_win, impl_->draft_kv_ring_cap);
+    const int tap_start_pos = (df_on && df_span > 0 && total_prompt_tokens > df_span)
+                                  ? (total_prompt_tokens - df_span)
+                                  : 0;
+    const int chunk_cap = impl_->solo_prefill_chunk_cap();
+    for (int off = 0; off < T; off += chunk_cap) {
+        const int chunk = std::min(chunk_cap, T - off);
+        const bool need_taps = df_on && (pos0 + off + chunk > tap_start_pos);
+        if (df_on && !need_taps) {
+            impl_->draft_kv_valid_from = std::max(
+                impl_->draft_kv_valid_from, static_cast<int64_t>(pos0 + off + chunk));
+        }
+        impl_->forward_target(token_ids + off, chunk, pos0 + off, LogitMode::None, need_taps);
+        if (need_taps) {
+            impl_->ingest_draft_taps(chunk, pos0 + off);
+        }
+#ifdef _WIN32
+        {
+            const int td = impl_->model.num_gpus - 1;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+            if (need_taps && impl_->model.draft_device != td) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
+            }
+            if (on_chunk && !on_chunk(off + chunk, T)) {
+                impl_->kv_valid_end = pos0 + off + chunk;
+                inv_guard.disarm();
+                return;
+            }
+        }
+#else
+        if (on_chunk) {
+            const int td = impl_->model.num_gpus - 1;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+            if (need_taps && impl_->model.draft_device != td) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
+            }
+            if (!on_chunk(off + chunk, T)) {
+                impl_->kv_valid_end = pos0 + off + chunk;
+                inv_guard.disarm();
+                return;
+            }
+        }
+#endif
+    }
+    if (pos0 == 0) impl_->kv_corrupted = false;
+    impl_->kv_valid_end = pos0 + T;
+    inv_guard.disarm();
+}
+
+bool GlimmerEngine::encode_and_ingest_image_slice(const std::string& image_path, int pos0, int skip_tokens,
+                                                  int& out_total_tokens, std::string& err,
+                                                  const std::function<bool(int done, int total)>& on_chunk,
+                                                  const std::function<bool()>& should_cancel,
+                                                  int total_prompt_tokens, bool use_dflash) {
+    if (!impl_->vision || !impl_->vision->loaded()) {
+        err = "no_mmproj";
+        return false;
+    }
+    if (skip_tokens < 0) {
+        err = "skip_tokens must be >= 0";
+        return false;
+    }
+    if (impl_->kv_corrupted && pos0 > 0) {
+        throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+    }
+
+    auto ingest_slice = [&](const float* emb_all, int total_toks) -> bool {
+        if (skip_tokens > total_toks) {
+            err = "image slice skip_tokens exceeds encoded token count";
+            return false;
+        }
+        out_total_tokens = total_toks;
+        const int rem = total_toks - skip_tokens;
+        if (rem <= 0) return true;
+        const size_t dim = static_cast<size_t>(impl_->model.cfg.n_embd);
+        const float* emb_f32 = emb_all + static_cast<size_t>(skip_tokens) * dim;
+
+        if (pos0 < 0) throw std::invalid_argument("encode_and_ingest_image_slice pos0 must be >= 0");
+        if (pos0 > 0) {
+            if (impl_->kv_corrupted) {
+                throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+            }
+            if (pos0 > impl_->kv_valid_end) {
+                throw std::runtime_error("encode_and_ingest_image_slice pos0 gap exceeds initialized KV extent");
+            }
+            if (impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0 &&
+                std::max<int64_t>(0, static_cast<int64_t>(pos0) + 1 - impl_->target_sw_win) < impl_->target_swa_oldest) {
+                throw std::runtime_error("encode_and_ingest_image_slice pos0 needs SWA keys older than the live ring");
+            }
+        }
+        if (pos0 + rem > impl_->max_ctx) {
+            throw std::runtime_error("encode_and_ingest_image_slice exceeds max_context");
+        }
+        if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
+            throw std::runtime_error("Cannot run solo image ingest while batch slots are active");
+        }
+        Impl::CacheInvalidateGuard inv_guard(impl_.get());
+        impl_->cached_prompt.clear();
+        if (pos0 == 0) {
+            impl_->release_solo_paged_slot0();
+            impl_->target_swa_oldest = 0;
+            impl_->draft_kv_oldest = 0;
+            impl_->draft_kv_valid_from = 0;
+            impl_->kv_valid_end = 0;
+        }
+        impl_->ensure_kv_mapped(pos0 + rem);
+        const bool df_on = use_dflash && impl_->model.df_cfg.enabled;
+        const int df_span = std::max(impl_->draft_sw_win, impl_->draft_kv_ring_cap);
+        const int tap_start_pos = (df_on && df_span > 0 && total_prompt_tokens > df_span)
+                                      ? (total_prompt_tokens - df_span)
+                                      : 0;
+        const int chunk_cap = impl_->solo_prefill_chunk_cap();
+        for (int off = 0; off < rem; off += chunk_cap) {
+            const int chunk = std::min(chunk_cap, rem - off);
+            const bool need_taps = df_on && (pos0 + off + chunk > tap_start_pos);
+            if (df_on && !need_taps) {
+                impl_->draft_kv_valid_from = std::max(
+                    impl_->draft_kv_valid_from, static_cast<int64_t>(pos0 + off + chunk));
+            }
+            impl_->forward_target_embeddings(
+                emb_f32 + static_cast<size_t>(off) * dim,
+                chunk, pos0 + off, LogitMode::None, need_taps);
+            if (need_taps) {
+                impl_->ingest_draft_taps(chunk, pos0 + off);
+            }
+#ifdef _WIN32
+            {
+                const int td = impl_->model.num_gpus - 1;
+                GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+                if (need_taps && impl_->model.draft_device != td) {
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
+                }
+                if (on_chunk && !on_chunk(off + chunk, rem)) {
+                    impl_->kv_valid_end = pos0 + off + chunk;
+                    inv_guard.disarm();
+                    return true;
+                }
+            }
+#else
+            if (on_chunk) {
+                const int td = impl_->model.num_gpus - 1;
+                GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+                if (need_taps && impl_->model.draft_device != td) {
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
+                }
+                if (!on_chunk(off + chunk, rem)) {
+                    impl_->kv_valid_end = pos0 + off + chunk;
+                    inv_guard.disarm();
+                    return true;
+                }
+            }
+#endif
+        }
+        if (pos0 == 0) impl_->kv_corrupted = false;
+        impl_->kv_valid_end = pos0 + rem;
+        inv_guard.disarm();
+        return true;
+    };
+
+    uint64_t hash = 0;
+    const bool have_hash = nc_file_hash(image_path, hash);
+    const int dim = impl_->vision->proj_dim();
+    if (have_hash) {
+        const int dh0 = impl_->image_cache.disk_hits;
+        if (const auto* hit = impl_->image_cache.get(hash)) {
+            if (dim == impl_->model.cfg.n_embd && hit->tokens > 0 &&
+                hit->bf16.size() == static_cast<size_t>(hit->tokens) * static_cast<size_t>(dim)) {
+                std::vector<float> emb(hit->bf16.size());
+                for (size_t i = 0; i < hit->bf16.size(); ++i) {
+                    const uint32_t bits = static_cast<uint32_t>(hit->bf16[i]) << 16;
+                    std::memcpy(&emb[i], &bits, sizeof(float));
+                }
+                const bool from_disk = (impl_->image_cache.disk_hits > dh0);
+                std::fprintf(stderr, "[glimmer] image cache hit (%s): hash=%016llx tokens=%d\n",
+                             from_disk ? "disk" : "ram",
+                             static_cast<unsigned long long>(hash), hit->tokens);
+                return ingest_slice(emb.data(), hit->tokens);
+            }
+        }
+    }
+    VisionImageResult res;
+    if (!impl_->vision->encode_image_file(image_path, res, err, should_cancel)) return false;
+    if (res.proj_dim != impl_->model.cfg.n_embd) {
+        err = "mmproj proj_dim mismatch: got " + std::to_string(res.proj_dim) +
+              " expected " + std::to_string(impl_->model.cfg.n_embd);
+        return false;
+    }
+    if (have_hash && res.n_tokens > 0 && !res.emb.empty()) {
+        std::vector<uint16_t> bf16(res.emb.size());
+        for (size_t i = 0; i < res.emb.size(); ++i) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &res.emb[i], sizeof(float));
+            bf16[i] = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+        }
+        impl_->image_cache.put(hash, bf16, res.n_tokens, true);
+    }
+    return ingest_slice(res.emb.data(), res.n_tokens);
+}
+
+void GlimmerEngine::preserve_multimodal_partial(const std::vector<int32_t>& cache_ids, int valid_pos) {
+    const int keep = std::min(valid_pos, static_cast<int>(cache_ids.size()));
+    if (keep < 64) {
+        impl_->invalidate_cache();
+        return;
+    }
+    if (impl_->paged_batch_active) {
+        std::vector<int32_t> partial(cache_ids.begin(), cache_ids.begin() + keep);
+        impl_->retain_solo_paged_slot0(partial, {}, keep, /*use_dflash=*/false);
+        if (impl_->radix_reuse_enabled && keep >= 256) {
+            impl_->snapshot_slot_tail_to_host(0);
+        }
+        impl_->kv_corrupted = false;
+    } else {
+        impl_->cached_prompt.assign(cache_ids.begin(), cache_ids.begin() + keep);
+        impl_->kv_valid_end = keep;
+        impl_->kv_corrupted = false;
+    }
+}
+
+std::vector<int32_t> GlimmerEngine::generate_multimodal(
+    const std::vector<int32_t>& tail_prompt_ids,
+    const std::vector<int32_t>& full_cache_ids,
+    int pos0, int reused_tokens, bool use_dflash,
+    int max_tokens, const SampleOptions& opts,
+    RunStats& stats,
+    const std::function<bool(const std::vector<int32_t>&)>& on_delta,
+    const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
+    const std::vector<int32_t>* penalty_prompt_override) {
+    struct MmCtxGuard {
+        Impl* impl = nullptr;
+        ~MmCtxGuard() {
+            if (impl) impl->mm_gen_ctx = Impl::MultimodalGenContext{};
+        }
+    } guard{impl_.get()};
+    impl_->mm_gen_ctx.full_cache_ids = &full_cache_ids;
+    impl_->mm_gen_ctx.pre_reused_tokens = reused_tokens;
+    impl_->mm_gen_ctx.allow_dflash = use_dflash;
+    return this->generate(tail_prompt_ids, max_tokens, opts, /*reuse_prefix=*/false, stats,
+                          on_delta, pos0, on_prefill, penalty_prompt_override);
+}
+
 void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
                                    const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !token_ids) return;
@@ -8595,7 +8970,13 @@ std::vector<int32_t> GlimmerEngine::generate(
         throw std::runtime_error("Cannot run solo generate while batch slots are active");
     }
 
-    bool use_dflash = impl_->model.df_cfg.enabled;
+    const auto mm_ctx = impl_->mm_gen_ctx;
+    const std::vector<int32_t>& cache_prompt_ref =
+        (mm_ctx.full_cache_ids != nullptr) ? *mm_ctx.full_cache_ids : prompt_ids;
+    const int cache_prompt_len = static_cast<int>(cache_prompt_ref.size());
+    const bool retain_this = (pos0_override < 0) || (mm_ctx.full_cache_ids != nullptr);
+
+    bool use_dflash = impl_->model.df_cfg.enabled && mm_ctx.allow_dflash;
     const bool pen_on = opts.penalties_active();
     const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
@@ -8632,8 +9013,8 @@ std::vector<int32_t> GlimmerEngine::generate(
     }
 
     stats = RunStats{};
-    stats.prompt_tokens = n_prompt;
-    stats.cached_tokens = cached;
+    stats.prompt_tokens = (mm_ctx.full_cache_ids != nullptr) ? cache_prompt_len : n_prompt;
+    stats.cached_tokens = (mm_ctx.full_cache_ids != nullptr) ? mm_ctx.pre_reused_tokens : cached;
     const double t_setup_done = now_sec();
     stats.setup_s = t_setup_done - t_start;
 
@@ -8643,8 +9024,9 @@ std::vector<int32_t> GlimmerEngine::generate(
     const bool prof = impl_->prof_rounds;
     double prof_pp_target_s = 0.0, prof_pp_taps_s = 0.0;
     int pos = (pos0_override >= 0) ? pos0_override : cached;
-    const int tap_start_pos = (use_dflash && impl_->draft_sw_win > 0)
-        ? std::max(0, start_pos + n_prompt - impl_->draft_sw_win)
+    const int df_span = std::max(impl_->draft_sw_win, impl_->draft_kv_ring_cap);
+    const int tap_start_pos = (use_dflash && df_span > 0)
+        ? std::max(0, start_pos + n_prompt - df_span)
         : 0;
 
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
@@ -8687,8 +9069,14 @@ std::vector<int32_t> GlimmerEngine::generate(
                 const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
                 if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
                     if (impl_->paged_batch_active) {
-                        if (pos0_override < 0 && pos > 0) {
-                            impl_->retain_solo_paged_slot0(prompt_ids, {}, pos, /*use_dflash=*/false);
+                        if (retain_this && pos > 0) {
+                            const int keep_n = std::min(pos, cache_prompt_len);
+                            if (keep_n == cache_prompt_len) {
+                                impl_->retain_solo_paged_slot0(cache_prompt_ref, {}, pos, /*use_dflash=*/false);
+                            } else {
+                                std::vector<int32_t> partial(cache_prompt_ref.begin(), cache_prompt_ref.begin() + keep_n);
+                                impl_->retain_solo_paged_slot0(partial, {}, keep_n, /*use_dflash=*/false);
+                            }
                         } else {
                             impl_->release_solo_paged_slot0();
                         }
@@ -8730,17 +9118,18 @@ std::vector<int32_t> GlimmerEngine::generate(
 
     // On a paged server, publish prompt pages and snapshot slot 0's prompt-end SWA+DFlash tail
     // BEFORE decode starts advancing pos and overwriting slot 0's SWA ring!
-    if (impl_->paged_batch_active && pos0_override < 0 && n_prompt >= 64) {
-        impl_->kv_pool.publish_radix_prefix(0, prompt_ids.data(), n_prompt);
-        if (impl_->radix_reuse_enabled && n_prompt >= 512 && (n_prompt / 64) > (cached / 64)) {
+    if (impl_->paged_batch_active && retain_this && cache_prompt_len >= 64 && pos == cache_prompt_len) {
+        impl_->kv_pool.publish_radix_prefix(0, cache_prompt_ref.data(), cache_prompt_len);
+        if (impl_->radix_reuse_enabled && cache_prompt_len >= 512 &&
+            (cache_prompt_len / 64) > (stats.cached_tokens / 64)) {
             auto& st0 = impl_->batch_slots_state[0];
-            st0.all_tokens = prompt_ids;
-            st0.pos = n_prompt;
-            st0.df_pos = n_prompt;
+            st0.all_tokens = cache_prompt_ref;
+            st0.pos = cache_prompt_len;
+            st0.df_pos = cache_prompt_len;
             st0.df_ready = use_dflash;
             st0.swa_oldest = std::max<int64_t>(
                 impl_->target_swa_oldest,
-                std::max<int64_t>(0, static_cast<int64_t>(n_prompt) - impl_->batch_swa_cap));
+                std::max<int64_t>(0, static_cast<int64_t>(cache_prompt_len) - impl_->batch_swa_cap));
             impl_->snapshot_slot_tail_to_host(0);
         }
     }
@@ -8790,16 +9179,20 @@ std::vector<int32_t> GlimmerEngine::generate(
     stats.rounds = 1;
 
     if (on_delta && !on_delta({tok})) {
-        if (pos0_override < 0 && !impl_->paged_batch_active) {
-            impl_->cached_prompt = prompt_ids;
-        } else if (pos0_override < 0 && impl_->paged_batch_active) {
-            impl_->retain_solo_paged_slot0(prompt_ids, generated, pos, use_dflash);
+        if (retain_this && !impl_->paged_batch_active) {
+            impl_->cached_prompt = cache_prompt_ref;
+            impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+        } else if (retain_this && impl_->paged_batch_active) {
+            impl_->retain_solo_paged_slot0(cache_prompt_ref, generated, pos, use_dflash);
+            impl_->cached_prompt.clear();
+            impl_->kv_valid_end = 0;
         } else {
             impl_->release_solo_paged_slot0();
             impl_->cached_prompt.clear();
             impl_->target_swa_oldest = 0;
             impl_->draft_kv_oldest = 0;
             impl_->draft_kv_valid_from = 0;
+            impl_->kv_valid_end = 0;
         }
         stats.generated_tokens = static_cast<int>(generated.size());
         stats.wall_s = now_sec() - t_start;
@@ -8819,7 +9212,11 @@ std::vector<int32_t> GlimmerEngine::generate(
     // Decoupled Suffix Lookahead: runs cleanly at BOTH greedy AND T>0 (exact one-hot Leviathan OR ZE)!
     const bool suffix_active = impl_->use_suffix;
     if (suffix_active) {
-        impl_->suffix.reset(prompt_ids, tok);
+        impl_->suffix.reset(
+            (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
+                ? *penalty_prompt_override
+                : prompt_ids,
+            tok);
     }
 
     auto emit_one_width1 = [&](bool capture_taps) -> bool {
@@ -9187,12 +9584,14 @@ std::vector<int32_t> GlimmerEngine::generate(
         }
     }
 
-    if (pos0_override < 0 && !impl_->paged_batch_active) {
-        impl_->cached_prompt = prompt_ids;
-        impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+    if (retain_this && !impl_->paged_batch_active) {
+        impl_->cached_prompt = cache_prompt_ref;
+        if (generated.size() > 1) {
+            impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+        }
         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
-    } else if (pos0_override < 0 && impl_->paged_batch_active) {
-        impl_->retain_solo_paged_slot0(prompt_ids, generated, pos, use_dflash);
+    } else if (retain_this && impl_->paged_batch_active) {
+        impl_->retain_solo_paged_slot0(cache_prompt_ref, generated, pos, use_dflash);
         impl_->cached_prompt.clear();
         impl_->kv_valid_end = 0;
     } else {

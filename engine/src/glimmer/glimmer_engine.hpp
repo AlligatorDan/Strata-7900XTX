@@ -154,6 +154,50 @@ public:
                                  const std::function<bool(int done, int total)>& on_chunk = nullptr,
                                  const std::function<bool()>& should_cancel = nullptr);
 
+#if defined(STRATA_GLIMMER_HIP)
+    // Header-only image inspection: computes content hash and projected token count (RAM cache hit or stbi_info)
+    // without running the vision encoder, enabling prefix matching before encoding any cached image.
+    bool inspect_image_for_cache(const std::string& image_path, uint64_t& out_hash,
+                                 int& out_tokens, std::string& err) const;
+
+    // Deterministic out-of-vocab cache identity token ID for vision token `token_idx` of image `hash`.
+    int32_t image_token_cache_id(uint64_t hash, int token_idx) const;
+
+    // Match & bind the longest cached multimodal prefix (retained slot, Radix + SWA/DFlash snapshot + Tier-1 RAM swap,
+    // or non-paged solo cached_prompt). Prepares kv_valid_end = reused and sets out_use_dflash.
+    int prepare_multimodal_prefix(const std::vector<int32_t>& cache_ids,
+                                  int max_tokens_hint, bool reuse_prefix,
+                                  bool& out_use_dflash);
+
+    // Prefill text tokens inside a multimodal prompt, skipping DFlash tap ingestion before the trailing draft window.
+    void prefill_tokens_mm(const int32_t* token_ids, int T, int pos0,
+                           int total_prompt_tokens, bool use_dflash,
+                           const std::function<bool(int done, int total)>& on_chunk = nullptr);
+
+    // Encode (or hit RAM/disk image cache) an image and ingest only embeddings [skip_tokens .. total_tokens - 1]
+    // at `pos0`, skipping DFlash tap ingestion before the trailing draft window.
+    bool encode_and_ingest_image_slice(const std::string& image_path, int pos0, int skip_tokens,
+                                       int& out_total_tokens, std::string& err,
+                                       const std::function<bool(int done, int total)>& on_chunk = nullptr,
+                                       const std::function<bool()>& should_cancel = nullptr,
+                                       int total_prompt_tokens = 0, bool use_dflash = true);
+
+    // Preserve partial multimodal prefill [0 .. valid_pos) on cancel so retry resumes instead of restarting from 0.
+    void preserve_multimodal_partial(const std::vector<int32_t>& cache_ids, int valid_pos);
+
+    // Solo generation for the final text tail of a multimodal prompt, retaining the full expanded `full_cache_ids`
+    // + generated tokens in slot 0 / Radix / SWA+DFlash snapshot (or cached_prompt when non-paged).
+    std::vector<int32_t> generate_multimodal(
+        const std::vector<int32_t>& tail_prompt_ids,
+        const std::vector<int32_t>& full_cache_ids,
+        int pos0, int reused_tokens, bool use_dflash,
+        int max_tokens, const SampleOptions& opts,
+        RunStats& stats,
+        const std::function<bool(const std::vector<int32_t>&)>& on_delta = nullptr,
+        const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill = nullptr,
+        const std::vector<int32_t>* penalty_prompt_override = nullptr);
+#endif
+
     // Invalidate cached prompt prefix.
     void invalidate_cache();
 
