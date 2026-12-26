@@ -1776,6 +1776,7 @@ __device__ __forceinline__ void q81_dot_q3k(const uint8_t* const (&wr)[R], int n
                                             const Q81Block* xq, int nb32, int nc, int lane,
                                             int k_start, int k_step, float (&acc)[R][NC]) {
     const int h = lane >> 4, u = lane & 15, n = u >> 3, up = u & 7, sub = up >> 2;
+    const uint32_t n_sh = static_cast<uint32_t>(n) << 2;
     #pragma unroll 1
     for (int sb0 = 0; sb0 < nsb; sb0 += k_step * 2) {
         const int sb = sb0 + k_start * 2 + h;
@@ -1787,18 +1788,20 @@ __device__ __forceinline__ void q81_dot_q3k(const uint8_t* const (&wr)[R], int n
                 const uint8_t* p = wr[r] + (size_t)110u * sb;
                 const uint32_t hmw = pdl::ld_cs_u32_a2(p + 4 * up);
                 const uint32_t qsw = pdl::ld_cs_u32_a2(p + 32 + 32 * n + 4 * up);
+                const uint32_t scw0 = pdl::ld_cs_u32_a2(p + 96);
+                const uint32_t scw1 = pdl::ld_cs_u32_a2(p + 100);
+                const uint32_t scwh = pdl::ld_cs_u32_a2(p + 104);
+                const uint32_t sw_a = ((scw0 >> n_sh) & 0x0F0F0F0Fu) | (((scwh >> n_sh) & 0x03030303u) << 4);
+                const uint32_t sw_b = ((scw1 >> n_sh) & 0x0F0F0F0Fu) | (((scwh >> (n_sh + 2u)) & 0x03030303u) << 4);
                 d[r] = pdl::ld_cs_f16_f32(p + 108);
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     const uint32_t lo2 = (qsw >> (2 * k)) & 0x03030303u;
                     const uint32_t hb  = (hmw >> (4 * n + k)) & 0x01010101u;
                     qv[r][k] = (int)(lo2 | (((~hb) & 0x01010101u) * 0xFCu));
-                    const int t = 8 * n + 2 * k + sub;
-                    const uint8_t sb_lo = pdl::ld_cs_u8(p + 96 + (t & 7));
-                    const uint8_t sb_hi = pdl::ld_cs_u8(p + 104 + (t & 3));
-                    const int lo4 = (t < 8) ? (sb_lo & 15) : (sb_lo >> 4);
-                    const int hi2 = (sb_hi >> (2 * (t >> 2))) & 3;
-                    sc[r][k] = (lo4 | (hi2 << 4)) - 32;
+                    const uint32_t sw = (k < 2) ? sw_a : sw_b;
+                    const int bi = ((k & 1) << 1) + sub;
+                    sc[r][k] = static_cast<int>((sw >> (8 * bi)) & 0xFFu) - 32;
                 }
             }
             const int blk = 8 * sb + 4 * n;
@@ -2526,7 +2529,13 @@ __device__ __forceinline__ void q81_dot_iq3s(const uint8_t* const (&wr)[R], int 
     }
 }
 
-// 4-superblock/warp aligned 32-bit ld.global.cs IQ4_XS (136B/256w): zero redundant scale or qs loads.
+// 4-superblock/warp streaming ld_cs_u32 x4 IQ4_XS / RP_Q4_IQ3S / RP_Q4_IQ3XXS (zero L1/L2 weight pollution!).
+__device__ __forceinline__ uint4 ld_cs_u128_a8(const void* p) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    return make_uint4(pdl::ld_cs_u32(b + 0u), pdl::ld_cs_u32(b + 4u),
+                      pdl::ld_cs_u32(b + 8u), pdl::ld_cs_u32(b + 12u));
+}
+
 template <int NC, int R>
 __device__ __forceinline__ void q81_dot_iq4xs(const uint8_t* const (&wr)[R], int nsb,
                                               const Q81Block* xq, int nb32, int nc, int lane,
@@ -2538,7 +2547,7 @@ __device__ __forceinline__ void q81_dot_iq4xs(const uint8_t* const (&wr)[R], int
     for (int sb0 = 0; sb0 < nsb; sb0 += k_step * 4) {
         const int sb = sb0 + k_start * 4 + sbl;
         const bool ok = (sb < nsb);
-        uint32_t qv[R][4];
+        uint4 qv[R];
         float dl[R];
         #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -2552,11 +2561,7 @@ __device__ __forceinline__ void q81_dot_iq4xs(const uint8_t* const (&wr)[R], int
                 const uint32_t sh = h0 >> 16;
                 const int ls = static_cast<int>(((sl >> (4 * ib)) & 15u) | (((sh >> (2 * ib)) & 3u) << 4));
                 dl[r] = d * static_cast<float>(ls - 32);
-                const uint8_t* qp = p + 8u + (size_t)ib * 16u;
-                qv[r][0] = pdl::ld_cs_u32(qp + 0u);
-                qv[r][1] = pdl::ld_cs_u32(qp + 4u);
-                qv[r][2] = pdl::ld_cs_u32(qp + 8u);
-                qv[r][3] = pdl::ld_cs_u32(qp + 12u);
+                qv[r] = ld_cs_u128_a8(p + 8u + (size_t)ib * 16u);
             }
         }
         if (ok) {
@@ -2571,14 +2576,18 @@ __device__ __forceinline__ void q81_dot_iq4xs(const uint8_t* const (&wr)[R], int
                     const int a4 = pdl::ld_act(xq32 + 4), a5 = pdl::ld_act(xq32 + 5), a6 = pdl::ld_act(xq32 + 6), a7 = pdl::ld_act(xq32 + 7);
                     #pragma unroll
                     for (int r = 0; r < R; ++r) {
-                        int isum = GLIMMER_DP4A(static_cast<int>(kq_unpack_iq4nl_4(qv[r][0], false)), a0, 0);
-                        isum = GLIMMER_DP4A(static_cast<int>(kq_unpack_iq4nl_4(qv[r][1], false)), a1, isum);
-                        isum = GLIMMER_DP4A(static_cast<int>(kq_unpack_iq4nl_4(qv[r][2], false)), a2, isum);
-                        isum = GLIMMER_DP4A(static_cast<int>(kq_unpack_iq4nl_4(qv[r][3], false)), a3, isum);
-                        isum = GLIMMER_DP4A(static_cast<int>(kq_unpack_iq4nl_4(qv[r][0], true)), a4, isum);
-                        isum = GLIMMER_DP4A(static_cast<int>(kq_unpack_iq4nl_4(qv[r][1], true)), a5, isum);
-                        isum = GLIMMER_DP4A(static_cast<int>(kq_unpack_iq4nl_4(qv[r][2], true)), a6, isum);
-                        isum = GLIMMER_DP4A(static_cast<int>(kq_unpack_iq4nl_4(qv[r][3], true)), a7, isum);
+                        const int2 v0 = hip_dev::iq4_lut16(qv[r].x);
+                        const int2 v1 = hip_dev::iq4_lut16(qv[r].y);
+                        const int2 v2 = hip_dev::iq4_lut16(qv[r].z);
+                        const int2 v3 = hip_dev::iq4_lut16(qv[r].w);
+                        int isum = GLIMMER_DP4A(v0.x, a0, 0);
+                        isum = GLIMMER_DP4A(v1.x, a1, isum);
+                        isum = GLIMMER_DP4A(v2.x, a2, isum);
+                        isum = GLIMMER_DP4A(v3.x, a3, isum);
+                        isum = GLIMMER_DP4A(v0.y, a4, isum);
+                        isum = GLIMMER_DP4A(v1.y, a5, isum);
+                        isum = GLIMMER_DP4A(v2.y, a6, isum);
+                        isum = GLIMMER_DP4A(v3.y, a7, isum);
                         acc[r][j] = fmaf(q81_i32_to_f32(isum), dl[r] * da, acc[r][j]);
                     }
                 }
@@ -3210,7 +3219,7 @@ __device__ __forceinline__ void q81_dot_rp_q4_iq3s(const uint8_t* const (&wr)[R]
         const int sb = sb0 + k_start * 4 + sbl;
         if (sb < nsb) {
             const int blk = (sb << 3) + ib;
-            uint32_t q0[R], q1[R], q2[R], q3[R];
+            uint4 qv[R];
             float dl[R];
             #pragma unroll
             for (int r = 0; r < R; ++r) {
@@ -3218,11 +3227,7 @@ __device__ __forceinline__ void q81_dot_rp_q4_iq3s(const uint8_t* const (&wr)[R]
                 const float d = pdl::ld_cs_f16_f32(p + 132u);
                 const uint32_t sc8 = pdl::ld_cs_u32(p + 128u);
                 dl[r] = d * static_cast<float>(1 + 2 * static_cast<int>((sc8 >> (4 * ib)) & 0x0Fu));
-                const uint8_t* qp = p + (size_t)(ib * 16);
-                q0[r] = pdl::ld_cs_u32(qp + 0u);
-                q1[r] = pdl::ld_cs_u32(qp + 4u);
-                q2[r] = pdl::ld_cs_u32(qp + 8u);
-                q3[r] = pdl::ld_cs_u32(qp + 12u);
+                qv[r] = ld_cs_u128_a8(p + (size_t)(ib * 16));
             }
             #pragma unroll
             for (int j = 0; j < NC; ++j) {
@@ -3233,19 +3238,22 @@ __device__ __forceinline__ void q81_dot_rp_q4_iq3s(const uint8_t* const (&wr)[R]
                     int a[8];
                     #pragma unroll
                     for (int k = 0; k < 8; ++k) a[k] = pdl::ld_act(xq32 + k);
-                    auto q4_to_s8 = [](uint32_t u) -> int {
-                        return hip_dev::vsub4(static_cast<int>((u & 0x0F0F0F0Fu) << 1), 0x0F0F0F0F);
+                    auto q4_lo_s8 = [](uint32_t u) -> int {
+                        return static_cast<int>((((u << 1) & 0x1E1E1E1Eu) + 0x71717171u) ^ 0x80808080u);
+                    };
+                    auto q4_hi_s8 = [](uint32_t u) -> int {
+                        return static_cast<int>((((u >> 3) & 0x1E1E1E1Eu) + 0x71717171u) ^ 0x80808080u);
                     };
                     #pragma unroll
                     for (int r = 0; r < R; ++r) {
-                        int isum = GLIMMER_DP4A(q4_to_s8(q0[r]), a[0], 0);
-                        isum = GLIMMER_DP4A(q4_to_s8(q1[r]), a[1], isum);
-                        isum = GLIMMER_DP4A(q4_to_s8(q2[r]), a[2], isum);
-                        isum = GLIMMER_DP4A(q4_to_s8(q3[r]), a[3], isum);
-                        isum = GLIMMER_DP4A(q4_to_s8(q0[r] >> 4), a[4], isum);
-                        isum = GLIMMER_DP4A(q4_to_s8(q1[r] >> 4), a[5], isum);
-                        isum = GLIMMER_DP4A(q4_to_s8(q2[r] >> 4), a[6], isum);
-                        isum = GLIMMER_DP4A(q4_to_s8(q3[r] >> 4), a[7], isum);
+                        int isum = GLIMMER_DP4A(q4_lo_s8(qv[r].x), a[0], 0);
+                        isum = GLIMMER_DP4A(q4_lo_s8(qv[r].y), a[1], isum);
+                        isum = GLIMMER_DP4A(q4_lo_s8(qv[r].z), a[2], isum);
+                        isum = GLIMMER_DP4A(q4_lo_s8(qv[r].w), a[3], isum);
+                        isum = GLIMMER_DP4A(q4_hi_s8(qv[r].x), a[4], isum);
+                        isum = GLIMMER_DP4A(q4_hi_s8(qv[r].y), a[5], isum);
+                        isum = GLIMMER_DP4A(q4_hi_s8(qv[r].z), a[6], isum);
+                        isum = GLIMMER_DP4A(q4_hi_s8(qv[r].w), a[7], isum);
                         acc[r][j] = fmaf(dl[r] * da, q81_i32_to_f32(isum), acc[r][j]);
                     }
                 }
@@ -3265,7 +3273,7 @@ __device__ __forceinline__ void q81_dot_rp_q4_iq3xxs(const uint8_t* const (&wr)[
         const int sb = sb0 + k_start * 4 + sbl;
         if (sb < nsb) {
             const int blk = (sb << 3) + ib;
-            uint32_t q0[R], q1[R], q2[R], q3[R];
+            uint4 qv[R];
             float dl[R];
             #pragma unroll
             for (int r = 0; r < R; ++r) {
@@ -3273,11 +3281,7 @@ __device__ __forceinline__ void q81_dot_rp_q4_iq3xxs(const uint8_t* const (&wr)[
                 const float d = pdl::ld_cs_f16_f32(p + 132u);
                 const uint32_t sc8 = pdl::ld_cs_u32(p + 128u);
                 dl[r] = d * (0.5f + static_cast<float>((sc8 >> (4 * ib)) & 0x0Fu));
-                const uint8_t* qp = p + (size_t)(ib * 16);
-                q0[r] = pdl::ld_cs_u32(qp + 0u);
-                q1[r] = pdl::ld_cs_u32(qp + 4u);
-                q2[r] = pdl::ld_cs_u32(qp + 8u);
-                q3[r] = pdl::ld_cs_u32(qp + 12u);
+                qv[r] = ld_cs_u128_a8(p + (size_t)(ib * 16));
             }
             #pragma unroll
             for (int j = 0; j < NC; ++j) {
@@ -3290,10 +3294,10 @@ __device__ __forceinline__ void q81_dot_rp_q4_iq3xxs(const uint8_t* const (&wr)[
                     for (int k = 0; k < 8; ++k) a[k] = pdl::ld_act(xq32 + k);
                     #pragma unroll
                     for (int r = 0; r < R; ++r) {
-                        const int2 v0 = hip_dev::iq3xxs_lut16(q0[r]);
-                        const int2 v1 = hip_dev::iq3xxs_lut16(q1[r]);
-                        const int2 v2 = hip_dev::iq3xxs_lut16(q2[r]);
-                        const int2 v3 = hip_dev::iq3xxs_lut16(q3[r]);
+                        const int2 v0 = hip_dev::iq3xxs_lut16(qv[r].x);
+                        const int2 v1 = hip_dev::iq3xxs_lut16(qv[r].y);
+                        const int2 v2 = hip_dev::iq3xxs_lut16(qv[r].z);
+                        const int2 v3 = hip_dev::iq3xxs_lut16(qv[r].w);
                         int isum = GLIMMER_DP4A(v0.x, a[0], 0);
                         isum = GLIMMER_DP4A(v1.x, a[1], isum);
                         isum = GLIMMER_DP4A(v2.x, a[2], isum);
@@ -3893,6 +3897,20 @@ void launch_glimmer_gemv_q8_1_t(const uint8_t* W, const Q81Block* X, float* Y,
                 }
             }
         } else if (tc == 1) {
+            constexpr bool kA1bEligible =
+                (QT == NcQuantType::RP_Q4_IQ3S || QT == NcQuantType::RP_Q4_IQ3XXS ||
+                 QT == NcQuantType::IQ4_XS || QT == NcQuantType::RP_Q3 ||
+                 QT == NcQuantType::Q3_K || QT == NcQuantType::Q4_K);
+            static const bool use_a1b_t1 = []() {
+                const char* e = std::getenv("GLIMMER_GEMV_A1B");
+                return e && e[0] == '1';
+            }();
+            if constexpr (kA1bEligible) {
+                if (use_a1b_t1 && N >= 4096) {
+                    pdl::launch(k_glimmer_gemv_q8_1<QT, 1, 4, 4, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 15) / 16)), dim3(128), 0, stream, W, xt, yt, 1, N, K);
+                    continue;
+                }
+            }
             if (N >= 8192) {
                 pdl::launch(k_glimmer_gemv_q8_1<QT, 1, 2, 8, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 15) / 16)), dim3(256), 0, stream, W, xt, yt, 1, N, K);
             } else if (N > 1024) {

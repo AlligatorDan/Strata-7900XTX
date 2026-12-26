@@ -479,6 +479,7 @@ struct DeviceWorkspace {
     size_t kv_part_o_floats = 0;
     float* kv_part_m = nullptr;
     float* kv_part_l = nullptr;
+    int32_t* splitk_counters = nullptr; // [1024] zero-initialized lock-free self-resetting Split-K counters
 
     // Draft KV ring buffers
     std::vector<__half*> df_cache_k;
@@ -750,6 +751,7 @@ struct GlimmerEngine::Impl {
     float dflash_temp_scale = 1.0f;     // GLIMMER_DFLASH_TEMP_SCALE: draft temperature multiplier (100% lossless via cand_q)
     bool verify_split_top64 = true;     // GLIMMER_VERIFY_SPLIT: 1=2-stage split-vocab Top-64 Leviathan (default), 0=1-stage
     bool solo_zero_sync = true;         // GLIMMER_SOLO_ZERO_SYNC: 1=keep df_ids on GPU between draft & verify (default), 0=sync
+    bool fuse_lm_topk = false;          // GLIMMER_FUSE_LM_TOPK: opt-in persistent fused LM-head->TopK1/16/64 (default 0)
     int draft_offer_k = 15;
     int tc16_bm_mode = 0;
     bool prof_ops = false;
@@ -1271,6 +1273,9 @@ struct GlimmerEngine::Impl {
         }
         if (const char* e = std::getenv("GLIMMER_SOLO_ZERO_SYNC"); e && *e) {
             solo_zero_sync = (std::atoi(e) != 0);
+        }
+        if (const char* e = std::getenv("GLIMMER_FUSE_LM_TOPK"); e && *e) {
+            fuse_lm_topk = (std::atoi(e) != 0);
         }
         if (const char* e = std::getenv("GLIMMER_TC16_BM"); e && *e) {
             const int v = std::atoi(e);
@@ -1892,6 +1897,10 @@ struct GlimmerEngine::Impl {
             }
 
             // Split-KV + TC16 Split-K scratch
+            w.splitk_counters = w.alloc<int32_t>(static_cast<size_t>(hip_wmma::detail::kMaxSplitKCounters));
+            GLIMMER_CUDA_CHECK(cudaMemset(
+                w.splitk_counters, 0,
+                static_cast<size_t>(hip_wmma::detail::kMaxSplitKCounters) * sizeof(int32_t)));
             if (use_kv_split && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                 const size_t n_ml = static_cast<size_t>(kMaxDraft) * static_cast<size_t>(cfg.n_head) *
                                     static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
@@ -2258,12 +2267,25 @@ struct GlimmerEngine::Impl {
                     (void)hipGetLastError();
                 }
             };
-            dump_attr("k_hip_wmma_q256<RP_Q4_IQ3S,1,4>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<52, 1, 4, false, false>));
-            dump_attr("k_hip_wmma_q256<RP_Q4_IQ3S,1,2,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<52, 1, 2, true, false>));
-            dump_attr("k_hip_wmma_q256<RP_Q4_IQ3S,2,2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<52, 2, 2, false, false>));
-            dump_attr("k_hip_wmma_q256<Q3_K,1,4>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<11, 1, 4, false, false>));
-            dump_attr("k_hip_wmma_q256<IQ4_XS,1,4>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<23, 1, 4, false, false>));
-            dump_attr("k_hip_wmma_q256<Q4_K,1,4>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<12, 1, 4, false, false>));
+            dump_attr("k_hip_wmma_q256<RP_Q4_IQ3S,1,4>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<52, 1, 4, false, false, 0, false>));
+            dump_attr("k_hip_wmma_q256<RP_Q4_IQ3S,1,4,DBUF>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<52, 1, 4, false, false, 0, true>));
+            dump_attr("k_hip_wmma_q256<RP_Q4_IQ3S,1,4,SK,DB>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<52, 1, 4, true, false, 0, true>));
+            dump_attr("k_hip_wmma_q256<RP_Q4_IQ3S,2,2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<52, 2, 2, false, false, 0, false>));
+            dump_attr("k_hip_wmma_q256<RP_Q4_IQ3S,2,4>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<52, 2, 4, false, false, 0, false>));
+            dump_attr("k_hip_wmma_q256<Q3_K,1,4,DBUF>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<11, 1, 4, false, false, 0, true>));
+            dump_attr("k_hip_wmma_q256<IQ4_XS,1,4,DBUF>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<23, 1, 4, false, false, 0, true>));
+            dump_attr("k_hip_wmma_q256<Q4_K,1,4,DBUF>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<12, 1, 4, false, false, 0, true>));
+            dump_attr("k_hip_wmma_q256_gate_up_q81<53,52>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_gate_up_q81<53, 52, 0>));
+            dump_attr("k_hip_wmma_q256_gate_up_q81<11,52>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_gate_up_q81<11, 52, 0>));
+            dump_attr("k_hip_wmma_q256_pair_grid<53,51>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_pair_grid<53, 51>));
+            dump_attr("k_hip_wmma_q256_pair_grid_sk<53,51>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_pair_grid_splitk<53, 51>));
+            dump_attr("k_hip_wmma_q256_triple_grid<Q4_K>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid<12>));
+            dump_attr("k_hip_wmma_q256_triple_grid_sk<Q4_K>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid_splitk<12>));
+            dump_attr("k_hip_wmma_q8_0<1,1,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q8_0<1, 1, true, false>));
+            dump_attr("k_hip_wmma_q256_lm_topk<IQ4_XS,1>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 1>));
+            dump_attr("k_hip_wmma_q256_lm_topk<IQ4_XS,16>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 16>));
+            dump_attr("k_hip_wmma_q256_lm_topk<IQ4_XS,64>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 64>));
+            dump_attr("k_hip_wmma_q256_lm_topk<Q6_K,64>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<14, 64>));
             dump_attr("k_hip_wmma_dense_128x128<BF16,32>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_128x128<true, 32>));
             dump_attr("k_hip_wmma_dense_128x128<BF16,64>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_128x128<true, 64>));
             dump_attr("k_hip_wmma_prefill_kq<RP_Q4_IQ3S,256>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_prefill_kq<52, 256>));
@@ -2827,7 +2849,8 @@ struct GlimmerEngine::Impl {
             }
             if (allow_tc16(w) &&
                 hip_wmma::dispatch_int8(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream,
-                                        w.kv_part_o, w.kv_part_o_floats)) {
+                                        w.kv_part_o, w.kv_part_o_floats,
+                                        w.splitk_counters, w.sm_count)) {
                 maybe_apply_nvfp4_scale(w, mat, y_f32, T);
                 return;
             }
@@ -3047,14 +3070,14 @@ struct GlimmerEngine::Impl {
              std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
         static const bool fuse_ffn_wmma = []() {
             const char* e = std::getenv("GLIMMER_FUSE_FFN_WMMA");
-            return e && e[0] == '1';
+            return !(e && e[0] == '0');
         }();
         const bool can_fuse_dn = fuse_q8_epi_ffn &&
                                  ((ff_dim & 31) == 0) &&
                                  will_use_q8_1_proj(w, lw.wffn_down, T, is_batched_decode);
-        // Phase G3.1B: Single-launch fused W_gate + W_up -> SiLU(g)*u -> Q8_1 (w.ffn_q8_1) for T=4..32!
+        // Phase G3.1B / Phase 2: Single-launch fused (homogeneous OR heterogeneous) W_gate + W_up -> SiLU(g)*u -> Q8_1!
         if (fuse_ffn_wmma && can_fuse_dn && w.ffn_q8_1 != nullptr &&
-            T >= 4 && T <= 32 && allow_tc16(w) &&
+            T >= 4 && T <= 16 && allow_tc16(w) &&
             hip_wmma::supports_ffn_fused_q8_1(lw.wffn_gate.qtype, lw.wffn_up.qtype, H, ff_dim)) {
             if (!w.q8_1_valid) {
                 glimmer_quantize_q8_1(w.x_norm, w.q8_1, H, T, w.stream);
@@ -3064,7 +3087,7 @@ struct GlimmerEngine::Impl {
             const bool time_ffn_w = prof_ops_active && ev_op0 && w.dev == 0 && prof_t_matches(T);
             if (time_ffn_w) cudaEventRecord(ev_op0.get(), w.stream);
             if (hip_wmma::dispatch_ffn_swiglu_to_q8_1(
-                    lw.wffn_gate.qtype, lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr,
+                    lw.wffn_gate.qtype, lw.wffn_up.qtype, lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr,
                     w.q8_1, w.ffn_q8_1, H, ff_dim, T, w.stream)) {
                 if (time_ffn_w) {
                     cudaEventRecord(ev_op1.get(), w.stream);
@@ -3075,17 +3098,32 @@ struct GlimmerEngine::Impl {
                     op_stats[3].ms += ms;
                     op_stats[3].calls += 2;
                     op_stats[3].bytes += btot;
-                    if (lw.wffn_gate.qtype >= 0 && lw.wffn_gate.qtype < 64) {
+                    if (lw.wffn_gate.qtype == lw.wffn_up.qtype &&
+                        lw.wffn_gate.qtype >= 0 && lw.wffn_gate.qtype < 64) {
                         qtype_stats[lw.wffn_gate.qtype].ms += ms;
                         qtype_stats[lw.wffn_gate.qtype].calls += 2;
                         qtype_stats[lw.wffn_gate.qtype].bytes += btot;
+                    } else if (btot > 0.0) {
+                        const double wg_f = static_cast<double>(lw.wffn_gate.bytes) / btot;
+                        const double wu_f = static_cast<double>(lw.wffn_up.bytes) / btot;
+                        if (lw.wffn_gate.qtype >= 0 && lw.wffn_gate.qtype < 64) {
+                            qtype_stats[lw.wffn_gate.qtype].ms += ms * wg_f;
+                            qtype_stats[lw.wffn_gate.qtype].calls += 1;
+                            qtype_stats[lw.wffn_gate.qtype].bytes += static_cast<double>(lw.wffn_gate.bytes);
+                        }
+                        if (lw.wffn_up.qtype >= 0 && lw.wffn_up.qtype < 64) {
+                            qtype_stats[lw.wffn_up.qtype].ms += ms * wu_f;
+                            qtype_stats[lw.wffn_up.qtype].calls += 1;
+                            qtype_stats[lw.wffn_up.qtype].bytes += static_cast<double>(lw.wffn_up.bytes);
+                        }
                     }
                     cudaEventRecord(ev_op0.get(), w.stream);
                 }
                 prof_op_cat = 4;
                 if (!hip_wmma::dispatch_int8(lw.wffn_down.qtype, lw.wffn_down.d_ptr,
                                              w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream,
-                                             w.kv_part_o, w.kv_part_o_floats)) {
+                                             w.kv_part_o, w.kv_part_o_floats,
+                                             w.splitk_counters, w.sm_count)) {
                     if (!glimmer_gemv_q8_1(lw.wffn_down.qtype, lw.wffn_down.d_ptr,
                                            w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream)) {
                         throw std::runtime_error("glimmer_gemv_q8_1 down failed after fused FFN on layer " + std::to_string(l));
@@ -3568,7 +3606,19 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    // ---- Emit Logits (Fused Softcap+Argmax vs Raw Softcapped) ----
+    // ---- Emit Logits (Persistent Fused Top-1/Top-64 vs Raw Softcapped) ----
+
+    // Stateless, HIP-Graph-safe predicate deciding whether AllRawUnscaled emits exact Top-64 directly into w.topk_part (splits=1).
+    bool can_use_fused_lm_top64(const DeviceWorkspace& w, int logit_rows) const noexcept {
+        if (!fuse_lm_topk || ref_f32_mode || !allow_tc16(w) || logit_rows < 4 || logit_rows > 16) return false;
+        if (w.logits == nullptr || w.topk_part == nullptr) return false;
+        const auto& cfg = model.cfg;
+        if (!hip_wmma::supports_lm_head_fused_qtype(model.output_weight.qtype, cfg.n_embd)) return false;
+        const int kGroups = hip_wmma::lm_head_fused_groups(cfg.vocab_size, w.sm_count);
+        const size_t need_b = static_cast<size_t>(kGroups) * static_cast<size_t>(logit_rows) * 64u * sizeof(hip_wmma::detail::LmCand);
+        const size_t avail_b = static_cast<size_t>(max_logit_rows) * static_cast<size_t>(cfg.vocab_size) * sizeof(float);
+        return need_b <= avail_b;
+    }
 
     void emit_target_logits(DeviceWorkspace& w, int T, LogitMode logit_mode,
                             bool is_batched_decode = false, bool use_solo_argmax = false) {
@@ -3584,8 +3634,57 @@ struct GlimmerEngine::Impl {
                                    : (tail_n ? std::min({T, std::max(1, logit_tail_n), max_logit_rows}) : 1);
         const int row_start = T - logit_rows;
         const float* logit_x = w.x_norm + static_cast<size_t>(row_start) * static_cast<size_t>(H);
-
         const bool reuse_lm_q8 = (row_start == 0) && w.q8_1_valid;
+
+        const bool want_fused_argmax =
+            fuse_lm_topk && !ref_f32_mode && allow_tc16(w) &&
+            logit_rows >= 4 && logit_rows <= 16 && w.logits != nullptr &&
+            (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax) &&
+            hip_wmma::supports_lm_head_fused_qtype(model.output_weight.qtype, H);
+        const bool want_fused_top64 =
+            (logit_mode == LogitMode::AllRawUnscaled) && can_use_fused_lm_top64(w, logit_rows);
+
+        if (want_fused_argmax || want_fused_top64) {
+            const bool time_lm = prof_ops_active && ev_op0 && w.dev == 0 && prof_t_matches(logit_rows);
+            if (time_lm) cudaEventRecord(ev_op0.get(), w.stream);
+            if (!reuse_lm_q8) {
+                glimmer_quantize_q8_1(logit_x, w.q8_1, H, logit_rows, w.stream);
+                w.q8_1_valid = (row_start == 0);
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            const size_t scratch_b = static_cast<size_t>(max_logit_rows) * static_cast<size_t>(cfg.vocab_size) * sizeof(float);
+            bool ok = false;
+            if (want_fused_argmax) {
+                int32_t* out_ids = (is_batched_decode && !use_solo_argmax) ? w.d_batch_argmax : w.argmax_ids;
+                ok = hip_wmma::dispatch_lm_head_argmax(
+                    model.output_weight.qtype, model.output_weight.d_ptr, w.q8_1,
+                    w.logits, scratch_b, out_ids,
+                    H, cfg.vocab_size, logit_rows, cfg.logit_scale, cfg.logit_softcap, w.sm_count, w.stream);
+            } else {
+                ok = hip_wmma::dispatch_lm_head_top64(
+                    model.output_weight.qtype, model.output_weight.d_ptr, w.q8_1,
+                    w.logits, scratch_b, w.topk_part,
+                    H, cfg.vocab_size, logit_rows, cfg.logit_scale, cfg.logit_softcap, w.sm_count, w.stream);
+            }
+            if (ok) {
+                if (time_lm) {
+                    cudaEventRecord(ev_op1.get(), w.stream);
+                    cudaEventSynchronize(ev_op1.get());
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                    op_stats[5].ms += ms;
+                    op_stats[5].calls += 1;
+                    op_stats[5].bytes += static_cast<double>(model.output_weight.bytes);
+                    if (model.output_weight.qtype >= 0 && model.output_weight.qtype < 64) {
+                        qtype_stats[model.output_weight.qtype].ms += ms;
+                        qtype_stats[model.output_weight.qtype].calls += 1;
+                        qtype_stats[model.output_weight.qtype].bytes += static_cast<double>(model.output_weight.bytes);
+                    }
+                }
+                return;
+            }
+        }
+
         prof_op_cat = 5;
         project(w, model.output_weight, logit_x, w.logits, logit_rows, reuse_lm_q8, is_batched_decode);
         prof_op_cat = -1;
@@ -3779,7 +3878,7 @@ struct GlimmerEngine::Impl {
                 }();
                 bool qg_done = false;
                 if (!ref_f32_mode && fuse_q_gate && T >= 4 && T <= 16 && allow_tc16(w) &&
-                    lw.wq.qtype == lw.wgate.qtype && lw.wq.n_in == lw.wgate.n_in &&
+                    lw.wq.n_in == lw.wgate.n_in &&
                     !lw.wq.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
                     lw.wq.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f) {
                     const bool time_qg = prof_ops_active && ev_op0 && w.dev == 0 && prof_t_matches(T);
@@ -3791,8 +3890,9 @@ struct GlimmerEngine::Impl {
                     }
                     qg_done = hip_wmma::dispatch_pair_grid_int8(
                         lw.wq.qtype, lw.wq.d_ptr, w.q, lw.wq.n_out,
-                        lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
-                        w.q8_1, lw.wq.n_in, T, w.stream);
+                        lw.wgate.qtype, lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
+                        w.q8_1, lw.wq.n_in, T, w.stream,
+                        w.kv_part_o, w.kv_part_o_floats);
                     if (qg_done && time_qg) {
                         cudaEventRecord(ev_op1.get(), w.stream);
                         cudaEventSynchronize(ev_op1.get());
@@ -3802,10 +3902,23 @@ struct GlimmerEngine::Impl {
                         op_stats[0].ms += ms;
                         op_stats[0].calls += 2;
                         op_stats[0].bytes += btot;
-                        if (lw.wq.qtype >= 0 && lw.wq.qtype < 64) {
+                        if (lw.wq.qtype == lw.wgate.qtype && lw.wq.qtype >= 0 && lw.wq.qtype < 64) {
                             qtype_stats[lw.wq.qtype].ms += ms;
                             qtype_stats[lw.wq.qtype].calls += 2;
                             qtype_stats[lw.wq.qtype].bytes += btot;
+                        } else if (btot > 0.0) {
+                            const double fq = static_cast<double>(lw.wq.bytes) / btot;
+                            const double fg = static_cast<double>(lw.wgate.bytes) / btot;
+                            if (lw.wq.qtype >= 0 && lw.wq.qtype < 64) {
+                                qtype_stats[lw.wq.qtype].ms += ms * fq;
+                                qtype_stats[lw.wq.qtype].calls += 1;
+                                qtype_stats[lw.wq.qtype].bytes += static_cast<double>(lw.wq.bytes);
+                            }
+                            if (lw.wgate.qtype >= 0 && lw.wgate.qtype < 64) {
+                                qtype_stats[lw.wgate.qtype].ms += ms * fg;
+                                qtype_stats[lw.wgate.qtype].calls += 1;
+                                qtype_stats[lw.wgate.qtype].bytes += static_cast<double>(lw.wgate.bytes);
+                            }
                         }
                     }
                 }
@@ -4479,15 +4592,23 @@ struct GlimmerEngine::Impl {
                                opts.top_k > 0 && opts.top_k <= 64 && opts.top_k < vocab &&
                                w.topk_part != nullptr && count <= kMaxSoloVerify;
         if (use_split) {
-            constexpr int kSplits = 8;
-            const float l_scale = unscaled_logits ? model.cfg.logit_scale : 1.0f;
-            const float l_cap   = unscaled_logits ? model.cfg.logit_softcap : 0.0f;
-            kernels::k_top64_s1<<<dim3(kSplits, static_cast<unsigned>(count)), 256, 0, w.stream>>>(
-                w.logits, w.topk_part, vocab, opts.top_k, kSplits, l_scale, l_cap);
-            kernels::k_verify_leviathan_s2<<<static_cast<unsigned>(count), 256, 0, w.stream>>>(
-                w.topk_part, w.df_ids, cands_ptr, candq_ptr,
-                w.argmax_ids, w.df_accept, vocab, inv_temp,
-                opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx, kSplits);
+            const bool precomputed_top64 = unscaled_logits && can_use_fused_lm_top64(w, count);
+            if (precomputed_top64) {
+                kernels::k_verify_leviathan_s2<<<static_cast<unsigned>(count), 256, 0, w.stream>>>(
+                    w.topk_part, w.df_ids, cands_ptr, candq_ptr,
+                    w.argmax_ids, w.df_accept, vocab, inv_temp,
+                    opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx, /*splits=*/1);
+            } else {
+                constexpr int kSplits = 8;
+                const float l_scale = unscaled_logits ? model.cfg.logit_scale : 1.0f;
+                const float l_cap   = unscaled_logits ? model.cfg.logit_softcap : 0.0f;
+                kernels::k_top64_s1<<<dim3(kSplits, static_cast<unsigned>(count)), 256, 0, w.stream>>>(
+                    w.logits, w.topk_part, vocab, opts.top_k, kSplits, l_scale, l_cap);
+                kernels::k_verify_leviathan_s2<<<static_cast<unsigned>(count), 256, 0, w.stream>>>(
+                    w.topk_part, w.df_ids, cands_ptr, candq_ptr,
+                    w.argmax_ids, w.df_accept, vocab, inv_temp,
+                    opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx, kSplits);
+            }
         } else {
             if (unscaled_logits) {
                 const int total = count * vocab;
@@ -4653,7 +4774,19 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            if (false) {} else {
+            bool df_qkv_fused = false;
+            if (!ref_f32_mode && qkv_quant && allow_tc16(w) && M >= 4 && M <= 16 &&
+                dl.wq.qtype == dl.wk.qtype && dl.wq.qtype == dl.wv.qtype &&
+                dl.wq.nvfp4_scale == 1.0f && dl.wk.nvfp4_scale == 1.0f && dl.wv.nvfp4_scale == 1.0f) {
+                df_qkv_fused = hip_wmma::dispatch_triple_grid_int8(
+                    dl.wq.qtype,
+                    dl.wq.d_ptr, w.q, dl.wq.n_out,
+                    dl.wk.d_ptr, w.k, dl.wk.n_out,
+                    dl.wv.d_ptr, w.v, dl.wv.n_out,
+                    w.q8_1, dl.wq.n_in, M, w.stream,
+                    w.kv_part_o, w.kv_part_o_floats);
+            }
+            if (!df_qkv_fused) {
                 project(w, dl.wq, w.df_prep, w.q, M, qkv_quant);
                 project(w, dl.wk, w.df_prep, w.k, M, true);
                 project(w, dl.wv, w.df_prep, w.v, M, true);
@@ -4730,23 +4863,50 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
-            project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
-
             const bool dn_quant = !ref_f32_mode &&
                                   !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
                                   !dl.wffn_down.nvfp4_prepacked &&
                                   !will_use_fp4_tc(w, dl.wffn_down, M);
-            if (dn_quant) {
-                kernels::launch_swiglu_quant_q8_1(
-                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), M * I, false, w.stream);
-                w.q8_1_valid = true;
-                w.x_f16_fmt = ActBufFormat::Invalid;
-            } else {
-                kernels::k_swiglu_inplace<<<(((M * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
-                    w.ffn_g, w.ffn_u, M * I);
+            static const bool fuse_ffn_wmma_df_solo = []() {
+                const char* e = std::getenv("GLIMMER_FUSE_FFN_WMMA");
+                return !(e && e[0] == '0');
+            }();
+            bool df_ffn_fused_done = false;
+            if (fuse_ffn_wmma_df_solo && gu_quant && dn_quant && w.ffn_q8_1 != nullptr &&
+                M >= 4 && M <= 16 && allow_tc16(w) &&
+                hip_wmma::supports_ffn_fused_q8_1(dl.wffn_gate.qtype, dl.wffn_up.qtype, H, I) &&
+                will_use_q8_1_proj(w, dl.wffn_down, M, false)) {
+                if (hip_wmma::dispatch_ffn_swiglu_to_q8_1(
+                        dl.wffn_gate.qtype, dl.wffn_up.qtype, dl.wffn_gate.d_ptr, dl.wffn_up.d_ptr,
+                        w.q8_1, w.ffn_q8_1, H, I, M, w.stream)) {
+                    if (!hip_wmma::dispatch_int8(dl.wffn_down.qtype, dl.wffn_down.d_ptr,
+                                                 w.ffn_q8_1, w.branch, I, H, M, w.stream,
+                                                 w.kv_part_o, w.kv_part_o_floats,
+                                                 w.splitk_counters, w.sm_count)) {
+                        glimmer_gemv_q8_1(dl.wffn_down.qtype, dl.wffn_down.d_ptr,
+                                          w.ffn_q8_1, w.branch, I, H, M, w.stream);
+                    }
+                    maybe_apply_nvfp4_scale(w, dl.wffn_down, w.branch, M);
+                    w.q8_1_valid = false;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                    df_ffn_fused_done = true;
+                }
             }
-            project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
+            if (!df_ffn_fused_done) {
+                project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
+                project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
+
+                if (dn_quant) {
+                    kernels::launch_swiglu_quant_q8_1(
+                        w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), M * I, false, w.stream);
+                    w.q8_1_valid = true;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                } else {
+                    kernels::k_swiglu_inplace<<<(((M * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
+                        w.ffn_g, w.ffn_u, M * I);
+                }
+                project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
+            }
 
             // Fused post-FFN conv(side=1) + residual add + next layer attn_norm (or output_norm rows 1..15)!
             const bool last_df = (l == dc.n_layers - 1);
@@ -4780,10 +4940,27 @@ struct GlimmerEngine::Impl {
         const int df_k = std::clamp(draft_offer_k, 1, std::max(1, M - 1));
         const bool reuse_lm_q8 = !ref_f32_mode && !is_float_qtype(model.output_weight_draft.qtype) &&
                                  !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
-        project(w, model.output_weight_draft, w.df_norm, w.logits, df_k, reuse_lm_q8);
-        kernels::launch_logits_epilogue_topk16(
-            w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
-            df_k, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream);
+        bool df_lm_fused_done = false;
+        if (fuse_lm_topk && !ref_f32_mode && allow_tc16(w) && df_k >= 4 && df_k <= 16 &&
+            w.logits != nullptr &&
+            hip_wmma::supports_lm_head_fused_qtype(model.output_weight_draft.qtype, H)) {
+            if (!reuse_lm_q8 || !w.q8_1_valid) {
+                glimmer_quantize_q8_1(w.df_norm, w.q8_1, H, df_k, w.stream);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            const size_t scratch_b = static_cast<size_t>(max_logit_rows) * static_cast<size_t>(cfg.vocab_size) * sizeof(float);
+            df_lm_fused_done = hip_wmma::dispatch_lm_head_topk16(
+                model.output_weight_draft.qtype, model.output_weight_draft.d_ptr, w.q8_1,
+                w.logits, scratch_b, w.df_cands, w.df_cand_cnt,
+                H, cfg.vocab_size, df_k, dc.logit_scale, dc.logit_softcap, w.sm_count, w.stream);
+        }
+        if (!df_lm_fused_done) {
+            project(w, model.output_weight_draft, w.df_norm, w.logits, df_k, reuse_lm_q8);
+            kernels::launch_logits_epilogue_topk16(
+                w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
+                df_k, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream);
+        }
         if (time_df) {
             cudaEventRecord(ev_pf1.get(), w.stream);
             cudaEventSynchronize(ev_pf1.get());
@@ -4794,7 +4971,7 @@ struct GlimmerEngine::Impl {
             op_stats[8].bytes += static_cast<double>(model.output_weight_draft.bytes);
             cudaEventRecord(ev_pf0.get(), w.stream);
         }
-        project(w, model.df_sel_hidden, w.df_norm, w.df_gate, df_k, false);
+        project(w, model.df_sel_hidden, w.df_norm, w.df_gate, df_k, reuse_lm_q8 && w.q8_1_valid);
         if (gpu_sel_in_graph) {
             if (df_k == 15) {
                 kernels::launch_dflash_selector_chain15(
@@ -5859,9 +6036,23 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            project(w, dl.wq, w.df_prep, w.q, T_df, qkv_quant);
-            project(w, dl.wk, w.df_prep, w.k, T_df, qkv_quant);
-            project(w, dl.wv, w.df_prep, w.v, T_df, qkv_quant);
+            bool df_qkv_fused = false;
+            if (!ref_f32_mode && qkv_quant && allow_tc16(w) && T_df >= 4 && T_df <= 16 &&
+                dl.wq.qtype == dl.wk.qtype && dl.wq.qtype == dl.wv.qtype &&
+                dl.wq.nvfp4_scale == 1.0f && dl.wk.nvfp4_scale == 1.0f && dl.wv.nvfp4_scale == 1.0f) {
+                df_qkv_fused = hip_wmma::dispatch_triple_grid_int8(
+                    dl.wq.qtype,
+                    dl.wq.d_ptr, w.q, dl.wq.n_out,
+                    dl.wk.d_ptr, w.k, dl.wk.n_out,
+                    dl.wv.d_ptr, w.v, dl.wv.n_out,
+                    w.q8_1, dl.wq.n_in, T_df, w.stream,
+                    w.kv_part_o, w.kv_part_o_floats);
+            }
+            if (!df_qkv_fused) {
+                project(w, dl.wq, w.df_prep, w.q, T_df, qkv_quant);
+                project(w, dl.wk, w.df_prep, w.k, T_df, qkv_quant);
+                project(w, dl.wv, w.df_prep, w.v, T_df, qkv_quant);
+            }
 
             kernels::k_qk_norm_rope_kv_batched_df<<<
                 dim3(static_cast<unsigned>(dc.n_head + dc.n_kv), static_cast<unsigned>(T_df)),
@@ -5928,19 +6119,20 @@ struct GlimmerEngine::Impl {
                                   !dl.wffn_down.nvfp4_prepacked;
             static const bool fuse_ffn_wmma_df = []() {
                 const char* e = std::getenv("GLIMMER_FUSE_FFN_WMMA");
-                return e && e[0] == '1';
+                return !(e && e[0] == '0');
             }();
             bool df_ffn_fused_done = false;
             if (fuse_ffn_wmma_df && gu_quant && dn_quant && w.ffn_q8_1 != nullptr &&
-                T_df >= 4 && T_df <= 32 && allow_tc16(w) &&
+                T_df >= 4 && T_df <= 16 && allow_tc16(w) &&
                 hip_wmma::supports_ffn_fused_q8_1(dl.wffn_gate.qtype, dl.wffn_up.qtype, H, I) &&
                 will_use_q8_1_proj(w, dl.wffn_down, T_df, false)) {
                 if (hip_wmma::dispatch_ffn_swiglu_to_q8_1(
-                        dl.wffn_gate.qtype, dl.wffn_gate.d_ptr, dl.wffn_up.d_ptr,
+                        dl.wffn_gate.qtype, dl.wffn_up.qtype, dl.wffn_gate.d_ptr, dl.wffn_up.d_ptr,
                         w.q8_1, w.ffn_q8_1, H, I, T_df, w.stream)) {
                     if (!hip_wmma::dispatch_int8(dl.wffn_down.qtype, dl.wffn_down.d_ptr,
                                                  w.ffn_q8_1, w.branch, I, H, T_df, w.stream,
-                                                 w.kv_part_o, w.kv_part_o_floats)) {
+                                                 w.kv_part_o, w.kv_part_o_floats,
+                                                 w.splitk_counters, w.sm_count)) {
                         glimmer_gemv_q8_1(dl.wffn_down.qtype, dl.wffn_down.d_ptr,
                                           w.ffn_q8_1, w.branch, I, H, T_df, w.stream);
                     }
@@ -5985,11 +6177,28 @@ struct GlimmerEngine::Impl {
         // Score ONLY K_tot = B_df * offer_k rows through the 202K LM head + selector!
         const bool reuse_lm_q8 = !ref_f32_mode && !is_float_qtype(model.output_weight_draft.qtype) &&
                                  !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
-        project(w, model.output_weight_draft, w.df_norm, w.logits, K_tot, reuse_lm_q8);
-        kernels::launch_logits_epilogue_topk16(
-            w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
-            K_tot, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream);
-        project(w, model.df_sel_hidden, w.df_norm, w.df_gate, K_tot, false);
+        bool df_lm_fused_done = false;
+        if (fuse_lm_topk && !ref_f32_mode && allow_tc16(w) && K_tot >= 4 && K_tot <= 16 &&
+            w.logits != nullptr &&
+            hip_wmma::supports_lm_head_fused_qtype(model.output_weight_draft.qtype, H)) {
+            if (!reuse_lm_q8 || !w.q8_1_valid) {
+                glimmer_quantize_q8_1(w.df_norm, w.q8_1, H, K_tot, w.stream);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            const size_t scratch_b = static_cast<size_t>(max_logit_rows) * static_cast<size_t>(cfg.vocab_size) * sizeof(float);
+            df_lm_fused_done = hip_wmma::dispatch_lm_head_topk16(
+                model.output_weight_draft.qtype, model.output_weight_draft.d_ptr, w.q8_1,
+                w.logits, scratch_b, w.df_cands, w.df_cand_cnt,
+                H, cfg.vocab_size, K_tot, dc.logit_scale, dc.logit_softcap, w.sm_count, w.stream);
+        }
+        if (!df_lm_fused_done) {
+            project(w, model.output_weight_draft, w.df_norm, w.logits, K_tot, reuse_lm_q8);
+            kernels::launch_logits_epilogue_topk16(
+                w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
+                K_tot, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream);
+        }
+        project(w, model.df_sel_hidden, w.df_norm, w.df_gate, K_tot, reuse_lm_q8 && w.q8_1_valid);
         if (gpu_sel_in_graph) {
             kernels::k_dflash_selector_chain_batched<<<static_cast<unsigned>(B_df), 512, 0, w.stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
@@ -6373,7 +6582,7 @@ struct GlimmerEngine::Impl {
                 }();
                 bool qg_done = false;
                 if (!ref_f32_mode && fuse_q_gate && B >= 4 && B <= 16 && allow_tc16(w) &&
-                    lw.wq.qtype == lw.wgate.qtype && lw.wq.n_in == lw.wgate.n_in &&
+                    lw.wq.n_in == lw.wgate.n_in &&
                     !lw.wq.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
                     lw.wq.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f) {
                     const bool time_qg = prof_ops_active && ev_op0 && w.dev == 0 && prof_t_matches(B);
@@ -6385,8 +6594,9 @@ struct GlimmerEngine::Impl {
                     }
                     qg_done = hip_wmma::dispatch_pair_grid_int8(
                         lw.wq.qtype, lw.wq.d_ptr, w.q, lw.wq.n_out,
-                        lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
-                        w.q8_1, lw.wq.n_in, B, w.stream);
+                        lw.wgate.qtype, lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
+                        w.q8_1, lw.wq.n_in, B, w.stream,
+                        w.kv_part_o, w.kv_part_o_floats);
                     if (qg_done && time_qg) {
                         cudaEventRecord(ev_op1.get(), w.stream);
                         cudaEventSynchronize(ev_op1.get());
@@ -6396,10 +6606,23 @@ struct GlimmerEngine::Impl {
                         op_stats[0].ms += ms;
                         op_stats[0].calls += 2;
                         op_stats[0].bytes += btot;
-                        if (lw.wq.qtype >= 0 && lw.wq.qtype < 64) {
+                        if (lw.wq.qtype == lw.wgate.qtype && lw.wq.qtype >= 0 && lw.wq.qtype < 64) {
                             qtype_stats[lw.wq.qtype].ms += ms;
                             qtype_stats[lw.wq.qtype].calls += 2;
                             qtype_stats[lw.wq.qtype].bytes += btot;
+                        } else if (btot > 0.0) {
+                            const double fq = static_cast<double>(lw.wq.bytes) / btot;
+                            const double fg = static_cast<double>(lw.wgate.bytes) / btot;
+                            if (lw.wq.qtype >= 0 && lw.wq.qtype < 64) {
+                                qtype_stats[lw.wq.qtype].ms += ms * fq;
+                                qtype_stats[lw.wq.qtype].calls += 1;
+                                qtype_stats[lw.wq.qtype].bytes += static_cast<double>(lw.wq.bytes);
+                            }
+                            if (lw.wgate.qtype >= 0 && lw.wgate.qtype < 64) {
+                                qtype_stats[lw.wgate.qtype].ms += ms * fg;
+                                qtype_stats[lw.wgate.qtype].calls += 1;
+                                qtype_stats[lw.wgate.qtype].bytes += static_cast<double>(lw.wgate.bytes);
+                            }
                         }
                     }
                 }
@@ -8000,14 +8223,21 @@ struct GlimmerEngine::Impl {
                 }
             }
             if (can_split_s && uni_topk > 0) {
-                constexpr int kSplits = 8;
-                const float l_scale = can_unscaled_s ? cfg.logit_scale : 1.0f;
-                const float l_cap   = can_unscaled_s ? cfg.logit_softcap : 0.0f;
-                kernels::k_top64_s1<<<dim3(kSplits, static_cast<unsigned>(T_tot)), 256, 0, tw.stream>>>(
-                    tw.logits, tw.topk_part, cfg.vocab_size, uni_topk, kSplits, l_scale, l_cap);
-                kernels::k_verify_batch_spec_gpu_s2<<<static_cast<unsigned>(T_tot), 256, 0, tw.stream>>>(
-                    tw.topk_part, d_spec_params, tw.argmax_ids, d_spec_accept,
-                    cfg.vocab_size, ++gpu_sample_step, uni_topk, kSplits);
+                const bool precomputed_top64_s = can_unscaled_s && can_use_fused_lm_top64(tw, T_exec);
+                if (precomputed_top64_s) {
+                    kernels::k_verify_batch_spec_gpu_s2<<<static_cast<unsigned>(T_tot), 256, 0, tw.stream>>>(
+                        tw.topk_part, d_spec_params, tw.argmax_ids, d_spec_accept,
+                        cfg.vocab_size, ++gpu_sample_step, uni_topk, /*splits=*/1);
+                } else {
+                    constexpr int kSplits = 8;
+                    const float l_scale = can_unscaled_s ? cfg.logit_scale : 1.0f;
+                    const float l_cap   = can_unscaled_s ? cfg.logit_softcap : 0.0f;
+                    kernels::k_top64_s1<<<dim3(kSplits, static_cast<unsigned>(T_tot)), 256, 0, tw.stream>>>(
+                        tw.logits, tw.topk_part, cfg.vocab_size, uni_topk, kSplits, l_scale, l_cap);
+                    kernels::k_verify_batch_spec_gpu_s2<<<static_cast<unsigned>(T_tot), 256, 0, tw.stream>>>(
+                        tw.topk_part, d_spec_params, tw.argmax_ids, d_spec_accept,
+                        cfg.vocab_size, ++gpu_sample_step, uni_topk, kSplits);
+                }
             } else {
                 if (can_unscaled_s) {
                     const int total = T_tot * cfg.vocab_size;
@@ -8525,14 +8755,21 @@ struct GlimmerEngine::Impl {
                 }
             }
             if (can_split_d && uni_topk > 0) {
-                constexpr int kSplits = 8;
-                const float l_scale = can_unscaled_d ? cfg.logit_scale : 1.0f;
-                const float l_cap   = can_unscaled_d ? cfg.logit_softcap : 0.0f;
-                kernels::k_top64_s1<<<dim3(kSplits, static_cast<unsigned>(T_tot)), 256, 0, tw.stream>>>(
-                    tw.logits, tw.topk_part, cfg.vocab_size, uni_topk, kSplits, l_scale, l_cap);
-                kernels::k_verify_batch_spec_gpu_s2<<<static_cast<unsigned>(T_tot), 256, 0, tw.stream>>>(
-                    tw.topk_part, d_spec_params, tw.argmax_ids, d_spec_accept,
-                    cfg.vocab_size, ++gpu_sample_step, uni_topk, kSplits, b_cands, b_candq);
+                const bool precomputed_top64_d = can_unscaled_d && can_use_fused_lm_top64(tw, T_exec);
+                if (precomputed_top64_d) {
+                    kernels::k_verify_batch_spec_gpu_s2<<<static_cast<unsigned>(T_tot), 256, 0, tw.stream>>>(
+                        tw.topk_part, d_spec_params, tw.argmax_ids, d_spec_accept,
+                        cfg.vocab_size, ++gpu_sample_step, uni_topk, /*splits=*/1, b_cands, b_candq);
+                } else {
+                    constexpr int kSplits = 8;
+                    const float l_scale = can_unscaled_d ? cfg.logit_scale : 1.0f;
+                    const float l_cap   = can_unscaled_d ? cfg.logit_softcap : 0.0f;
+                    kernels::k_top64_s1<<<dim3(kSplits, static_cast<unsigned>(T_tot)), 256, 0, tw.stream>>>(
+                        tw.logits, tw.topk_part, cfg.vocab_size, uni_topk, kSplits, l_scale, l_cap);
+                    kernels::k_verify_batch_spec_gpu_s2<<<static_cast<unsigned>(T_tot), 256, 0, tw.stream>>>(
+                        tw.topk_part, d_spec_params, tw.argmax_ids, d_spec_accept,
+                        cfg.vocab_size, ++gpu_sample_step, uni_topk, kSplits, b_cands, b_candq);
+                }
             } else {
                 if (can_unscaled_d) {
                     const int total = T_tot * cfg.vocab_size;
