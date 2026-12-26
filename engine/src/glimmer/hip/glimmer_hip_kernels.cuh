@@ -647,6 +647,20 @@ __device__ __forceinline__ float attn_exp2(float x, bool fast_ex2) {
 }
 
 __global__ void k_set_int(int* dst, int val) { *dst = val; }
+__global__ void k_add_int(int* dst, int delta) { *dst += delta; }
+
+// Fills contiguous paged prefill metadata (d_slot_ids[i] = slot, d_slot_pos[i] = pos0 + i) directly on GPU,
+// eliminating two unpinned host-to-device cudaMemcpyAsync calls per prefill chunk.
+__global__ void k_fill_paged_prefill_meta(
+    int32_t* __restrict__ d_slot_ids,
+    int32_t* __restrict__ d_slot_pos,
+    int slot, int pos0, int T) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (i < T) {
+        d_slot_ids[i] = slot;
+        d_slot_pos[i] = pos0 + i;
+    }
+}
 
 // Fills per-token & 4-row-grouped Split-KV metadata from device *d_pos inside a captured HIP Graph
 // for solo GEN decode/verify on paged (--parallel > 1) servers.
@@ -10180,9 +10194,12 @@ __global__ void __launch_bounds__(256) k_gather_embed_f32_q8_0(
     dst[lane] = static_cast<float>(q) * d;
 }
 
-// Fused 1-CTA-per-row gather + weight-less unit RMSNorm (matches glimmer_model.hpp:838-843).
+// Fused 1-CTA-per-row gather + weight-less unit RMSNorm (matches glimmer_model.hpp:910-924).
 // Caches dequantized row in 32 KiB static SMEM for n_embd <= 8192 so pinned-host-mapped
 // embedding tables are NEVER read twice over PCIe. 0 stack / 0 local spills.
+// EXACT_F64=true matches CPU double dequant_embeddings_to_f32 to 0-ULP (used on prefill / paged slots);
+// EXACT_F64=false uses fast FP32 + rsqrtf (zero extra LDS/FP64 on T<=64 decode hot path).
+template <bool EXACT_F64 = false>
 __global__ void __launch_bounds__(512) k_gather_embed_unit_rmsnorm_f32(
     const void* __restrict__ emb_table,
     int emb_qtype,
@@ -10207,9 +10224,11 @@ __global__ void __launch_bounds__(512) k_gather_embed_unit_rmsnorm_f32(
 
     __shared__ float s_x[8192];
     __shared__ float warp_sum[kWarps];
+    __shared__ double s_sq[EXACT_F64 ? kBlock : 1];
     const bool use_smem = (n_embd <= 8192);
 
-    float sq_sum = 0.0f;
+    float sq_sum_f = 0.0f;
+    double sq_sum_d = 0.0;
     if (emb_qtype == 8) { // Q8_0 (34 bytes per 32-element block, 1 warp = 1 block coalesced)
         const int n_blks = n_embd >> 5;
         const size_t row_bytes = static_cast<size_t>(n_blks) * 34u;
@@ -10229,7 +10248,8 @@ __global__ void __launch_bounds__(512) k_gather_embed_unit_rmsnorm_f32(
             const int c = (blk << 5) + lane;
             if (use_smem) s_x[c] = v;
             else dst_row[c] = v;
-            sq_sum = fmaf(v, v, sq_sum);
+            if constexpr (EXACT_F64) { const double vd = static_cast<double>(v); sq_sum_d += vd * vd; }
+            else { sq_sum_f = fmaf(v, v, sq_sum_f); }
         }
     } else if (emb_qtype == 30) { // BF16
         const uint16_t* row_ptr = static_cast<const uint16_t*>(emb_table) +
@@ -10238,7 +10258,8 @@ __global__ void __launch_bounds__(512) k_gather_embed_unit_rmsnorm_f32(
             const float v = __uint_as_float(static_cast<uint32_t>(row_ptr[c]) << 16);
             if (use_smem) s_x[c] = v;
             else dst_row[c] = v;
-            sq_sum = fmaf(v, v, sq_sum);
+            if constexpr (EXACT_F64) { const double vd = static_cast<double>(v); sq_sum_d += vd * vd; }
+            else { sq_sum_f = fmaf(v, v, sq_sum_f); }
         }
     } else if (emb_qtype == 1) { // F16
         const __half* row_ptr = static_cast<const __half*>(emb_table) +
@@ -10247,7 +10268,8 @@ __global__ void __launch_bounds__(512) k_gather_embed_unit_rmsnorm_f32(
             const float v = __half2float(row_ptr[c]);
             if (use_smem) s_x[c] = v;
             else dst_row[c] = v;
-            sq_sum = fmaf(v, v, sq_sum);
+            if constexpr (EXACT_F64) { const double vd = static_cast<double>(v); sq_sum_d += vd * vd; }
+            else { sq_sum_f = fmaf(v, v, sq_sum_f); }
         }
     } else if (emb_qtype == 0) { // F32
         const float* row_ptr = static_cast<const float*>(emb_table) +
@@ -10256,22 +10278,39 @@ __global__ void __launch_bounds__(512) k_gather_embed_unit_rmsnorm_f32(
             const float v = row_ptr[c];
             if (use_smem) s_x[c] = v;
             else dst_row[c] = v;
-            sq_sum = fmaf(v, v, sq_sum);
+            if constexpr (EXACT_F64) { const double vd = static_cast<double>(v); sq_sum_d += vd * vd; }
+            else { sq_sum_f = fmaf(v, v, sq_sum_f); }
         }
     }
 
+    if constexpr (EXACT_F64) {
+        // Exact FP64 reduction + IEEE-754 1/sqrt matching CPU dequant_embeddings_to_f32 (0-ULP parity in BF16 prefill).
+        s_sq[tid] = sq_sum_d;
+        __syncthreads();
+        for (int stride = kBlock >> 1; stride > 0; stride >>= 1) {
+            if (tid < stride) s_sq[tid] += s_sq[tid + stride];
+            __syncthreads();
+        }
+        if (tid == 0) {
+            const float mean_sq_eps = static_cast<float>(s_sq[0] / static_cast<double>(n_embd)) + rms_eps;
+            const float sq = static_cast<float>(sqrt(static_cast<double>(mean_sq_eps)));
+            warp_sum[0] = static_cast<float>(1.0 / static_cast<double>(sq));
+        }
+        __syncthreads();
+    } else {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sq_sum += __shfl_xor_sync(0xffffffffu, sq_sum, off);
-    if (lane == 0) warp_sum[warp] = sq_sum;
-    __syncthreads();
-    if (warp == 0) {
-        float tot = (lane < kWarps) ? warp_sum[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) sq_sum_f += __shfl_xor_sync(0xffffffffu, sq_sum_f, off);
+        if (lane == 0) warp_sum[warp] = sq_sum_f;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < kWarps) ? warp_sum[lane] : 0.0f;
 #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
-        __syncwarp();
-        if (lane == 0) warp_sum[0] = rsqrtf(tot / static_cast<float>(n_embd) + rms_eps);
+            for (int off = 8; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
+            __syncwarp();
+            if (lane == 0) warp_sum[0] = rsqrtf(tot / static_cast<float>(n_embd) + rms_eps);
+        }
+        __syncthreads();
     }
-    __syncthreads();
     const float inv = warp_sum[0];
 
     for (int c = tid; c < n_embd; c += kBlock) {
@@ -10290,7 +10329,8 @@ inline void launch_gather_embed_f32(
     int vocab_size,
     cudaStream_t stream,
     bool rms_norm = false,
-    float rms_eps = 1e-5f) {
+    float rms_eps = 1e-5f,
+    bool exact_f64 = false) {
     if (T <= 0 || n_embd <= 0 || vocab_size <= 0 ||
         emb_table == nullptr || d_tok_ids == nullptr || out_f32 == nullptr) {
         return;
@@ -10302,8 +10342,13 @@ inline void launch_gather_embed_f32(
         return;
     }
     if (rms_norm) {
-        k_gather_embed_unit_rmsnorm_f32<<<static_cast<unsigned>(T), 512, 0, stream>>>(
-            emb_table, emb_qtype, d_tok_ids, out_f32, n_embd, vocab_size, rms_eps);
+        if (exact_f64) {
+            k_gather_embed_unit_rmsnorm_f32<true><<<static_cast<unsigned>(T), 512, 0, stream>>>(
+                emb_table, emb_qtype, d_tok_ids, out_f32, n_embd, vocab_size, rms_eps);
+        } else {
+            k_gather_embed_unit_rmsnorm_f32<false><<<static_cast<unsigned>(T), 512, 0, stream>>>(
+                emb_table, emb_qtype, d_tok_ids, out_f32, n_embd, vocab_size, rms_eps);
+        }
         return;
     }
     if (emb_qtype == 8) { // Q8_0 (32-elem blocks)
