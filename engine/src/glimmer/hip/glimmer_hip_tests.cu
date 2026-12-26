@@ -5999,50 +5999,89 @@ static void test_hip_sprint_a_gates() {
         std::printf("[SKIP] test_hip_sprint_a_gates (device has no WMMA)\n");
         return;
     }
+    if (const char* e = std::getenv("GLIMMER_WMMA_SPLITK_NW4"); e && *e && std::atoi(e) == 0) {
+        throw std::runtime_error("test_hip_sprint_a_gates requires GLIMMER_WMMA_SPLITK_NW4 != 0");
+    }
 
-    // 1. Zero-spill attribute gate on Sprint A upgraded kernels
+    // 1. Expanded zero-spill attribute gate across heavy/upgraded Sprint A kernels (incl. Q2_K/Q4_K/Q5_K/Q6_K/RP_Q3 & NT=4)
     auto check_zero_spill = [](const char* name, const void* fn) {
         hipFuncAttributes a{};
         CHECK_TRUE(hipFuncGetAttributes(&a, fn) == hipSuccess, std::string("attr failed: ") + name);
         CHECK_TRUE(a.localSizeBytes == 0,
                    std::string("Sprint A spill detected in ") + name + " localB=" + std::to_string(a.localSizeBytes));
     };
+    check_zero_spill("q256<10,1,4,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<10, 1, 4, true, false, 0, false>));
     check_zero_spill("q256<11,1,4,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<11, 1, 4, true, false, 0, false>));
+    check_zero_spill("q256<12,1,4,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<12, 1, 4, true, false, 0, false>));
+    check_zero_spill("q256<13,1,4,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<13, 1, 4, true, false, 0, false>));
+    check_zero_spill("q256<14,1,4,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<14, 1, 4, true, false, 0, false>));
     check_zero_spill("q256<23,1,4,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<23, 1, 4, true, false, 0, false>));
+    check_zero_spill("q256<51,1,4,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<51, 1, 4, true, false, 0, false>));
     check_zero_spill("q256<52,1,4,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<52, 1, 4, true, false, 0, false>));
     check_zero_spill("q256<53,1,4,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<53, 1, 4, true, false, 0, false>));
+    check_zero_spill("q256<11,4,2>",    reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<11, 4, 2, false, false, 0, false>));
+    check_zero_spill("q256<23,4,2>",    reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<23, 4, 2, false, false, 0, false>));
+    check_zero_spill("q256<53,4,2>",    reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<53, 4, 2, false, false, 0, false>));
+    check_zero_spill("pair_grid<52,52>",    reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_pair_grid<52, 52>));
     check_zero_spill("pair_grid_sk<53,51>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_pair_grid_splitk<53, 51>));
-    check_zero_spill("pair_grid_sk<52,52>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_pair_grid_splitk<52, 52>));
-    check_zero_spill("triple_grid<12>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid<12>));
-    check_zero_spill("triple_grid_sk<12>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid_splitk<12>));
-    check_zero_spill("gate_up_q81<11,52>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_gate_up_q81<11, 52, 0>));
-    check_zero_spill("lm_topk<23,64>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 64>));
+    check_zero_spill("pair_grid_sk<11,52>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_pair_grid_splitk<11, 52>));
+    check_zero_spill("pair_grid_sk<10,53>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_pair_grid_splitk<10, 53>));
+    check_zero_spill("triple_grid<12>",     reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid<12>));
+    check_zero_spill("triple_grid_sk<12>",  reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid_splitk<12>));
+    check_zero_spill("triple_grid<14>",     reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid<14>));
+    check_zero_spill("triple_grid_sk<14>",  reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid_splitk<14>));
+    check_zero_spill("triple_grid<23>",     reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid<23>));
+    check_zero_spill("triple_grid_sk<23>",  reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid_splitk<23>));
+    check_zero_spill("triple_grid<53>",     reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid<53>));
+    check_zero_spill("triple_grid_sk<53>",  reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid_splitk<53>));
+    check_zero_spill("gate_up_q81<11,52>",  reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_gate_up_q81<11, 52, 0>));
+    check_zero_spill("lm_topk<23,64>",      reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 64>));
 
-    // 2. 0-ULP bit-exact parity of NWAVES=4 2-pass Split-K vs NWAVES=2 2-pass Split-K across hot qtypes
-    //    (non-aligned N=643, K=6656 -> 26 chunks -> n_splits=4, T=7 and T=16)
+    // Full-byte per-qtype random generator (sanitizing ONLY actual FP16 scale bytes so negative nibbles >= 8 & upper bits are fully exercised!)
+    const uint16_t clean_d  = __half_as_ushort(__float2half(0.03125f));
+    const uint16_t clean_dm = __half_as_ushort(__float2half(0.015625f));
+    auto bbytes_of = [](int qt) -> size_t {
+        switch (qt) {
+            case 10: return 84u;  case 11: return 110u; case 12: return 144u;
+            case 13: return 176u; case 14: return 210u; case 23: return 136u;
+            case 50: return 80u;  case 51: return 108u; case 52: return 136u; case 53: return 136u;
+            default: return 0u;
+        }
+    };
+    auto make_w = [&](int qt, int N, int K, uint32_t seed) {
+        const size_t bb = bbytes_of(qt);
+        const int nsb = K >> 8;
+        std::vector<uint8_t> h(static_cast<size_t>(N) * static_cast<size_t>(nsb) * bb);
+        uint32_t r = seed;
+        for (size_t i = 0; i < h.size(); ++i) {
+            r = r * 1664525u + 1013904223u;
+            h[i] = static_cast<uint8_t>(r >> 24);
+        }
+        for (int row = 0; row < N; ++row) {
+            uint8_t* rp = h.data() + static_cast<size_t>(row) * static_cast<size_t>(nsb) * bb;
+            for (int s = 0; s < nsb; ++s) {
+                uint8_t* p = rp + static_cast<size_t>(s) * bb;
+                if (qt == 10)      { std::memcpy(p + 80, &clean_d, 2); std::memcpy(p + 82, &clean_dm, 2); }
+                else if (qt == 11) { std::memcpy(p + 108, &clean_d, 2); }
+                else if (qt == 12 || qt == 13) { std::memcpy(p + 0, &clean_d, 2); std::memcpy(p + 2, &clean_dm, 2); }
+                else if (qt == 14) { std::memcpy(p + 208, &clean_d, 2); }
+                else if (qt == 50) { std::memcpy(p + 76,  &clean_d, 2); }
+                else if (qt == 51) { std::memcpy(p + 104, &clean_d, 2); }
+                else if (qt == 52 || qt == 53) { std::memcpy(p + 132, &clean_d, 2); }
+                else               { std::memcpy(p + 0,   &clean_d, 2); }
+            }
+        }
+        return h;
+    };
+
     const int K = 6656;
-    const int chunks = K >> 8;
     const int nb32 = K >> 5;
     const int N_sk = 643;
-    const int T_max = 16;
+    const int T_max = 48;
 
-    std::vector<uint8_t> h_w(static_cast<size_t>(N_sk) * static_cast<size_t>(chunks) * 144u);
-    std::vector<uint8_t> h_wb(static_cast<size_t>(N_sk) * static_cast<size_t>(chunks) * 144u);
-    std::vector<uint8_t> h_wc(static_cast<size_t>(N_sk) * static_cast<size_t>(chunks) * 144u);
+    std::vector<Q81Block> h_x(static_cast<size_t>(T_max) * static_cast<size_t>(nb32));
     uint32_t rng = 0xA511E9B3u;
     auto nxt = [&]() -> uint32_t { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
-    for (size_t i = 0; i < h_w.size(); i += 2) {
-        uint32_t v = nxt();
-        h_w[i]      = static_cast<uint8_t>(v & 0xFFu);
-        h_w[i + 1]  = static_cast<uint8_t>(0x20u | ((v >> 8) & 0x0Fu));
-        uint32_t v2 = nxt();
-        h_wb[i]     = static_cast<uint8_t>(v2 & 0xFFu);
-        h_wb[i + 1] = static_cast<uint8_t>(0x20u | ((v2 >> 8) & 0x0Fu));
-        uint32_t v3 = nxt();
-        h_wc[i]     = static_cast<uint8_t>(v3 & 0xFFu);
-        h_wc[i + 1] = static_cast<uint8_t>(0x20u | ((v3 >> 8) & 0x0Fu));
-    }
-    std::vector<Q81Block> h_x(static_cast<size_t>(T_max) * static_cast<size_t>(nb32));
     for (auto& b : h_x) {
         int qsum = 0;
         for (int i = 0; i < 32; ++i) {
@@ -6054,56 +6093,111 @@ static void test_hip_sprint_a_gates() {
     }
 
     ScopedHipPtr d_wa, d_wb, d_wc, d_xq, d_ref, d_got, d_pa, d_pb, d_pc, d_ra, d_rb, d_rc, d_sk;
+    const size_t max_w_bytes = static_cast<size_t>(N_sk) * static_cast<size_t>(K >> 8) * 210u;
     const size_t out_bytes = static_cast<size_t>(T_max) * static_cast<size_t>(N_sk) * sizeof(float);
-    const size_t sk_floats = static_cast<size_t>(4) * static_cast<size_t>(T_max) * static_cast<size_t>(N_sk) * 3u;
-    CHECK_TRUE(d_wa.alloc(h_w.size()) && d_wb.alloc(h_wb.size()) && d_wc.alloc(h_wc.size()) &&
+    const size_t sk_floats = static_cast<size_t>(4) * static_cast<size_t>(16) * static_cast<size_t>(N_sk) * 3u;
+    CHECK_TRUE(d_wa.alloc(max_w_bytes) && d_wb.alloc(max_w_bytes) && d_wc.alloc(max_w_bytes) &&
                d_xq.alloc(h_x.size() * sizeof(Q81Block)) &&
                d_ref.alloc(out_bytes) && d_got.alloc(out_bytes) &&
                d_pa.alloc(out_bytes) && d_pb.alloc(out_bytes) && d_pc.alloc(out_bytes) &&
                d_ra.alloc(out_bytes) && d_rb.alloc(out_bytes) && d_rc.alloc(out_bytes) &&
                d_sk.alloc(sk_floats * sizeof(float)),
                "sprint_a malloc");
-    CHECK_TRUE(hipMemcpy(d_wa.p, h_w.data(), h_w.size(), hipMemcpyHostToDevice) == hipSuccess &&
-               hipMemcpy(d_wb.p, h_wb.data(), h_wb.size(), hipMemcpyHostToDevice) == hipSuccess &&
-               hipMemcpy(d_wc.p, h_wc.data(), h_wc.size(), hipMemcpyHostToDevice) == hipSuccess &&
-               hipMemcpy(d_xq.p, h_x.data(), h_x.size() * sizeof(Q81Block), hipMemcpyHostToDevice) == hipSuccess,
-               "sprint_a h2d");
+    CHECK_TRUE(hipMemcpy(d_xq.p, h_x.data(), h_x.size() * sizeof(Q81Block), hipMemcpyHostToDevice) == hipSuccess,
+               "sprint_a h2d xq");
 
-    auto verify_nw4_sk = [&]<int QT>(int T) {
-        const int tot = T * N_sk;
-        const int sp = 4;
-        // Reference: NWAVES=2 2-pass Split-K
-        hip_wmma::detail::k_hip_wmma_q256<QT, 1, 2, true, false, 0, false><<<dim3((N_sk + 31) / 32, sp), 64>>>(
-            d_wa.as<uint8_t>(), d_xq.as<Q81Block>(), d_sk.as<float>(), K, N_sk, T, 0, sp);
-        hip_wmma::detail::k_hip_splitk_reduce<<<(tot + 255) / 256, 256>>>(d_sk.as<float>(), d_ref.as<float>(), tot, sp);
-        // Candidate: public dispatch_int8 (NWAVES=4 2-pass Split-K)
-        CHECK_TRUE(hip_wmma::dispatch_int8(QT, d_wa.p, d_xq.p, d_got.as<float>(), K, N_sk, T, nullptr, d_sk.as<float>(), sk_floats),
-                   "sprint_a dispatch_int8 failed qt=" + std::to_string(QT));
-        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sprint_a sync nw4");
-        std::vector<float> href(tot), hgot(tot);
-        CHECK_TRUE(hipMemcpy(href.data(), d_ref.p, tot * 4, hipMemcpyDeviceToHost) == hipSuccess &&
-                   hipMemcpy(hgot.data(), d_got.p, tot * 4, hipMemcpyDeviceToHost) == hipSuccess,
-                   "sprint_a d2h nw4");
-        for (int i = 0; i < tot; ++i) {
-            CHECK_TRUE(std::memcmp(&href[i], &hgot[i], 4) == 0,
-                       "sprint_a NW4 Split-K not 0-ULP bit-exact qt=" + std::to_string(QT) +
-                       " T=" + std::to_string(T) + " idx=" + std::to_string(i));
+    // 2. NWAVES=4 2-pass Split-K 0-ULP vs NWAVES=2 across 7 qtypes (incl. Q2_K s_xs16!) +
+    //    independent glimmer_gemv_q8_1 (DP4A) parity for pack2_shfl qtypes (11, 23, 53) at T=16, 32, 48!
+    auto verify_nw4_sk = [&]<int QT>(uint32_t seed) {
+        auto hw = make_w(QT, N_sk, K, seed);
+        CHECK_TRUE(hipMemcpy(d_wa.p, hw.data(), hw.size(), hipMemcpyHostToDevice) == hipSuccess, "sprint_a h2d wa");
+        for (int T : {7, 16}) {
+            const int tot = T * N_sk;
+            const int sp = 4;
+            hip_wmma::detail::k_hip_wmma_q256<QT, 1, 2, true, false, 0, false><<<dim3((N_sk + 31) / 32, sp), 64>>>(
+                d_wa.as<uint8_t>(), d_xq.as<Q81Block>(), d_sk.as<float>(), K, N_sk, T, 0, sp);
+            hip_wmma::detail::k_hip_splitk_reduce<<<(tot + 255) / 256, 256>>>(d_sk.as<float>(), d_ref.as<float>(), tot, sp);
+            CHECK_TRUE(hip_wmma::dispatch_int8(QT, d_wa.p, d_xq.p, d_got.as<float>(), K, N_sk, T, nullptr, d_sk.as<float>(), sk_floats),
+                       "sprint_a dispatch_int8 failed qt=" + std::to_string(QT));
+            CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sprint_a sync nw4");
+            std::vector<float> href(tot), hgot(tot);
+            CHECK_TRUE(hipMemcpy(href.data(), d_ref.p, tot * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(hgot.data(), d_got.p, tot * 4, hipMemcpyDeviceToHost) == hipSuccess,
+                       "sprint_a d2h nw4");
+            for (int i = 0; i < tot; ++i) {
+                CHECK_TRUE(std::memcmp(&href[i], &hgot[i], 4) == 0,
+                           "sprint_a NW4 Split-K not 0-ULP bit-exact qt=" + std::to_string(QT) +
+                           " T=" + std::to_string(T) + " idx=" + std::to_string(i));
+            }
+        }
+        // Independent DP4A reference parity for pack2_shfl qtypes (11, 23, 53) across NT=1 (T=16 SK), NT=2 (T=32), NT=4 (T=48)!
+        if constexpr (QT == 11 || QT == 23 || QT == 53) {
+            for (int T : {16, 32, 48}) {
+                const int tot = T * N_sk;
+                CHECK_TRUE(glimmer_gemv_q8_1(QT, d_wa.p, d_xq.p, d_ref.as<float>(), K, N_sk, T, nullptr) &&
+                           hip_wmma::dispatch_int8(QT, d_wa.p, d_xq.p, d_got.as<float>(), K, N_sk, T, nullptr,
+                                                   (T <= 16) ? d_sk.as<float>() : nullptr, (T <= 16) ? sk_floats : 0u),
+                           "sprint_a dp4a ref launch failed qt=" + std::to_string(QT));
+                CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sprint_a dp4a sync");
+                std::vector<float> href(tot), hgot(tot);
+                CHECK_TRUE(hipMemcpy(href.data(), d_ref.p, tot * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                           hipMemcpy(hgot.data(), d_got.p, tot * 4, hipMemcpyDeviceToHost) == hipSuccess,
+                           "sprint_a dp4a d2h");
+                double max_abs = 0.0, max_ref = 1e-6;
+                for (int i = 0; i < tot; ++i) {
+                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(href[i]) - static_cast<double>(hgot[i])));
+                    max_ref = std::max(max_ref, std::fabs(static_cast<double>(href[i])));
+                }
+                CHECK_TRUE(max_abs / max_ref < 5e-5,
+                           "sprint_a pack2_shfl DP4A mismatch qt=" + std::to_string(QT) +
+                           " T=" + std::to_string(T) + " rel=" + std::to_string(max_abs / max_ref));
+            }
         }
     };
-    for (int T : {7, 16}) {
-        verify_nw4_sk.template operator()<11>(T);
-        verify_nw4_sk.template operator()<12>(T);
-        verify_nw4_sk.template operator()<23>(T);
-        verify_nw4_sk.template operator()<51>(T);
-        verify_nw4_sk.template operator()<52>(T);
-        verify_nw4_sk.template operator()<53>(T);
+    verify_nw4_sk.template operator()<10>(101u);
+    verify_nw4_sk.template operator()<11>(102u);
+    verify_nw4_sk.template operator()<12>(103u);
+    verify_nw4_sk.template operator()<23>(104u);
+    verify_nw4_sk.template operator()<51>(105u);
+    verify_nw4_sk.template operator()<52>(106u);
+    verify_nw4_sk.template operator()<53>(107u);
+
+    // 2b. Tight-scratch n_splits=2 halving & N=512 (NWAVES=1) / N=513 (NWAVES=4) boundary checks
+    {
+        auto hw = make_w(52, N_sk, K, 202u);
+        CHECK_TRUE(hipMemcpy(d_wa.p, hw.data(), hw.size(), hipMemcpyHostToDevice) == hipSuccess, "sprint_a bnd h2d");
+        for (int Nb : {512, 513}) {
+            const int T = 11, tot = T * Nb;
+            const size_t tight_f = static_cast<size_t>(2) * static_cast<size_t>(tot); // forces n_splits=2!
+            if (Nb <= 512) {
+                hip_wmma::detail::k_hip_wmma_q256<52, 1, 1, true, false, 0, false><<<dim3((Nb + 15) / 16, 2), 32>>>(
+                    d_wa.as<uint8_t>(), d_xq.as<Q81Block>(), d_sk.as<float>(), K, Nb, T, 0, 2);
+            } else {
+                hip_wmma::detail::k_hip_wmma_q256<52, 1, 2, true, false, 0, false><<<dim3((Nb + 31) / 32, 2), 64>>>(
+                    d_wa.as<uint8_t>(), d_xq.as<Q81Block>(), d_sk.as<float>(), K, Nb, T, 0, 2);
+            }
+            hip_wmma::detail::k_hip_splitk_reduce<<<(tot + 255) / 256, 256>>>(d_sk.as<float>(), d_ref.as<float>(), tot, 2);
+            CHECK_TRUE(hip_wmma::dispatch_int8(52, d_wa.p, d_xq.p, d_got.as<float>(), K, Nb, T, nullptr, d_sk.as<float>(), tight_f),
+                       "sprint_a tight_sk dispatch failed");
+            CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sprint_a tight_sk sync");
+            std::vector<float> href(tot), hgot(tot);
+            CHECK_TRUE(hipMemcpy(href.data(), d_ref.p, tot * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(hgot.data(), d_got.p, tot * 4, hipMemcpyDeviceToHost) == hipSuccess, "sprint_a tight_sk d2h");
+            CHECK_TRUE(std::memcmp(href.data(), hgot.data(), tot * 4) == 0,
+                       "sprint_a tight_sk n_splits=2 boundary mismatch N=" + std::to_string(Nb));
+        }
     }
 
-    // 3. Homogeneous (n_splits=1) AND heterogeneous Split-K (NWAVES=4, n_splits=4) pair_grid 0-ULP bit-exact vs separate dispatch_int8
-    const std::pair<int, int> pairs[] = {{52, 52}, {53, 53}, {11, 11}, {23, 23}, {53, 51}, {11, 52}};
+    // 3. Homogeneous (n_splits=1) AND heterogeneous Split-K (NWAVES=4, n_splits=4, incl. Q2_K s_xs16!) pair_grid 0-ULP vs separate dispatch_int8
+    const std::pair<int, int> pairs[] = {{52, 52}, {53, 53}, {11, 11}, {23, 23}, {53, 51}, {11, 52}, {10, 53}};
+    uint32_t pseed = 300u;
     for (const auto& pr : pairs) {
         const int qa = pr.first, qb = pr.second;
         const int Na = 643, Nb = 579, T = 11;
+        auto hwa = make_w(qa, Na, K, ++pseed);
+        auto hwb = make_w(qb, Nb, K, ++pseed);
+        CHECK_TRUE(hipMemcpy(d_wa.p, hwa.data(), hwa.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_wb.p, hwb.data(), hwb.size(), hipMemcpyHostToDevice) == hipSuccess, "sprint_a pair h2d");
         float* ref_sk = (qa != qb) ? d_sk.as<float>() : nullptr;
         const size_t ref_sk_f = (qa != qb) ? sk_floats : 0u;
         CHECK_TRUE(hip_wmma::dispatch_int8(qa, d_wa.p, d_xq.p, d_ra.as<float>(), K, Na, T, nullptr, ref_sk, ref_sk_f) &&
@@ -6123,31 +6217,46 @@ static void test_hip_sprint_a_gates() {
                    "sprint_a pair_grid Split-K NW4 not 0-ULP bit-exact qa=" + std::to_string(qa) + " qb=" + std::to_string(qb));
     }
 
-    // 4. Triple-grid Split-K & non-Split-K (NWAVES=4) 0-ULP bit-exact vs separate dispatch_int8
-    {
-        const int Na = 643, Nb = 515, Nc = 517, T = 13;
-        CHECK_TRUE(hip_wmma::dispatch_int8(12, d_wa.p, d_xq.p, d_ra.as<float>(), K, Na, T, nullptr, d_sk.as<float>(), sk_floats) &&
-                   hip_wmma::dispatch_int8(12, d_wb.p, d_xq.p, d_rb.as<float>(), K, Nb, T, nullptr, d_sk.as<float>(), sk_floats) &&
-                   hip_wmma::dispatch_int8(12, d_wc.p, d_xq.p, d_rc.as<float>(), K, Nc, T, nullptr, d_sk.as<float>(), sk_floats) &&
-                   hip_wmma::dispatch_triple_grid_int8(12, d_wa.p, d_pa.as<float>(), Na, d_wb.p, d_pb.as<float>(), Nb, d_wc.p, d_pc.as<float>(), Nc,
-                                                       d_xq.p, K, T, nullptr, d_sk.as<float>(), sk_floats),
-                   "sprint_a triple_grid_sk failed");
-        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sprint_a triple sync");
-        std::vector<float> ra(T * Na), pa(T * Na), rb(T * Nb), pb(T * Nb), rc(T * Nc), pc(T * Nc);
-        CHECK_TRUE(hipMemcpy(ra.data(), d_ra.p, ra.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
-                   hipMemcpy(pa.data(), d_pa.p, pa.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
-                   hipMemcpy(rb.data(), d_rb.p, rb.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
-                   hipMemcpy(pb.data(), d_pb.p, pb.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
-                   hipMemcpy(rc.data(), d_rc.p, rc.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
-                   hipMemcpy(pc.data(), d_pc.p, pc.size() * 4, hipMemcpyDeviceToHost) == hipSuccess,
-                   "sprint_a triple d2h");
-        CHECK_TRUE(std::memcmp(ra.data(), pa.data(), ra.size() * 4) == 0 &&
-                   std::memcmp(rb.data(), pb.data(), rb.size() * 4) == 0 &&
-                   std::memcmp(rc.data(), pc.data(), rc.size() * 4) == 0,
-                   "sprint_a triple_grid Split-K NW4 not 0-ULP bit-exact");
+    // 4. Triple-grid BOTH Split-K AND non-Split-K (NWAVES=4, BN=64) for QT={12, 23, 53}, non-aligned + sub-512 fallback + K=1024!
+    for (int qt : {12, 23, 53}) {
+        auto run_tg = [&](int Kt, int Na, int Nb, int Nc, int T, bool pass_sk, bool ref_uses_sk) {
+            auto hwa = make_w(qt, Na, Kt, 400u + qt);
+            auto hwb = make_w(qt, Nb, Kt, 500u + qt);
+            auto hwc = make_w(qt, Nc, Kt, 600u + qt);
+            CHECK_TRUE(hipMemcpy(d_wa.p, hwa.data(), hwa.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_wb.p, hwb.data(), hwb.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_wc.p, hwc.data(), hwc.size(), hipMemcpyHostToDevice) == hipSuccess, "sprint_a tg h2d");
+            float* rsk = ref_uses_sk ? d_sk.as<float>() : nullptr;
+            const size_t rsk_f = ref_uses_sk ? sk_floats : 0u;
+            float* tsk = pass_sk ? d_sk.as<float>() : nullptr;
+            const size_t tsk_f = pass_sk ? sk_floats : 0u;
+            CHECK_TRUE(hip_wmma::dispatch_int8(qt, d_wa.p, d_xq.p, d_ra.as<float>(), Kt, Na, T, nullptr, rsk, rsk_f) &&
+                       hip_wmma::dispatch_int8(qt, d_wb.p, d_xq.p, d_rb.as<float>(), Kt, Nb, T, nullptr, rsk, rsk_f) &&
+                       hip_wmma::dispatch_int8(qt, d_wc.p, d_xq.p, d_rc.as<float>(), Kt, Nc, T, nullptr, rsk, rsk_f) &&
+                       hip_wmma::dispatch_triple_grid_int8(qt, d_wa.p, d_pa.as<float>(), Na, d_wb.p, d_pb.as<float>(), Nb,
+                                                           d_wc.p, d_pc.as<float>(), Nc, d_xq.p, Kt, T, nullptr, tsk, tsk_f),
+                       "sprint_a triple_grid failed qt=" + std::to_string(qt));
+            CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "sprint_a tg sync");
+            std::vector<float> ra(T * Na), pa(T * Na), rb(T * Nb), pb(T * Nb), rc(T * Nc), pc(T * Nc);
+            CHECK_TRUE(hipMemcpy(ra.data(), d_ra.p, ra.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(pa.data(), d_pa.p, pa.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(rb.data(), d_rb.p, rb.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(pb.data(), d_pb.p, pb.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(rc.data(), d_rc.p, rc.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(pc.data(), d_pc.p, pc.size() * 4, hipMemcpyDeviceToHost) == hipSuccess,
+                       "sprint_a tg d2h");
+            CHECK_TRUE(std::memcmp(ra.data(), pa.data(), ra.size() * 4) == 0 &&
+                       std::memcmp(rb.data(), pb.data(), rb.size() * 4) == 0 &&
+                       std::memcmp(rc.data(), pc.data(), rc.size() * 4) == 0,
+                       "sprint_a triple_grid NW4 not 0-ULP bit-exact qt=" + std::to_string(qt) + " K=" + std::to_string(Kt));
+        };
+        run_tg(K,    643, 515, 517, 13, /*pass_sk=*/true,  /*ref_uses_sk=*/true);  // Split-K NW4
+        run_tg(K,    643, 515, 517, 13, /*pass_sk=*/false, /*ref_uses_sk=*/false); // Non-Split-K NW4 (null scratch)
+        run_tg(1024, 643, 515, 517, 13, /*pass_sk=*/true,  /*ref_uses_sk=*/false); // Non-Split-K NW4 (small K)
+        run_tg(K,    643, 259,  37, 13, /*pass_sk=*/true,  /*ref_uses_sk=*/false); // Non-Split-K NW4 (sub-512 + <64 partial wave)
     }
 
-    std::printf("[PASS] test_hip_sprint_a_gates (0-spill 10 kernels + NW4 Split-K 6-qtype 0-ULP + homo/hetero pair_grid NW4 0-ULP + triple_grid NW4 0-ULP)\n");
+    std::printf("[PASS] test_hip_sprint_a_gates (0-spill 26 kernels + full-byte 7-qtype NW4 Split-K 0-ULP + DP4A pack2_shfl NT=1/2/4 + tight SK=2 N=512/513 + pair_grid(incl Q2_K) + triple_grid SK & non-SK QT=12/23/53 0-ULP)\n");
 }
 
 } // namespace

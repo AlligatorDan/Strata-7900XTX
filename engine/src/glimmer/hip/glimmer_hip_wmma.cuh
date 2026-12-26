@@ -1931,8 +1931,8 @@ __global__ void __launch_bounds__(128) k_hip_wmma_q256_pair_grid(
 #endif
 }
 
-// Sprint A: Split-K Pair-Grid WMMA (NWAVES=4, BN=64, 128 threads -> 2x s_xq reuse + 512 CTAs on 4096+4096 x n_splits=4!).
-// Covers BOTH homogeneous & heterogeneous (Q, Gate) pairs while preserving 100% 0-ULP bitwise parity with
+// Sprint A: Split-K Heterogeneous Pair-Grid WMMA (NWAVES=4, BN=64, 128 threads -> 2x s_xq reuse + 512 CTAs on 4096+4096 x n_splits=4!).
+// Covers heterogeneous (Q, Gate) pairs while preserving 100% 0-ULP bitwise parity with
 // separate launch_q256(NWAVES=4, n_splits=4) + k_hip_splitk_reduce!
 template <int QT_A, int QT_B>
 __global__ void __launch_bounds__(128) k_hip_wmma_q256_pair_grid_splitk(
@@ -4449,6 +4449,10 @@ inline bool dispatch_pair_grid_int8(
     const auto* wa = static_cast<const uint8_t*>(W_a);
     const auto* wb = static_cast<const uint8_t*>(W_b);
     const auto* x  = static_cast<const detail::Q81Block*>(X_q8_1);
+#define LAUNCH_PG_HOMO(Q) do { \
+    detail::k_hip_wmma_q256_pair_grid<Q, Q><<<grid, 128, 0, stream>>>(wa, Y_a, N_a, wb, Y_b, N_b, x, K, T, ba); \
+    return hipGetLastError() == hipSuccess; \
+} while (0)
 #define LAUNCH_PG2(QA, QB) do { \
     if (n_splits > 1) { \
         const dim3 grid_sk(static_cast<unsigned>(ba + bb), static_cast<unsigned>(n_splits)); \
@@ -4465,12 +4469,12 @@ inline bool dispatch_pair_grid_int8(
 } while (0)
     if (qt_a == qt_b) {
         switch (qt_a) {
-            case 10: LAUNCH_PG2(10, 10); case 11: LAUNCH_PG2(11, 11); case 12: LAUNCH_PG2(12, 12);
-            case 13: LAUNCH_PG2(13, 13); case 14: LAUNCH_PG2(14, 14);
-            case 16: LAUNCH_PG2(16, 16); case 17: LAUNCH_PG2(17, 17); case 18: LAUNCH_PG2(18, 18);
-            case 19: LAUNCH_PG2(19, 19); case 21: LAUNCH_PG2(21, 21); case 22: LAUNCH_PG2(22, 22);
-            case 23: LAUNCH_PG2(23, 23); case 29: LAUNCH_PG2(29, 29);
-            case 50: LAUNCH_PG2(50, 50); case 51: LAUNCH_PG2(51, 51); case 52: LAUNCH_PG2(52, 52); case 53: LAUNCH_PG2(53, 53);
+            case 10: LAUNCH_PG_HOMO(10); case 11: LAUNCH_PG_HOMO(11); case 12: LAUNCH_PG_HOMO(12);
+            case 13: LAUNCH_PG_HOMO(13); case 14: LAUNCH_PG_HOMO(14);
+            case 16: LAUNCH_PG_HOMO(16); case 17: LAUNCH_PG_HOMO(17); case 18: LAUNCH_PG_HOMO(18);
+            case 19: LAUNCH_PG_HOMO(19); case 21: LAUNCH_PG_HOMO(21); case 22: LAUNCH_PG_HOMO(22);
+            case 23: LAUNCH_PG_HOMO(23); case 29: LAUNCH_PG_HOMO(29);
+            case 50: LAUNCH_PG_HOMO(50); case 51: LAUNCH_PG_HOMO(51); case 52: LAUNCH_PG_HOMO(52); case 53: LAUNCH_PG_HOMO(53);
             default: return false;
         }
     }
@@ -4501,6 +4505,7 @@ inline bool dispatch_pair_grid_int8(
         case (53 << 8) | 50: LAUNCH_PG2(53, 50);
         default: return false;
     }
+#undef LAUNCH_PG_HOMO
 #undef LAUNCH_PG2
 }
 
