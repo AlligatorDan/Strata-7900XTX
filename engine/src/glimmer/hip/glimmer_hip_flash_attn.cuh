@@ -634,7 +634,7 @@ __global__ void __launch_bounds__(128) k_hip_flash_split_gqa16_wmma(
 
 // Phase 3: Wave32 FP16 WMMA Q_WAVES=16 Solo Split-KV GQA-16 Decode/Verify Attention (T = 5..16).
 // Eliminates 4.0x redundant KV cache reads vs Q_WAVES=4 (1 CTA per (kv_h, sp), 512 threads = 16 waves!).
-// Static LDS: 22.5 KiB (0 spills). Includes on-GPU eff_splits pruning so short prompts skip empty splits!
+// Static LDS: 22.25 KiB (0 spills). Includes on-GPU eff_splits pruning so short prompts skip empty splits!
 template <int KV_FMT>
 __global__ void __launch_bounds__(512) k_hip_flash_split_gqa16_wmma_w16(
     const float* __restrict__ q,
@@ -955,7 +955,7 @@ __global__ void __launch_bounds__(128) k_hip_paged_flash_split_gqa16_wmma(
                 } else {
                     const int p_idx = (page_size == 64) ? (kp >> 6) : (kp / page_size);
                     const int p_off = (page_size == 64) ? (kp & 63) : (kp - p_idx * page_size);
-                    const int phys_page = __ldg(slot_pt + p_idx);
+                    const int phys_page = (p_idx >= 0 && p_idx < max_pages_per_slot) ? __ldg(slot_pt + p_idx) : -1;
                     if (phys_page >= 0) {
                         phys_tok = static_cast<int64_t>(phys_page) * static_cast<int64_t>(page_size) + p_off;
                     }
@@ -1178,7 +1178,7 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_split_gqa16_wmma_w16(
             } else {
                 const int p_idx = (page_size == 64) ? (kp >> 6) : (kp / page_size);
                 const int p_off = (page_size == 64) ? (kp & 63) : (kp - p_idx * page_size);
-                const int phys_page = __ldg(slot_pt + p_idx);
+                const int phys_page = (p_idx >= 0 && p_idx < max_pages_per_slot) ? __ldg(slot_pt + p_idx) : -1;
                 if (phys_page >= 0) {
                     phys_tok = static_cast<int64_t>(phys_page) * static_cast<int64_t>(page_size) + p_off;
                 }
@@ -1360,7 +1360,7 @@ __global__ void __launch_bounds__(128) k_hip_paged_flash_prefill_gqa16_wmma(
                 } else {
                     const int p_idx = (page_size == 64) ? (kp >> 6) : (kp / page_size);
                     const int p_off = (page_size == 64) ? (kp & 63) : (kp - p_idx * page_size);
-                    const int phys_page = __ldg(slot_pt + p_idx);
+                    const int phys_page = (p_idx >= 0 && p_idx < max_pages_per_slot) ? __ldg(slot_pt + p_idx) : -1;
                     if (phys_page >= 0) {
                         phys_tok = static_cast<int64_t>(phys_page) * static_cast<int64_t>(page_size) + p_off;
                     }
@@ -1752,7 +1752,9 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_split_allrows_wmma(
     // Step page by page (64 tokens = 4 tiles of K_TILE=16) so page deduplication runs only ONCE per 64 tokens!
     for (int page_k0 = sp_start; page_k0 < sp_end; page_k0 += PAGE_SZ) {
         const int p_idx = page_k0 >> 6;
-        const int my_pg = (row_ok && page_k0 <= my_abs) ? __ldg(my_pt + p_idx) : -1;
+        const int my_pg = (row_ok && page_k0 <= my_abs && p_idx >= 0 && p_idx < max_pages_per_slot)
+                              ? __ldg(my_pt + p_idx)
+                              : -1;
         if (lane == 0) s_meta[wave] = my_pg;
         hip_dev::lds_barrier();
 
@@ -2047,7 +2049,8 @@ inline bool launch_paged_flash_split_wmma(
     int split_stride = 0, int max_group_len = 4) {
     if (!strata::glimmer::hip_wmma::device_has_wmma() ||
         head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 ||
-        n_groups <= 0 || num_splits <= 0) {
+        n_groups <= 0 || num_splits <= 0 ||
+        (swa_cap <= 0 && (page_size <= 0 || max_pages_per_slot <= 0))) {
         return false;
     }
     const int sw_mask = (swa_cap <= 0) ? -1 : (((swa_cap & (swa_cap - 1)) == 0) ? (swa_cap - 1) : 0);
@@ -2077,7 +2080,7 @@ inline bool launch_paged_flash_split_allrows_wmma(
     float scale, int num_splits, hipStream_t stream, int split_stride = 0) {
     if (!strata::glimmer::hip_wmma::device_has_wmma() ||
         head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 ||
-        page_size != 64 || B_tot <= 0 || B_tot > 16 || num_splits <= 0) {
+        page_size != 64 || max_pages_per_slot <= 0 || B_tot <= 0 || B_tot > 16 || num_splits <= 0) {
         return false;
     }
     static const bool use_eff_splits = []() {

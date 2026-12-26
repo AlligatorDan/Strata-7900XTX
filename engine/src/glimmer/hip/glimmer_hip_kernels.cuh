@@ -1533,7 +1533,8 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce(
     const float* __restrict__ ext_m,  // [T, n_head] or nullptr (m_ext, natural log)
     const float* __restrict__ ext_l,  // [T, n_head] or nullptr (l_ext)
     const float* __restrict__ attn_gate = nullptr, // [T, n_head, head_dim] or nullptr (fused sigmoid gate)
-    Q81BlockRaw* __restrict__ out_q8_1 = nullptr)  // [T, (n_head*head_dim)/32] or nullptr (fused direct Q8_1 epilogue!)
+    Q81BlockRaw* __restrict__ out_q8_1 = nullptr,  // [T, (n_head*head_dim)/32] or nullptr (fused direct Q8_1 epilogue!)
+    const int32_t* __restrict__ d_slot_ids = nullptr) // [T] optional paged slot IDs; <0 rows emit clean zero without reading part_m/l/o
 {
     const int h    = static_cast<int>(blockIdx.x);
     const int row  = static_cast<int>(blockIdx.y);
@@ -1542,6 +1543,18 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce(
     const int lane = d & 31;
     const int n_sp = min(n_gpu_splits, 64);
     const size_t rh = static_cast<size_t>(row) * n_head + h;
+    if (d_slot_ids != nullptr && d_slot_ids[row] < 0) {
+        if (d < head_dim) {
+            if (out_q8_1 != nullptr) {
+                Q81BlockRaw* dst_blk = out_q8_1 + ((rh * head_dim + d) >> 5);
+                dst_blk->qs[lane] = 0;
+                if (lane == 0) dst_blk->ds = __halves2half2(__float2half(0.0f), __float2half(0.0f));
+            } else {
+                out[rh * head_dim + d] = 0.0f;
+            }
+        }
+        return;
+    }
     const size_t base = rh * static_cast<size_t>(split_stride);
     const bool has_ext = (ext_o != nullptr && ext_m != nullptr && ext_l != nullptr);
 
@@ -1556,7 +1569,7 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce(
         ms = part_m[base + d];
         ls = part_l[base + d];
         sl[d] = ls;
-        ok = (ms > -INFINITY && !isnan(ms) && ls > 0.0f);
+        ok = (isfinite(ms) && isfinite(ls) && ls > 0.0f);
     }
     if (wave < 2) {
         float wmx = ok ? ms : -INFINITY;
@@ -1572,7 +1585,7 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce(
         if (has_ext) {
             me = ext_m[rh];
             le = ext_l[rh];
-            if (me > -INFINITY && !isnan(me) && le > 0.0f) ev = 1;
+            if (isfinite(me) && isfinite(le) && le > 0.0f) ev = 1;
         }
         s_me = me;
         s_le = le;
@@ -1603,7 +1616,7 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce(
         }
         const float w_ext = (has_ext && s_ext_valid && mx > -INFINITY) ? expf(s_me - mx) : 0.0f;
         s_wext = w_ext;
-        denom = fmaf(s_le, w_ext, denom);
+        if (w_ext != 0.0f) denom = fmaf(s_le, w_ext, denom);
         s_inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
     }
     __syncthreads();
@@ -1640,18 +1653,19 @@ inline void launch_gqa_split_reduce(
     int n_gpu_splits, int split_stride, cudaStream_t stream,
     const float* ext_o = nullptr, const float* ext_m = nullptr, const float* ext_l = nullptr,
     const float* attn_gate = nullptr,
-    Q81BlockRaw* out_q8_1 = nullptr) {
+    Q81BlockRaw* out_q8_1 = nullptr,
+    const int32_t* d_slot_ids = nullptr) {
     if (T <= 0 || n_head <= 0 || head_dim <= 0) return;
     const int sp_stride = (split_stride > 0) ? split_stride : n_gpu_splits;
     Q81BlockRaw* q8_dst = ((head_dim & 31) == 0 && head_dim <= 128) ? out_q8_1 : nullptr;
     if (T == 1 && q8_dst != nullptr) {
         k_gqa_split_reduce<true><<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 128, 0, stream>>>(
             part_o, part_m, part_l, out, n_head, head_dim,
-            n_gpu_splits, sp_stride, ext_o, ext_m, ext_l, attn_gate, q8_dst);
+            n_gpu_splits, sp_stride, ext_o, ext_m, ext_l, attn_gate, q8_dst, d_slot_ids);
     } else {
         k_gqa_split_reduce<false><<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 128, 0, stream>>>(
             part_o, part_m, part_l, out, n_head, head_dim,
-            n_gpu_splits, sp_stride, ext_o, ext_m, ext_l, attn_gate, q8_dst);
+            n_gpu_splits, sp_stride, ext_o, ext_m, ext_l, attn_gate, q8_dst, d_slot_ids);
     }
 }
 
@@ -4624,11 +4638,15 @@ __global__ void __launch_bounds__(256) k_compact_f32_to_q8_1(
         sum += __shfl_xor_sync(0xffffffffu, sum, off);
     }
     float d = 0.0f;
-    if (lane == 0) d = q81_finite_clamp(q81_div_full(amax, 127.0f));
-    d = __shfl_sync(0xffffffffu, d, 0);
+    float inv_d = 0.0f;
+    if (lane == 0) {
+        d = q81_finite_clamp(q81_div_full(amax, 127.0f));
+        inv_d = (amax != 0.0f && d != 0.0f) ? q81_div_full(1.0f, d) : 0.0f;
+    }
+    inv_d = __shfl_sync(0xffffffffu, inv_d, 0);
     int8_t q = 0;
-    if (amax != 0.0f && d != 0.0f) {
-        const float qf = roundf(q81_div_full(v, d));
+    if (amax != 0.0f) {
+        const float qf = roundf(v * inv_d);
         q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
     }
     out_blk->qs[lane] = q;
@@ -6499,13 +6517,16 @@ __global__ void __launch_bounds__(32) k_unpack_batch_zs_meta(
     int32_t* __restrict__ d_group_len,
     BatchSpecVerifyParam* __restrict__ d_spec_params) {
     const int i = static_cast<int>(threadIdx.x);
-    if (i < meta->B_df) {
+    const int n_b  = min(meta->B_df, 8);
+    const int n_t  = min(meta->T_df, 32);
+    const int n_ge = min(meta->n_groups_exec, 12);
+    if (i < n_b) {
         df_anchor[i] = meta->df_anchors[i];
         if (df_sample_state) df_sample_state[i] = meta->df_sample_state[i];
         d_df_batch_slots[i] = meta->df_batch_slots[i];
         d_df_batch_kv_len[i] = meta->df_batch_kv_len[i];
     }
-    if (i < meta->T_df) {
+    if (i < n_t) {
         d_df_row_slots[i] = meta->df_row_slots[i];
         d_df_row_pos[i] = meta->df_row_pos[i];
     }
@@ -6514,7 +6535,7 @@ __global__ void __launch_bounds__(32) k_unpack_batch_zs_meta(
         d_slot_pos[i] = meta->slot_pos[i];
         d_spec_params[i] = meta->spec_params[i];
     }
-    if (i < meta->n_groups_exec) {
+    if (i < n_ge) {
         d_group_slots[i] = meta->group_slots[i];
         d_group_pos0[i]  = meta->group_pos0[i];
         d_group_row0[i]  = meta->group_row0[i];
@@ -6555,7 +6576,8 @@ __global__ void __launch_bounds__(32) k_pack_batch_zs_out(
             out->accept[i] = out_accept[i];
         }
     }
-    if (i < meta->n_df_ids) {
+    const int n_df = min(meta->n_df_ids, 32);
+    if (i < n_df) {
         out->df_ids[i] = df_ids[i];
     }
 }
@@ -8040,7 +8062,9 @@ inline void launch_qk_norm_rope_kv_stacked(
     const bool a16 = ((reinterpret_cast<uintptr_t>(kv_stacked) & 15u) == 0u) &&
                      ((q == nullptr) || ((reinterpret_cast<uintptr_t>(q) & 15u) == 0u)) &&
                      ((q_norm == nullptr) || ((reinterpret_cast<uintptr_t>(q_norm) & 15u) == 0u)) &&
-                     ((reinterpret_cast<uintptr_t>(k_norm) & 15u) == 0u);
+                     ((reinterpret_cast<uintptr_t>(k_norm) & 15u) == 0u) &&
+                     ((reinterpret_cast<uintptr_t>(cache_k) & 7u) == 0u) &&
+                     ((reinterpret_cast<uintptr_t>(cache_v) & 7u) == 0u);
     if (use_qk_w32 && head_dim == 128 && interleaved_rope && a16) {
         if (fmt == KvCacheFmt::Fp16) {
             k_qk_norm_rope_kv_stacked_w32<KvCacheFmt::Fp16, false><<<grid, 32, 0, stream>>>(
@@ -8114,7 +8138,9 @@ inline void launch_qk_norm_rope_kv_stacked_paged(
     const bool a16 = ((reinterpret_cast<uintptr_t>(kv_stacked) & 15u) == 0u) &&
                      ((q == nullptr) || ((reinterpret_cast<uintptr_t>(q) & 15u) == 0u)) &&
                      ((q_norm == nullptr) || ((reinterpret_cast<uintptr_t>(q_norm) & 15u) == 0u)) &&
-                     ((reinterpret_cast<uintptr_t>(k_norm) & 15u) == 0u);
+                     ((reinterpret_cast<uintptr_t>(k_norm) & 15u) == 0u) &&
+                     ((reinterpret_cast<uintptr_t>(cache_k) & 7u) == 0u) &&
+                     ((reinterpret_cast<uintptr_t>(cache_v) & 7u) == 0u);
     if (use_qk_w32_p && head_dim == 128 && interleaved_rope && a16) {
         if (fmt == KvCacheFmt::Fp16) {
             k_qk_norm_rope_kv_stacked_w32<KvCacheFmt::Fp16, true><<<grid, 32, 0, stream>>>(
