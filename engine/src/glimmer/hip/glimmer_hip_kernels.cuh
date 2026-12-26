@@ -6068,7 +6068,7 @@ __global__ void __launch_bounds__(256) k_top64_s1(
     const float* lr = logits + static_cast<size_t>(row) * vocab;
     const bool do_scale = (logit_scale != 1.0f || logit_softcap > 0.0f);
     const bool do_cap   = (logit_softcap > 0.0f);
-    const float sat_lim = do_cap ? (7.0f * logit_softcap) : 0.0f;
+    const float sat_lim = do_cap ? (3.0f * logit_softcap) : 0.0f;
 
     __shared__ DraftCand s_wtop[8][64];
     s_wtop[warp][lane] = DraftCand{-INFINITY, 0x7fffffff};
@@ -6169,11 +6169,34 @@ __global__ void __launch_bounds__(256) k_top64_s1(
     }
     __syncthreads();
 
-    if (tid < 64) {
-        DraftCand out_c = (tid < K) ? s_wtop[0][tid] : DraftCand{-INFINITY, 0x7fffffff};
-        if (do_cap && !need_exact && tid < K && out_c.id >= 0 && out_c.id < vocab && !isnan(out_c.score)) {
-            out_c.score = logit_softcap * tanhf(out_c.score / logit_softcap);
+    if (do_cap && !need_exact) {
+        // Apply exact softcap to top-K survivors and fix up any equal-score tie runs to (score desc, id asc)
+        // so merge_split_top64's sortedness invariant holds unconditionally even on FP32 tanhf collisions.
+        if (tid < K) {
+            DraftCand c = s_wtop[0][tid];
+            if (c.id >= 0 && c.id < vocab && !isnan(c.score)) {
+                c.score = logit_softcap * tanhf(c.score / logit_softcap);
+            }
+            s_wtop[0][tid] = c;
         }
+        __syncthreads();
+        if (tid == 0) {
+            for (int i = 1; i < K; ++i) {
+                const DraftCand cur = s_wtop[0][i];
+                int j = i - 1;
+                while (j >= 0 && (s_wtop[0][j].score < cur.score ||
+                                  (s_wtop[0][j].score == cur.score && s_wtop[0][j].id > cur.id))) {
+                    s_wtop[0][j + 1] = s_wtop[0][j];
+                    --j;
+                }
+                s_wtop[0][j + 1] = cur;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid < 64) {
+        const DraftCand out_c = (tid < K) ? s_wtop[0][tid] : DraftCand{-INFINITY, 0x7fffffff};
         part[(static_cast<size_t>(row) * static_cast<size_t>(splits) + static_cast<size_t>(sp)) * 64u + tid] = out_c;
     }
 }
@@ -8179,8 +8202,28 @@ __global__ void __launch_bounds__(512) k_dflash_conv_add_rmsnorm_q8_1(
         const float v = u * inv * __ldg(norm_w + c);
         if (out_norm != nullptr) out_norm[out_row_off + c] = v;
         if (emit_q8) {
+            // Exact 0-ULP warp Q8_1 quantizer (1 d-div/warp broadcast + exact v/d + off=16..1 sum)
+            // matching baseline draft Q8_1 bit-for-bit while keeping 0-LDS VGPR u_reg[] occupancy.
+            float amax = fabsf(v);
+            float sum = v;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            }
+            float d = 0.0f;
+            if (lane == 0) d = q81_finite_clamp(q81_div_full(amax, 127.0f));
+            d = __shfl_sync(0xffffffffu, d, 0);
+            int8_t q = 0;
+            if (amax != 0.0f && d != 0.0f) {
+                const float qf = roundf(q81_div_full(v, d));
+                q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
+            }
             const size_t q_blk = static_cast<size_t>(out_b) * n_blks + blk;
-            q81_quant_warp_write(v, lane, out_q8_1 + q_blk);
+            out_q8_1[q_blk].qs[lane] = q;
+            if (lane == 0) {
+                out_q8_1[q_blk].ds = __halves2half2(__float2half(d), __float2half(q81_finite_clamp(sum)));
+            }
         }
     }
     if (out_norm != nullptr) {
@@ -8234,8 +8277,26 @@ __global__ void __launch_bounds__(512) k_dflash_conv_q8_1(
         const float v = a + p;
         if (out_f32 != nullptr) out_f32[row_off + c] = v;
         if (emit_q8) {
+            float amax = fabsf(v);
+            float sum = v;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            }
+            float d = 0.0f;
+            if (lane == 0) d = q81_finite_clamp(q81_div_full(amax, 127.0f));
+            d = __shfl_sync(0xffffffffu, d, 0);
+            int8_t q = 0;
+            if (amax != 0.0f && d != 0.0f) {
+                const float qf = roundf(q81_div_full(v, d));
+                q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
+            }
             const size_t q_blk = static_cast<size_t>(b) * n_blks + blk;
-            q81_quant_warp_write(v, lane, out_q8_1 + q_blk);
+            out_q8_1[q_blk].qs[lane] = q;
+            if (lane == 0) {
+                out_q8_1[q_blk].ds = __halves2half2(__float2half(d), __float2half(q81_finite_clamp(sum)));
+            }
         }
     }
     if (out_f32 != nullptr) {

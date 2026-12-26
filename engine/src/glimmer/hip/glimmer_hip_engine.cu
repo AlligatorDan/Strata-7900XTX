@@ -3616,6 +3616,7 @@ struct GlimmerEngine::Impl {
         }
         if (!all_rows && T > 1) return false;
         const int logit_rows = all_rows ? std::min(T, max_logit_rows) : 1;
+        if (logit_rows != T) return false;
         if (use_bitplane_head && model.cfg.logit_scale > 0.0f &&
             (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax)) {
             return false;
@@ -4928,18 +4929,20 @@ struct GlimmerEngine::Impl {
             draft_propose_body();
         }
 
+        const int df_k = std::clamp(draft_offer_k, 1, std::max(1, M - 1));
         if (model.selector_on_host && host_selector.ready()) {
             // Host-RAM rank-256 chain selector (~17 KiB D2H, ~1 KiB H2D, saves ~197.3 MiB VRAM!).
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_df_cands.get(), w.df_cands, 15u * 16u * sizeof(kernels::DraftCand),
+                h_df_cands.get(), w.df_cands, static_cast<size_t>(df_k) * 16u * sizeof(kernels::DraftCand),
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_df_cand_cnt.get(), w.df_cand_cnt, 15u * sizeof(uint8_t),
+                h_df_cand_cnt.get(), w.df_cand_cnt, static_cast<size_t>(df_k) * sizeof(uint8_t),
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_df_gate.get(), w.df_gate, 15u * static_cast<size_t>(dc.selector_rank) * sizeof(float),
+                h_df_gate.get(), w.df_gate, static_cast<size_t>(df_k) * static_cast<size_t>(dc.selector_rank) * sizeof(float),
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            for (int r = df_k; r < 15; ++r) h_df_cand_cnt.get()[static_cast<size_t>(r)] = 0u;
 
             host_selector.select_chain15(
                 h_df_cands.get(), h_df_gate.get(),
@@ -4950,17 +4953,17 @@ struct GlimmerEngine::Impl {
             auto& tw = ws[td];
             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                tw.df_ids, h_df_ids_sel.get(), static_cast<size_t>(M) * sizeof(int32_t),
+                tw.df_ids, h_df_ids_sel.get(), static_cast<size_t>(df_k + 1) * sizeof(int32_t),
                 cudaMemcpyHostToDevice, tw.stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                tw.df_cand_q, h_df_cand_q_sel.get(), 15u * 16u * sizeof(float),
+                tw.df_cand_q, h_df_cand_q_sel.get(), static_cast<size_t>(df_k) * 16u * sizeof(float),
                 cudaMemcpyHostToDevice, tw.stream));
             if (model.num_gpus == 2 && model.draft_device != td) {
                 GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                    tw.df_cands, h_df_cands.get(), 15u * 16u * sizeof(kernels::DraftCand),
+                    tw.df_cands, h_df_cands.get(), static_cast<size_t>(df_k) * 16u * sizeof(kernels::DraftCand),
                     cudaMemcpyHostToDevice, tw.stream));
             }
-            return std::vector<int32_t>(h_df_ids_sel.get(), h_df_ids_sel.get() + M);
+            return std::vector<int32_t>(h_df_ids_sel.get(), h_df_ids_sel.get() + (df_k + 1));
         }
 
         // GPU-resident selector already executed inside draft_propose_body / graph_draft!
@@ -4970,19 +4973,19 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaEventRecord(ev_draft_out.get(), w.stream));
             GLIMMER_CUDA_CHECK(cudaSetDevice(model.num_gpus - 1));
             GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_draft_out.get(), 0));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_ids, w.df_ids, static_cast<size_t>(M) * sizeof(int32_t),
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_ids, w.df_ids, static_cast<size_t>(df_k + 1) * sizeof(int32_t),
                                                cudaMemcpyDefault, tw.stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cands, w.df_cands, 15u * 16u * sizeof(kernels::DraftCand),
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cands, w.df_cands, static_cast<size_t>(df_k) * 16u * sizeof(kernels::DraftCand),
                                                cudaMemcpyDefault, tw.stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cand_q, w.df_cand_q, 15u * 16u * sizeof(float),
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cand_q, w.df_cand_q, static_cast<size_t>(df_k) * 16u * sizeof(float),
                                                cudaMemcpyDefault, tw.stream));
             GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
         }
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.df_ids,
-                                           static_cast<size_t>(M) * sizeof(int32_t),
+                                           static_cast<size_t>(df_k + 1) * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, w.stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-        return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + M);
+        return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + (df_k + 1));
     }
 
     // ---- Paged Multi-Request Continuous Batching (C1..C64) Helpers ----
@@ -5242,7 +5245,6 @@ struct GlimmerEngine::Impl {
                         d_src += b2;
                     }
                 }
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
             } else {
                 const uint8_t* src = snap.swa_bytes.data();
                 for (int l = 0; l < cfg.n_layers; ++l) {
@@ -5267,6 +5269,8 @@ struct GlimmerEngine::Impl {
                     }
                 }
             }
+            // Ensure pageable snap.swa_bytes is fully consumed before return (safe against later eviction/realloc).
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
         }
         if (snap.has_df_ring && snap.df_count > 0 && !snap.df_bytes.empty() &&
             batch_draft_mode >= 2 && model.df_cfg.enabled && df_kv_slots_alloc > 1) {
@@ -5279,28 +5283,55 @@ struct GlimmerEngine::Impl {
             const int dlen2 = snap.df_count - dlen1;
             const size_t db1 = static_cast<size_t>(dlen1) * df_rb;
             const size_t db2 = static_cast<size_t>(dlen2) * df_rb;
-            const uint8_t* src = snap.df_bytes.data();
             GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-            for (int l = 0; l < dc.n_layers; ++l) {
-                uint8_t* dk = reinterpret_cast<uint8_t*>(
-                    wd.df_cache_k[static_cast<size_t>(l)] + static_cast<size_t>(slot) * df_slot_stride_elems);
-                uint8_t* dv = reinterpret_cast<uint8_t*>(
-                    wd.df_cache_v[static_cast<size_t>(l)] + static_cast<size_t>(slot) * df_slot_stride_elems);
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dk + static_cast<size_t>(dr0) * df_rb, src, db1,
+            if (wd.tile_deq_buf && snap.df_bytes.size() <= wd.tile_deq_pool_bytes) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(wd.tile_deq_buf, snap.df_bytes.data(), snap.df_bytes.size(),
                                                    cudaMemcpyHostToDevice, wd.stream));
-                src += db1;
-                if (dlen2 > 0) {
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dk, src, db2, cudaMemcpyHostToDevice, wd.stream));
-                    src += db2;
+                const uint8_t* d_src = wd.tile_deq_buf;
+                for (int l = 0; l < dc.n_layers; ++l) {
+                    uint8_t* dk = reinterpret_cast<uint8_t*>(
+                        wd.df_cache_k[static_cast<size_t>(l)] + static_cast<size_t>(slot) * df_slot_stride_elems);
+                    uint8_t* dv = reinterpret_cast<uint8_t*>(
+                        wd.df_cache_v[static_cast<size_t>(l)] + static_cast<size_t>(slot) * df_slot_stride_elems);
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dk + static_cast<size_t>(dr0) * df_rb, d_src, db1,
+                                                       cudaMemcpyDeviceToDevice, wd.stream));
+                    d_src += db1;
+                    if (dlen2 > 0) {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dk, d_src, db2, cudaMemcpyDeviceToDevice, wd.stream));
+                        d_src += db2;
+                    }
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dv + static_cast<size_t>(dr0) * df_rb, d_src, db1,
+                                                       cudaMemcpyDeviceToDevice, wd.stream));
+                    d_src += db1;
+                    if (dlen2 > 0) {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dv, d_src, db2, cudaMemcpyDeviceToDevice, wd.stream));
+                        d_src += db2;
+                    }
                 }
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dv + static_cast<size_t>(dr0) * df_rb, src, db1,
-                                                   cudaMemcpyHostToDevice, wd.stream));
-                src += db1;
-                if (dlen2 > 0) {
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dv, src, db2, cudaMemcpyHostToDevice, wd.stream));
-                    src += db2;
+            } else {
+                const uint8_t* src = snap.df_bytes.data();
+                for (int l = 0; l < dc.n_layers; ++l) {
+                    uint8_t* dk = reinterpret_cast<uint8_t*>(
+                        wd.df_cache_k[static_cast<size_t>(l)] + static_cast<size_t>(slot) * df_slot_stride_elems);
+                    uint8_t* dv = reinterpret_cast<uint8_t*>(
+                        wd.df_cache_v[static_cast<size_t>(l)] + static_cast<size_t>(slot) * df_slot_stride_elems);
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dk + static_cast<size_t>(dr0) * df_rb, src, db1,
+                                                       cudaMemcpyHostToDevice, wd.stream));
+                    src += db1;
+                    if (dlen2 > 0) {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dk, src, db2, cudaMemcpyHostToDevice, wd.stream));
+                        src += db2;
+                    }
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dv + static_cast<size_t>(dr0) * df_rb, src, db1,
+                                                       cudaMemcpyHostToDevice, wd.stream));
+                    src += db1;
+                    if (dlen2 > 0) {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dv, src, db2, cudaMemcpyHostToDevice, wd.stream));
+                        src += db2;
+                    }
                 }
             }
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(wd.stream));
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             out_copied_df = true;
         }
@@ -6084,7 +6115,7 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
             std::memcpy(out_ids.data(), h_out_ids.get(), out_ids.size() * sizeof(int32_t));
             if (copy_conf) {
-                out_conf->assign(static_cast<size_t>(K_tot), 1.0f);
+                out_conf->assign(static_cast<size_t>(K_tot), 0.0f);
                 for (int b = 0; b < B_df; ++b) {
                     const float inv_t = (inv_temps && b < static_cast<int>(inv_temps->size()) && (*inv_temps)[static_cast<size_t>(b)] > 0.0f)
                                             ? std::clamp((*inv_temps)[static_cast<size_t>(b)], 0.5f, 4.0f)
@@ -10404,8 +10435,9 @@ std::vector<int32_t> GlimmerEngine::generate(
                 }
                 tr << "]";
                 if (!from_suffix && !impl_->model.selector_on_host) {
+                    const int trace_df_k = std::min(15, std::max(0, W - 1));
                     tr << ",\"df_cands\":[";
-                    for (int d = 0; d < 15; ++d) {
+                    for (int d = 0; d < trace_df_k; ++d) {
                         if (d) tr << ',';
                         const int cnt = std::min<int>(16, h_dfcnt[static_cast<size_t>(d)]);
                         tr << '[';
@@ -10418,7 +10450,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                         tr << ']';
                     }
                     tr << "],\"sel_bias\":[";
-                    for (int d = 0; d < 15; ++d) {
+                    for (int d = 0; d < trace_df_k; ++d) {
                         if (d) tr << ',';
                         const int cnt = std::min<int>(16, h_dfcnt[static_cast<size_t>(d)]);
                         const float* g_row = h_dfg.data() + static_cast<size_t>(d) * static_cast<size_t>(rank);

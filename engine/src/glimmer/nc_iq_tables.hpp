@@ -29,11 +29,20 @@ namespace dev {
 // uint64_t layout expected by glimmer kernels.
 namespace {
 struct Iq1sGridAdapter {
+    __device__ __forceinline__ static uint32_t sub1_bytes4(uint32_t x) {
+        // Exact borrow-free SWAR bytewise (b - 1) for every byte b in [0..127] (0 -> 0xFF, 1 -> 0x00, 2 -> 0x01).
+        return ((x | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
+    }
     __device__ __forceinline__ uint2 load_u2(uint32_t idx) const {
-#if defined(__CUDA_ARCH__) || (defined(__HIP_DEVICE_COMPILE__) && defined(__vsub4))
+#if defined(__CUDA_ARCH__)
         const uint32_t g = __ldg(&dev::iq1s_grid_gpu[idx]);
         const uint32_t lo = __vsub4(g & 0x0F0F0F0Fu, 0x01010101u);
         const uint32_t hi = __vsub4((g >> 4) & 0x0F0F0F0Fu, 0x01010101u);
+        return make_uint2(lo, hi);
+#elif defined(__HIP_DEVICE_COMPILE__)
+        const uint32_t g = __ldg(&dev::iq1s_grid_gpu[idx]);
+        const uint32_t lo = sub1_bytes4(g & 0x0F0F0F0Fu);
+        const uint32_t hi = sub1_bytes4((g >> 4) & 0x0F0F0F0Fu);
         return make_uint2(lo, hi);
 #else
         const uint32_t g = dev::iq1s_grid_gpu[idx];
@@ -48,9 +57,12 @@ struct Iq1sGridAdapter {
 #endif
     }
     __device__ __forceinline__ uint32_t half_word(uint32_t idx, int half_w) const {
-#if defined(__CUDA_ARCH__) || (defined(__HIP_DEVICE_COMPILE__) && defined(__vsub4))
+#if defined(__CUDA_ARCH__)
         const uint32_t g = __ldg(&dev::iq1s_grid_gpu[idx]);
         return __vsub4((half_w ? (g >> 4) : g) & 0x0F0F0F0Fu, 0x01010101u);
+#elif defined(__HIP_DEVICE_COMPILE__)
+        const uint32_t g = __ldg(&dev::iq1s_grid_gpu[idx]);
+        return sub1_bytes4((half_w ? (g >> 4) : g) & 0x0F0F0F0Fu);
 #else
         const uint2 u = load_u2(idx);
         return half_w ? u.y : u.x;

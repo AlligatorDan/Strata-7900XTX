@@ -2497,8 +2497,10 @@ void test_hip_phase1_gates() {
         std::normal_distribution<float> nd(0.0f, 5.0f);
         std::vector<float> h_raw(static_cast<size_t>(kRows) * V);
         for (float& x : h_raw) x = nd(rng);
-        // Row 0: normal logits (|v*scale| < 7*softcap -> fast path, 0 tanhf on scan!)
-        // Row 1: saturated + extreme logits (> 300, -500, +Inf, NaN -> in-CTA exact fallback!)
+        // Row 0: normal logits + sub-sat_lim colliding post-tanhf pair (60.0f at id=10 vs 60.00003f at id=20 -> same FP32 tanhf!)
+        // Row 1: saturated + extreme logits (> 90, -500, +Inf, NaN -> in-CTA exact fallback!)
+        h_raw[10] = 60.0f / scale;
+        h_raw[20] = 60.00003f / scale;
         h_raw[V + 17] = 350.0f;
         h_raw[V + 42] = 349.5f;
         h_raw[V + 101] = std::numeric_limits<float>::infinity();
