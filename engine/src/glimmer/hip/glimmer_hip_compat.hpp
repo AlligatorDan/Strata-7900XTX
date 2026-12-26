@@ -593,6 +593,25 @@ __device__ __forceinline__ float wsum32(float v) {
 #endif
 }
 
+// Wave32 DPP sum matching 8-sublane float4 reduction tree order (xor 1, 2, 16, 8, 4 -> 0-ULP bit-exact with q81_quant_subwarp4_write).
+__device__ __forceinline__ float wsum32_sub4(float v) {
+#if GLIMMER_HIP_IS_RDNA_W32
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    return v;
+#else
+    v += __shfl_xor(v, 1, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    return v;
+#endif
+}
+
 __device__ __forceinline__ int wsum32_i32(int v) {
 #if GLIMMER_HIP_IS_RDNA_W32
     v += __builtin_amdgcn_update_dpp(0, v, 0x161, 0xf, 0xf, false);

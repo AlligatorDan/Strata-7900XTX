@@ -392,10 +392,11 @@ __device__ __forceinline__ float q81_div_full(float a, float b) {
     return a / b;
 }
 
+template <bool MatchSub4 = false>
 __device__ __forceinline__ void q81_quant_warp_write(
     float v, int lane, Q81BlockRaw* dst_blk) {
     const float amax = hip_dev::wmax32(fabsf(v));
-    const float sum  = hip_dev::wsum32(v);
+    const float sum  = MatchSub4 ? hip_dev::wsum32_sub4(v) : hip_dev::wsum32(v);
     float d = 0.0f;
     float inv_d = 0.0f;
     if (lane == 0) {
@@ -416,16 +417,26 @@ __device__ __forceinline__ void q81_quant_warp_write(
 
 // 8-lane sub-warp Q8_1 quantizer for float4-vectorized norm kernels (4 floats/lane = 32 elems/sub-warp).
 // Writes 1 coalesced aligned uint32_t per lane (qs is at offset +4 in 4B-aligned 36B Q81BlockRaw).
+// MatchWarp=true uses off=1,2,4 (= elem xor 1,2,4,8,16) for 0-ULP parity with q81_quant_warp_write<false>.
+template <bool MatchWarp = false>
 __device__ __forceinline__ void q81_quant_subwarp4_write(
     float4 v, int lane, Q81BlockRaw* dst_blk) {
     const int sublane = lane & 7;
     const int src_lane = lane & ~7;
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
     float sum = (v.x + v.y) + (v.z + v.w);
+    if constexpr (MatchWarp) {
 #pragma unroll
-    for (int off = 4; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-        sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        for (int off = 1; off <= 4; off <<= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        }
+    } else {
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        }
     }
     float d = 0.0f;
     float inv_d = 0.0f;
@@ -539,11 +550,43 @@ inline void launch_attn_gate_quant_q8_1(
     }
 }
 
+// Vectorized 4-float/thread (128 elems/warp = 4 Q81BlockRaw/warp) SwiGLU -> Q8_1.
+__global__ void __launch_bounds__(256) k_swiglu_quant_q8_1_vec4(
+    float* GLIMMER_PDL_RESTRICT gate_io, const float* GLIMMER_PDL_RESTRICT up,
+    Q81BlockRaw* GLIMMER_PDL_RESTRICT y_q8, int n_total, bool write_f32) {
+    const int idx4 = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int n4 = n_total >> 2;
+    if (idx4 >= n4) return;
+    pdl::wait();
+    pdl::trigger();
+    const float4 g4 = pdl::ld_act(reinterpret_cast<const float4*>(gate_io) + idx4);
+    const float4 u4 = pdl::ld_act(reinterpret_cast<const float4*>(up) + idx4);
+    float4 v4;
+    v4.x = (g4.x / (1.0f + expf(-g4.x))) * u4.x;
+    v4.y = (g4.y / (1.0f + expf(-g4.y))) * u4.y;
+    v4.z = (g4.z / (1.0f + expf(-g4.z))) * u4.z;
+    v4.w = (g4.w / (1.0f + expf(-g4.w))) * u4.w;
+    if (write_f32) reinterpret_cast<float4*>(gate_io)[idx4] = v4;
+    q81_quant_subwarp4_write<true>(v4, static_cast<int>(threadIdx.x) & 31, y_q8 + (idx4 >> 3));
+}
+
 inline void launch_swiglu_quant_q8_1(
     float* gate_io, const float* up, Q81BlockRaw* y_q8, int n_total, bool write_f32, cudaStream_t s) {
     if (n_total <= 0) return;
-    pdl::launch(k_swiglu_quant_q8_1, dim3(static_cast<unsigned>((n_total + 255) / 256)),
-                dim3(256), 0, s, gate_io, up, y_q8, n_total, write_f32);
+    static const bool use_vec4 = []() {
+        const char* e = std::getenv("GLIMMER_SWIGLU_VEC4");
+        return !(e && e[0] == '0');
+    }();
+    if (use_vec4 && (n_total & 127) == 0 &&
+        ((reinterpret_cast<uintptr_t>(gate_io) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(up) & 15u) == 0u)) {
+        const int n4 = n_total >> 2;
+        pdl::launch(k_swiglu_quant_q8_1_vec4, dim3(static_cast<unsigned>((n4 + 255) / 256)),
+                    dim3(256), 0, s, gate_io, up, y_q8, n_total, write_f32);
+    } else {
+        pdl::launch(k_swiglu_quant_q8_1, dim3(static_cast<unsigned>((n_total + 255) / 256)),
+                    dim3(256), 0, s, gate_io, up, y_q8, n_total, write_f32);
+    }
 }
 
 static __device__ const float c_rope_inv_freq_500k[64] = {
@@ -1478,6 +1521,7 @@ __global__ void __launch_bounds__(128) k_gqa_attention_q8_split_s2(
 // split_stride (e.g. 64), and optional external partial (m_ext, l_ext, u_ext) for Host-RAM
 // prefix attention or 3-tier SSD range folding. Safely skips empty sides (-inf, 0, 0).
 // Grid: (n_head, T)   Block: 128 (head_dim == 128).
+template <bool MatchSub4 = false>
 __global__ void __launch_bounds__(128) k_gqa_split_reduce(
     const float* __restrict__ part_o, // [T, n_head, split_stride, head_dim]
     const float* __restrict__ part_m, // [T, n_head, split_stride]
@@ -1560,7 +1604,7 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce(
             res *= 1.0f / (1.0f + expf(-g));
         }
         if (out_q8_1 != nullptr) {
-            q81_quant_warp_write(res, d & 31, out_q8_1 + ((rh * head_dim + d) >> 5));
+            q81_quant_warp_write<MatchSub4>(res, d & 31, out_q8_1 + ((rh * head_dim + d) >> 5));
         } else {
             out[rh * head_dim + d] = res;
         }
@@ -1577,9 +1621,15 @@ inline void launch_gqa_split_reduce(
     if (T <= 0 || n_head <= 0 || head_dim <= 0) return;
     const int sp_stride = (split_stride > 0) ? split_stride : n_gpu_splits;
     Q81BlockRaw* q8_dst = ((head_dim & 31) == 0 && head_dim <= 128) ? out_q8_1 : nullptr;
-    k_gqa_split_reduce<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 128, 0, stream>>>(
-        part_o, part_m, part_l, out, n_head, head_dim,
-        n_gpu_splits, sp_stride, ext_o, ext_m, ext_l, attn_gate, q8_dst);
+    if (T == 1 && q8_dst != nullptr) {
+        k_gqa_split_reduce<true><<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 128, 0, stream>>>(
+            part_o, part_m, part_l, out, n_head, head_dim,
+            n_gpu_splits, sp_stride, ext_o, ext_m, ext_l, attn_gate, q8_dst);
+    } else {
+        k_gqa_split_reduce<false><<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 128, 0, stream>>>(
+            part_o, part_m, part_l, out, n_head, head_dim,
+            n_gpu_splits, sp_stride, ext_o, ext_m, ext_l, attn_gate, q8_dst);
+    }
 }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
@@ -6003,16 +6053,22 @@ __global__ void k_sample_batch_gpu(
 // 2-Stage Split-Vocab Exact Top-K (1 <= K <= 64, splits <= 8) for high-CU occupancy on RDNA3/Blackwell.
 // Stage 1: Grid (splits, count), Block 256 -> 128 CTAs for count=16 (8x higher occupancy than 1-stage!).
 // Produces bit-for-bit identical Top-K ordering (score desc, token_id asc) to block_extract_top64.
+// Optional fused (logit_scale, logit_softcap) eliminates the 26 MiB k_softcap_scale HBM pass + 3.23M tanhf calls
+// on penalty-free runs, with an automatic in-CTA exact fallback whenever any |v * scale| >= 7 * softcap.
 __global__ void __launch_bounds__(256) k_top64_s1(
     const float* __restrict__ logits,       // [count, vocab]
     DraftCand* __restrict__ part,           // [count * splits * 64]
-    int vocab, int K, int splits) {
+    int vocab, int K, int splits,
+    float logit_scale = 1.0f, float logit_softcap = 0.0f) {
     const int sp = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const float* lr = logits + static_cast<size_t>(row) * vocab;
+    const bool do_scale = (logit_scale != 1.0f || logit_softcap > 0.0f);
+    const bool do_cap   = (logit_softcap > 0.0f);
+    const float sat_lim = do_cap ? (7.0f * logit_softcap) : 0.0f;
 
     __shared__ DraftCand s_wtop[8][64];
     s_wtop[warp][lane] = DraftCand{-INFINITY, 0x7fffffff};
@@ -6021,6 +6077,7 @@ __global__ void __launch_bounds__(256) k_top64_s1(
 
     float thresh = -INFINITY;
     int last_id = 0x7fffffff;
+    int any_sat = 0;
     auto feed_val = [&](float v, int idx) {
         const bool hit = (idx < vocab) && !isnan(v) && ((v > thresh) || (v == thresh && idx < last_id));
         uint32_t mask = __ballot_sync(0xffffffffu, hit);
@@ -6034,32 +6091,68 @@ __global__ void __launch_bounds__(256) k_top64_s1(
     };
 
     const bool aligned4 = ((vocab & 3) == 0) && ((reinterpret_cast<uintptr_t>(lr) & 15u) == 0);
-    if (aligned4) {
-        const int n4 = vocab >> 2;
-        const int lo4 = (n4 * sp) / splits;
-        const int hi4 = (n4 * (sp + 1)) / splits;
-        const float4* lr4 = reinterpret_cast<const float4*>(lr);
-        for (int base = lo4; base < hi4; base += 256) {
-            const int i4 = base + tid;
-            const bool in_range = (i4 < hi4);
-            const float4 v4 = in_range
-                ? __ldg(lr4 + i4)
-                : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
-            const int id0 = in_range ? (i4 << 2) : vocab;
-            feed_val(v4.x, id0);
-            feed_val(v4.y, id0 + 1);
-            feed_val(v4.z, id0 + 2);
-            feed_val(v4.w, id0 + 3);
+    auto run_scan = [&](bool exact_tanh) {
+        if (aligned4) {
+            const int n4 = vocab >> 2;
+            const int lo4 = (n4 * sp) / splits;
+            const int hi4 = (n4 * (sp + 1)) / splits;
+            const float4* lr4 = reinterpret_cast<const float4*>(lr);
+            for (int base = lo4; base < hi4; base += 256) {
+                const int i4 = base + tid;
+                const bool in_range = (i4 < hi4);
+                float4 v4 = in_range
+                    ? __ldg(lr4 + i4)
+                    : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+                if (in_range && do_scale) {
+                    v4.x *= logit_scale; v4.y *= logit_scale;
+                    v4.z *= logit_scale; v4.w *= logit_scale;
+                    if (exact_tanh) {
+                        v4.x = logit_softcap * tanhf(v4.x / logit_softcap);
+                        v4.y = logit_softcap * tanhf(v4.y / logit_softcap);
+                        v4.z = logit_softcap * tanhf(v4.z / logit_softcap);
+                        v4.w = logit_softcap * tanhf(v4.w / logit_softcap);
+                    } else if (do_cap) {
+                        if (fabsf(v4.x) >= sat_lim || fabsf(v4.y) >= sat_lim ||
+                            fabsf(v4.z) >= sat_lim || fabsf(v4.w) >= sat_lim) {
+                            any_sat = 1;
+                        }
+                    }
+                }
+                const int id0 = in_range ? (i4 << 2) : vocab;
+                feed_val(v4.x, id0);
+                feed_val(v4.y, id0 + 1);
+                feed_val(v4.z, id0 + 2);
+                feed_val(v4.w, id0 + 3);
+            }
+        } else {
+            const int lo = (vocab * sp) / splits;
+            const int hi = (vocab * (sp + 1)) / splits;
+            for (int base = lo; base < hi; base += 256) {
+                const int i = base + tid;
+                const bool in_range = (i < hi);
+                float v = in_range ? __ldg(lr + i) : -INFINITY;
+                if (in_range && do_scale) {
+                    v *= logit_scale;
+                    if (exact_tanh) {
+                        v = logit_softcap * tanhf(v / logit_softcap);
+                    } else if (do_cap && fabsf(v) >= sat_lim) {
+                        any_sat = 1;
+                    }
+                }
+                feed_val(v, in_range ? i : vocab);
+            }
         }
-    } else {
-        const int lo = (vocab * sp) / splits;
-        const int hi = (vocab * (sp + 1)) / splits;
-        for (int base = lo; base < hi; base += 256) {
-            const int i = base + tid;
-            const bool in_range = (i < hi);
-            const float v = in_range ? __ldg(lr + i) : -INFINITY;
-            feed_val(v, in_range ? i : vocab);
-        }
+    };
+
+    run_scan(/*exact_tanh=*/false);
+    const bool need_exact = do_cap && (__syncthreads_or(any_sat) != 0);
+    if (need_exact) {
+        s_wtop[warp][lane] = DraftCand{-INFINITY, 0x7fffffff};
+        s_wtop[warp][lane + 32] = DraftCand{-INFINITY, 0x7fffffff};
+        __syncwarp();
+        thresh = -INFINITY;
+        last_id = 0x7fffffff;
+        run_scan(/*exact_tanh=*/true);
     }
     __syncthreads();
 
@@ -6077,8 +6170,11 @@ __global__ void __launch_bounds__(256) k_top64_s1(
     __syncthreads();
 
     if (tid < 64) {
-        part[(static_cast<size_t>(row) * static_cast<size_t>(splits) + static_cast<size_t>(sp)) * 64u + tid] =
-            (tid < K) ? s_wtop[0][tid] : DraftCand{-INFINITY, 0x7fffffff};
+        DraftCand out_c = (tid < K) ? s_wtop[0][tid] : DraftCand{-INFINITY, 0x7fffffff};
+        if (do_cap && !need_exact && tid < K && out_c.id >= 0 && out_c.id < vocab && !isnan(out_c.score)) {
+            out_c.score = logit_softcap * tanhf(out_c.score / logit_softcap);
+        }
+        part[(static_cast<size_t>(row) * static_cast<size_t>(splits) + static_cast<size_t>(sp)) * 64u + tid] = out_c;
     }
 }
 
@@ -8020,10 +8116,9 @@ __global__ void __launch_bounds__(512) k_dflash_conv_add_rmsnorm_q8_1(
     const float* bk_cur = base + side * 2 * H;
     const float* bk_prev = bk_cur + H;
 
-    __shared__ float s_u[8192]; // 32 KiB SMEM covers H=6656 (up to 8192) with zero re-reads
+    constexpr int kMaxRegBlks = 16; // 16 * 512 = 8192 elements in VGPRs -> 0 B static LDS (4x occupancy!)
     __shared__ float warp_sum[kWarps];
 
-    const bool use_smem = (H <= 8192);
     const bool is_block_start = (block_m > 0) ? ((b % block_m) == 0) : (b == 0);
     const bool sliced_batched = (block_m > 0 && norm_keep_k > 0);
     const int local_m = sliced_batched ? (b % block_m) : b;
@@ -8031,9 +8126,11 @@ __global__ void __launch_bounds__(512) k_dflash_conv_add_rmsnorm_q8_1(
     const bool do_norm = (norm_w != nullptr) &&
                          (sliced_batched ? (local_m >= 1 && local_m <= norm_keep_k) : (b >= norm_row_start));
     const int n_blks = H >> 5;
+    const bool use_reg = (n_blks <= kMaxRegBlks * kWarps);
+    float u_reg[kMaxRegBlks];
 
     float sq_sum = 0.0f;
-    for (int blk = warp; blk < n_blks; blk += kWarps) {
+    for (int iter = 0, blk = warp; blk < n_blks; ++iter, blk += kWarps) {
         const int c = (blk << 5) + lane;
         const int g = c >> 4;
         const float a = (__ldg(bk_cur + c) + __ldg(delta_b + g)) * branch[row_off + c];
@@ -8041,7 +8138,7 @@ __global__ void __launch_bounds__(512) k_dflash_conv_add_rmsnorm_q8_1(
         const float u = res_io[row_off + c] + (a + p);
         res_io[row_off + c] = u;
         if (do_norm) {
-            if (use_smem) s_u[c] = u;
+            if (use_reg) u_reg[iter] = u;
             sq_sum = fmaf(u, u, sq_sum);
         }
     }
@@ -8053,7 +8150,6 @@ __global__ void __launch_bounds__(512) k_dflash_conv_add_rmsnorm_q8_1(
         const float u = res_io[row_off + c] + (a + p);
         res_io[row_off + c] = u;
         if (do_norm) {
-            if (use_smem) s_u[c] = u;
             sq_sum = fmaf(u, u, sq_sum);
         }
     }
@@ -8077,35 +8173,19 @@ __global__ void __launch_bounds__(512) k_dflash_conv_add_rmsnorm_q8_1(
     const size_t out_row_off = static_cast<size_t>(out_b) * H;
     const bool emit_q8 = (out_q8_1 != nullptr && (H & 31) == 0);
 
-    for (int blk = warp; blk < n_blks; blk += kWarps) {
+    for (int iter = 0, blk = warp; blk < n_blks; ++iter, blk += kWarps) {
         const int c = (blk << 5) + lane;
-        const float u = use_smem ? s_u[c] : res_io[row_off + c];
+        const float u = use_reg ? u_reg[iter] : res_io[row_off + c];
         const float v = u * inv * __ldg(norm_w + c);
         if (out_norm != nullptr) out_norm[out_row_off + c] = v;
         if (emit_q8) {
-            float amax = fabsf(v);
-            float sum = v;
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-                sum += __shfl_xor_sync(0xffffffffu, sum, off);
-            }
-            const float d = q81_finite_clamp(q81_div_full(amax, 127.0f));
-            int8_t q = 0;
-            if (amax != 0.0f) {
-                const float qf = roundf(q81_div_full(v, d));
-                q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
-            }
             const size_t q_blk = static_cast<size_t>(out_b) * n_blks + blk;
-            out_q8_1[q_blk].qs[lane] = q;
-            if (lane == 0) {
-                out_q8_1[q_blk].ds = __halves2half2(__float2half(d), __float2half(q81_finite_clamp(sum)));
-            }
+            q81_quant_warp_write(v, lane, out_q8_1 + q_blk);
         }
     }
     if (out_norm != nullptr) {
         for (int c = (n_blks << 5) + tid; c < H; c += 512) {
-            const float u = use_smem ? s_u[c] : res_io[row_off + c];
+            const float u = res_io[row_off + c];
             out_norm[out_row_off + c] = u * inv * __ldg(norm_w + c);
         }
     }
@@ -8154,24 +8234,8 @@ __global__ void __launch_bounds__(512) k_dflash_conv_q8_1(
         const float v = a + p;
         if (out_f32 != nullptr) out_f32[row_off + c] = v;
         if (emit_q8) {
-            float amax = fabsf(v);
-            float sum = v;
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-                sum += __shfl_xor_sync(0xffffffffu, sum, off);
-            }
-            const float d = q81_finite_clamp(q81_div_full(amax, 127.0f));
-            int8_t q = 0;
-            if (amax != 0.0f) {
-                const float qf = roundf(q81_div_full(v, d));
-                q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
-            }
             const size_t q_blk = static_cast<size_t>(b) * n_blks + blk;
-            out_q8_1[q_blk].qs[lane] = q;
-            if (lane == 0) {
-                out_q8_1[q_blk].ds = __halves2half2(__float2half(d), __float2half(q81_finite_clamp(sum)));
-            }
+            q81_quant_warp_write(v, lane, out_q8_1 + q_blk);
         }
     }
     if (out_f32 != nullptr) {

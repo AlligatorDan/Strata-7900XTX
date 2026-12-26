@@ -203,13 +203,9 @@ def topk_tf_metrics_row(ids_b, lg_b, lse_b, ids_c, lg_c, lse_c) -> Dict[str, flo
         cos = float(np.dot(cb, cc) / (nb * nc)) if (nb > 0 and nc > 0) else 1.0
     else:
         c_max_diff, cos = 999.0, 0.0
-    # Top-64 focused cdiff & cosine (avoids extreme-confidence dead-tail dilution)
-    top64_b = np.argpartition(b64, -64)[-64:]
-    tb_c = b64[top64_b] - float(np.mean(b64[top64_b]))
-    tc_c = c64[top64_b] - float(np.mean(c64[top64_b]))
-    t64_cdiff = float(np.max(np.abs(tc_c - tb_c)))
-    ntb, ntc = float(np.linalg.norm(tb_c)), float(np.linalg.norm(tc_c))
-    t64_cos = float(np.dot(tb_c, tc_c) / (ntb * ntc)) if (ntb > 0.0 and ntc > 0.0) else 1.0
+    # Top-64 focused cdiff & cosine (already top-64 in .tf.bin fallback)
+    t64_cdiff = c_max_diff
+    t64_cos = cos
 
     return {
         "nonfinite": 0.0,

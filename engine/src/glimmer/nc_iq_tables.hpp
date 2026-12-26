@@ -30,7 +30,7 @@ namespace dev {
 namespace {
 struct Iq1sGridAdapter {
     __device__ __forceinline__ uint2 load_u2(uint32_t idx) const {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || (defined(__HIP_DEVICE_COMPILE__) && defined(__vsub4))
         const uint32_t g = __ldg(&dev::iq1s_grid_gpu[idx]);
         const uint32_t lo = __vsub4(g & 0x0F0F0F0Fu, 0x01010101u);
         const uint32_t hi = __vsub4((g >> 4) & 0x0F0F0F0Fu, 0x01010101u);
@@ -48,7 +48,7 @@ struct Iq1sGridAdapter {
 #endif
     }
     __device__ __forceinline__ uint32_t half_word(uint32_t idx, int half_w) const {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || (defined(__HIP_DEVICE_COMPILE__) && defined(__vsub4))
         const uint32_t g = __ldg(&dev::iq1s_grid_gpu[idx]);
         return __vsub4((half_w ? (g >> 4) : g) & 0x0F0F0F0Fu, 0x01010101u);
 #else

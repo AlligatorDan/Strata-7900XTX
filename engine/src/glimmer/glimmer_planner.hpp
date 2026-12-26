@@ -579,7 +579,8 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     //    vs Tier-2 SSD, and compute minimum CPU FFN groups needed so everything fits without shrinking ctx/parallel.
     const uint64_t vram_after_fixed = (total_usable_vram > fixed_vram) ? (total_usable_vram - fixed_vram) : 0;
     const bool is_ampere_plus = glimmer_arch_is_ampere_plus(plan.arch);
-    const bool supports_bp_head = is_ampere_plus || glimmer_arch_is_hip_wmma(plan.arch);
+    // HIP backend does not allocate a bitplane LM head (use_bitplane_head=false); do not reserve 768 MiB on HIP.
+    const bool supports_bp_head = is_ampere_plus;
     const bool is_blackwell = glimmer_arch_is_blackwell(plan.arch);
     // Gate 4-bit bit-plane LM head on native output.weight > 4.5 bpw when qtype is known;
     // keep legacy auto behavior when output_weight_qtype < 0 (unknown).

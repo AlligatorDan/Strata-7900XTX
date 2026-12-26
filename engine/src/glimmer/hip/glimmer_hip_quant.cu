@@ -206,9 +206,9 @@ __device__ __forceinline__ uint32_t ld_u32_a2(const uint8_t* p) {
     return hip_dev::ld_u32_a2(p);
 }
 
-// Fast exact int32 -> float conversion for |v| < 2^22 (single IADD + FADD on sm_120).
+// Native 1-cycle AMDGCN v_cvt_f32_i32 (bit-exact with magic-float trick for all |v| < 2^22, zero literal constants).
 __device__ __forceinline__ float q81_i32_to_f32(int v) {
-    return __uint_as_float(static_cast<uint32_t>(v + 0x4B400000)) - 12582912.0f;
+    return static_cast<float>(v);
 }
 
 // Signed (x - 32) across all 4 bytes where each input byte is in 0..63

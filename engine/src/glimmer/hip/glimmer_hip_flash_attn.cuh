@@ -253,12 +253,18 @@ __device__ __forceinline__ uint2 load_kv_vec4_h2(
     }
 }
 
+__device__ __forceinline__ uint32_t sanitize_h2_finite(uint32_t h2) {
+    const uint32_t lo = ((h2 & 0x7C00u) == 0x7C00u) ? 0u : (h2 & 0xFFFFu);
+    const uint32_t hi = ((h2 & 0x7C000000u) == 0x7C000000u) ? 0u : (h2 & 0xFFFF0000u);
+    return lo | hi;
+}
+
 __device__ __forceinline__ void store_kv_tile_h2(
     _Float16 (&s_k)[16][136], _Float16 (&s_vt)[128][24],
     int kt, int d0, uint2 ku, uint2 vu) {
     *reinterpret_cast<uint2*>(&s_k[kt][d0]) = ku;
-    const fa_h2_t vh0 = __builtin_bit_cast(fa_h2_t, vu.x);
-    const fa_h2_t vh1 = __builtin_bit_cast(fa_h2_t, vu.y);
+    const fa_h2_t vh0 = __builtin_bit_cast(fa_h2_t, sanitize_h2_finite(vu.x));
+    const fa_h2_t vh1 = __builtin_bit_cast(fa_h2_t, sanitize_h2_finite(vu.y));
     s_vt[d0 + 0][kt] = vh0[0];
     s_vt[d0 + 1][kt] = vh0[1];
     s_vt[d0 + 2][kt] = vh1[0];
@@ -1250,10 +1256,15 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_split_allrows_wmma(
     __shared__ alignas(16) _Float16 s_vt[D][K_TILE + 8];
     __shared__ alignas(16) _Float16 s_p[Q_WAVES][GQA][K_TILE + 8];
     __shared__ int s_meta[16];
+    __shared__ int s_abs_arr[16];
     __shared__ int s_uniq[16];
+    __shared__ int s_uniq_max[16];
     __shared__ int s_n_uniq;
 
-    if (lane == 0) s_meta[wave] = row_ok ? my_abs : -1;
+    if (lane == 0) {
+        s_meta[wave] = row_ok ? my_abs : -1;
+        s_abs_arr[wave] = row_ok ? my_abs : -1;
+    }
     hip_dev::lds_barrier();
 
     int max_abs = -1;
@@ -1341,12 +1352,19 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_split_allrows_wmma(
 #pragma unroll
             for (int w = 0; w < 16; ++w) {
                 const int pg = s_meta[w];
+                const int ab = s_abs_arr[w];
                 if (pg >= 0) {
-                    bool dup = false;
+                    int found = -1;
                     for (int u = 0; u < nu; ++u) {
-                        if (s_uniq[u] == pg) { dup = true; break; }
+                        if (s_uniq[u] == pg) { found = u; break; }
                     }
-                    if (!dup) s_uniq[nu++] = pg;
+                    if (found >= 0) {
+                        s_uniq_max[found] = max(s_uniq_max[found], ab);
+                    } else {
+                        s_uniq[nu] = pg;
+                        s_uniq_max[nu] = ab;
+                        ++nu;
+                    }
                 }
             }
             s_n_uniq = nu;
@@ -1357,12 +1375,13 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_split_allrows_wmma(
         const int page_end = min(page_k0 + PAGE_SZ, sp_end);
         for (int ui = 0; ui < n_uniq; ++ui) {
             const int upg = s_uniq[ui];
+            const int eff_page_end = min(page_end, s_uniq_max[ui] + 1);
             const bool match_pg = (my_pg == upg);
-            for (int k0 = page_k0; k0 < page_end; k0 += K_TILE) {
+            for (int k0 = page_k0; k0 < eff_page_end; k0 += K_TILE) {
                 const int kp = k0 + wave;
                 uint2 ku = make_uint2(0u, 0u);
                 uint2 vu = make_uint2(0u, 0u);
-                if (kp < page_end) {
+                if (kp < eff_page_end) {
                     const int64_t phys_tok = static_cast<int64_t>(upg) * PAGE_SZ + (kp & 63);
                     ku = load_kv_vec4_h2<KV_FMT>(cache_k, phys_tok, kv_h, d0, n_kv);
                     vu = load_kv_vec4_h2<KV_FMT>(cache_v, phys_tok, kv_h, d0, n_kv);
@@ -1379,7 +1398,7 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_split_allrows_wmma(
                     }
 
                     const int kp_lane = k0 + l16;
-                    const bool k_valid = (kp_lane < page_end) && (kp_lane <= my_abs);
+                    const bool k_valid = (kp_lane < eff_page_end) && (kp_lane <= my_abs);
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);

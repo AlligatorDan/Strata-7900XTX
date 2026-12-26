@@ -7,6 +7,7 @@
 #include "glimmer_hip_flash_attn.cuh"
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_quant.cuh"
+#include "glimmer_hip_wmma.cuh"
 #include "../glimmer_gguf.hpp"
 #include "../glimmer_kv_pool.hpp"
 #include "../glimmer_planner.hpp"
@@ -47,6 +48,8 @@ struct TestFailure : std::runtime_error {
                               ": " + (msg));                                             \
         }                                                                                \
     } while (0)
+
+#define TEST_HIP_OK(expr) CHECK_TRUE((expr) == hipSuccess, std::string("HIP failed: ") + #expr)
 
 inline void set_env_var(const char* name, const char* val) {
 #ifdef _WIN32
@@ -2460,6 +2463,280 @@ void test_hip_spec_exact_distribution_100k() {
                 max_analytic_err, static_cast<long long>(kDrawsPerDepth), min_p_chi2, min_p_gtest, worst_kl_debias);
 }
 
+void test_hip_phase1_gates() {
+    // 1) Planner HIP bitplane_head bugfix: Q6_K LM head on gfx1100 24 GiB must NOT reserve 768 MiB!
+    {
+        GlimmerPlacementRequest req{};
+        req.n_gpus = 1;
+        req.vram_bytes[0] = 24ull * kGiB;
+        req.host_ram_available_bytes = 64ull * kGiB;
+        req.is_windows = true;
+        req.arch_override = GlimmerArchClass::Rdna3;
+        req.requested_ctx = 131072;
+        req.requested_parallel = 1;
+        req.output_weight_qtype = 14; // Q6_K (Unbound IQ4_XS)
+        req.total_active_bytes = 17ull * kGiB;
+        req.draft_bytes = 2ull * kGiB;
+        const auto plan = plan_glimmer_placement(req);
+        CHECK_TRUE(!plan.enable_bitplane_head, "HIP planner must not enable bitplane_head (768 MiB leak)");
+    }
+
+    // 2) Cached device_has_wmma() consistency
+    const bool wmma_ok = strata::glimmer::hip_wmma::device_has_wmma();
+    CHECK_TRUE(wmma_ok == strata::glimmer::hip_wmma::device_has_wmma(0), "device_has_wmma cache mismatch");
+
+    // 3) k_top64_s1 fused (scale, softcap) vs k_softcap_scale + k_top64_s1 (0-ULP exact on normal + saturated + NaN/Inf!)
+    {
+        constexpr int V = 202048;
+        constexpr int K = 64;
+        constexpr int kSplits = 8;
+        constexpr int kRows = 2;
+        const float scale = 0.85f;
+        const float softcap = 30.0f;
+        std::mt19937 rng(20261226u);
+        std::normal_distribution<float> nd(0.0f, 5.0f);
+        std::vector<float> h_raw(static_cast<size_t>(kRows) * V);
+        for (float& x : h_raw) x = nd(rng);
+        // Row 0: normal logits (|v*scale| < 7*softcap -> fast path, 0 tanhf on scan!)
+        // Row 1: saturated + extreme logits (> 300, -500, +Inf, NaN -> in-CTA exact fallback!)
+        h_raw[V + 17] = 350.0f;
+        h_raw[V + 42] = 349.5f;
+        h_raw[V + 101] = std::numeric_limits<float>::infinity();
+        h_raw[V + 102] = std::numeric_limits<float>::quiet_NaN();
+        h_raw[V + 200] = -500.0f;
+
+        float *d_raw = nullptr, *d_ref = nullptr;
+        strata::glimmer::kernels::DraftCand *d_p_ref = nullptr, *d_p_fus = nullptr;
+        TEST_HIP_OK(hipMalloc(&d_raw, h_raw.size() * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_ref, h_raw.size() * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_p_ref, kRows * kSplits * 64u * sizeof(strata::glimmer::kernels::DraftCand)));
+        TEST_HIP_OK(hipMalloc(&d_p_fus, kRows * kSplits * 64u * sizeof(strata::glimmer::kernels::DraftCand)));
+        TEST_HIP_OK(hipMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(float), hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_ref, h_raw.data(), h_raw.size() * sizeof(float), hipMemcpyHostToDevice));
+
+        const int tot = kRows * V;
+        strata::glimmer::kernels::k_softcap_scale<<<(tot + 255) / 256, 256>>>(d_ref, tot, scale, softcap);
+        strata::glimmer::kernels::k_top64_s1<<<dim3(kSplits, kRows), 256>>>(d_ref, d_p_ref, V, K, kSplits);
+        strata::glimmer::kernels::k_top64_s1<<<dim3(kSplits, kRows), 256>>>(d_raw, d_p_fus, V, K, kSplits, scale, softcap);
+        TEST_HIP_OK(hipDeviceSynchronize());
+
+        std::vector<strata::glimmer::kernels::DraftCand> h_ref(kRows * kSplits * 64u), h_fus(kRows * kSplits * 64u);
+        TEST_HIP_OK(hipMemcpy(h_ref.data(), d_p_ref, h_ref.size() * sizeof(strata::glimmer::kernels::DraftCand), hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(h_fus.data(), d_p_fus, h_fus.size() * sizeof(strata::glimmer::kernels::DraftCand), hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < h_ref.size(); ++i) {
+            uint32_t br = 0, bf = 0;
+            std::memcpy(&br, &h_ref[i].score, 4);
+            std::memcpy(&bf, &h_fus[i].score, 4);
+            CHECK_TRUE(h_ref[i].id == h_fus[i].id && br == bf,
+                       "k_top64_s1 fused softcap mismatch at idx=" + std::to_string(i) +
+                           " ref=(" + std::to_string(h_ref[i].id) + "," + std::to_string(h_ref[i].score) + ")" +
+                           " fus=(" + std::to_string(h_fus[i].id) + "," + std::to_string(h_fus[i].score) + ")");
+        }
+        (void)hipFree(d_raw); (void)hipFree(d_ref); (void)hipFree(d_p_ref); (void)hipFree(d_p_fus);
+    }
+
+    // 4) #11625 finite-V + allrows max_valid_kp: poison unwritten page tail [pos+1..63] with FP16 NaN (0x7E00)!
+    if (wmma_ok) {
+        constexpr int n_head = 32, n_kv = 2, D = 128, B = 4, num_splits = 2, PAGE_SZ = 64;
+        std::mt19937 rng(777u);
+        std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+        std::vector<float> h_q(B * n_head * D);
+        for (float& x : h_q) x = ud(rng);
+        // 2 physical pages (128 tokens); active slots end at pos = 35, 36, 37, 38 (all inside page 0!).
+        // Tokens 39..63 in page 0 are unwritten -> poison with FP16 NaN (0x7E00) in cand, 0.0 in clean ref!
+        const size_t kv_elems = 2u * PAGE_SZ * n_kv * D;
+        std::vector<uint16_t> h_k_clean(kv_elems, 0u), h_v_clean(kv_elems, 0u);
+        for (int t = 0; t <= 38; ++t) {
+            for (int c = 0; c < n_kv * D; ++c) {
+                const __half kh = __float2half(ud(rng));
+                const __half vh = __float2half(ud(rng));
+                uint16_t ku = 0, vu = 0;
+                std::memcpy(&ku, &kh, 2);
+                std::memcpy(&vu, &vh, 2);
+                h_k_clean[static_cast<size_t>(t) * (n_kv * D) + c] = ku;
+                h_v_clean[static_cast<size_t>(t) * (n_kv * D) + c] = vu;
+            }
+        }
+        std::vector<uint16_t> h_k_nan = h_k_clean, h_v_nan = h_v_clean;
+        for (int t = 39; t < PAGE_SZ; ++t) {
+            for (int c = 0; c < n_kv * D; ++c) {
+                h_k_nan[static_cast<size_t>(t) * (n_kv * D) + c] = 0x7E00u; // FP16 NaN!
+                h_v_nan[static_cast<size_t>(t) * (n_kv * D) + c] = 0x7E00u; // FP16 NaN!
+            }
+        }
+        const int h_sids[B] = {0, 1, 2, 3};
+        const int h_spos[B] = {35, 36, 37, 38};
+        const int h_pt[4 * 2] = {0, 1, 0, 1, 0, 1, 0, 1};
+        float *d_q = nullptr, *d_po_c = nullptr, *d_pm_c = nullptr, *d_pl_c = nullptr;
+        float *d_po_n = nullptr, *d_pm_n = nullptr, *d_pl_n = nullptr;
+        uint16_t *d_kc = nullptr, *d_vc = nullptr, *d_kn = nullptr, *d_vn = nullptr;
+        int *d_sids = nullptr, *d_spos = nullptr, *d_pt = nullptr;
+        const size_t n_ml = B * n_head * num_splits;
+        TEST_HIP_OK(hipMalloc(&d_q, h_q.size() * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_kc, kv_elems * 2u)); TEST_HIP_OK(hipMalloc(&d_vc, kv_elems * 2u));
+        TEST_HIP_OK(hipMalloc(&d_kn, kv_elems * 2u)); TEST_HIP_OK(hipMalloc(&d_vn, kv_elems * 2u));
+        TEST_HIP_OK(hipMalloc(&d_sids, sizeof(h_sids))); TEST_HIP_OK(hipMalloc(&d_spos, sizeof(h_spos)));
+        TEST_HIP_OK(hipMalloc(&d_pt, sizeof(h_pt)));
+        TEST_HIP_OK(hipMalloc(&d_po_c, n_ml * D * sizeof(float))); TEST_HIP_OK(hipMalloc(&d_pm_c, n_ml * sizeof(float))); TEST_HIP_OK(hipMalloc(&d_pl_c, n_ml * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_po_n, n_ml * D * sizeof(float))); TEST_HIP_OK(hipMalloc(&d_pm_n, n_ml * sizeof(float))); TEST_HIP_OK(hipMalloc(&d_pl_n, n_ml * sizeof(float)));
+        TEST_HIP_OK(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_kc, h_k_clean.data(), kv_elems * 2u, hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_vc, h_v_clean.data(), kv_elems * 2u, hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_kn, h_k_nan.data(), kv_elems * 2u, hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_vn, h_v_nan.data(), kv_elems * 2u, hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_sids, h_sids, sizeof(h_sids), hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_spos, h_spos, sizeof(h_spos), hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_pt, h_pt, sizeof(h_pt), hipMemcpyHostToDevice));
+
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        CHECK_TRUE(strata::glimmer::hip_fa::launch_paged_flash_split_allrows_wmma(
+                       0, d_q, d_kc, d_vc, d_po_c, d_pm_c, d_pl_c, d_sids, d_spos, d_pt, 2, PAGE_SZ, B, n_head, n_kv, D, scale, num_splits, nullptr, num_splits),
+                   "allrows clean launch failed");
+        CHECK_TRUE(strata::glimmer::hip_fa::launch_paged_flash_split_allrows_wmma(
+                       0, d_q, d_kn, d_vn, d_po_n, d_pm_n, d_pl_n, d_sids, d_spos, d_pt, 2, PAGE_SZ, B, n_head, n_kv, D, scale, num_splits, nullptr, num_splits),
+                   "allrows nan-tail launch failed");
+        TEST_HIP_OK(hipDeviceSynchronize());
+
+        std::vector<float> h_oc(n_ml * D), h_on(n_ml * D);
+        TEST_HIP_OK(hipMemcpy(h_oc.data(), d_po_c, h_oc.size() * sizeof(float), hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(h_on.data(), d_po_n, h_on.size() * sizeof(float), hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < h_oc.size(); ++i) {
+            CHECK_TRUE(std::isfinite(h_on[i]), "allrows NaN-poisoned tail produced non-finite output!");
+            uint32_t bc = 0, bn = 0;
+            std::memcpy(&bc, &h_oc[i], 4);
+            std::memcpy(&bn, &h_on[i], 4);
+            CHECK_TRUE(bc == bn, "allrows NaN-tail not bit-exact vs clean page!");
+        }
+        (void)hipFree(d_q); (void)hipFree(d_kc); (void)hipFree(d_vc); (void)hipFree(d_kn); (void)hipFree(d_vn);
+        (void)hipFree(d_sids); (void)hipFree(d_spos); (void)hipFree(d_pt);
+        (void)hipFree(d_po_c); (void)hipFree(d_pm_c); (void)hipFree(d_pl_c);
+        (void)hipFree(d_po_n); (void)hipFree(d_pm_n); (void)hipFree(d_pl_n);
+    }
+
+    // 5) SLC_MODE=2 (aux=6 on gfx11!) 0-ULP parity vs SLC_MODE=0 on RP_Q4_IQ3S (qt=52)
+    if (wmma_ok) {
+        constexpr int K = 512, N = 128, T = 16;
+        const size_t w_bytes = static_cast<size_t>(N) * static_cast<size_t>(K >> 8) * 136u;
+        const size_t x_blks = static_cast<size_t>(T) * static_cast<size_t>(K >> 5);
+        std::mt19937 rng(991u);
+        std::vector<uint8_t> h_w(w_bytes);
+        for (size_t i = 0; i < w_bytes; ++i) h_w[i] = static_cast<uint8_t>(rng() & 0xFFu);
+        // Set valid finite FP16 superblock scales at offset 132..135 of each 136B RP_Q4_IQ3S block
+        for (size_t blk = 0; blk < w_bytes / 136u; ++blk) {
+            const __half dh = __float2half(0.05f);
+            uint16_t du = 0;
+            std::memcpy(&du, &dh, 2);
+            h_w[blk * 136u + 132u] = static_cast<uint8_t>(du & 0xFFu);
+            h_w[blk * 136u + 133u] = static_cast<uint8_t>(du >> 8);
+            h_w[blk * 136u + 134u] = 0;
+            h_w[blk * 136u + 135u] = 0;
+        }
+        std::vector<float> h_xf(static_cast<size_t>(T) * K);
+        std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+        for (float& v : h_xf) v = ud(rng);
+        uint8_t* d_w = nullptr;
+        float *d_xf = nullptr, *d_y0 = nullptr, *d_y2 = nullptr;
+        void* d_xq = nullptr;
+        TEST_HIP_OK(hipMalloc(&d_w, w_bytes));
+        TEST_HIP_OK(hipMalloc(&d_xf, h_xf.size() * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_xq, x_blks * 36u));
+        TEST_HIP_OK(hipMalloc(&d_y0, T * N * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_y2, T * N * sizeof(float)));
+        TEST_HIP_OK(hipMemcpy(d_w, h_w.data(), w_bytes, hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_xf, h_xf.data(), h_xf.size() * sizeof(float), hipMemcpyHostToDevice));
+        strata::glimmer::glimmer_quantize_q8_1(d_xf, d_xq, K, T, nullptr);
+        const dim3 grid(static_cast<unsigned>((N + 63) / 64));
+        const auto* xq_w = reinterpret_cast<const strata::glimmer::hip_wmma::detail::Q81Block*>(d_xq);
+        strata::glimmer::hip_wmma::detail::k_hip_wmma_q256<52, 1, 4, false, false, 0><<<grid, 128>>>(d_w, xq_w, d_y0, K, N, T, 0, 1);
+        strata::glimmer::hip_wmma::detail::k_hip_wmma_q256<52, 1, 4, false, false, 2><<<grid, 128>>>(d_w, xq_w, d_y2, K, N, T, 0, 1);
+        TEST_HIP_OK(hipDeviceSynchronize());
+        std::vector<float> h_y0(T * N), h_y2(T * N);
+        TEST_HIP_OK(hipMemcpy(h_y0.data(), d_y0, h_y0.size() * sizeof(float), hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(h_y2.data(), d_y2, h_y2.size() * sizeof(float), hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < h_y0.size(); ++i) {
+            uint32_t b0 = 0, b2 = 0;
+            std::memcpy(&b0, &h_y0[i], 4);
+            std::memcpy(&b2, &h_y2[i], 4);
+            CHECK_TRUE(b0 == b2, "SLC_MODE=2 (aux=6) mismatch vs SLC_MODE=0!");
+        }
+        (void)hipFree(d_w); (void)hipFree(d_xf); (void)hipFree(d_xq); (void)hipFree(d_y0); (void)hipFree(d_y2);
+    }
+
+    // 6) k_swiglu_quant_q8_1_vec4 exact parity vs k_swiglu_quant_q8_1
+    {
+        constexpr int N = 19968 * 2; // multiple of 128
+        std::mt19937 rng(4242u);
+        std::uniform_real_distribution<float> ud(-2.0f, 2.0f);
+        std::vector<float> h_g(N), h_u(N);
+        for (int i = 0; i < N; ++i) { h_g[i] = ud(rng); h_u[i] = ud(rng); }
+        float *d_g = nullptr, *d_u = nullptr;
+        strata::glimmer::kernels::Q81BlockRaw *d_q_s = nullptr, *d_q_v = nullptr;
+        const size_t n_blks = N / 32;
+        TEST_HIP_OK(hipMalloc(&d_g, N * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_u, N * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_q_s, n_blks * sizeof(strata::glimmer::kernels::Q81BlockRaw)));
+        TEST_HIP_OK(hipMalloc(&d_q_v, n_blks * sizeof(strata::glimmer::kernels::Q81BlockRaw)));
+        TEST_HIP_OK(hipMemcpy(d_g, h_g.data(), N * sizeof(float), hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_u, h_u.data(), N * sizeof(float), hipMemcpyHostToDevice));
+        strata::glimmer::kernels::k_swiglu_quant_q8_1<<<(N + 255) / 256, 256>>>(d_g, d_u, d_q_s, N, false);
+        strata::glimmer::kernels::k_swiglu_quant_q8_1_vec4<<<((N >> 2) + 255) / 256, 256>>>(d_g, d_u, d_q_v, N, false);
+        TEST_HIP_OK(hipDeviceSynchronize());
+        std::vector<strata::glimmer::kernels::Q81BlockRaw> h_qs(n_blks), h_qv(n_blks);
+        TEST_HIP_OK(hipMemcpy(h_qs.data(), d_q_s, n_blks * sizeof(strata::glimmer::kernels::Q81BlockRaw), hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(h_qv.data(), d_q_v, n_blks * sizeof(strata::glimmer::kernels::Q81BlockRaw), hipMemcpyDeviceToHost));
+        for (size_t b = 0; b < n_blks; ++b) {
+            CHECK_TRUE(std::memcmp(&h_qs[b], &h_qv[b], sizeof(strata::glimmer::kernels::Q81BlockRaw)) == 0,
+                       "swiglu_vec4 not 0-ULP bit-exact vs scalar k_swiglu_quant_q8_1!");
+        }
+        (void)hipFree(d_g); (void)hipFree(d_u); (void)hipFree(d_q_s); (void)hipFree(d_q_v);
+    }
+
+    // 7) T=1 k_gqa_split_reduce<true> fused attn_gate+Q8_1 0-ULP bit-exact vs split_reduce + k_attn_gate_quant_q8_1_vec4!
+    {
+        constexpr int n_head = 32, D = 128, splits = 8;
+        const size_t o_n = static_cast<size_t>(n_head) * splits * D;
+        const size_t ml_n = static_cast<size_t>(n_head) * splits;
+        const size_t q_dim = static_cast<size_t>(n_head) * D;
+        const size_t n_blks = q_dim / 32;
+        std::mt19937 rng(31415u);
+        std::normal_distribution<float> nd(0.0f, 1.5f);
+        std::vector<float> h_po(o_n), h_pm(ml_n), h_pl(ml_n), h_gate(q_dim);
+        for (float& x : h_po) x = nd(rng);
+        for (float& x : h_pm) x = nd(rng);
+        for (float& x : h_pl) x = std::fabs(nd(rng)) + 0.25f;
+        for (float& x : h_gate) x = nd(rng);
+        float *d_po = nullptr, *d_pm = nullptr, *d_pl = nullptr, *d_out = nullptr, *d_gate = nullptr;
+        strata::glimmer::kernels::Q81BlockRaw *d_q_ref = nullptr, *d_q_fus = nullptr;
+        TEST_HIP_OK(hipMalloc(&d_po, o_n * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_pm, ml_n * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_pl, ml_n * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_out, q_dim * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_gate, q_dim * sizeof(float)));
+        TEST_HIP_OK(hipMalloc(&d_q_ref, n_blks * sizeof(strata::glimmer::kernels::Q81BlockRaw)));
+        TEST_HIP_OK(hipMalloc(&d_q_fus, n_blks * sizeof(strata::glimmer::kernels::Q81BlockRaw)));
+        TEST_HIP_OK(hipMemcpy(d_po, h_po.data(), o_n * sizeof(float), hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_pm, h_pm.data(), ml_n * sizeof(float), hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_pl, h_pl.data(), ml_n * sizeof(float), hipMemcpyHostToDevice));
+        TEST_HIP_OK(hipMemcpy(d_gate, h_gate.data(), q_dim * sizeof(float), hipMemcpyHostToDevice));
+        strata::glimmer::kernels::launch_gqa_split_reduce(d_po, d_pm, d_pl, d_out, 1, n_head, D, splits, splits, nullptr);
+        strata::glimmer::kernels::launch_attn_gate_quant_q8_1(d_out, d_gate, d_q_ref, static_cast<int>(q_dim), nullptr);
+        strata::glimmer::kernels::launch_gqa_split_reduce(d_po, d_pm, d_pl, d_out, 1, n_head, D, splits, splits, nullptr,
+                                                          nullptr, nullptr, nullptr, d_gate, d_q_fus);
+        TEST_HIP_OK(hipDeviceSynchronize());
+        std::vector<strata::glimmer::kernels::Q81BlockRaw> h_qr(n_blks), h_qf(n_blks);
+        TEST_HIP_OK(hipMemcpy(h_qr.data(), d_q_ref, n_blks * sizeof(strata::glimmer::kernels::Q81BlockRaw), hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(h_qf.data(), d_q_fus, n_blks * sizeof(strata::glimmer::kernels::Q81BlockRaw), hipMemcpyDeviceToHost));
+        for (size_t b = 0; b < n_blks; ++b) {
+            CHECK_TRUE(std::memcmp(&h_qr[b], &h_qf[b], sizeof(strata::glimmer::kernels::Q81BlockRaw)) == 0,
+                       "T=1 fused split_reduce->Q8_1 not 0-ULP bit-exact vs k_attn_gate_quant_q8_1_vec4!");
+        }
+        (void)hipFree(d_po); (void)hipFree(d_pm); (void)hipFree(d_pl); (void)hipFree(d_out);
+        (void)hipFree(d_gate); (void)hipFree(d_q_ref); (void)hipFree(d_q_fus);
+    }
+
+    std::printf("[PASS] test_hip_phase1_gates (planner -768MiB, wmma cache, fused softcap top64 0-ULP, allrows NaN-tail 0-ULP, SLC_MODE=2 aux=6 0-ULP, swiglu_vec4 0-ULP, T=1 reduce->Q8_1 0-ULP)\n");
+}
+
 void test_kv_pool_radix_lru_tail_eviction() {
     // Verify tail-first / LRU Radix eviction, non-mutating count_radix_prefix(), and deferred-fence bounding.
     SharedKvPageCore pool;
@@ -2784,6 +3061,7 @@ int main(int argc, char** argv) {
         {"test_hip_wddm_guard_and_unshared_attn_parity", true, &test_hip_wddm_guard_and_unshared_attn_parity},
         {"test_hip_stochastic_leviathan_and_split_top64", true, &test_hip_stochastic_leviathan_and_split_top64},
         {"test_hip_spec_exact_distribution_100k", true, &test_hip_spec_exact_distribution_100k},
+        {"test_hip_phase1_gates", true, &test_hip_phase1_gates},
     };
 
     int ran = 0, failed = 0, skipped = 0;
