@@ -47,6 +47,9 @@ bool glimmer_dequant_tile_bf16(int qtype, const void* W, __nv_bfloat16* dst,
 bool glimmer_dequant_tile_fp16(int qtype, const void* W, __half* dst,
                                int row0, int n_rows, int K, cudaStream_t stream);
 
+bool glimmer_dequant_tile_f32(int qtype, const void* W, float* dst,
+                              int row0, int n_rows, int K, cudaStream_t stream);
+
 bool glimmer_dequant_tile_fp8_e4m3(int qtype, const void* W, uint8_t* dst_fp8,
                                    float* dst_scale_or_null, int row0, int n_rows,
                                    int K, float fixed_scale, cudaStream_t stream);

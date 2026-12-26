@@ -87,6 +87,9 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
+#if defined(STRATA_GLIMMER_HIP)
+    std::string spec_trace_path;            // Optional JSONL trace output for offline speculation replay
+#endif
 };
 
 struct BatchSlotStep {
@@ -219,6 +222,21 @@ public:
                              std::vector<int32_t>& out_top_ids,
                              std::vector<float>& out_top_logits,
                              std::vector<float>& out_lse);
+
+#if defined(STRATA_GLIMMER_HIP)
+    enum class EvalMode { Decode1, Verify16, Prefill, Batch4 };
+
+    // Extended HIP teacher-forcing evaluator supporting decode1, verify16, prefill (TailNRaw <= 64 rows),
+    // and batch4 regimes with optional full-vocab FP32 logit dump for exact KLD verification.
+    bool eval_teacher_forced_ext(const std::vector<int32_t>& prompt_ids,
+                                 const std::vector<int32_t>& cont_ids,
+                                 int tf_count, int top_k, EvalMode mode,
+                                 const std::vector<int32_t>* companion_prompt_ids,
+                                 const std::string& full_logits_f32_path,
+                                 std::vector<int32_t>& out_top_ids,
+                                 std::vector<float>& out_top_logits,
+                                 std::vector<float>& out_lse);
+#endif
 
     // ---- Multi-request C1..C64 continuous batching API (Shared Paged CoW KV + Bucketed CUDA Graphs) ----
     // Admit and prefill a request into `slot` (0 <= slot < batch_slots()). Emits first token in out_first_token.

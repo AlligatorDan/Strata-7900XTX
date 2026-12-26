@@ -1658,7 +1658,8 @@ bool write_tf_bin(const std::filesystem::path& path, int32_t P, int32_t K,
     return true;
 }
 
-int run_jobs_mode(GlimmerEngine& engine, const std::string& jobs_path, const std::string& out_dir) {
+int run_jobs_mode(GlimmerEngine& engine, const std::string& jobs_path, const std::string& out_dir,
+                  const std::string& eval_mode_str, const std::string& dump_logits_fmt) {
     if (out_dir.empty()) {
         std::cerr << "FAIL --jobs requires --jobs-out <dir>\n";
         return 2;
@@ -1674,6 +1675,30 @@ int run_jobs_mode(GlimmerEngine& engine, const std::string& jobs_path, const std
         std::cerr << "FAIL cannot create --jobs-out dir " << out_dir << ": " << ec.message() << "\n";
         return 1;
     }
+
+#if defined(STRATA_GLIMMER_HIP)
+    GlimmerEngine::EvalMode eval_mode = GlimmerEngine::EvalMode::Decode1;
+    if (!eval_mode_str.empty() && eval_mode_str != "decode1") {
+        if (eval_mode_str == "verify16") eval_mode = GlimmerEngine::EvalMode::Verify16;
+        else if (eval_mode_str == "prefill") eval_mode = GlimmerEngine::EvalMode::Prefill;
+        else if (eval_mode_str == "batch4") eval_mode = GlimmerEngine::EvalMode::Batch4;
+        else {
+            std::cerr << "FAIL unknown --eval-mode: " << eval_mode_str
+                      << " (expected decode1, verify16, prefill, or batch4)\n";
+            return 2;
+        }
+    }
+    const bool dump_f32 = (dump_logits_fmt == "f32" || dump_logits_fmt == "fp32");
+    if (!dump_logits_fmt.empty() && !dump_f32) {
+        std::cerr << "FAIL unknown --dump-logits format: " << dump_logits_fmt << " (expected f32)\n";
+        return 2;
+    }
+#else
+    if ((!eval_mode_str.empty() && eval_mode_str != "decode1") || !dump_logits_fmt.empty()) {
+        std::cerr << "FAIL --eval-mode and --dump-logits are currently HIP-only\n";
+        return 2;
+    }
+#endif
 
     const int32_t kTopK = 64;
     SampleOptions greedy;
@@ -1692,7 +1717,7 @@ int run_jobs_mode(GlimmerEngine& engine, const std::string& jobs_path, const std
         ++total_jobs;
 
         std::string id;
-        std::vector<int32_t> prompt_ids, cont_ids;
+        std::vector<int32_t> prompt_ids, cont_ids, companion_ids;
         if (!get_json_str(line, "id", id) || id.empty() ||
             !parse_int_array(line, "prompt_ids", prompt_ids)) {
             std::fprintf(stderr, "[jobs] line %d: malformed JSON (need id and prompt_ids)\n", total_jobs);
@@ -1700,6 +1725,7 @@ int run_jobs_mode(GlimmerEngine& engine, const std::string& jobs_path, const std
             continue;
         }
         (void)parse_int_array_opt(line, "cont_ids", cont_ids, true);
+        (void)parse_int_array_opt(line, "companion_ids", companion_ids, true);
         double dv = 0.0;
         const int gen_n = get_json_num(line, "gen", dv) ? std::max(0, static_cast<int>(dv)) : 128;
         const int tf_req = get_json_num(line, "tf", dv) ? std::max(0, static_cast<int>(dv)) : 64;
@@ -1710,8 +1736,22 @@ int run_jobs_mode(GlimmerEngine& engine, const std::string& jobs_path, const std
         if (tf_n > 0) {
             std::vector<int32_t> top_ids;
             std::vector<float> top_logits, lse;
+#if defined(STRATA_GLIMMER_HIP)
+            const std::string f32_path = dump_f32
+                ? (std::filesystem::path(out_dir) / (id + ".logits.f32.bin")).string()
+                : std::string();
+            const bool tf_ok =
+                (eval_mode != GlimmerEngine::EvalMode::Decode1 || dump_f32)
+                    ? engine.eval_teacher_forced_ext(
+                          prompt_ids, cont_ids, tf_n, kTopK, eval_mode,
+                          companion_ids.empty() ? nullptr : &companion_ids,
+                          f32_path, top_ids, top_logits, lse)
+                    : engine.eval_teacher_forced(
+                          prompt_ids, cont_ids, tf_n, kTopK, top_ids, top_logits, lse);
+#else
             const bool tf_ok = engine.eval_teacher_forced(
                 prompt_ids, cont_ids, tf_n, kTopK, top_ids, top_logits, lse);
+#endif
             if (!tf_ok) {
                 std::fprintf(stderr, "[jobs] %s: eval_teacher_forced failed\n", id.c_str());
                 ++failed_jobs;
@@ -1909,7 +1949,8 @@ void print_usage() {
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
-              << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
+              << "                 [--jobs JOBS.jsonl --jobs-out DIR [--eval-mode decode1|verify16|prefill|batch4] [--dump-logits f32]]\n"
+              << "                 [--dump-spec-trace PATH]\n"
               << "                 [--bench-batch C]\n"
               << "                 [--serve] [--serve-stdio]\n";
 }
@@ -1925,6 +1966,8 @@ int main(int argc, char** argv) {
         std::string info_path;
         std::string jobs_path;
         std::string jobs_out_dir;
+        std::string eval_mode_str = "decode1";
+        std::string dump_logits_fmt;
         int bench_batch = 0;
 
         for (int i = 1; i < argc; ++i) {
@@ -2075,6 +2118,18 @@ int main(int argc, char** argv) {
                 jobs_path = argv[++i];
             } else if (a == "--jobs-out" && i + 1 < argc) {
                 jobs_out_dir = argv[++i];
+            } else if (a == "--eval-mode" && i + 1 < argc) {
+                eval_mode_str = argv[++i];
+            } else if (a == "--dump-logits" && i + 1 < argc) {
+                dump_logits_fmt = argv[++i];
+            } else if (a == "--dump-spec-trace" && i + 1 < argc) {
+#if defined(STRATA_GLIMMER_HIP)
+                opts.spec_trace_path = argv[++i];
+#else
+                (void)argv[++i];
+                std::cerr << "--dump-spec-trace is currently HIP-only\n";
+                return 2;
+#endif
             } else if (a == "--bench-batch" && i + 1 < argc) {
                 bench_batch = std::stoi(argv[++i]);
                 if (bench_batch < 1 || bench_batch > 64) {
@@ -2135,7 +2190,7 @@ int main(int argc, char** argv) {
         }
 
         if (!jobs_path.empty()) {
-            return run_jobs_mode(engine, jobs_path, jobs_out_dir);
+            return run_jobs_mode(engine, jobs_path, jobs_out_dir, eval_mode_str, dump_logits_fmt);
         }
 
         if (bench_batch > 0) {

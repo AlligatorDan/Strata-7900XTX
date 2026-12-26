@@ -2168,6 +2168,298 @@ void test_hip_stochastic_leviathan_and_split_top64() {
                 vocab, emp_acc, theory_acc, p_ref[0], max_p_err);
 }
 
+// Phase 0: Analytic exactness (<=1e-6) + 200,000-draw GPU Monte Carlo exactness gate
+// across depths d=0,1,2 with top_p=0.95, top_k=64, non-zero bilinear selector, hostile & adapted q.
+static double chi2_upper_tail_p(double stat, int df) {
+    if (df <= 0 || stat <= 0.0) return 1.0;
+    const double a = 0.5 * static_cast<double>(df);
+    const double x = 0.5 * stat;
+    if (x < a + 1.0) {
+        double ap = a, term = 1.0 / a, sum = term;
+        for (int it = 0; it < 500; ++it) {
+            ap += 1.0;
+            term *= x / ap;
+            sum += term;
+            if (std::fabs(term) < std::fabs(sum) * 1e-14) break;
+        }
+        const double p_low = sum * std::exp(-x + a * std::log(x) - std::lgamma(a));
+        return std::clamp(1.0 - p_low, 0.0, 1.0);
+    } else {
+        double b = x + 1.0 - a, c = 1e300, d = 1.0 / b, h = d;
+        for (int i = 1; i <= 500; ++i) {
+            const double an = -static_cast<double>(i) * (static_cast<double>(i) - a);
+            b += 2.0;
+            d = an * d + b;
+            if (std::fabs(d) < 1e-300) d = 1e-300;
+            c = b + an / c;
+            if (std::fabs(c) < 1e-300) c = 1e-300;
+            d = 1.0 / d;
+            const double del = d * c;
+            h *= del;
+            if (std::fabs(del - 1.0) < 1e-14) break;
+        }
+        return std::clamp(std::exp(-x + a * std::log(x) - std::lgamma(a)) * h, 0.0, 1.0);
+    }
+}
+
+__global__ void k_test_fill_verify_params(
+    const int32_t* __restrict__ df_ids,
+    kernels::BatchSpecVerifyParam* __restrict__ params,
+    int B, int offer_k, float inv_temp, float top_p, float min_p, int top_k, uint64_t seed_base) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    const int total = B * offer_k;
+    if (idx >= total) return;
+    const int b = idx / offer_k;
+    const int d = idx - b * offer_k;
+    kernels::BatchSpecVerifyParam p{};
+    p.seed = seed_base + static_cast<uint64_t>(b) * 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(d) * 1315423911ULL;
+    p.inv_temp = inv_temp;
+    p.top_p = top_p;
+    p.min_p = min_p;
+    p.top_k = top_k;
+    p.draft_tok = df_ids[b * (offer_k + 1) + d + 1];
+    p.cand_row = idx;
+    params[idx] = p;
+}
+
+__global__ void k_test_tile_top64_part(
+    const kernels::DraftCand* __restrict__ src3,
+    kernels::DraftCand* __restrict__ dst,
+    int B, int offer_k, int splits) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    const int row_elems = splits * 64;
+    const int total = B * offer_k * row_elems;
+    if (idx >= total) return;
+    const int row = idx / row_elems;
+    const int off = idx - row * row_elems;
+    const int d = row % offer_k;
+    dst[idx] = src3[d * row_elems + off];
+}
+
+void test_hip_spec_exact_distribution_100k() {
+    using namespace strata::glimmer::kernels;
+    constexpr int V = 256;
+    constexpr int kActive = 24;
+    constexpr int kDepths = 3; // d = 0, 1, 2
+    constexpr int kRank = 16;
+    constexpr int kSplits = 8;
+    constexpr float kTopP = 0.95f;
+    constexpr int kTopK = 64;
+
+    // 3 distinct target distributions (sharp, medium, flat-tailed) so top_p=0.95 genuinely truncates the tail.
+    std::vector<float> h_tgt(static_cast<size_t>(kDepths) * V, -1e9f);
+    double p_ref[kDepths][V]{};
+    auto compute_filtered_p = [&](int d) {
+        std::vector<std::pair<double, int>> cands;
+        for (int i = 0; i < V; ++i) cands.push_back({static_cast<double>(h_tgt[static_cast<size_t>(d) * V + i]), i});
+        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
+            return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+        });
+        cands.resize(kTopK);
+        const double mx = cands[0].first;
+        std::vector<double> w(kTopK);
+        double tot = 0.0;
+        for (int i = 0; i < kTopK; ++i) { w[i] = std::exp(cands[i].first - mx); tot += w[i]; }
+        double cum = 0.0, kept_sum = 0.0;
+        for (int i = 0; i < kTopK; ++i) {
+            const bool keep = (i == 0) || (cum < static_cast<double>(kTopP));
+            cum += w[i] / tot;
+            if (!keep) w[i] = 0.0;
+            kept_sum += w[i];
+        }
+        for (int i = 0; i < kTopK; ++i) p_ref[d][cands[i].second] = w[i] / kept_sum;
+    };
+    for (int d = 0; d < kDepths; ++d) {
+        const float slope = (d == 0) ? 0.22f : ((d == 1) ? 0.14f : 0.10f);
+        for (int i = 0; i < kActive; ++i) {
+            h_tgt[static_cast<size_t>(d) * V + i] = 4.0f - slope * static_cast<float>(i);
+        }
+        compute_filtered_p(d);
+    }
+
+    // Part 1: Analytic exactness P_ver(p, q) == p (<= 1e-6) across normal, hostile inverted, and disjoint q.
+    double max_analytic_err = 0.0;
+    for (int d = 0; d < kDepths; ++d) {
+        for (int qmode = 0; qmode < 3; ++qmode) {
+            double q[V]{}, qsum = 0.0;
+            for (int i = 0; i < 16; ++i) {
+                const int id = (qmode == 2) ? (kActive + i) : ((qmode == 1) ? (kActive - 1 - i) : i);
+                q[id] = std::exp(-0.15 * static_cast<double>(i));
+                qsum += q[id];
+            }
+            for (int i = 0; i < V; ++i) q[i] /= qsum;
+            double alpha = 0.0, rsum = 0.0;
+            for (int i = 0; i < V; ++i) {
+                alpha += std::min(p_ref[d][i], q[i]);
+                rsum += std::max(0.0, p_ref[d][i] - q[i]);
+            }
+            for (int i = 0; i < V; ++i) {
+                const double pv = std::min(p_ref[d][i], q[i]) +
+                                  (rsum > 0.0 ? (1.0 - alpha) * std::max(0.0, p_ref[d][i] - q[i]) / rsum : 0.0);
+                max_analytic_err = std::max(max_analytic_err, std::fabs(pv - p_ref[d][i]));
+            }
+        }
+    }
+    CHECK_TRUE(max_analytic_err <= 1e-6, "Analytic P_ver(p,q) != p: err=" + std::to_string(max_analytic_err));
+
+    // Part 2: 204,800 GPU draws per depth (d=0, 1, 2) through k_dflash_selector_chain_batched + k_top64_s1 +
+    // k_verify_batch_spec_gpu_s2 with non-zero bilinear selector (so q_1(·|x_0) and q_2(·|x_1) are genuinely adaptive!)
+    // AND hostile inverted q!
+    constexpr int B = 2048;
+    constexpr int kBatches = 100; // 204,800 draws per depth!
+    constexpr int64_t kDrawsPerDepth = static_cast<int64_t>(B) * kBatches;
+
+    std::mt19937 rng(20261225u);
+    std::uniform_real_distribution<float> udist(-0.35f, 0.35f);
+    std::vector<__nv_bfloat16> h_pred_cb(static_cast<size_t>(V) * kRank);
+    std::vector<__nv_bfloat16> h_succ_cb(static_cast<size_t>(V) * kRank);
+    for (size_t i = 0; i < h_pred_cb.size(); ++i) {
+        h_pred_cb[i] = __float2bfloat16_rn(udist(rng));
+        h_succ_cb[i] = __float2bfloat16_rn(udist(rng));
+    }
+    std::vector<float> h_gate(static_cast<size_t>(B) * kDepths * kRank, 0.5f);
+    std::vector<DraftCand> h_cands(static_cast<size_t>(B) * kDepths * 16u);
+    std::vector<uint8_t> h_cnt(static_cast<size_t>(B) * kDepths, 16u);
+    std::vector<int32_t> h_anchors(B, 0);
+    for (int b = 0; b < B; ++b) {
+        h_anchors[b] = b % kActive;
+        const bool hostile = ((b & 1) != 0); // Half hostile inverted q, half realistic noisy q!
+        for (int d = 0; d < kDepths; ++d) {
+            for (int c = 0; c < 16; ++c) {
+                const int id = hostile ? ((kActive + 4 - c) % V) : c;
+                const float sc = hostile ? (3.5f - 0.12f * static_cast<float>(c))
+                                         : (3.8f - 0.18f * static_cast<float>(c) + 0.1f * ((b + c) & 3));
+                h_cands[(static_cast<size_t>(b) * kDepths + d) * 16u + c] = DraftCand{sc, id};
+            }
+        }
+    }
+
+    __nv_bfloat16 *d_pred_cb = nullptr, *d_succ_cb = nullptr;
+    float *d_tgt = nullptr, *d_gate = nullptr, *d_cand_q = nullptr;
+    DraftCand *d_cands = nullptr, *d_part3 = nullptr, *d_part_b = nullptr;
+    uint8_t *d_cnt = nullptr;
+    int32_t *d_anchors = nullptr, *d_df_ids = nullptr, *d_out_ids = nullptr, *d_out_acc = nullptr;
+    DraftSampleState *d_dst = nullptr;
+    BatchSpecVerifyParam *d_vparams = nullptr;
+
+    const size_t n_rows_b = static_cast<size_t>(B) * kDepths;
+    CHECK_TRUE(hipMalloc(&d_pred_cb, h_pred_cb.size() * sizeof(__nv_bfloat16)) == hipSuccess, "hipMalloc pred_cb");
+    CHECK_TRUE(hipMalloc(&d_succ_cb, h_succ_cb.size() * sizeof(__nv_bfloat16)) == hipSuccess, "hipMalloc succ_cb");
+    CHECK_TRUE(hipMalloc(&d_tgt, h_tgt.size() * sizeof(float)) == hipSuccess, "hipMalloc tgt");
+    CHECK_TRUE(hipMalloc(&d_gate, h_gate.size() * sizeof(float)) == hipSuccess, "hipMalloc gate");
+    CHECK_TRUE(hipMalloc(&d_cands, h_cands.size() * sizeof(DraftCand)) == hipSuccess, "hipMalloc cands");
+    CHECK_TRUE(hipMalloc(&d_cnt, h_cnt.size() * sizeof(uint8_t)) == hipSuccess, "hipMalloc cnt");
+    CHECK_TRUE(hipMalloc(&d_cand_q, n_rows_b * 16u * sizeof(float)) == hipSuccess, "hipMalloc cand_q");
+    CHECK_TRUE(hipMalloc(&d_anchors, B * sizeof(int32_t)) == hipSuccess, "hipMalloc anchors");
+    CHECK_TRUE(hipMalloc(&d_df_ids, static_cast<size_t>(B) * (kDepths + 1) * sizeof(int32_t)) == hipSuccess, "hipMalloc df_ids");
+    CHECK_TRUE(hipMalloc(&d_dst, B * sizeof(DraftSampleState)) == hipSuccess, "hipMalloc dst");
+    CHECK_TRUE(hipMalloc(&d_part3, static_cast<size_t>(kDepths) * kSplits * 64u * sizeof(DraftCand)) == hipSuccess, "hipMalloc part3");
+    CHECK_TRUE(hipMalloc(&d_part_b, n_rows_b * kSplits * 64u * sizeof(DraftCand)) == hipSuccess, "hipMalloc part_b");
+    CHECK_TRUE(hipMalloc(&d_vparams, n_rows_b * sizeof(BatchSpecVerifyParam)) == hipSuccess, "hipMalloc vparams");
+    CHECK_TRUE(hipMalloc(&d_out_ids, n_rows_b * sizeof(int32_t)) == hipSuccess, "hipMalloc out_ids");
+    CHECK_TRUE(hipMalloc(&d_out_acc, n_rows_b * sizeof(int32_t)) == hipSuccess, "hipMalloc out_acc");
+
+    (void)hipMemcpy(d_pred_cb, h_pred_cb.data(), h_pred_cb.size() * sizeof(__nv_bfloat16), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_succ_cb, h_succ_cb.data(), h_succ_cb.size() * sizeof(__nv_bfloat16), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_tgt, h_tgt.data(), h_tgt.size() * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_cands, h_cands.data(), h_cands.size() * sizeof(DraftCand), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_cnt, h_cnt.data(), h_cnt.size() * sizeof(uint8_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_anchors, h_anchors.data(), B * sizeof(int32_t), hipMemcpyHostToDevice);
+
+    k_top64_s1<<<dim3(kSplits, kDepths), 256>>>(d_tgt, d_part3, V, kTopK, kSplits);
+    k_test_tile_top64_part<<<static_cast<unsigned>((n_rows_b * kSplits * 64u + 255u) / 256u), 256>>>(
+        d_part3, d_part_b, B, kDepths, kSplits);
+
+    std::vector<DraftSampleState> h_dst(B);
+    std::vector<int32_t> h_out_ids(n_rows_b);
+    int64_t hist[kDepths][V]{};
+
+    for (int batch = 0; batch < kBatches; ++batch) {
+        for (int b = 0; b < B; ++b) {
+            h_dst[b] = DraftSampleState{
+                0xA1B2C3D400000000ULL ^ (static_cast<uint64_t>(b) * 0x517CC1B727220A95ULL),
+                static_cast<uint32_t>(batch * 17 + 1),
+                1.0f, kTopP, 0.0f};
+        }
+        (void)hipMemcpy(d_dst, h_dst.data(), B * sizeof(DraftSampleState), hipMemcpyHostToDevice);
+        k_dflash_selector_chain_batched<<<B, 512>>>(
+            d_pred_cb, d_succ_cb, d_cands, d_gate, d_df_ids, d_anchors,
+            kDepths, kRank, V, d_cnt, d_cand_q, d_dst);
+        k_test_fill_verify_params<<<static_cast<unsigned>((n_rows_b + 255u) / 256u), 256>>>(
+            d_df_ids, d_vparams, B, kDepths, 1.0f, kTopP, 0.0f, kTopK,
+            0xF0E1D2C300000000ULL + static_cast<uint64_t>(batch) * 0x9E3779B97F4A7C15ULL);
+        k_verify_batch_spec_gpu_s2<<<static_cast<unsigned>(n_rows_b), 256>>>(
+            d_part_b, d_vparams, d_out_ids, d_out_acc, V, static_cast<uint32_t>(batch + 1),
+            kTopK, kSplits, d_cands, d_cand_q);
+        CHECK_TRUE(hipMemcpy(h_out_ids.data(), d_out_ids, n_rows_b * sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess, "D2H out_ids");
+        for (int b = 0; b < B; ++b) {
+            for (int d = 0; d < kDepths; ++d) {
+                const int32_t tok = h_out_ids[static_cast<size_t>(b) * kDepths + d];
+                CHECK_TRUE(tok >= 0 && tok < V && p_ref[d][tok] > 0.0,
+                           "out-of-support token " + std::to_string(tok) + " at depth " + std::to_string(d));
+                hist[d][tok]++;
+            }
+        }
+    }
+
+    (void)hipFree(d_pred_cb); (void)hipFree(d_succ_cb); (void)hipFree(d_tgt);
+    (void)hipFree(d_gate); (void)hipFree(d_cands); (void)hipFree(d_cnt);
+    (void)hipFree(d_cand_q); (void)hipFree(d_anchors); (void)hipFree(d_df_ids);
+    (void)hipFree(d_dst); (void)hipFree(d_part3); (void)hipFree(d_part_b);
+    (void)hipFree(d_vparams); (void)hipFree(d_out_ids); (void)hipFree(d_out_acc);
+
+    double worst_kl_debias = -1.0, min_p_chi2 = 1.0, min_p_gtest = 1.0;
+    for (int d = 0; d < kDepths; ++d) {
+        // Pool bins with E_i < 5.0
+        std::vector<double> ob, eb;
+        double acc_o = 0.0, acc_e = 0.0;
+        for (int i = 0; i < V; ++i) {
+            const double e = static_cast<double>(kDrawsPerDepth) * p_ref[d][i];
+            if (e <= 0.0 && hist[d][i] == 0) continue;
+            if (e >= 5.0) {
+                ob.push_back(static_cast<double>(hist[d][i]));
+                eb.push_back(e);
+            } else {
+                acc_o += static_cast<double>(hist[d][i]);
+                acc_e += e;
+                if (acc_e >= 5.0) {
+                    ob.push_back(acc_o);
+                    eb.push_back(acc_e);
+                    acc_o = 0.0;
+                    acc_e = 0.0;
+                }
+            }
+        }
+        if (acc_e > 0.0) {
+            if (!ob.empty()) { ob.back() += acc_o; eb.back() += acc_e; }
+            else { ob.push_back(acc_o); eb.push_back(acc_e); }
+        }
+        const int k_eff = static_cast<int>(ob.size());
+        const int df = std::max(1, k_eff - 1);
+        double chi2 = 0.0, gtest = 0.0;
+        for (int i = 0; i < k_eff; ++i) {
+            const double diff = ob[i] - eb[i];
+            chi2 += (diff * diff) / eb[i];
+            if (ob[i] > 0.0) gtest += 2.0 * ob[i] * std::log(ob[i] / eb[i]);
+        }
+        const double p_chi2 = chi2_upper_tail_p(chi2, df);
+        const double p_gtest = chi2_upper_tail_p(gtest, df);
+        const double kl_raw = gtest / (2.0 * static_cast<double>(kDrawsPerDepth));
+        const double kl_debias = kl_raw - static_cast<double>(k_eff - 1) / (2.0 * static_cast<double>(kDrawsPerDepth));
+        worst_kl_debias = std::max(worst_kl_debias, kl_debias);
+        min_p_chi2 = std::min(min_p_chi2, p_chi2);
+        min_p_gtest = std::min(min_p_gtest, p_gtest);
+        CHECK_TRUE(p_chi2 >= 0.01 && p_gtest >= 0.01,
+                   "depth " + std::to_string(d) + " GoF fail: p_chi2=" + std::to_string(p_chi2) +
+                       " p_gtest=" + std::to_string(p_gtest));
+        CHECK_TRUE(kl_debias <= 1e-4,
+                   "depth " + std::to_string(d) + " de-biased KL=" + std::to_string(kl_debias) + " > 1e-4");
+    }
+    std::printf("[PASS] test_hip_spec_exact_distribution_100k (analytic<=%.2e, %lld draws x 3 depths, min_p_chi2=%.3f, min_p_gtest=%.3f, max_kl_debias=%.2e)\n",
+                max_analytic_err, static_cast<long long>(kDrawsPerDepth), min_p_chi2, min_p_gtest, worst_kl_debias);
+}
+
 void test_kv_pool_radix_lru_tail_eviction() {
     // Verify tail-first / LRU Radix eviction, non-mutating count_radix_prefix(), and deferred-fence bounding.
     SharedKvPageCore pool;
@@ -2491,6 +2783,7 @@ int main(int argc, char** argv) {
         {"test_hip_phase_g3_fusions", true, &test_hip_phase_g3_fusions},
         {"test_hip_wddm_guard_and_unshared_attn_parity", true, &test_hip_wddm_guard_and_unshared_attn_parity},
         {"test_hip_stochastic_leviathan_and_split_top64", true, &test_hip_stochastic_leviathan_and_split_top64},
+        {"test_hip_spec_exact_distribution_100k", true, &test_hip_spec_exact_distribution_100k},
     };
 
     int ran = 0, failed = 0, skipped = 0;

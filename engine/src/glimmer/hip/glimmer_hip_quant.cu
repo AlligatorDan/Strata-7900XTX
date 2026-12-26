@@ -5940,6 +5940,24 @@ bool glimmer_dequant_tile_fp16(int qtype, const void* W, __half* dst,
     return strata::nemochonk::detail::launch_dequant_t<__half>(qt, src, dst, total_elems, stream);
 }
 
+bool glimmer_dequant_tile_f32(int qtype, const void* W, float* dst,
+                              int row0, int n_rows, int K, cudaStream_t stream) {
+    if (!W || !dst || row0 < 0 || n_rows <= 0 || K <= 0) {
+        std::fprintf(stderr, "[glimmer][deq_f32] ERROR: invalid args qtype=%d row0=%d n_rows=%d K=%d\n",
+                     qtype, row0, n_rows, K);
+        return false;
+    }
+    const size_t rb = glimmer_qtype_row_bytes(qtype, K);
+    NcQuantType qt = NcQuantType::UNKNOWN;
+    if (rb == 0 || !nc_qtype_from_gguf(static_cast<uint32_t>(qtype), qt)) {
+        std::fprintf(stderr, "[glimmer][deq_f32] ERROR: unsupported qtype=%d or K=%d\n", qtype, K);
+        return false;
+    }
+    const uint8_t* src = static_cast<const uint8_t*>(W) + static_cast<size_t>(row0) * rb;
+    const int64_t total_elems = static_cast<int64_t>(n_rows) * static_cast<int64_t>(K);
+    return strata::nemochonk::detail::launch_dequant_t<float>(qt, src, dst, total_elems, stream);
+}
+
 bool glimmer_dequant_tile_fp8_e4m3(int qtype, const void* W, uint8_t* dst_fp8,
                                    float* dst_scale_or_null, int row0, int n_rows,
                                    int K, float fixed_scale, cudaStream_t stream) {
