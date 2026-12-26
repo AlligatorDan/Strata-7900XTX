@@ -3131,21 +3131,56 @@ void test_hip_phase2_gates() {
             CHECK_TRUE(hipMalloc(&d_w, h_w.size()) == hipSuccess, "p2 hipMalloc d_w");
             (void)hipMemcpy(d_w, h_w.data(), h_w.size(), hipMemcpyHostToDevice);
 
-            // Verify upgraded T=1 quant.cu kernels (Q3_K, IQ4_XS, RP_Q4_IQ3S, RP_Q4_IQ3XXS) vs dequant_f32 + Q8_1!
+            // Verify upgraded T=1 quant.cu kernels (Q3_K, IQ4_XS, RP_Q4_IQ3S, RP_Q4_IQ3XXS) against independent dequant_f32!
             if (qt == 11 || qt == 23 || qt == 52 || qt == 53) {
                 CHECK_TRUE(glimmer_gemv_q8_1(qt, d_w, d_xq, d_ref, K, N, 1, nullptr), "p2 T=1 gemv failed");
                 CHECK_TRUE(glimmer_dequant_tile_f32(qt, d_w, d_f32_w, 0, N, K, nullptr), "p2 dequant_f32 failed");
                 CHECK_TRUE(hip_wmma::dispatch_int8(qt, d_w, d_xq, d_wmma, K, N, 1, nullptr), "p2 T=1 wmma failed");
                 (void)hipDeviceSynchronize();
-                std::vector<float> y_gemv(N), y_wmma(N);
+                std::vector<float> y_gemv(N), y_wmma(N), w_f32(static_cast<size_t>(N) * K);
+                std::vector<uint8_t> h_xq0(static_cast<size_t>(K >> 5) * 36u);
                 (void)hipMemcpy(y_gemv.data(), d_ref, N * sizeof(float), hipMemcpyDeviceToHost);
                 (void)hipMemcpy(y_wmma.data(), d_wmma, N * sizeof(float), hipMemcpyDeviceToHost);
-                float max_d = 0.0f;
-                for (int i = 0; i < N; ++i) {
-                    CHECK_TRUE(std::isfinite(y_gemv[i]) && std::isfinite(y_wmma[i]), "p2 T=1 NaN/Inf");
-                    max_d = std::max(max_d, std::fabs(y_gemv[i] - y_wmma[i]));
+                (void)hipMemcpy(w_f32.data(), d_f32_w, w_f32.size() * sizeof(float), hipMemcpyDeviceToHost);
+                (void)hipMemcpy(h_xq0.data(), d_xq, h_xq0.size(), hipMemcpyDeviceToHost);
+                // Reconstruct exact dequantized Q8_1 x0 on host to remove any shared-SWAR tautology between GEMV & WMMA.
+                std::vector<float> x0_q8(K);
+                for (int b = 0; b < (K >> 5); ++b) {
+                    uint16_t d16 = 0;
+                    std::memcpy(&d16, h_xq0.data() + static_cast<size_t>(b) * 36u, 2);
+                    const float da = __half2float(__ushort_as_half(d16));
+                    const int8_t* qs = reinterpret_cast<const int8_t*>(h_xq0.data() + static_cast<size_t>(b) * 36u + 4u);
+                    for (int i = 0; i < 32; ++i) x0_q8[b * 32 + i] = da * static_cast<float>(qs[i]);
                 }
-                CHECK_TRUE(max_d <= 1e-3f, "p2 T=1 gemv vs wmma err=" + std::to_string(max_d) + " qt=" + std::to_string(qt));
+                float max_d = 0.0f, max_f32_g = 0.0f, max_f32_w = 0.0f;
+                for (int r = 0; r < N; ++r) {
+                    double dot = 0.0;
+                    const float* wr = w_f32.data() + static_cast<size_t>(r) * K;
+                    for (int k = 0; k < K; ++k) dot += static_cast<double>(wr[k]) * static_cast<double>(x0_q8[k]);
+                    const float y_ref = static_cast<float>(dot);
+                    CHECK_TRUE(std::isfinite(y_gemv[r]) && std::isfinite(y_wmma[r]), "p2 T=1 NaN/Inf");
+                    max_d = std::max(max_d, std::fabs(y_gemv[r] - y_wmma[r]));
+                    max_f32_g = std::max(max_f32_g, std::fabs(y_gemv[r] - y_ref));
+                    max_f32_w = std::max(max_f32_w, std::fabs(y_wmma[r] - y_ref));
+                }
+                CHECK_TRUE(max_d <= 1e-3f && max_f32_g <= 2e-3f && max_f32_w <= 2e-3f,
+                           "p2 T=1 independent f32 ref fail qt=" + std::to_string(qt) +
+                           " d=" + std::to_string(max_d) + " g=" + std::to_string(max_f32_g) + " w=" + std::to_string(max_f32_w));
+            }
+            // Also directly verify DBUF_XQ=true (0-ULP vs DBUF_XQ=false) on RP_Q4_IQ3S (qt=52) at T=7 & T=16!
+            if (qt == 52) {
+                for (int Td : {7, 16}) {
+                    const auto* xq_w = reinterpret_cast<const hip_wmma::detail::Q81Block*>(d_xq);
+                    const dim3 gd(static_cast<unsigned>((N + 63) / 64));
+                    hip_wmma::detail::k_hip_wmma_q256<52, 1, 4, false, false, 0, false><<<gd, 128>>>(d_w, xq_w, d_ref, K, N, Td, 0, 1);
+                    hip_wmma::detail::k_hip_wmma_q256<52, 1, 4, false, false, 0, true><<<gd, 128>>>(d_w, xq_w, d_wmma, K, N, Td, 0, 1);
+                    (void)hipDeviceSynchronize();
+                    std::vector<float> hr(static_cast<size_t>(Td) * N), hd(static_cast<size_t>(Td) * N);
+                    (void)hipMemcpy(hr.data(), d_ref, hr.size() * 4, hipMemcpyDeviceToHost);
+                    (void)hipMemcpy(hd.data(), d_wmma, hd.size() * 4, hipMemcpyDeviceToHost);
+                    CHECK_TRUE(std::memcmp(hr.data(), hd.data(), hr.size() * 4) == 0,
+                               "p2 DBUF_XQ=true not 0-ULP exact for T=" + std::to_string(Td));
+                }
             }
 
             for (int T : {16, 32, 48}) {
@@ -3276,6 +3311,26 @@ void test_hip_phase2_gates() {
                 CHECK_TRUE(std::memcmp(y_ref.data(), y_fus.data(), 20u * N_rp * sizeof(float)) == 0,
                            "p2 fused split-K RP_Q4_IQ3S T=20 not 0-ULP exact on iter=" + std::to_string(it));
             }
+            // Q8_0 NT=2 NW=1 n_splits=4 (T=20) & non-aligned N=515 T=7 fused vs 2-launch!
+            if (it == 0) {
+                hip_wmma::detail::k_hip_wmma_q8_0<2, 1, true, false><<<dim3(N_q8 / 16, 4), 32>>>(d_wq8, xq_w, d_scr, K, N_q8, 20, 0, 4);
+                hip_wmma::detail::k_hip_splitk_reduce<<<(20 * N_q8 + 255) / 256, 256>>>(d_scr, d_y_ref, 20 * N_q8, 4);
+                hip_wmma::detail::k_hip_wmma_q8_0<2, 1, true, false><<<dim3(N_q8 / 16, 4), 32>>>(d_wq8, xq_w, d_y_fus, K, N_q8, 20, 0, 4, d_scr, d_cnt);
+                (void)hipDeviceSynchronize();
+                (void)hipMemcpy(y_ref.data(), d_y_ref, 20u * N_q8 * sizeof(float), hipMemcpyDeviceToHost);
+                (void)hipMemcpy(y_fus.data(), d_y_fus, 20u * N_q8 * sizeof(float), hipMemcpyDeviceToHost);
+                CHECK_TRUE(std::memcmp(y_ref.data(), y_fus.data(), 20u * N_q8 * sizeof(float)) == 0,
+                           "p2 fused split-K Q8_0 NT=2 NW=1 T=20 not 0-ULP exact");
+                constexpr int N_odd = 515, T_odd = 7;
+                hip_wmma::detail::k_hip_wmma_q256<52, 1, 4, true, false, 0, false><<<dim3((N_odd + 63) / 64, 4), 128>>>(d_wrp, xq_w, d_scr, K, N_odd, T_odd, 0, 4);
+                hip_wmma::detail::k_hip_splitk_reduce<<<(T_odd * N_odd + 255) / 256, 256>>>(d_scr, d_y_ref, T_odd * N_odd, 4);
+                hip_wmma::detail::k_hip_wmma_q256<52, 1, 4, true, false, 0, false><<<dim3((N_odd + 63) / 64, 4), 128>>>(d_wrp, xq_w, d_y_fus, K, N_odd, T_odd, 0, 4, d_scr, d_cnt);
+                (void)hipDeviceSynchronize();
+                (void)hipMemcpy(y_ref.data(), d_y_ref, static_cast<size_t>(T_odd) * N_odd * sizeof(float), hipMemcpyDeviceToHost);
+                (void)hipMemcpy(y_fus.data(), d_y_fus, static_cast<size_t>(T_odd) * N_odd * sizeof(float), hipMemcpyDeviceToHost);
+                CHECK_TRUE(std::memcmp(y_ref.data(), y_fus.data(), static_cast<size_t>(T_odd) * N_odd * sizeof(float)) == 0,
+                           "p2 fused split-K odd N=515 T=7 not 0-ULP exact");
+            }
         }
         std::vector<int32_t> h_cnt(static_cast<size_t>(hip_wmma::detail::kMaxSplitKCounters), -1);
         (void)hipDeviceSynchronize();
@@ -3285,9 +3340,9 @@ void test_hip_phase2_gates() {
         (void)hipFree(d_scr); (void)hipFree(d_y_ref); (void)hipFree(d_y_fus); (void)hipFree(d_cnt);
     }
 
-    // 3 & 4) Heterogeneous FFN gate_up_q81 + heterogeneous pair_grid + triple_grid (0-ULP exact!)
+    // 3 & 4) Heterogeneous FFN gate_up_q81 (incl. N%64==32 & T=7) + hetero pair_grid/Split-K + triple_grid/Split-K (0-ULP exact!)
     {
-        constexpr int K = 1024, N = 256, T = 16;
+        constexpr int K = 1024, N = 288, T = 7; // N=288 -> N%64==32, T=7 -> partial 16-row tile!
         std::vector<float> h_x(static_cast<size_t>(T) * K);
         for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.5f * std::cos(static_cast<float>(i) * 0.031f);
         float *d_x = nullptr, *d_a = nullptr, *d_b = nullptr, *d_c = nullptr, *d_pa = nullptr, *d_pb = nullptr, *d_pc = nullptr;
@@ -3352,9 +3407,9 @@ void test_hip_phase2_gates() {
             (void)hipFree(d_wa); (void)hipFree(d_wb);
         }
 
-        // Hetero pair_grid Split-K (K=6656, N=640 > 512, n_splits=4) 0-ULP vs separate dispatch_int8 Split-K!
+        // Hetero pair_grid Split-K (K=6656, N=643 non-aligned > 512, T=7, n_splits=4) 0-ULP vs separate dispatch_int8 Split-K!
         {
-            constexpr int K_sk = 6656, N_sk = 640, T_sk = 16;
+            constexpr int K_sk = 6656, N_sk = 643, T_sk = 7;
             constexpr size_t scr_f = 4u * 1024u * 1024u;
             std::vector<float> hx_sk(static_cast<size_t>(T_sk) * K_sk);
             for (size_t i = 0; i < hx_sk.size(); ++i) hx_sk[i] = 0.4f * std::sin(static_cast<float>(i) * 0.023f);
@@ -3421,9 +3476,9 @@ void test_hip_phase2_gates() {
             (void)hipFree(d_wa); (void)hipFree(d_wb); (void)hipFree(d_wc);
         }
 
-        // Triple-grid Split-K (Q4_K K=6656, Na=1024, Nb=640, Nc=640, T=16, n_splits=4) 0-ULP vs separate dispatch_int8 Split-K!
+        // Triple-grid Split-K (Q4_K K=6656, Na=1027, Nb=643, Nc=641 non-aligned, T=7, n_splits=4) 0-ULP vs separate dispatch_int8 Split-K!
         {
-            constexpr int K_sk = 6656, Na = 1024, Nb = 640, Nc = 640, T_sk = 16;
+            constexpr int K_sk = 6656, Na = 1027, Nb = 643, Nc = 641, T_sk = 7;
             constexpr size_t scr_f = 4u * 1024u * 1024u;
             std::vector<float> hx_sk(static_cast<size_t>(T_sk) * K_sk);
             for (size_t i = 0; i < hx_sk.size(); ++i) hx_sk[i] = 0.35f * std::cos(static_cast<float>(i) * 0.017f);
@@ -3473,18 +3528,26 @@ void test_hip_phase2_gates() {
         (void)hipFree(d_pa); (void)hipFree(d_pb); (void)hipFree(d_pc); (void)hipFree(d_qref); (void)hipFree(d_qfus);
     }
 
-    // 5) Persistent fused lm_head (IQ4_XS=23 & Q6_K=14, TOPK=1/16/64, aligned & non-aligned V, exact ties & softcap!)
+    // 5) Persistent fused lm_head (IQ4_XS=23 & Q6_K=14, TOPK=1/16/64, aligned/non-aligned/V<64, softcap=0 & softcap>0, ties & NaN!)
     {
         constexpr int K = 1024;
-        constexpr float kScale = 0.85f, kCap = 20.0f;
         for (int qt : {23, 14}) {
-            for (int V : {4096, 4111}) {
-                const int T = (V == 4096) ? 16 : 15;
+            for (int V : {4096, 4111, 37}) {
+                const int T = (V == 4096) ? 16 : ((V == 4111) ? 15 : 7);
+                const float kScale = (V == 37) ? 1.0f : 0.85f;
+                const float kCap   = (V == 37) ? 0.0f : 20.0f;
                 auto h_w = make_quant_weights(qt, V, K, 0xF00D0000u ^ static_cast<uint32_t>(qt * 31 + V));
-                // Force exact duplicate weight rows (row 100 == row 5, row 3000 == row 5) to stress (score desc, id asc) tie-breaking!
                 const size_t rb = row_bytes_of(qt, K);
-                std::memcpy(h_w.data() + 100u * rb, h_w.data() + 5u * rb, rb);
-                std::memcpy(h_w.data() + 3000u * rb, h_w.data() + 5u * rb, rb);
+                if (V > 3000) {
+                    // Force exact duplicate weight rows (row 100 == row 5, row 3000 == row 5) to stress (score desc, id asc) tie-breaking!
+                    std::memcpy(h_w.data() + 100u * rb, h_w.data() + 5u * rb, rb);
+                    std::memcpy(h_w.data() + 3000u * rb, h_w.data() + 5u * rb, rb);
+                } else {
+                    // Inject a NaN FP16 scale into row 3 (verifies NaN exclusion parity on V < 64)!
+                    const uint16_t nan_h = 0x7E00u;
+                    const size_t d_off = (qt == 14) ? 208u : 0u;
+                    std::memcpy(h_w.data() + 3u * rb + d_off, &nan_h, 2);
+                }
 
                 std::vector<float> h_x(static_cast<size_t>(T) * K);
                 for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.7f * std::sin(static_cast<float>(i) * 0.019f);

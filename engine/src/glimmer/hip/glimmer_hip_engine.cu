@@ -3070,7 +3070,7 @@ struct GlimmerEngine::Impl {
              std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
         static const bool fuse_ffn_wmma = []() {
             const char* e = std::getenv("GLIMMER_FUSE_FFN_WMMA");
-            return !(e && e[0] == '0');
+            return !(e && *e && std::atoi(e) == 0);
         }();
         const bool can_fuse_dn = fuse_q8_epi_ffn &&
                                  ((ff_dim & 31) == 0) &&
@@ -3609,6 +3609,9 @@ struct GlimmerEngine::Impl {
     // ---- Emit Logits (Persistent Fused Top-1/Top-64 vs Raw Softcapped) ----
 
     // Stateless, HIP-Graph-safe predicate deciding whether AllRawUnscaled emits exact Top-64 directly into w.topk_part (splits=1).
+    // CONTRACT: When true (GLIMMER_FUSE_LM_TOPK=1), emit_target_logits(LogitMode::AllRawUnscaled) repurposes w.logits as
+    // LmCand partial scratch and writes final Top-64 directly into w.topk_part; callers MUST check can_use_fused_lm_top64()
+    // and read w.topk_part (never w.logits) when true. Any caller requiring raw FP32 w.logits must use AllRaw / TailNRaw.
     bool can_use_fused_lm_top64(const DeviceWorkspace& w, int logit_rows) const noexcept {
         if (!fuse_lm_topk || ref_f32_mode || !allow_tc16(w) || logit_rows < 4 || logit_rows > 16) return false;
         if (w.logits == nullptr || w.topk_part == nullptr) return false;
@@ -3874,13 +3877,14 @@ struct GlimmerEngine::Impl {
             } else if (kv_stacked) {
                 static const bool fuse_q_gate = []() {
                     const char* e = std::getenv("GLIMMER_FUSE_Q_GATE");
-                    return !(e && e[0] == '0');
+                    return !(e && *e && std::atoi(e) == 0);
                 }();
                 bool qg_done = false;
                 if (!ref_f32_mode && fuse_q_gate && T >= 4 && T <= 16 && allow_tc16(w) &&
                     lw.wq.n_in == lw.wgate.n_in &&
                     !lw.wq.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
-                    lw.wq.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f) {
+                    lw.wq.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f &&
+                    hip_wmma::supports_pair_grid_int8(lw.wq.qtype, lw.wgate.qtype, lw.wq.n_in)) {
                     const bool time_qg = prof_ops_active && ev_op0 && w.dev == 0 && prof_t_matches(T);
                     if (time_qg) cudaEventRecord(ev_op0.get(), w.stream);
                     if (!reuse_in_q8) {
@@ -4869,7 +4873,7 @@ struct GlimmerEngine::Impl {
                                   !will_use_fp4_tc(w, dl.wffn_down, M);
             static const bool fuse_ffn_wmma_df_solo = []() {
                 const char* e = std::getenv("GLIMMER_FUSE_FFN_WMMA");
-                return !(e && e[0] == '0');
+                return !(e && *e && std::atoi(e) == 0);
             }();
             bool df_ffn_fused_done = false;
             if (fuse_ffn_wmma_df_solo && gu_quant && dn_quant && w.ffn_q8_1 != nullptr &&
@@ -4883,8 +4887,10 @@ struct GlimmerEngine::Impl {
                                                  w.ffn_q8_1, w.branch, I, H, M, w.stream,
                                                  w.kv_part_o, w.kv_part_o_floats,
                                                  w.splitk_counters, w.sm_count)) {
-                        glimmer_gemv_q8_1(dl.wffn_down.qtype, dl.wffn_down.d_ptr,
-                                          w.ffn_q8_1, w.branch, I, H, M, w.stream);
+                        if (!glimmer_gemv_q8_1(dl.wffn_down.qtype, dl.wffn_down.d_ptr,
+                                               w.ffn_q8_1, w.branch, I, H, M, w.stream)) {
+                            throw std::runtime_error("glimmer_gemv_q8_1 draft down failed on layer " + std::to_string(l));
+                        }
                     }
                     maybe_apply_nvfp4_scale(w, dl.wffn_down, w.branch, M);
                     w.q8_1_valid = false;
@@ -6119,7 +6125,7 @@ struct GlimmerEngine::Impl {
                                   !dl.wffn_down.nvfp4_prepacked;
             static const bool fuse_ffn_wmma_df = []() {
                 const char* e = std::getenv("GLIMMER_FUSE_FFN_WMMA");
-                return !(e && e[0] == '0');
+                return !(e && *e && std::atoi(e) == 0);
             }();
             bool df_ffn_fused_done = false;
             if (fuse_ffn_wmma_df && gu_quant && dn_quant && w.ffn_q8_1 != nullptr &&
@@ -6133,8 +6139,10 @@ struct GlimmerEngine::Impl {
                                                  w.ffn_q8_1, w.branch, I, H, T_df, w.stream,
                                                  w.kv_part_o, w.kv_part_o_floats,
                                                  w.splitk_counters, w.sm_count)) {
-                        glimmer_gemv_q8_1(dl.wffn_down.qtype, dl.wffn_down.d_ptr,
-                                          w.ffn_q8_1, w.branch, I, H, T_df, w.stream);
+                        if (!glimmer_gemv_q8_1(dl.wffn_down.qtype, dl.wffn_down.d_ptr,
+                                               w.ffn_q8_1, w.branch, I, H, T_df, w.stream)) {
+                            throw std::runtime_error("glimmer_gemv_q8_1 batched draft down failed on layer " + std::to_string(l));
+                        }
                     }
                     maybe_apply_nvfp4_scale(w, dl.wffn_down, w.branch, T_df);
                     w.q8_1_valid = false;
@@ -6578,13 +6586,14 @@ struct GlimmerEngine::Impl {
             } else if (kv_stacked) {
                 static const bool fuse_q_gate = []() {
                     const char* e = std::getenv("GLIMMER_FUSE_Q_GATE");
-                    return !(e && e[0] == '0');
+                    return !(e && *e && std::atoi(e) == 0);
                 }();
                 bool qg_done = false;
                 if (!ref_f32_mode && fuse_q_gate && B >= 4 && B <= 16 && allow_tc16(w) &&
                     lw.wq.n_in == lw.wgate.n_in &&
                     !lw.wq.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
-                    lw.wq.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f) {
+                    lw.wq.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f &&
+                    hip_wmma::supports_pair_grid_int8(lw.wq.qtype, lw.wgate.qtype, lw.wq.n_in)) {
                     const bool time_qg = prof_ops_active && ev_op0 && w.dev == 0 && prof_t_matches(B);
                     if (time_qg) cudaEventRecord(ev_op0.get(), w.stream);
                     if (!reuse_in_q8) {

@@ -3903,7 +3903,7 @@ void launch_glimmer_gemv_q8_1_t(const uint8_t* W, const Q81Block* X, float* Y,
                  QT == NcQuantType::Q3_K || QT == NcQuantType::Q4_K);
             static const bool use_a1b_t1 = []() {
                 const char* e = std::getenv("GLIMMER_GEMV_A1B");
-                return e && e[0] == '1';
+                return e && std::atoi(e) != 0;
             }();
             if constexpr (kA1bEligible) {
                 if (use_a1b_t1 && N >= 4096) {

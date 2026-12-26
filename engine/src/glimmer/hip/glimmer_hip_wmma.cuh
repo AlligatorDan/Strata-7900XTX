@@ -1635,7 +1635,6 @@ __global__ void __launch_bounds__(128) k_hip_wmma_q256_gate_up_q81(
 #endif
     const uint8_t* wg_ptrs[8];
     const uint8_t* wu_ptrs[8];
-    const ptrdiff_t up_delta = w_up - w_gate;
     const int r_sub = lane >> 4;
     if constexpr (!kDoSlc) {
 #pragma unroll
@@ -1672,7 +1671,9 @@ __global__ void __launch_bounds__(128) k_hip_wmma_q256_gate_up_q81(
         if constexpr (BBYTES_G == BBYTES_U) {
             const uint8_t* tmp_u[8];
 #pragma unroll
-            for (int p = 0; p < 8; ++p) tmp_u[p] = wg_ptrs[p] + up_delta;
+            for (int p = 0; p < 8; ++p) {
+                tmp_u[p] = w_up + (reinterpret_cast<uintptr_t>(wg_ptrs[p]) - reinterpret_cast<uintptr_t>(w_gate));
+            }
             prefetch_wave_weights<BBYTES_U>(buf.u, tmp_u, base_off, lane);
         } else {
             prefetch_wave_weights<BBYTES_U>(buf.u, wu_ptrs, base_off, lane);
@@ -4135,24 +4136,22 @@ template <int QT_G, int QT_U>
 inline bool launch_q256_gate_up_q81(
     const uint8_t* Wg, const uint8_t* Wu, const Q81Block* X, Q81Block* out_q8_1,
     int K, int N, int T, hipStream_t stream) {
-    if ((K & 255) != 0 || (N & 31) != 0 || T <= 0 || T > 16) return false;
+    if (K <= 0 || (K & 255) != 0 || N <= 0 || (N & 31) != 0 || T <= 0 || T > 16) return false;
     const dim3 grid(static_cast<unsigned>((N + 63) / 64));
-    for (int tb = 0; tb < T; tb += 16) {
-        if constexpr (QT_G == QT_U) {
-            static const int slc_mode = []() {
-                const char* e = std::getenv("GLIMMER_WMMA_SLC");
-                return (e && *e) ? std::clamp(std::atoi(e), 0, 2) : 0;
-            }();
-            if (slc_mode == 2) {
-                k_hip_wmma_q256_gate_up_q81<QT_G, QT_U, 2><<<grid, 128, 0, stream>>>(Wg, Wu, X, out_q8_1, K, N, T, tb);
-            } else if (slc_mode == 1) {
-                k_hip_wmma_q256_gate_up_q81<QT_G, QT_U, 1><<<grid, 128, 0, stream>>>(Wg, Wu, X, out_q8_1, K, N, T, tb);
-            } else {
-                k_hip_wmma_q256_gate_up_q81<QT_G, QT_U, 0><<<grid, 128, 0, stream>>>(Wg, Wu, X, out_q8_1, K, N, T, tb);
-            }
+    if constexpr (QT_G == QT_U) {
+        static const int slc_mode = []() {
+            const char* e = std::getenv("GLIMMER_WMMA_SLC");
+            return (e && *e) ? std::clamp(std::atoi(e), 0, 2) : 0;
+        }();
+        if (slc_mode == 2) {
+            k_hip_wmma_q256_gate_up_q81<QT_G, QT_U, 2><<<grid, 128, 0, stream>>>(Wg, Wu, X, out_q8_1, K, N, T, 0);
+        } else if (slc_mode == 1) {
+            k_hip_wmma_q256_gate_up_q81<QT_G, QT_U, 1><<<grid, 128, 0, stream>>>(Wg, Wu, X, out_q8_1, K, N, T, 0);
         } else {
-            k_hip_wmma_q256_gate_up_q81<QT_G, QT_U, 0><<<grid, 128, 0, stream>>>(Wg, Wu, X, out_q8_1, K, N, T, tb);
+            k_hip_wmma_q256_gate_up_q81<QT_G, QT_U, 0><<<grid, 128, 0, stream>>>(Wg, Wu, X, out_q8_1, K, N, T, 0);
         }
+    } else {
+        k_hip_wmma_q256_gate_up_q81<QT_G, QT_U, 0><<<grid, 128, 0, stream>>>(Wg, Wu, X, out_q8_1, K, N, T, 0);
     }
     return hipGetLastError() == hipSuccess;
 }
@@ -4401,12 +4400,37 @@ inline bool supports_ffn_fused_q8_1(int qt_gate, int qt_up, int K, int N) noexce
     }
 }
 
+inline bool supports_pair_grid_int8(int qt_a, int qt_b, int K) noexcept {
+    if (K <= 0 || (K & 255) != 0) return false;
+    if (qt_a == qt_b) {
+        switch (qt_a) {
+            case 10: case 11: case 12: case 13: case 14:
+            case 16: case 17: case 18: case 19: case 21: case 22: case 23: case 29:
+            case 50: case 51: case 52: case 53:
+                return true;
+            default:
+                return false;
+        }
+    }
+    switch ((qt_a << 8) | qt_b) {
+        case (53 << 8) | 51: case (51 << 8) | 53: case (53 << 8) | 11: case (51 << 8) | 10:
+        case (11 << 8) | 52: case (10 << 8) | 53: case (52 << 8) | 51: case (10 << 8) | 51:
+        case (11 << 8) | 23: case (51 << 8) | 52: case (53 << 8) | 23: case (12 << 8) | 10:
+        case (53 << 8) | 52: case (51 << 8) | 23: case (51 << 8) | 50: case (52 << 8) | 11:
+        case (10 << 8) | 52: case (52 << 8) | 53: case (23 << 8) | 53: case (11 << 8) | 51:
+        case (52 << 8) | 10: case (23 << 8) | 51: case (53 << 8) | 50:
+            return true;
+        default:
+            return false;
+    }
+}
+
 inline bool dispatch_pair_grid_int8(
     int qt_a, const void* W_a, float* Y_a, int N_a,
     int qt_b, const void* W_b, float* Y_b, int N_b,
     const void* X_q8_1, int K, int T, hipStream_t stream,
     float* splitk_scratch = nullptr, size_t splitk_scratch_floats = 0) {
-    if (!W_a || !Y_a || !W_b || !Y_b || !X_q8_1 || (K & 255) != 0 || T <= 0 || T > 16 || N_a <= 0 || N_b <= 0) return false;
+    if (!W_a || !Y_a || !W_b || !Y_b || !X_q8_1 || K <= 0 || (K & 255) != 0 || T <= 0 || T > 16 || N_a <= 0 || N_b <= 0) return false;
     const int chunks = K >> 8;
     static const int min_splitk_chunks = []() {
         const char* e = std::getenv("GLIMMER_WMMA_SPLITK_WO");
@@ -4425,18 +4449,18 @@ inline bool dispatch_pair_grid_int8(
     const int ba = (N_a + 63) / 64;
     const int bb = (N_b + 63) / 64;
     const dim3 grid(static_cast<unsigned>(ba + bb));
-    const int ba2 = (N_a + 31) / 32;
-    const int bb2 = (N_b + 31) / 32;
-    const dim3 grid_sk(static_cast<unsigned>(ba2 + bb2), static_cast<unsigned>(n_splits));
-    const int tot_a = T * N_a;
-    const int tot_b = T * N_b;
-    float* part_a = splitk_scratch;
-    float* part_b = splitk_scratch ? (splitk_scratch + static_cast<size_t>(n_splits) * static_cast<size_t>(tot_a)) : nullptr;
     const auto* wa = static_cast<const uint8_t*>(W_a);
     const auto* wb = static_cast<const uint8_t*>(W_b);
     const auto* x  = static_cast<const detail::Q81Block*>(X_q8_1);
 #define LAUNCH_PG2(QA, QB) do { \
     if (n_splits > 1) { \
+        const int ba2 = (N_a + 31) / 32; \
+        const int bb2 = (N_b + 31) / 32; \
+        const dim3 grid_sk(static_cast<unsigned>(ba2 + bb2), static_cast<unsigned>(n_splits)); \
+        const int tot_a = T * N_a; \
+        const int tot_b = T * N_b; \
+        float* part_a = splitk_scratch; \
+        float* part_b = splitk_scratch + static_cast<size_t>(n_splits) * static_cast<size_t>(tot_a); \
         detail::k_hip_wmma_q256_pair_grid_splitk<QA, QB><<<grid_sk, 64, 0, stream>>>(wa, part_a, N_a, wb, part_b, N_b, x, K, T, ba2, n_splits); \
         detail::k_hip_splitk_reduce_pair<<<static_cast<unsigned>((tot_a + tot_b + 255) / 256), 256, 0, stream>>>(part_a, Y_a, tot_a, part_b, Y_b, tot_b, n_splits); \
     } else { \
@@ -4500,7 +4524,7 @@ inline bool dispatch_triple_grid_int8(
     const void* X_q8_1, int K, int T, hipStream_t stream,
     float* splitk_scratch = nullptr, size_t splitk_scratch_floats = 0) {
     if (!W_a || !Y_a || !W_b || !Y_b || !W_c || !Y_c || !X_q8_1 ||
-        (K & 255) != 0 || T <= 0 || T > 16 || N_a <= 0 || N_b <= 0 || N_c <= 0) return false;
+        K <= 0 || (K & 255) != 0 || T <= 0 || T > 16 || N_a <= 0 || N_b <= 0 || N_c <= 0) return false;
     const int chunks = K >> 8;
     static const int min_splitk_chunks = []() {
         const char* e = std::getenv("GLIMMER_WMMA_SPLITK_WO");
@@ -4520,19 +4544,19 @@ inline bool dispatch_triple_grid_int8(
     const int bb = (N_b + 31) / 32;
     const int bc = (N_c + 31) / 32;
     const dim3 grid(static_cast<unsigned>(ba + bb + bc));
-    const dim3 grid_sk(static_cast<unsigned>(ba + bb + bc), static_cast<unsigned>(n_splits));
-    const int tot_a = T * N_a;
-    const int tot_b = T * N_b;
-    const int tot_c = T * N_c;
-    float* part_a = splitk_scratch;
-    float* part_b = splitk_scratch ? (part_a + static_cast<size_t>(n_splits) * static_cast<size_t>(tot_a)) : nullptr;
-    float* part_c = splitk_scratch ? (part_b + static_cast<size_t>(n_splits) * static_cast<size_t>(tot_b)) : nullptr;
     const auto* wa = static_cast<const uint8_t*>(W_a);
     const auto* wb = static_cast<const uint8_t*>(W_b);
     const auto* wc = static_cast<const uint8_t*>(W_c);
     const auto* x  = static_cast<const detail::Q81Block*>(X_q8_1);
 #define LAUNCH_TG(QID) do { \
     if (n_splits > 1) { \
+        const dim3 grid_sk(static_cast<unsigned>(ba + bb + bc), static_cast<unsigned>(n_splits)); \
+        const int tot_a = T * N_a; \
+        const int tot_b = T * N_b; \
+        const int tot_c = T * N_c; \
+        float* part_a = splitk_scratch; \
+        float* part_b = part_a + static_cast<size_t>(n_splits) * static_cast<size_t>(tot_a); \
+        float* part_c = part_b + static_cast<size_t>(n_splits) * static_cast<size_t>(tot_b); \
         detail::k_hip_wmma_q256_triple_grid_splitk<QID><<<grid_sk, 64, 0, stream>>>(wa, part_a, N_a, ba, wb, part_b, N_b, bb, wc, part_c, N_c, x, K, T, n_splits); \
         detail::k_hip_splitk_reduce_triple<<<static_cast<unsigned>((tot_a + tot_b + tot_c + 255) / 256), 256, 0, stream>>>(part_a, Y_a, tot_a, part_b, Y_b, tot_b, part_c, Y_c, tot_c, n_splits); \
     } else { \
@@ -4556,7 +4580,7 @@ inline bool dispatch_ffn_swiglu_to_q8_1(
     int qt_gate, int qt_up, const void* W_gate, const void* W_up,
     const void* X_q8_1, void* out_q8_1,
     int K, int N, int T, hipStream_t stream) {
-    if (!W_gate || !W_up || !X_q8_1 || !out_q8_1 || T <= 0 || T > 32) return false;
+    if (!W_gate || !W_up || !X_q8_1 || !out_q8_1 || T <= 0 || T > 16) return false;
     const auto* wg = static_cast<const uint8_t*>(W_gate);
     const auto* wu = static_cast<const uint8_t*>(W_up);
     const auto* x  = static_cast<const detail::Q81Block*>(X_q8_1);
