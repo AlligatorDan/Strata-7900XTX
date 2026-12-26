@@ -1142,7 +1142,18 @@ struct GlimmerEngine::Impl {
         bool active = false;
         explicit CacheInvalidateGuard(Impl* p) : impl(p), active(p != nullptr) {}
         ~CacheInvalidateGuard() {
-            if (active && impl) impl->invalidate_cache();
+            if (active && impl) {
+                // Drain in-flight GPU stream work on exception unwind so async mapped H2D/D2H
+                // buffers cannot be overwritten or read by a subsequent request while in flight.
+                for (int d = 0; d < impl->model.num_gpus; ++d) {
+                    if (impl->ws[d].stream) {
+                        (void)cudaSetDevice(d);
+                        (void)cudaStreamSynchronize(impl->ws[d].stream);
+                    }
+                }
+                (void)cudaGetLastError();
+                impl->invalidate_cache();
+            }
         }
         void disarm() { active = false; }
     };
@@ -1215,32 +1226,62 @@ struct GlimmerEngine::Impl {
 
     void wait_h_emb() {
         if (!h_emb_busy) return;
-        const cudaError_t q = cudaEventQuery(ws[h_emb_busy_dev].ev_emb_h2d.get());
-        if (q != cudaSuccess) {
+        if (use_win_poll_wait || use_small_copy) {
+            const cudaError_t q = cudaEventQuery(ws[h_emb_busy_dev].ev_emb_h2d.get());
+            if (q == cudaSuccess) { h_emb_busy = false; return; }
             if (q != cudaErrorNotReady) GLIMMER_CUDA_CHECK(q);
-            GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[h_emb_busy_dev].ev_emb_h2d.get()));
         }
+        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[h_emb_busy_dev].ev_emb_h2d.get()));
         h_emb_busy = false;
     }
 
     void wait_h_tok() {
         if (!h_tok_busy) return;
-        const cudaError_t q = cudaEventQuery(ws[0].ev_tok_h2d.get());
-        if (q != cudaSuccess) {
+        if (use_win_poll_wait || use_small_copy) {
+            const cudaError_t q = cudaEventQuery(ws[0].ev_tok_h2d.get());
+            if (q == cudaSuccess) { h_tok_busy = false; return; }
             if (q != cudaErrorNotReady) GLIMMER_CUDA_CHECK(q);
-            GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[0].ev_tok_h2d.get()));
         }
+        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[0].ev_tok_h2d.get()));
         h_tok_busy = false;
     }
 
     void wait_h_df_tap() {
         if (!h_df_tap_busy) return;
-        const cudaError_t q = cudaEventQuery(ws[model.draft_device].ev_df_tap_h2d.get());
-        if (q != cudaSuccess) {
+        if (use_win_poll_wait || use_small_copy) {
+            const cudaError_t q = cudaEventQuery(ws[model.draft_device].ev_df_tap_h2d.get());
+            if (q == cudaSuccess) { h_df_tap_busy = false; return; }
             if (q != cudaErrorNotReady) GLIMMER_CUDA_CHECK(q);
-            GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[model.draft_device].ev_df_tap_h2d.get()));
         }
+        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[model.draft_device].ev_df_tap_h2d.get()));
         h_df_tap_busy = false;
+    }
+
+    static uint32_t atomic_load_u32_acq(uint32_t* p) noexcept {
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
+        static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
+        return std::atomic_ref<uint32_t>(*p).load(std::memory_order_acquire);
+#else
+        return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+    }
+
+    static void atomic_store_u32_rel(uint32_t* p, uint32_t v) noexcept {
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
+        static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
+        std::atomic_ref<uint32_t>(*p).store(v, std::memory_order_relaxed);
+#else
+        __atomic_store_n(p, v, __ATOMIC_RELAXED);
+#endif
+    }
+
+    static bool stream_is_capturing(cudaStream_t stream) noexcept {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess) {
+            return cap != cudaStreamCaptureStatusNone;
+        }
+        (void)cudaGetLastError();
+        return false;
     }
 
     bool can_small_copy() const noexcept {
@@ -1257,12 +1298,22 @@ struct GlimmerEngine::Impl {
     }
 
     void poll_fence_wait(cudaStream_t stream, uint32_t target) {
-        // Flush WDDM/ROCclr user-mode command buffer immediately and catch synchronous launch errors.
-        const cudaError_t q0 = cudaStreamQuery(stream);
-        auto* af = reinterpret_cast<std::atomic<uint32_t>*>(h_poll_fence.get());
-        if (q0 == cudaSuccess) {
-            if (af->load(std::memory_order_acquire) == target) return;
+        uint32_t* fp = h_poll_fence.get();
+        auto fallback_sync_verify = [&]() {
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+            const uint32_t got = atomic_load_u32_acq(fp);
+            if (got != target) {
+                throw std::runtime_error(
+                    "poll_fence_wait: fence mismatch after stream sync (got=" +
+                    std::to_string(got) + " expected=" + std::to_string(target) + ")");
+            }
+        };
+        // Flush WDDM/ROCclr user-mode command buffer immediately.
+        const cudaError_t q0 = cudaStreamQuery(stream);
+        if (q0 == cudaSuccess) {
+            if (atomic_load_u32_acq(fp) == target) return;
+            fallback_sync_verify();
             return;
         }
         if (q0 != cudaErrorNotReady) {
@@ -1270,24 +1321,25 @@ struct GlimmerEngine::Impl {
         }
         const auto t0 = std::chrono::steady_clock::now();
         uint32_t spins = 0u;
-        while (af->load(std::memory_order_acquire) != target) {
+        while (atomic_load_u32_acq(fp) != target) {
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
             _mm_pause();
 #elif defined(__aarch64__)
             asm volatile("yield" ::: "memory");
 #endif
-            if ((++spins & 4095u) == 0u) {
+            if ((++spins & 16383u) == 0u) {
                 const cudaError_t q = cudaStreamQuery(stream);
                 if (q == cudaSuccess) {
-                    if (af->load(std::memory_order_acquire) == target) return;
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    if (atomic_load_u32_acq(fp) == target) return;
+                    fallback_sync_verify();
                     return;
                 }
                 if (q != cudaErrorNotReady) {
                     GLIMMER_CUDA_CHECK(q);
                 }
-                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) {
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(100)) {
+                    // Long-running work (e.g. >100 ms prefill): stop spinning CPU, block cleanly and verify fence.
+                    fallback_sync_verify();
                     return;
                 }
             }
@@ -1295,10 +1347,11 @@ struct GlimmerEngine::Impl {
     }
 
     void wait_stream_fast(cudaStream_t stream) {
-        if (can_poll_wait()) {
+        if (can_poll_wait() && !stream_is_capturing(stream)) {
             const uint32_t target = next_poll_fence_val();
             kernels::k_signal_fence<<<1, 1, 0, stream>>>(
                 static_cast<uint32_t*>(h_poll_fence.dev_ptr()), target);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
             poll_fence_wait(stream, target);
         } else {
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1313,6 +1366,7 @@ struct GlimmerEngine::Impl {
                               int n_ops = 1) {
         std::atomic_thread_fence(std::memory_order_release);
         kernels::launch_small_copy_4(op0, op1, op2, op3, n_ops, nullptr, 0u, /*flush_sys=*/false, stream);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
     }
 
     void small_copy_d2h_async(cudaStream_t stream,
@@ -1322,6 +1376,7 @@ struct GlimmerEngine::Impl {
                               kernels::SmallCopyOp op3 = {},
                               int n_ops = 1) {
         kernels::launch_small_copy_4(op0, op1, op2, op3, n_ops, nullptr, 0u, /*flush_sys=*/true, stream);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
     }
 
     void small_copy_sync(cudaStream_t stream,
@@ -1330,14 +1385,16 @@ struct GlimmerEngine::Impl {
                          kernels::SmallCopyOp op2 = {},
                          kernels::SmallCopyOp op3 = {},
                          int n_ops = 1) {
-        if (can_poll_wait()) {
+        if (can_poll_wait() && !stream_is_capturing(stream)) {
             const uint32_t target = next_poll_fence_val();
             kernels::launch_small_copy_4(
                 op0, op1, op2, op3, n_ops,
                 static_cast<uint32_t*>(h_poll_fence.dev_ptr()), target, /*flush_sys=*/true, stream);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
             poll_fence_wait(stream, target);
         } else {
             kernels::launch_small_copy_4(op0, op1, op2, op3, n_ops, nullptr, 0u, /*flush_sys=*/true, stream);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
         }
     }
@@ -2448,16 +2505,16 @@ struct GlimmerEngine::Impl {
                 can_map_host_mem = false;
             }
         }
-        const bool map_hot = can_map_host_mem && (use_small_copy || use_win_poll_wait);
-        if (can_map_host_mem) {
+        const bool map_hot = can_map_host_mem && use_small_copy;
+        if (can_map_host_mem && use_win_poll_wait) {
             h_poll_fence.alloc(16, cudaHostAllocPortable, /*try_map=*/true);
             if (h_poll_fence.get()) {
-                std::memset(h_poll_fence.get(), 0, 16u * sizeof(uint32_t));
+                for (int i = 0; i < 16; ++i) atomic_store_u32_rel(h_poll_fence.get() + i, 0u);
             }
         }
         h_emb.alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
         h_tok_ids.alloc(static_cast<size_t>(std::max(kMaxChunk, kMaxSoloVerify)), cudaHostAllocPortable, map_hot);
-        h_solo_pos.alloc(1, cudaHostAllocPortable, map_hot);
+        if (map_hot) h_solo_pos.alloc(1, cudaHostAllocPortable, true);
         h_out_ids.alloc(static_cast<size_t>(std::max(kMaxSoloVerify, 64)), cudaHostAllocPortable, map_hot);
         h_out_acc.alloc(static_cast<size_t>(kMaxSoloVerify), cudaHostAllocPortable, map_hot);
         h_cal_acc.alloc(static_cast<size_t>(kMaxSoloVerify) * kernels::kOnlineCalN, cudaHostAllocPortable, map_hot);
@@ -2516,7 +2573,7 @@ struct GlimmerEngine::Impl {
         if (model.df_cfg.enabled) {
             h_df_anchor.alloc(1, cudaHostAllocPortable, map_hot);
             h_df_sample_state.alloc(16, cudaHostAllocPortable, map_hot);
-            h_df_pos_pair.alloc(2, cudaHostAllocPortable, map_hot);
+            if (map_hot) h_df_pos_pair.alloc(2, cudaHostAllocPortable, true);
             if (paged_batch_active && batch_draft_mode >= 2) {
                 const size_t df_row_cap = static_cast<size_t>(std::max(128, kMaxChunk));
                 h_df_row_slots.alloc(df_row_cap);
@@ -3000,6 +3057,8 @@ struct GlimmerEngine::Impl {
             d_emb_table = nullptr;
         }
         h_tok_ids.reset();
+        h_solo_pos.reset();
+        h_poll_fence.reset();
         h_emb.reset();
         h_batch_logits.reset();
         h_batch_logits_cap = 0;
@@ -3009,6 +3068,7 @@ struct GlimmerEngine::Impl {
         h_df_ids_async.reset();
         h_df_anchor.reset();
         h_df_sample_state.reset();
+        h_df_pos_pair.reset();
         h_stage_res.reset();
         h_slot_ids.reset();
         h_slot_pos.reset();

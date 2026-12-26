@@ -6295,19 +6295,28 @@ void test_hip_sprint_b_gates() {
     // 2a. 4-op aligned + odd tail + zero-byte + chained copy (d_a -> d_b -> d_c, plus unaligned +1/+3 into d_d)
     kernels::launch_small_copy_4(
         kernels::SmallCopyOp{d_b.p, d_a.p, 2305u},
-        kernels::SmallCopyOp{d_c.p, d_b.p, 2305u}, // depends on op0 completion!
+        kernels::SmallCopyOp{d_c.p, d_b.p, 2305u}, // depends on op0 completion via chain_ops=true!
         kernels::SmallCopyOp{static_cast<uint8_t*>(d_d.p) + 1, static_cast<const uint8_t*>(d_a.p) + 3, 1021u},
         kernels::SmallCopyOp{static_cast<uint8_t*>(d_d.p) + 2048, d_a.p, 0u}, // zero-byte no-op
-        4, nullptr, 0u, /*flush_sys=*/false, stream);
-    // 2b. Tiny sizes 1, 2, 3, 7 at unaligned offsets
+        4, nullptr, 0u, /*flush_sys=*/false, stream, /*chain_ops=*/true);
+    CHECK_TRUE(hipGetLastError() == hipSuccess, "sprint_b launch 2a");
+    // 2b. Tiny sizes 1, 2, 3, 7 at unaligned offsets (independent ops, chain_ops=false)
     kernels::launch_small_copy_4(
         kernels::SmallCopyOp{static_cast<uint8_t*>(d_d.p) + 1500, static_cast<const uint8_t*>(d_a.p) + 10, 1u},
         kernels::SmallCopyOp{static_cast<uint8_t*>(d_d.p) + 1502, static_cast<const uint8_t*>(d_a.p) + 21, 2u},
         kernels::SmallCopyOp{static_cast<uint8_t*>(d_d.p) + 1505, static_cast<const uint8_t*>(d_a.p) + 33, 3u},
         kernels::SmallCopyOp{static_cast<uint8_t*>(d_d.p) + 1509, static_cast<const uint8_t*>(d_a.p) + 47, 7u},
-        4, nullptr, 0u, /*flush_sys=*/false, stream);
-    // 2c. n_ops == 0 no-op safety
+        4, nullptr, 0u, /*flush_sys=*/false, stream, /*chain_ops=*/false);
+    CHECK_TRUE(hipGetLastError() == hipSuccess, "sprint_b launch 2b");
+    // 2c. Edge cases: n_ops == 0, n_ops == 5 clamping, dst == src no-op, null src/dst no-op
     kernels::launch_small_copy_4({}, {}, {}, {}, 0, nullptr, 0u, false, stream);
+    kernels::launch_small_copy_4(
+        kernels::SmallCopyOp{d_b.p, d_b.p, 64u},
+        kernels::SmallCopyOp{nullptr, d_a.p, 64u},
+        kernels::SmallCopyOp{d_b.p, nullptr, 64u},
+        kernels::SmallCopyOp{static_cast<uint8_t*>(d_d.p) + 2500, static_cast<const uint8_t*>(d_a.p) + 77, 13u},
+        5, nullptr, 0u, false, stream);
+    CHECK_TRUE(hipGetLastError() == hipSuccess, "sprint_b launch 2c");
     CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "sprint_b copy sync");
 
     CHECK_TRUE(hipMemcpy(hb.data(), d_b.p, 4096, hipMemcpyDeviceToHost) == hipSuccess &&
@@ -6321,23 +6330,33 @@ void test_hip_sprint_b_gates() {
     CHECK_TRUE(hd[1500] == ha[10] && hd[1501] == 0xEEu &&
                std::memcmp(hd.data() + 1502, ha.data() + 21, 2u) == 0 && hd[1504] == 0xEEu &&
                std::memcmp(hd.data() + 1505, ha.data() + 33, 3u) == 0 && hd[1508] == 0xEEu &&
-               std::memcmp(hd.data() + 1509, ha.data() + 47, 7u) == 0 && hd[1516] == 0xEEu,
-               "sprint_b tiny unaligned 1/2/3/7B exact");
+               std::memcmp(hd.data() + 1509, ha.data() + 47, 7u) == 0 && hd[1516] == 0xEEu &&
+               std::memcmp(hd.data() + 2500, ha.data() + 77, 13u) == 0 && hd[2513] == 0xEEu,
+               "sprint_b tiny unaligned + edge clamping exact");
 
-    // 3. Mapped host H2D + D2H + MappedWait stress (500 iters + UINT32_MAX -> 1 wraparound + k_signal_fence).
+    // 3. Mapped host H2D + D2H + MappedWait stress (500 iters + UINT32_MAX -> 1 wraparound + 2304B multi-iter +
+    //    4-op mapped copies + odd sizes + n_ops==0 fence-only + immediate coherence check on stream completion).
+    auto load_u32_acq = [](uint32_t* p) noexcept -> uint32_t {
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
+        return std::atomic_ref<uint32_t>(*p).load(std::memory_order_acquire);
+#else
+        return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+    };
     if (can_map != 0) {
-        uint32_t* h_in = nullptr;
-        uint32_t* h_out = nullptr;
+        uint8_t* h_in = nullptr;
+        uint8_t* h_out = nullptr;
         uint32_t* h_fence = nullptr;
         void* d_in_map = nullptr;
         void* d_out_map = nullptr;
         void* d_fence_map = nullptr;
         const unsigned mflags = cudaHostAllocPortable | cudaHostAllocMapped;
         CHECK_TRUE(cudaHostAlloc(&h_in, 2304u, mflags) == hipSuccess &&
-                   cudaHostAlloc(&h_out, 1024u, mflags) == hipSuccess &&
+                   cudaHostAlloc(&h_out, 2304u, mflags) == hipSuccess &&
                    cudaHostAlloc(&h_fence, 64u, mflags) == hipSuccess, "sprint_b mapped host alloc");
         struct HostGuard {
-            uint32_t *a, *b, *c;
+            uint8_t *a, *b;
+            uint32_t *c;
             ~HostGuard() {
                 if (a) (void)cudaFreeHost(a);
                 if (b) (void)cudaFreeHost(b);
@@ -6349,50 +6368,90 @@ void test_hip_sprint_b_gates() {
                    hipHostGetDevicePointer(&d_fence_map, h_fence, 0) == hipSuccess && d_fence_map != nullptr,
                    "sprint_b host dev ptr");
         *h_fence = 0u;
-        auto* af = reinterpret_cast<std::atomic<uint32_t>*>(h_fence);
 
-        // Start near UINT32_MAX to exercise monotonic wraparound (0xFFFFFFFE -> 0xFFFFFFFF -> 1 -> 2...).
-        uint32_t seq = 0xFFFFFFFDu;
-        for (int it = 0; it < 500; ++it) {
-            if (++seq == 0u) seq = 1u;
-            const uint32_t pat = 0xA5000000u ^ static_cast<uint32_t>(it * 2654435761u);
-            for (int w = 0; w < 256; ++w) h_in[w] = pat ^ static_cast<uint32_t>(w);
-            std::atomic_thread_fence(std::memory_order_release);
-            // H2D mapped -> d_a
-            kernels::launch_small_copy_4(
-                kernels::SmallCopyOp{d_a.p, d_in_map, 1024u}, {}, {}, {}, 1,
-                nullptr, 0u, /*flush_sys=*/false, stream);
-            // D2D + D2H mapped + fused system-scope fence (alternating fused vs standalone k_signal_fence)
-            if ((it & 7) == 0) {
-                kernels::launch_small_copy_4(
-                    kernels::SmallCopyOp{d_b.p, d_a.p, 1024u},
-                    kernels::SmallCopyOp{d_out_map, d_b.p, 1024u}, {}, {}, 2,
-                    nullptr, 0u, /*flush_sys=*/true, stream);
-                kernels::k_signal_fence<<<1, 1, 0, stream>>>(static_cast<uint32_t*>(d_fence_map), seq);
-            } else {
-                kernels::launch_small_copy_4(
-                    kernels::SmallCopyOp{d_b.p, d_a.p, 1024u},
-                    kernels::SmallCopyOp{d_out_map, d_b.p, 1024u}, {}, {}, 2,
-                    static_cast<uint32_t*>(d_fence_map), seq, /*flush_sys=*/true, stream);
+        auto poll_wait_check = [&](uint32_t expected) {
+            const hipError_t q0 = hipStreamQuery(stream);
+            if (q0 == hipSuccess) {
+                CHECK_TRUE(load_u32_acq(h_fence) == expected, "sprint_b coherence failure on immediate q0==hipSuccess");
+                return;
             }
-            (void)hipStreamQuery(stream);
+            CHECK_TRUE(q0 == hipErrorNotReady, "sprint_b stream query error (q0)");
             const auto t0 = std::chrono::steady_clock::now();
             uint32_t spins = 0u;
-            while (af->load(std::memory_order_acquire) != seq) {
+            while (load_u32_acq(h_fence) != expected) {
                 if ((++spins & 4095u) == 0u) {
                     const hipError_t q = hipStreamQuery(stream);
-                    CHECK_TRUE(q == hipSuccess || q == hipErrorNotReady, "sprint_b stream query error");
+                    if (q == hipSuccess) {
+                        CHECK_TRUE(load_u32_acq(h_fence) == expected,
+                                   "sprint_b coherence failure: stream idle before fence visible");
+                        return;
+                    }
+                    CHECK_TRUE(q == hipErrorNotReady, "sprint_b stream query error");
                     CHECK_TRUE(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5), "sprint_b fence timeout");
                 }
             }
-            for (int w = 0; w < 256; ++w) {
-                CHECK_TRUE(h_out[w] == (pat ^ static_cast<uint32_t>(w)),
-                           "sprint_b mapped coherence mismatch iter=" + std::to_string(it) + " w=" + std::to_string(w));
-            }
-        }
-    }
+        };
 
-    std::printf("[PASS] test_hip_sprint_b_gates (0-spill k_small_copy_4/k_signal_fence + aligned/unaligned/chained/zero-byte copies + 500x MappedWait coherence & wraparound)\n");
+        // Start near UINT32_MAX to exercise monotonic wraparound (0xFFFFFFFE -> 0xFFFFFFFF -> 1 -> 2...).
+        uint32_t seq = 0xFFFFFFFDu;
+        const uint32_t test_sizes[5] = {2304u, 1021u, 64u, 24u, 4u};
+        for (int it = 0; it < 500; ++it) {
+            if (++seq == 0u) seq = 1u;
+            const uint32_t nbytes = test_sizes[it % 5];
+            const uint32_t pat = 0xA5000000u ^ static_cast<uint32_t>(it * 2654435761u);
+            for (uint32_t b = 0; b < nbytes; ++b) {
+                h_in[b] = static_cast<uint8_t>((pat >> ((b & 3u) * 8u)) ^ (b * 17u));
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            // H2D mapped -> d_a (exercise 4-op mapped H2D when nbytes == 2304u!)
+            if (nbytes == 2304u) {
+                auto* da = static_cast<uint8_t*>(d_a.p);
+                const auto* sm = static_cast<const uint8_t*>(d_in_map);
+                kernels::launch_small_copy_4(
+                    kernels::SmallCopyOp{da + 0,    sm + 0,    576u},
+                    kernels::SmallCopyOp{da + 576,  sm + 576,  576u},
+                    kernels::SmallCopyOp{da + 1152, sm + 1152, 576u},
+                    kernels::SmallCopyOp{da + 1728, sm + 1728, 576u},
+                    4, nullptr, 0u, /*flush_sys=*/false, stream, /*chain_ops=*/false);
+            } else {
+                kernels::launch_small_copy_4(
+                    kernels::SmallCopyOp{d_a.p, d_in_map, nbytes}, {}, {}, {}, 1,
+                    nullptr, 0u, /*flush_sys=*/false, stream);
+            }
+            CHECK_TRUE(hipGetLastError() == hipSuccess, "sprint_b h2d launch");
+
+            // D2D + D2H mapped + fence (alternating fused, standalone k_signal_fence, and n_ops==0 fence-only)
+            const int mode = it % 9;
+            if (mode == 0) {
+                kernels::launch_small_copy_4(
+                    kernels::SmallCopyOp{d_b.p, d_a.p, nbytes},
+                    kernels::SmallCopyOp{d_out_map, d_b.p, nbytes}, {}, {}, 2,
+                    nullptr, 0u, /*flush_sys=*/true, stream, /*chain_ops=*/true);
+                kernels::k_signal_fence<<<1, 1, 0, stream>>>(static_cast<uint32_t*>(d_fence_map), seq);
+            } else if (mode == 1) {
+                kernels::launch_small_copy_4(
+                    kernels::SmallCopyOp{d_b.p, d_a.p, nbytes},
+                    kernels::SmallCopyOp{d_out_map, d_b.p, nbytes}, {}, {}, 2,
+                    nullptr, 0u, /*flush_sys=*/true, stream, /*chain_ops=*/true);
+                kernels::launch_small_copy_4(
+                    {}, {}, {}, {}, 0,
+                    static_cast<uint32_t*>(d_fence_map), seq, /*flush_sys=*/true, stream);
+            } else {
+                kernels::launch_small_copy_4(
+                    kernels::SmallCopyOp{d_b.p, d_a.p, nbytes},
+                    kernels::SmallCopyOp{d_out_map, d_b.p, nbytes}, {}, {}, 2,
+                    static_cast<uint32_t*>(d_fence_map), seq, /*flush_sys=*/true, stream, /*chain_ops=*/true);
+            }
+            CHECK_TRUE(hipGetLastError() == hipSuccess, "sprint_b d2h/fence launch");
+            poll_wait_check(seq);
+            CHECK_TRUE(std::memcmp(h_out, h_in, nbytes) == 0,
+                       "sprint_b mapped coherence mismatch iter=" + std::to_string(it) +
+                       " bytes=" + std::to_string(nbytes));
+        }
+        std::printf("[PASS] test_hip_sprint_b_gates (0-spill k_small_copy_4/k_signal_fence + aligned/unaligned/chained/zero-byte/clamp copies + 500x MappedWait 4..2304B 4-op coherence & wraparound)\n");
+    } else {
+        std::printf("[PASS] test_hip_sprint_b_gates (0-spill k_small_copy_4/k_signal_fence + aligned/unaligned/chained/zero-byte/clamp copies; mapped skipped: canMapHostMemory=0)\n");
+    }
 }
 
 } // namespace

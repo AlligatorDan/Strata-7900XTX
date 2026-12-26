@@ -308,8 +308,9 @@ inline hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
 
 template <typename T>
 inline hipError_t host_alloc(T** ptr, size_t bytes, unsigned int flags = cudaHostAllocDefault) {
-#if defined(_WIN32)
-    // On Windows WDDM, mapped host memory must be coherent so CPU writes and GPU PCIe reads stay visible.
+#ifdef hipHostMallocCoherent
+    // Both Windows WDDM and Linux ROCm require coherent mapped host memory so CPU->GPU zero-copy
+    // H2D reads and GPU->CPU system-scope polled fences stay globally coherent across RDNA2-4.
     if ((flags & cudaHostAllocMapped) != 0u) {
         flags |= hipHostMallocCoherent;
     }

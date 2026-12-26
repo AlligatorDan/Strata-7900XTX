@@ -10513,6 +10513,9 @@ struct SmallCopyOp {
     uint32_t bytes = 0;
 };
 
+// Precondition: within each SmallCopyOp, [dst, dst+bytes) and [src, src+bytes) must either be
+// identical (no-op) or non-overlapping (memcpy semantics). Set chain_ops=true if a later op
+// depends on VRAM written by an earlier op; leave chain_ops=false for independent ops to overlap.
 __global__ void __launch_bounds__(256) k_small_copy_4(
     SmallCopyOp op0,
     SmallCopyOp op1,
@@ -10521,36 +10524,49 @@ __global__ void __launch_bounds__(256) k_small_copy_4(
     int n_ops,
     uint32_t* __restrict__ d_fence,
     uint32_t fence_val,
-    bool flush_sys) {
+    bool flush_sys,
+    bool chain_ops = false) {
     const int tid = static_cast<int>(threadIdx.x);
     auto run_one = [tid](const SmallCopyOp& op) __attribute__((always_inline)) {
         const uint32_t n = op.bytes;
         uint8_t* dst = static_cast<uint8_t*>(op.dst);
         const uint8_t* src = static_cast<const uint8_t*>(op.src);
-        if (n > 0u && dst != nullptr && src != nullptr) {
+        if (n > 0u && dst != nullptr && src != nullptr && dst != src) {
             const bool aligned4 = ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0u) &&
                                   ((reinterpret_cast<uintptr_t>(src) & 3u) == 0u);
             if (aligned4) {
-                const uint32_t n4 = n >> 2;
+                const size_t n4 = static_cast<size_t>(n >> 2);
                 uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
                 const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
-                for (uint32_t i = static_cast<uint32_t>(tid); i < n4; i += 256u) {
+                for (size_t i = static_cast<size_t>(tid); i < n4; i += 256u) {
                     d4[i] = s4[i];
                 }
-                for (uint32_t i = (n4 << 2) + static_cast<uint32_t>(tid); i < n; i += 256u) {
-                    dst[i] = src[i];
+                const uint32_t tail = n & 3u;
+                if (static_cast<uint32_t>(tid) < tail) {
+                    const size_t off = (n4 << 2) + static_cast<size_t>(tid);
+                    dst[off] = src[off];
                 }
             } else {
-                for (uint32_t i = static_cast<uint32_t>(tid); i < n; i += 256u) {
+                const size_t nb = static_cast<size_t>(n);
+                for (size_t i = static_cast<size_t>(tid); i < nb; i += 256u) {
                     dst[i] = src[i];
                 }
             }
         }
     };
     if (n_ops >= 1) run_one(op0);
-    if (n_ops >= 2) { __threadfence_block(); __syncthreads(); run_one(op1); }
-    if (n_ops >= 3) { __threadfence_block(); __syncthreads(); run_one(op2); }
-    if (n_ops >= 4) { __threadfence_block(); __syncthreads(); run_one(op3); }
+    if (n_ops >= 2) {
+        if (chain_ops) { __threadfence_block(); __syncthreads(); }
+        run_one(op1);
+    }
+    if (n_ops >= 3) {
+        if (chain_ops) { __threadfence_block(); __syncthreads(); }
+        run_one(op2);
+    }
+    if (n_ops >= 4) {
+        if (chain_ops) { __threadfence_block(); __syncthreads(); }
+        run_one(op3);
+    }
     if (d_fence != nullptr || flush_sys) {
         // Every wave flushes its global/PCIe writes to system scope before signaling completion.
         __threadfence_system();
@@ -10579,9 +10595,11 @@ inline void launch_small_copy_4(
     uint32_t* d_fence,
     uint32_t fence_val,
     bool flush_sys,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool chain_ops = false) {
     if (n_ops <= 0 && d_fence == nullptr) return;
-    k_small_copy_4<<<1, 256, 0, stream>>>(op0, op1, op2, op3, n_ops, d_fence, fence_val, flush_sys);
+    k_small_copy_4<<<1, 256, 0, stream>>>(
+        op0, op1, op2, op3, n_ops, d_fence, fence_val, flush_sys, chain_ops);
 }
 
 } // namespace strata::glimmer::kernels
