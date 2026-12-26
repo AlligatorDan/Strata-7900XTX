@@ -766,7 +766,7 @@ __device__ __forceinline__ void eval_sb256_lds(
             const uint32_t miss = ((~hmw) >> bit) & 0x01010101u;
             return static_cast<int>(q2 | (miss * 0xFCu));
         };
-#if GLIMMER_HIP_IS_GFX12
+#if GLIMMER_HIP_IS_GFX11 || GLIMMER_HIP_IS_GFX12
         const int h_off = hi ? 8 : 0;
         const uint32_t hm00 = lds_u32_a4(blk + h_off + 0),      hm01 = lds_u32_a4(blk + h_off + 4);
         const uint32_t hm10 = lds_u32_a4(blk + 16 + h_off + 0), hm11 = lds_u32_a4(blk + 16 + h_off + 4);
@@ -777,7 +777,7 @@ __device__ __forceinline__ void eval_sb256_lds(
 #pragma nounroll
         for (int half = 0; half < 2; ++half) {
             const uint8_t* qs = blk + 32 + half * 32;
-#if GLIMMER_HIP_IS_GFX12
+#if GLIMMER_HIP_IS_GFX11 || GLIMMER_HIP_IS_GFX12
             const uint32_t q00 = lds_u32_a4(qs + h_off + 0),      q01 = lds_u32_a4(qs + h_off + 4);
             const uint32_t q10 = lds_u32_a4(qs + 16 + h_off + 0), q11 = lds_u32_a4(qs + 16 + h_off + 4);
 #else
@@ -792,10 +792,10 @@ __device__ __forceinline__ void eval_sb256_lds(
                 const int is = sb32 * 2;
                 const int s0 = static_cast<int>((sc_words[is >> 2] >> (8 * (is & 3))) & 0xFFu) - 32;
                 const int s1 = static_cast<int>((sc_words[(is + 1) >> 2] >> (8 * ((is + 1) & 3))) & 0xFFu) - 32;
-#if GLIMMER_HIP_IS_GFX12
+#if GLIMMER_HIP_IS_GFX11 || GLIMMER_HIP_IS_GFX12
                 accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, sb32, l16, hi,
-                    WmmaS8::pack2(q3_sub(q00, sh, hm00, bit), q3_sub(q01, sh, hm01, bit)), d_all * static_cast<float>(s0), 0.0f,
-                    WmmaS8::pack2(q3_sub(q10, sh, hm10, bit), q3_sub(q11, sh, hm11, bit)), d_all * static_cast<float>(s1), 0.0f);
+                    WmmaS8::pack2_shfl(q3_sub(q00, sh, hm00, bit), q3_sub(q01, sh, hm01, bit), hi), d_all * static_cast<float>(s0), 0.0f,
+                    WmmaS8::pack2_shfl(q3_sub(q10, sh, hm10, bit), q3_sub(q11, sh, hm11, bit), hi), d_all * static_cast<float>(s1), 0.0f);
 #else
                 accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, sb32, l16, hi,
                     WmmaS8::pack(q3_sub(q00, sh, hm00, bit), q3_sub(q01, sh, hm01, bit),
@@ -867,12 +867,12 @@ __device__ __forceinline__ void eval_sb256_lds(
             const int ls = static_cast<int>(((sc_l >> (4 * ib)) & 0x0Fu) | (((sc_h >> (2 * ib)) & 3u) << 4)) - 32;
             const float dl = d * static_cast<float>(ls);
             const uint8_t* qb = qs + ib * 16;
-#if GLIMMER_HIP_IS_GFX12
+#if GLIMMER_HIP_IS_GFX11 || GLIMMER_HIP_IS_GFX12
             const int h_off = hi ? 8 : 0;
             const int2 v0 = hip_dev::iq4_lut16(lds_u32_a4(qb + h_off + 0));
             const int2 v1 = hip_dev::iq4_lut16(lds_u32_a4(qb + h_off + 4));
             accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
-                                   WmmaS8::pack2(v0.x, v1.x), WmmaS8::pack2(v0.y, v1.y), dl, 0.0f);
+                                   WmmaS8::pack2_shfl(v0.x, v1.x, hi), WmmaS8::pack2_shfl(v0.y, v1.y, hi), dl, 0.0f);
 #else
             const int2 v0 = hip_dev::iq4_lut16(lds_u32_a4(qb + 0));
             const int2 v1 = hip_dev::iq4_lut16(lds_u32_a4(qb + 4));
@@ -1252,12 +1252,12 @@ __device__ __forceinline__ void eval_sb256_lds(
         for (int ib = 0; ib < 8; ++ib) {
             const float dl = d * (0.5f + static_cast<float>((sc8 >> (4 * ib)) & 0x0Fu));
             const uint8_t* qb = blk + ib * 16;
-#if GLIMMER_HIP_IS_GFX12
+#if GLIMMER_HIP_IS_GFX11 || GLIMMER_HIP_IS_GFX12
             const int h_off = hi ? 8 : 0;
             const int2 v0 = hip_dev::iq3xxs_lut16(lds_u32_a4(qb + h_off + 0));
             const int2 v1 = hip_dev::iq3xxs_lut16(lds_u32_a4(qb + h_off + 4));
             accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
-                WmmaS8::pack2(v0.x, v1.x), WmmaS8::pack2(v0.y, v1.y), dl, 0.0f);
+                WmmaS8::pack2_shfl(v0.x, v1.x, hi), WmmaS8::pack2_shfl(v0.y, v1.y, hi), dl, 0.0f);
 #else
             const int2 v0 = hip_dev::iq3xxs_lut16(lds_u32_a4(qb + 0));
             const int2 v1 = hip_dev::iq3xxs_lut16(lds_u32_a4(qb + 4));
@@ -1931,16 +1931,16 @@ __global__ void __launch_bounds__(128) k_hip_wmma_q256_pair_grid(
 #endif
 }
 
-// Phase 2: Split-K Heterogeneous Pair-Grid WMMA (NWAVES=2, BN=32, 1024 CTAs on 4096+4096 x n_splits=4)!
-// Saves 76 launches/round on the 38 hetero (Q, Gate) layers while preserving 100% 0-ULP bitwise parity with
-// separate launch_q256(NWAVES=2, n_splits=4) + k_hip_splitk_reduce!
+// Sprint A: Split-K Pair-Grid WMMA (NWAVES=4, BN=64, 128 threads -> 2x s_xq reuse + 512 CTAs on 4096+4096 x n_splits=4!).
+// Covers BOTH homogeneous & heterogeneous (Q, Gate) pairs while preserving 100% 0-ULP bitwise parity with
+// separate launch_q256(NWAVES=4, n_splits=4) + k_hip_splitk_reduce!
 template <int QT_A, int QT_B>
-__global__ void __launch_bounds__(64) k_hip_wmma_q256_pair_grid_splitk(
+__global__ void __launch_bounds__(128) k_hip_wmma_q256_pair_grid_splitk(
     const uint8_t* __restrict__ w_a, float* __restrict__ part_a, int N_a,
     const uint8_t* __restrict__ w_b, float* __restrict__ part_b, int N_b,
     const Q81Block* __restrict__ xq, int K, int T, int blk_a, int n_splits) {
 #if GLIMMER_HIP_HAS_WMMA
-    constexpr int NWAVES = 2, T_TILE = 16, BN = 32, THREADS = 64;
+    constexpr int NWAVES = 4, T_TILE = 16, BN = 64;
     constexpr int BB_A = Quant256Traits<QT_A>::kBlockBytes;
     constexpr int BB_B = Quant256Traits<QT_B>::kBlockBytes;
     constexpr int W_WORDS_A = (BB_A + 3) / 4;
@@ -1982,34 +1982,30 @@ __global__ void __launch_bounds__(64) k_hip_wmma_q256_pair_grid_splitk(
         }
 
         auto stage_xq = [&](int ch_idx) {
-#pragma unroll
-            for (int it = 0; it < 2; ++it) {
-                const int idx = it * THREADS + tid;
-                const int tk = idx >> 3, b = idx & 7;
-                const bool tk_ok = (tk < T_cur);
-                const Q81Block& blk = xq[static_cast<size_t>(tk_ok ? tk : (T_cur - 1)) * nb32 + ch_idx * 8 + b];
-                const __half2 ds = __ldg(&blk.ds);
-                const float dx = tk_ok ? __low2float(ds) : 0.0f;
-                s_dx[b][tk] = dx;
-                if constexpr (Quant256Traits<QT>::kNeedsXs32) s_xs32[b][tk] = tk_ok ? __high2float(ds) : 0.0f;
-                const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
-                const uint32_t x0 = __ldg(s32 + 0), x1 = __ldg(s32 + 1), x2 = __ldg(s32 + 2), x3 = __ldg(s32 + 3);
-                const uint32_t x4 = __ldg(s32 + 4), x5 = __ldg(s32 + 5), x6 = __ldg(s32 + 6), x7 = __ldg(s32 + 7);
-                uint2* dst2 = reinterpret_cast<uint2*>(&s_xq[tk][b * 32]);
-                dst2[0] = make_uint2(x0, x1); dst2[1] = make_uint2(x2, x3);
-                dst2[2] = make_uint2(x4, x5); dst2[3] = make_uint2(x6, x7);
-                if constexpr (Quant256Traits<QT>::kNeedsXs16) {
-                    int q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x0), 0);
-                    q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x1), q0);
-                    q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x2), q0);
-                    q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x3), q0);
-                    int q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x4), 0);
-                    q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x5), q1);
-                    q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x6), q1);
-                    q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x7), q1);
-                    s_xs16[2 * b + 0][tk] = dx * static_cast<float>(q0);
-                    s_xs16[2 * b + 1][tk] = dx * static_cast<float>(q1);
-                }
+            const int tk = tid >> 3, b = tid & 7;
+            const bool tk_ok = (tk < T_cur);
+            const Q81Block& blk = xq[static_cast<size_t>(tk_ok ? tk : (T_cur - 1)) * nb32 + ch_idx * 8 + b];
+            const __half2 ds = __ldg(&blk.ds);
+            const float dx = tk_ok ? __low2float(ds) : 0.0f;
+            s_dx[b][tk] = dx;
+            if constexpr (Quant256Traits<QT>::kNeedsXs32) s_xs32[b][tk] = tk_ok ? __high2float(ds) : 0.0f;
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+            const uint32_t x0 = __ldg(s32 + 0), x1 = __ldg(s32 + 1), x2 = __ldg(s32 + 2), x3 = __ldg(s32 + 3);
+            const uint32_t x4 = __ldg(s32 + 4), x5 = __ldg(s32 + 5), x6 = __ldg(s32 + 6), x7 = __ldg(s32 + 7);
+            uint2* dst2 = reinterpret_cast<uint2*>(&s_xq[tk][b * 32]);
+            dst2[0] = make_uint2(x0, x1); dst2[1] = make_uint2(x2, x3);
+            dst2[2] = make_uint2(x4, x5); dst2[3] = make_uint2(x6, x7);
+            if constexpr (Quant256Traits<QT>::kNeedsXs16) {
+                int q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x0), 0);
+                q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x1), q0);
+                q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x2), q0);
+                q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x3), q0);
+                int q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x4), 0);
+                q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x5), q1);
+                q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x6), q1);
+                q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x7), q1);
+                s_xs16[2 * b + 0][tk] = dx * static_cast<float>(q0);
+                s_xs16[2 * b + 1][tk] = dx * static_cast<float>(q1);
             }
         };
 
@@ -2062,16 +2058,15 @@ __global__ void __launch_bounds__(64) k_hip_wmma_q256_pair_grid_splitk(
 #endif
 }
 
-// Phase 2: Homogeneous Triple-Grid WMMA (Wa -> Ya, Wb -> Yb, Wc -> Yc) with NWAVES=2, BN=32!
-// For DFlash-2 Q+K+V (4096+1024+1024 = 6144 rows), launches 192 CTAs (= 2 x 96 CUs, ZERO Split-K, 1 launch instead of 6!).
+// Sprint A: Homogeneous Triple-Grid WMMA (Wa -> Ya, Wb -> Yb, Wc -> Yc) with NWAVES=4, BN=64!
 template <int QT>
-__global__ void __launch_bounds__(64) k_hip_wmma_q256_triple_grid(
+__global__ void __launch_bounds__(128) k_hip_wmma_q256_triple_grid(
     const uint8_t* __restrict__ w_a, float* __restrict__ y_a, int N_a, int blk_a,
     const uint8_t* __restrict__ w_b, float* __restrict__ y_b, int N_b, int blk_b,
     const uint8_t* __restrict__ w_c, float* __restrict__ y_c, int N_c,
     const Q81Block* __restrict__ xq, int K, int T) {
 #if GLIMMER_HIP_HAS_WMMA
-    constexpr int NWAVES = 2, T_TILE = 16, BN = 32, THREADS = 64;
+    constexpr int NWAVES = 4, T_TILE = 16, BN = 64;
     constexpr int BBYTES = Quant256Traits<QT>::kBlockBytes;
     constexpr int W_WORDS = (BBYTES + 3) / 4;
     constexpr int W_STRIDE = W_WORDS | 1;
@@ -2114,34 +2109,30 @@ __global__ void __launch_bounds__(64) k_hip_wmma_q256_triple_grid(
     __shared__ alignas(4) uint32_t s_w[NWAVES][16][W_STRIDE];
 
     auto stage_xq = [&](int ch_idx) {
-#pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const int idx = it * THREADS + tid;
-            const int tk = idx >> 3, b = idx & 7;
-            const bool tk_ok = (tk < T_cur);
-            const Q81Block& blk = xq[static_cast<size_t>(tk_ok ? tk : (T_cur - 1)) * nb32 + ch_idx * 8 + b];
-            const __half2 ds = __ldg(&blk.ds);
-            const float dx = tk_ok ? __low2float(ds) : 0.0f;
-            s_dx[b][tk] = dx;
-            if constexpr (Quant256Traits<QT>::kNeedsXs32) s_xs32[b][tk] = tk_ok ? __high2float(ds) : 0.0f;
-            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
-            const uint32_t x0 = __ldg(s32 + 0), x1 = __ldg(s32 + 1), x2 = __ldg(s32 + 2), x3 = __ldg(s32 + 3);
-            const uint32_t x4 = __ldg(s32 + 4), x5 = __ldg(s32 + 5), x6 = __ldg(s32 + 6), x7 = __ldg(s32 + 7);
-            uint2* dst2 = reinterpret_cast<uint2*>(&s_xq[tk][b * 32]);
-            dst2[0] = make_uint2(x0, x1); dst2[1] = make_uint2(x2, x3);
-            dst2[2] = make_uint2(x4, x5); dst2[3] = make_uint2(x6, x7);
-            if constexpr (Quant256Traits<QT>::kNeedsXs16) {
-                int q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x0), 0);
-                q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x1), q0);
-                q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x2), q0);
-                q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x3), q0);
-                int q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x4), 0);
-                q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x5), q1);
-                q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x6), q1);
-                q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x7), q1);
-                s_xs16[2 * b + 0][tk] = dx * static_cast<float>(q0);
-                s_xs16[2 * b + 1][tk] = dx * static_cast<float>(q1);
-            }
+        const int tk = tid >> 3, b = tid & 7;
+        const bool tk_ok = (tk < T_cur);
+        const Q81Block& blk = xq[static_cast<size_t>(tk_ok ? tk : (T_cur - 1)) * nb32 + ch_idx * 8 + b];
+        const __half2 ds = __ldg(&blk.ds);
+        const float dx = tk_ok ? __low2float(ds) : 0.0f;
+        s_dx[b][tk] = dx;
+        if constexpr (Quant256Traits<QT>::kNeedsXs32) s_xs32[b][tk] = tk_ok ? __high2float(ds) : 0.0f;
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+        const uint32_t x0 = __ldg(s32 + 0), x1 = __ldg(s32 + 1), x2 = __ldg(s32 + 2), x3 = __ldg(s32 + 3);
+        const uint32_t x4 = __ldg(s32 + 4), x5 = __ldg(s32 + 5), x6 = __ldg(s32 + 6), x7 = __ldg(s32 + 7);
+        uint2* dst2 = reinterpret_cast<uint2*>(&s_xq[tk][b * 32]);
+        dst2[0] = make_uint2(x0, x1); dst2[1] = make_uint2(x2, x3);
+        dst2[2] = make_uint2(x4, x5); dst2[3] = make_uint2(x6, x7);
+        if constexpr (Quant256Traits<QT>::kNeedsXs16) {
+            int q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x0), 0);
+            q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x1), q0);
+            q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x2), q0);
+            q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x3), q0);
+            int q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x4), 0);
+            q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x5), q1);
+            q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x6), q1);
+            q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x7), q1);
+            s_xs16[2 * b + 0][tk] = dx * static_cast<float>(q0);
+            s_xs16[2 * b + 1][tk] = dx * static_cast<float>(q1);
         }
     };
 
@@ -2181,17 +2172,17 @@ __global__ void __launch_bounds__(64) k_hip_wmma_q256_triple_grid(
 #endif
 }
 
-// Phase 2: Split-K Homogeneous Triple-Grid WMMA (NWAVES=2, BN=32, 768 CTAs on DFlash Q+K+V x n_splits=4)!
+// Sprint A: Split-K Homogeneous Triple-Grid WMMA (NWAVES=4, BN=64, 384 CTAs = 4x96 CUs on DFlash Q+K+V x n_splits=4!).
 // Saves 20 launches/round across 5 DFlash layers while preserving 100% 0-ULP bitwise parity with
-// separate launch_q256(NWAVES=2, n_splits=4) + k_hip_splitk_reduce!
+// separate launch_q256(NWAVES=4, n_splits=4) + k_hip_splitk_reduce!
 template <int QT>
-__global__ void __launch_bounds__(64) k_hip_wmma_q256_triple_grid_splitk(
+__global__ void __launch_bounds__(128) k_hip_wmma_q256_triple_grid_splitk(
     const uint8_t* __restrict__ w_a, float* __restrict__ part_a, int N_a, int blk_a,
     const uint8_t* __restrict__ w_b, float* __restrict__ part_b, int N_b, int blk_b,
     const uint8_t* __restrict__ w_c, float* __restrict__ part_c, int N_c,
     const Q81Block* __restrict__ xq, int K, int T, int n_splits) {
 #if GLIMMER_HIP_HAS_WMMA
-    constexpr int NWAVES = 2, T_TILE = 16, BN = 32, THREADS = 64;
+    constexpr int NWAVES = 4, T_TILE = 16, BN = 64;
     constexpr int BBYTES = Quant256Traits<QT>::kBlockBytes;
     constexpr int W_WORDS = (BBYTES + 3) / 4;
     constexpr int W_STRIDE = W_WORDS | 1;
@@ -2237,34 +2228,30 @@ __global__ void __launch_bounds__(64) k_hip_wmma_q256_triple_grid_splitk(
     __shared__ alignas(4) uint32_t s_w[NWAVES][16][W_STRIDE];
 
     auto stage_xq = [&](int ch_idx) {
-#pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const int idx = it * THREADS + tid;
-            const int tk = idx >> 3, b = idx & 7;
-            const bool tk_ok = (tk < T_cur);
-            const Q81Block& blk = xq[static_cast<size_t>(tk_ok ? tk : (T_cur - 1)) * nb32 + ch_idx * 8 + b];
-            const __half2 ds = __ldg(&blk.ds);
-            const float dx = tk_ok ? __low2float(ds) : 0.0f;
-            s_dx[b][tk] = dx;
-            if constexpr (Quant256Traits<QT>::kNeedsXs32) s_xs32[b][tk] = tk_ok ? __high2float(ds) : 0.0f;
-            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
-            const uint32_t x0 = __ldg(s32 + 0), x1 = __ldg(s32 + 1), x2 = __ldg(s32 + 2), x3 = __ldg(s32 + 3);
-            const uint32_t x4 = __ldg(s32 + 4), x5 = __ldg(s32 + 5), x6 = __ldg(s32 + 6), x7 = __ldg(s32 + 7);
-            uint2* dst2 = reinterpret_cast<uint2*>(&s_xq[tk][b * 32]);
-            dst2[0] = make_uint2(x0, x1); dst2[1] = make_uint2(x2, x3);
-            dst2[2] = make_uint2(x4, x5); dst2[3] = make_uint2(x6, x7);
-            if constexpr (Quant256Traits<QT>::kNeedsXs16) {
-                int q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x0), 0);
-                q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x1), q0);
-                q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x2), q0);
-                q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x3), q0);
-                int q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x4), 0);
-                q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x5), q1);
-                q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x6), q1);
-                q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x7), q1);
-                s_xs16[2 * b + 0][tk] = dx * static_cast<float>(q0);
-                s_xs16[2 * b + 1][tk] = dx * static_cast<float>(q1);
-            }
+        const int tk = tid >> 3, b = tid & 7;
+        const bool tk_ok = (tk < T_cur);
+        const Q81Block& blk = xq[static_cast<size_t>(tk_ok ? tk : (T_cur - 1)) * nb32 + ch_idx * 8 + b];
+        const __half2 ds = __ldg(&blk.ds);
+        const float dx = tk_ok ? __low2float(ds) : 0.0f;
+        s_dx[b][tk] = dx;
+        if constexpr (Quant256Traits<QT>::kNeedsXs32) s_xs32[b][tk] = tk_ok ? __high2float(ds) : 0.0f;
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+        const uint32_t x0 = __ldg(s32 + 0), x1 = __ldg(s32 + 1), x2 = __ldg(s32 + 2), x3 = __ldg(s32 + 3);
+        const uint32_t x4 = __ldg(s32 + 4), x5 = __ldg(s32 + 5), x6 = __ldg(s32 + 6), x7 = __ldg(s32 + 7);
+        uint2* dst2 = reinterpret_cast<uint2*>(&s_xq[tk][b * 32]);
+        dst2[0] = make_uint2(x0, x1); dst2[1] = make_uint2(x2, x3);
+        dst2[2] = make_uint2(x4, x5); dst2[3] = make_uint2(x6, x7);
+        if constexpr (Quant256Traits<QT>::kNeedsXs16) {
+            int q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x0), 0);
+            q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x1), q0);
+            q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x2), q0);
+            q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x3), q0);
+            int q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x4), 0);
+            q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x5), q1);
+            q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x6), q1);
+            q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x7), q1);
+            s_xs16[2 * b + 0][tk] = dx * static_cast<float>(q0);
+            s_xs16[2 * b + 1][tk] = dx * static_cast<float>(q1);
         }
     };
 
@@ -4037,6 +4024,10 @@ inline bool launch_q256(const uint8_t* W, const Q81Block* X, float* Y,
             return true;
         }
         if (n_splits > 1) {
+            static const bool use_splitk_nw4 = []() {
+                const char* e = std::getenv("GLIMMER_WMMA_SPLITK_NW4");
+                return !(e && *e && std::atoi(e) == 0);
+            }();
             const int nbx4 = (N + 63) / 64;
             const bool can_fused = use_fused_splitk && splitk_counters != nullptr &&
                                    nbx4 <= kMaxSplitKCounters &&
@@ -4045,8 +4036,14 @@ inline bool launch_q256(const uint8_t* W, const Q81Block* X, float* Y,
                 const dim3 grid(static_cast<unsigned>(nbx4), static_cast<unsigned>(n_splits));
                 k_hip_wmma_q256<QT, 1, 4, true, false, 0, false><<<grid, 128, 0, stream>>>(
                     W, X, Y, K, N, T, 0, n_splits, splitk_scratch, splitk_counters);
+            } else if (use_splitk_nw4) {
+                // Sprint A: NWAVES=4 (BN=64, 128 threads, 416 CTAs on N=6656 x SK=4) -> 2x s_xq reuse,
+                // +83% bandwidth on ffn_dn (335 -> 613 GB/s on RX 7900 XTX), 0-ULP bit-exact!
+                const dim3 grid(static_cast<unsigned>(nbx4), static_cast<unsigned>(n_splits));
+                k_hip_wmma_q256<QT, 1, 4, true, false, 0, false><<<grid, 128, 0, stream>>>(W, X, splitk_scratch, K, N, T, 0, n_splits);
+                k_hip_splitk_reduce<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
+                    splitk_scratch, Y, static_cast<int>(total), n_splits);
             } else {
-                // High-occupancy NWAVES=2 (BN=32, 64 threads, 9.2 KiB LDS -> 832 CTAs on N=6656!)
                 const dim3 grid(static_cast<unsigned>((N + 31) / 32), static_cast<unsigned>(n_splits));
                 k_hip_wmma_q256<QT, 1, 2, true, false, 0, false><<<grid, 64, 0, stream>>>(W, X, splitk_scratch, K, N, T, 0, n_splits);
                 k_hip_splitk_reduce<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
@@ -4454,14 +4451,12 @@ inline bool dispatch_pair_grid_int8(
     const auto* x  = static_cast<const detail::Q81Block*>(X_q8_1);
 #define LAUNCH_PG2(QA, QB) do { \
     if (n_splits > 1) { \
-        const int ba2 = (N_a + 31) / 32; \
-        const int bb2 = (N_b + 31) / 32; \
-        const dim3 grid_sk(static_cast<unsigned>(ba2 + bb2), static_cast<unsigned>(n_splits)); \
+        const dim3 grid_sk(static_cast<unsigned>(ba + bb), static_cast<unsigned>(n_splits)); \
         const int tot_a = T * N_a; \
         const int tot_b = T * N_b; \
         float* part_a = splitk_scratch; \
         float* part_b = splitk_scratch + static_cast<size_t>(n_splits) * static_cast<size_t>(tot_a); \
-        detail::k_hip_wmma_q256_pair_grid_splitk<QA, QB><<<grid_sk, 64, 0, stream>>>(wa, part_a, N_a, wb, part_b, N_b, x, K, T, ba2, n_splits); \
+        detail::k_hip_wmma_q256_pair_grid_splitk<QA, QB><<<grid_sk, 128, 0, stream>>>(wa, part_a, N_a, wb, part_b, N_b, x, K, T, ba, n_splits); \
         detail::k_hip_splitk_reduce_pair<<<static_cast<unsigned>((tot_a + tot_b + 255) / 256), 256, 0, stream>>>(part_a, Y_a, tot_a, part_b, Y_b, tot_b, n_splits); \
     } else { \
         detail::k_hip_wmma_q256_pair_grid<QA, QB><<<grid, 128, 0, stream>>>(wa, Y_a, N_a, wb, Y_b, N_b, x, K, T, ba); \
@@ -4540,9 +4535,9 @@ inline bool dispatch_triple_grid_int8(
             n_splits >>= 1;
         }
     }
-    const int ba = (N_a + 31) / 32;
-    const int bb = (N_b + 31) / 32;
-    const int bc = (N_c + 31) / 32;
+    const int ba = (N_a + 63) / 64;
+    const int bb = (N_b + 63) / 64;
+    const int bc = (N_c + 63) / 64;
     const dim3 grid(static_cast<unsigned>(ba + bb + bc));
     const auto* wa = static_cast<const uint8_t*>(W_a);
     const auto* wb = static_cast<const uint8_t*>(W_b);
@@ -4557,10 +4552,10 @@ inline bool dispatch_triple_grid_int8(
         float* part_a = splitk_scratch; \
         float* part_b = part_a + static_cast<size_t>(n_splits) * static_cast<size_t>(tot_a); \
         float* part_c = part_b + static_cast<size_t>(n_splits) * static_cast<size_t>(tot_b); \
-        detail::k_hip_wmma_q256_triple_grid_splitk<QID><<<grid_sk, 64, 0, stream>>>(wa, part_a, N_a, ba, wb, part_b, N_b, bb, wc, part_c, N_c, x, K, T, n_splits); \
+        detail::k_hip_wmma_q256_triple_grid_splitk<QID><<<grid_sk, 128, 0, stream>>>(wa, part_a, N_a, ba, wb, part_b, N_b, bb, wc, part_c, N_c, x, K, T, n_splits); \
         detail::k_hip_splitk_reduce_triple<<<static_cast<unsigned>((tot_a + tot_b + tot_c + 255) / 256), 256, 0, stream>>>(part_a, Y_a, tot_a, part_b, Y_b, tot_b, part_c, Y_c, tot_c, n_splits); \
     } else { \
-        detail::k_hip_wmma_q256_triple_grid<QID><<<grid, 64, 0, stream>>>(wa, Y_a, N_a, ba, wb, Y_b, N_b, bb, wc, Y_c, N_c, x, K, T); \
+        detail::k_hip_wmma_q256_triple_grid<QID><<<grid, 128, 0, stream>>>(wa, Y_a, N_a, ba, wb, Y_b, N_b, bb, wc, Y_c, N_c, x, K, T); \
     } \
     return hipGetLastError() == hipSuccess; \
 } while (0)
