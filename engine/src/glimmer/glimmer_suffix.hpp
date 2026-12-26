@@ -1111,6 +1111,31 @@ public:
         return peek_result(max_width);
     }
 
+    // Strictly read-only weak hint lookup (e.g., 2-gram+ SAM matches with >= 1 continuation token)
+    // for Copy-Fused DFlash+SAM mixing & trace analysis without altering standalone suffix triggers.
+    SuffixPeekResult peek_hint(int32_t anchor_tok, int max_draft = 15, int min_match = 2, int min_cont = 1) const {
+        SuffixPeekResult res;
+        const int n = static_cast<int>(hist_.size());
+        if (n < min_match + min_cont || max_draft < 1 || hist_.back() != anchor_tok) return res;
+        const int cap = std::min(max_draft, kMaxDraft);
+        const auto m = raw_sam_.match_self(
+            static_cast<size_t>(n), min_match, min_cont, cap, static_cast<size_t>(gen_start_));
+        if (m.end_pos < 0) return res;
+        const int avail = (n - 1) - m.end_pos;
+        const int dlen = std::min(avail, cap);
+        if (dlen < min_cont) return res;
+        res.matched_ctx_len = m.match_len;
+        res.draft_len = dlen;
+        res.tentative_cursor = m.end_pos;
+        res.from_gen = m.from_gen;
+        res.width = 1 + dlen;
+        res.draft_tokens.resize(static_cast<size_t>(dlen));
+        for (int i = 0; i < dlen; ++i) {
+            res.draft_tokens[static_cast<size_t>(i)] = hist_[static_cast<size_t>(m.end_pos + 1 + i)];
+        }
+        return res;
+    }
+
     // Commit n_committed newly verified tokens into generated output (raw SAM + Table B 3-gram)
     // and update cursor state.
     void commit(int n_committed, const int32_t* committed_ids, int next_cursor = -1) {

@@ -145,6 +145,14 @@ def full_vocab_metrics_row(lb: np.ndarray, lc: np.ndarray) -> Dict[str, float]:
     nc = float(np.linalg.norm(cc))
     cos = float(np.dot(cb, cc) / (nb * nc)) if (nb > 0.0 and nc > 0.0) else 1.0
 
+    # Top-64 focused cdiff & cosine (avoids extreme-confidence dead-tail dilution)
+    top64_b = np.argpartition(b64, -64)[-64:]
+    tb_c = b64[top64_b] - float(np.mean(b64[top64_b]))
+    tc_c = c64[top64_b] - float(np.mean(c64[top64_b]))
+    t64_cdiff = float(np.max(np.abs(tc_c - tb_c)))
+    ntb, ntc = float(np.linalg.norm(tb_c)), float(np.linalg.norm(tc_c))
+    t64_cos = float(np.dot(tb_c, tc_c) / (ntb * ntc)) if (ntb > 0.0 and ntc > 0.0) else 1.0
+
     return {
         "nonfinite": 0.0,
         "bitwise": 1.0 if bitwise else 0.0,
@@ -155,6 +163,8 @@ def full_vocab_metrics_row(lb: np.ndarray, lc: np.ndarray) -> Dict[str, float]:
         "margin_b": margin_b,
         "centered_max_diff": c_max_diff,
         "cos": cos,
+        "top64_cdiff": t64_cdiff,
+        "top64_cos": t64_cos,
     }
 
 
@@ -193,6 +203,14 @@ def topk_tf_metrics_row(ids_b, lg_b, lse_b, ids_c, lg_c, lse_c) -> Dict[str, flo
         cos = float(np.dot(cb, cc) / (nb * nc)) if (nb > 0 and nc > 0) else 1.0
     else:
         c_max_diff, cos = 999.0, 0.0
+    # Top-64 focused cdiff & cosine (avoids extreme-confidence dead-tail dilution)
+    top64_b = np.argpartition(b64, -64)[-64:]
+    tb_c = b64[top64_b] - float(np.mean(b64[top64_b]))
+    tc_c = c64[top64_b] - float(np.mean(c64[top64_b]))
+    t64_cdiff = float(np.max(np.abs(tc_c - tb_c)))
+    ntb, ntc = float(np.linalg.norm(tb_c)), float(np.linalg.norm(tc_c))
+    t64_cos = float(np.dot(tb_c, tc_c) / (ntb * ntc)) if (ntb > 0.0 and ntc > 0.0) else 1.0
+
     return {
         "nonfinite": 0.0,
         "bitwise": 1.0 if bitwise else 0.0,
@@ -203,6 +221,8 @@ def topk_tf_metrics_row(ids_b, lg_b, lse_b, ids_c, lg_c, lse_c) -> Dict[str, flo
         "margin_b": margin_b,
         "centered_max_diff": c_max_diff,
         "cos": cos,
+        "top64_cdiff": t64_cdiff,
+        "top64_cos": t64_cos,
     }
 
 
@@ -212,27 +232,47 @@ def cmd_compare(args: argparse.Namespace) -> int:
     ref_dir = Path(args.ref_f32) if args.ref_f32 else None
     gate = TIERS[args.tier]
 
-    f32_files = [p for p in sorted(base_dir.glob("*.logits.f32.bin")) if (cand_dir / p.name).exists()]
-    tf_files = [p for p in sorted(base_dir.glob("*.tf.bin")) if (cand_dir / p.name).exists()]
-    use_full = len(f32_files) > 0
+    base_f32 = sorted(base_dir.glob("*.logits.f32.bin"))
+    cand_f32 = sorted(cand_dir.glob("*.logits.f32.bin"))
+    base_tf = sorted(base_dir.glob("*.tf.bin"))
+    cand_tf = sorted(cand_dir.glob("*.tf.bin"))
+    use_full = len(base_f32) > 0
 
     if use_full:
-        stems = [p.name[:-len(".logits.f32.bin")] for p in f32_files]
-    elif tf_files:
-        stems = [p.name[:-len(".tf.bin")] for p in tf_files]
+        base_stems = [p.name[:-len(".logits.f32.bin")] for p in base_f32]
+        cand_stems = [p.name[:-len(".logits.f32.bin")] for p in cand_f32]
+    elif base_tf:
+        base_stems = [p.name[:-len(".tf.bin")] for p in base_tf]
+        cand_stems = [p.name[:-len(".tf.bin")] for p in cand_tf]
     else:
         print("FAIL: no .logits.f32.bin or .tf.bin files found in base dir", file=sys.stderr)
+        return 2
+
+    if not args.allow_subset and set(base_stems) != set(cand_stems):
+        missing = sorted(set(base_stems) - set(cand_stems))
+        extra = sorted(set(cand_stems) - set(base_stems))
+        print(f"FAIL: prompt set mismatch (missing={missing}, extra={extra}); pass --allow-subset if intended", file=sys.stderr)
+        return 1
+    stems = [s for s in base_stems if s in set(cand_stems)]
+    if not stems:
+        print("FAIL: zero overlapping prompt files between base and cand", file=sys.stderr)
+        return 2
+    if ref_dir is not None and not use_full:
+        print("FAIL: --ref-f32 requires full-vocab .logits.f32.bin files", file=sys.stderr)
         return 2
 
     kls: List[float] = []
     top1s: List[float] = []
     top5s: List[float] = []
     flips = 0
+    margin_flips = 0
     nonfinite = 0
     bitwise_rows = 0
     total_rows = 0
     max_cdiff = 0.0
     min_cos = 1.0
+    max_t64_cdiff = 0.0
+    min_t64_cos = 1.0
     per_prompt = []
 
     ref_kl_base: List[float] = []
@@ -248,6 +288,9 @@ def cmd_compare(args: argparse.Namespace) -> int:
             lc = load_logits_f32(cand_dir / f"{stem}.logits.f32.bin")
             if lb.shape[1] != lc.shape[1]:
                 print(f"FAIL: vocab mismatch for {stem}: {lb.shape} vs {lc.shape}", file=sys.stderr)
+                return 1
+            if not args.allow_trunc and lb.shape[0] != lc.shape[0]:
+                print(f"FAIL: row count mismatch for {stem}: base={lb.shape[0]} vs cand={lc.shape[0]} (pass --allow-trunc if intended)", file=sys.stderr)
                 return 1
             n_cmp = min(lb.shape[0], lc.shape[0])
             lr = None
@@ -268,8 +311,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 top5s.append(m["top5_overlap"])
                 flips += int(m["high_conf_flip"])
                 p_flips += int(m["high_conf_flip"])
+                if m["top1_ok"] < 0.5 and m["margin_b"] >= gate["greedy_margin_fail"]:
+                    margin_flips += 1
                 max_cdiff = max(max_cdiff, m["centered_max_diff"])
                 min_cos = min(min_cos, m["cos"])
+                max_t64_cdiff = max(max_t64_cdiff, m["top64_cdiff"])
+                min_t64_cos = min(min_t64_cos, m["top64_cos"])
                 if lr is not None and r < lr.shape[0]:
                     mb = full_vocab_metrics_row(lr[r], lb[r])
                     mc = full_vocab_metrics_row(lr[r], lc[r])
@@ -279,7 +326,11 @@ def cmd_compare(args: argparse.Namespace) -> int:
         else:
             ib, gb, eb = load_tf_bin(base_dir / f"{stem}.tf.bin")
             ic, gc, ec = load_tf_bin(cand_dir / f"{stem}.tf.bin")
-            for r in range(ib.shape[0]):
+            if not args.allow_trunc and ib.shape[0] != ic.shape[0]:
+                print(f"FAIL: tf row count mismatch for {stem}: base={ib.shape[0]} vs cand={ic.shape[0]}", file=sys.stderr)
+                return 1
+            n_cmp = min(ib.shape[0], ic.shape[0])
+            for r in range(n_cmp):
                 m = topk_tf_metrics_row(ib[r], gb[r], eb[r], ic[r], gc[r], ec[r])
                 total_rows += 1
                 p_rows += 1
@@ -294,8 +345,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 top5s.append(m["top5_overlap"])
                 flips += int(m["high_conf_flip"])
                 p_flips += int(m["high_conf_flip"])
+                if m["top1_ok"] < 0.5 and m["margin_b"] >= gate["greedy_margin_fail"]:
+                    margin_flips += 1
                 max_cdiff = max(max_cdiff, m["centered_max_diff"])
                 min_cos = min(min_cos, m["cos"])
+                max_t64_cdiff = max(max_t64_cdiff, m["centered_max_diff"])
+                min_t64_cos = min(min_t64_cos, m["cos"])
         per_prompt.append({
             "id": stem,
             "rows": p_rows,
@@ -345,6 +400,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
     if args.tier == "tier0":
         if bitwise_rows != total_rows:
             failures.append(f"bitwise_rows={bitwise_rows}/{total_rows} != 100%")
+        if greedy_checked > 0 and greedy_exact != greedy_checked:
+            failures.append(f"tier0 greedy_exact={greedy_exact}/{greedy_checked} != 100%")
     else:
         if kl_mean > gate["kl_mean"]:
             failures.append(f"kl_mean={kl_mean:.3e} > {gate['kl_mean']:.3e}")
@@ -356,6 +413,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
             failures.append(f"top1={top1_rate:.5f} < {gate['top1_min']:.5f}")
         if flips > gate["high_conf_flips_max"]:
             failures.append(f"high_conf_flips={flips} > {gate['high_conf_flips_max']}")
+        if margin_flips > 0 and gate["greedy_margin_fail"] < 1e8:
+            failures.append(f"margin_flips(margin>={gate['greedy_margin_fail']:.3f})={margin_flips} > 0")
         if max_cdiff > gate["centered_max_diff"]:
             failures.append(f"centered_max_diff={max_cdiff:.4e} > {gate['centered_max_diff']:.4e}")
         if min_cos < gate["min_cos"]:
@@ -366,11 +425,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
             failures.append(f"greedy_pref32={greedy_prefix_32}/{greedy_checked} ({greedy_p32_rate:.3f}) < {gate['greedy_exact_min']}")
 
     ref_summary = None
-    if ref_kl_base and ref_kl_cand:
-        rb_m, rc_m = float(np.mean(ref_kl_base)), float(np.mean(ref_kl_cand))
-        rb_p99, rc_p99 = float(np.percentile(ref_kl_base, 99)), float(np.percentile(ref_kl_cand, 99))
-        ref_summary = {"base_mean": rb_m, "cand_mean": rc_m, "base_p99": rb_p99, "cand_p99": rc_p99}
-        if args.tier == "tier2":
+    if ref_dir is not None:
+        if not (ref_kl_base and ref_kl_cand):
+            failures.append("FP32 directionality requested (--ref-f32) but zero overlapping reference rows found")
+        else:
+            rb_m, rc_m = float(np.mean(ref_kl_base)), float(np.mean(ref_kl_cand))
+            rb_p99, rc_p99 = float(np.percentile(ref_kl_base, 99)), float(np.percentile(ref_kl_cand, 99))
+            ref_summary = {"base_mean": rb_m, "cand_mean": rc_m, "base_p99": rb_p99, "cand_p99": rc_p99}
             if rc_m > rb_m + 1e-5:
                 failures.append(f"FP32 directionality mean fail: cand={rc_m:.3e} > base={rb_m:.3e}+1e-5")
             if rc_p99 > rb_p99 + 1e-5:
@@ -390,8 +451,11 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "top1_agreement": top1_rate,
         "top5_overlap": top5_rate,
         "high_conf_flips": flips,
+        "margin_flips": margin_flips,
         "centered_max_diff": max_cdiff,
         "min_cos": min_cos,
+        "top64_cdiff": max_t64_cdiff,
+        "top64_cos": min_t64_cos,
         "greedy_exact": f"{greedy_exact}/{greedy_checked}",
         "greedy_prefix32": f"{greedy_prefix_32}/{greedy_checked}",
         "ref_f32": ref_summary,
@@ -403,8 +467,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
     print(
         f"[{summary['verdict']}] tier={args.tier} ({summary['mode']}) prompts={len(stems)} rows={total_rows} "
         f"bitwise={bitwise_rows}/{total_rows} KL(mean={kl_mean:.3e}, p99={kl_p99:.3e}, max={kl_max:.3e}) "
-        f"top1={top1_rate*100:.3f}% top5={top5_rate*100:.3f}% flips={flips} "
-        f"cdiff={max_cdiff:.3e} cos={min_cos:.6f} greedy={greedy_exact}/{greedy_checked}"
+        f"top1={top1_rate*100:.3f}% top5={top5_rate*100:.3f}% flips={flips} mflips={margin_flips} "
+        f"cdiff={max_cdiff:.3e}(t64={max_t64_cdiff:.3e}) cos={min_cos:.6f}(t64={min_t64_cos:.6f}) greedy={greedy_exact}/{greedy_checked}"
     )
     if ref_summary:
         print(
@@ -601,6 +665,20 @@ def cmd_spec_analytic(_args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_spec_mc(args: argparse.Namespace) -> int:
+    data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    p = np.asarray(data["p"], dtype=np.float64)
+    counts = np.asarray(data["counts"], dtype=np.int64)
+    res = pooled_gof_test(counts, p)
+    ok = (res["p_chi2"] >= args.min_p and res["p_gtest"] >= args.min_p and res["kl_debias"] <= args.max_kl)
+    print(
+        f"[{'PASS' if ok else 'FAIL'}] spec-mc: N={int(np.sum(counts))} bins={res['bins']} df={res['df']} "
+        f"chi2={res['chi2']:.2f} (p={res['p_chi2']:.4f}) gtest={res['gtest']:.2f} (p={res['p_gtest']:.4f}) "
+        f"kl_debias={res['kl_debias']:.3e}"
+    )
+    return 0 if ok else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Glimmer full-vocab KLD & speculative exactness gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -610,11 +688,19 @@ def main() -> int:
     p_cmp.add_argument("--cand", required=True, help="Candidate output directory")
     p_cmp.add_argument("--tier", choices=list(TIERS.keys()), default="tier1")
     p_cmp.add_argument("--ref-f32", default=None, help="Optional GLIMMER_REF_F32=1 reference directory")
+    p_cmp.add_argument("--allow-subset", action="store_true", help="Allow partial prompt set overlap (e.g. ref_f32_8)")
+    p_cmp.add_argument("--allow-trunc", action="store_true", help="Allow row count truncation (e.g. ref_f32 P=16 vs 64)")
     p_cmp.add_argument("--json-out", default=None, help="Optional JSON report path")
     p_cmp.set_defaults(func=cmd_compare)
 
     p_an = sub.add_parser("spec-analytic", help="Run analytic Leviathan + multi-branch tree exactness proof")
     p_an.set_defaults(func=cmd_spec_analytic)
+
+    p_mc = sub.add_parser("spec-mc", help="Run pooled Pearson chi-square, G-test & de-biased KL on empirical draws JSON")
+    p_mc.add_argument("--input", required=True, help="JSON file with 'p' and 'counts' arrays")
+    p_mc.add_argument("--min-p", type=float, default=0.01)
+    p_mc.add_argument("--max-kl", type=float, default=1e-4)
+    p_mc.set_defaults(func=cmd_spec_mc)
 
     args = ap.parse_args()
     return args.func(args)

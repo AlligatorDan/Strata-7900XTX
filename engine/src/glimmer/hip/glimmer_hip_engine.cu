@@ -1458,7 +1458,7 @@ struct GlimmerEngine::Impl {
         } direct_stage_cleanup{d_direct_stage};
 
         const char* env_iq_off = std::getenv("GLIMMER_IQ_REPACK");
-        const bool want_direct_repack = !(env_iq_off && env_iq_off[0] == '0') && !preq.is_uma && opts.gpus == 1;
+        const bool want_direct_repack = !ref_f32_mode && !(env_iq_off && env_iq_off[0] == '0') && !preq.is_uma && opts.gpus == 1;
         size_t direct_repack_budget = 0;
         if (want_direct_repack) {
             size_t free0 = 0, tot0 = 0;
@@ -2369,6 +2369,7 @@ struct GlimmerEngine::Impl {
     }
 
     void repack_iq_weights_on_gpu(size_t extra_reserve_bytes = 0) {
+        if (ref_f32_mode) return;
         const char* env_off = std::getenv("GLIMMER_IQ_REPACK");
         if (env_off && env_off[0] == '0') return;
 
@@ -2951,6 +2952,19 @@ struct GlimmerEngine::Impl {
                     qtype_stats[lw.wffn_gate.qtype].ms += ms;
                     qtype_stats[lw.wffn_gate.qtype].calls += 2;
                     qtype_stats[lw.wffn_gate.qtype].bytes += btot;
+                } else if (btot > 0.0) {
+                    const double wg = static_cast<double>(lw.wffn_gate.bytes) / btot;
+                    const double wu = static_cast<double>(lw.wffn_up.bytes) / btot;
+                    if (lw.wffn_gate.qtype >= 0 && lw.wffn_gate.qtype < 64) {
+                        qtype_stats[lw.wffn_gate.qtype].ms += ms * wg;
+                        qtype_stats[lw.wffn_gate.qtype].calls += 1;
+                        qtype_stats[lw.wffn_gate.qtype].bytes += static_cast<double>(lw.wffn_gate.bytes);
+                    }
+                    if (lw.wffn_up.qtype >= 0 && lw.wffn_up.qtype < 64) {
+                        qtype_stats[lw.wffn_up.qtype].ms += ms * wu;
+                        qtype_stats[lw.wffn_up.qtype].calls += 1;
+                        qtype_stats[lw.wffn_up.qtype].bytes += static_cast<double>(lw.wffn_up.bytes);
+                    }
                 }
             }
             prof_op_cat = 4;
@@ -3009,9 +3023,27 @@ struct GlimmerEngine::Impl {
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
+            const bool time_ffn_w = prof_ops_active && ev_op0 && w.dev == 0 && prof_t_matches(T);
+            if (time_ffn_w) cudaEventRecord(ev_op0.get(), w.stream);
             if (hip_wmma::dispatch_ffn_swiglu_to_q8_1(
                     lw.wffn_gate.qtype, lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr,
                     w.q8_1, w.ffn_q8_1, H, ff_dim, T, w.stream)) {
+                if (time_ffn_w) {
+                    cudaEventRecord(ev_op1.get(), w.stream);
+                    cudaEventSynchronize(ev_op1.get());
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                    const double btot = static_cast<double>(lw.wffn_gate.bytes + lw.wffn_up.bytes);
+                    op_stats[3].ms += ms;
+                    op_stats[3].calls += 2;
+                    op_stats[3].bytes += btot;
+                    if (lw.wffn_gate.qtype >= 0 && lw.wffn_gate.qtype < 64) {
+                        qtype_stats[lw.wffn_gate.qtype].ms += ms;
+                        qtype_stats[lw.wffn_gate.qtype].calls += 2;
+                        qtype_stats[lw.wffn_gate.qtype].bytes += btot;
+                    }
+                    cudaEventRecord(ev_op0.get(), w.stream);
+                }
                 prof_op_cat = 4;
                 if (!hip_wmma::dispatch_int8(lw.wffn_down.qtype, lw.wffn_down.d_ptr,
                                              w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream,
@@ -3022,6 +3054,20 @@ struct GlimmerEngine::Impl {
                     }
                 }
                 maybe_apply_nvfp4_scale(w, lw.wffn_down, w.branch, T);
+                if (time_ffn_w) {
+                    cudaEventRecord(ev_op1.get(), w.stream);
+                    cudaEventSynchronize(ev_op1.get());
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                    op_stats[4].ms += ms;
+                    op_stats[4].calls += 1;
+                    op_stats[4].bytes += static_cast<double>(lw.wffn_down.bytes);
+                    if (lw.wffn_down.qtype >= 0 && lw.wffn_down.qtype < 64) {
+                        qtype_stats[lw.wffn_down.qtype].ms += ms;
+                        qtype_stats[lw.wffn_down.qtype].calls += 1;
+                        qtype_stats[lw.wffn_down.qtype].bytes += static_cast<double>(lw.wffn_down.bytes);
+                    }
+                }
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
                 prof_op_cat = -1;
@@ -3316,7 +3362,7 @@ struct GlimmerEngine::Impl {
 
         switch (lkv) {
             case KvMode::Q8_0: {
-                if (enable_kv_flash_fp32 && T > 16 && gqa16_std) {
+                if (!ref_f32_mode && enable_kv_flash_fp32 && T > 16 && gqa16_std) {
                     kernels::k_gqa_flash_prefill_q8<<<dim3(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(2 * cfg.n_kv)), 256, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
@@ -3343,7 +3389,7 @@ struct GlimmerEngine::Impl {
             case KvMode::Q5_0: {
                 auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
                 auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
-                if (enable_kv_flash_fp32 && T > 16 && gqa16_std) {
+                if (!ref_f32_mode && enable_kv_flash_fp32 && T > 16 && gqa16_std) {
                     kernels::k_gqa_flash_prefill_kvq<true><<<dim3(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(2 * cfg.n_kv)), 256, 0, w.stream>>>(
                         w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                 } else if (do_split) {
@@ -3368,7 +3414,7 @@ struct GlimmerEngine::Impl {
             case KvMode::Q4_0: {
                 auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
                 auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
-                if (enable_kv_flash_fp32 && T > 16 && gqa16_std) {
+                if (!ref_f32_mode && enable_kv_flash_fp32 && T > 16 && gqa16_std) {
                     kernels::k_gqa_flash_prefill_kvq<false><<<dim3(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(2 * cfg.n_kv)), 256, 0, w.stream>>>(
                         w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                 } else if (do_split) {
@@ -3650,9 +3696,20 @@ struct GlimmerEngine::Impl {
                     cudaEventSynchronize(ev_op1.get());
                     float ms = 0.0f;
                     cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                    const double btot = static_cast<double>(lw.wq.bytes + lw.wkv.bytes + lw.wgate.bytes);
                     op_stats[0].ms += ms;
                     op_stats[0].calls += 3;
-                    op_stats[0].bytes += static_cast<double>(lw.wq.bytes + lw.wkv.bytes + lw.wgate.bytes);
+                    op_stats[0].bytes += btot;
+                    if (btot > 0.0) {
+                        const GpuMatrix* ms_arr[3] = {&lw.wq, &lw.wkv, &lw.wgate};
+                        for (const GpuMatrix* m : ms_arr) {
+                            if (m->qtype >= 0 && m->qtype < 64) {
+                                qtype_stats[m->qtype].ms += ms * (static_cast<double>(m->bytes) / btot);
+                                qtype_stats[m->qtype].calls += 1;
+                                qtype_stats[m->qtype].bytes += static_cast<double>(m->bytes);
+                            }
+                        }
+                    }
                 } else if (!ok_qkvg) {
                     project(w, lw.wq, w.x_norm, w.q, T, true);
                     project(w, lw.wkv, w.x_norm, w.k, T, true);
@@ -4490,7 +4547,8 @@ struct GlimmerEngine::Impl {
             const auto& dl = model.df_layers[l];
             // Pre-attention conv_proj + fused conv(side=0) + Q8_1 quantization
             project(w, dl.attn_conv_proj, w.df_norm, w.df_delta, M, false);
-            const bool qkv_quant = !is_float_qtype(dl.wq.qtype) && !is_float_qtype(dl.wk.qtype) &&
+            const bool qkv_quant = !ref_f32_mode &&
+                                   !is_float_qtype(dl.wq.qtype) && !is_float_qtype(dl.wk.qtype) &&
                                    !is_float_qtype(dl.wv.qtype) && ((H & 31) == 0) &&
                                    !dl.wq.nvfp4_prepacked && !dl.wk.nvfp4_prepacked && !dl.wv.nvfp4_prepacked &&
                                    !will_use_fp4_tc(w, dl.wq, M) && !will_use_fp4_tc(w, dl.wk, M) &&
@@ -4523,7 +4581,7 @@ struct GlimmerEngine::Impl {
                 if (false) {} else {
                     constexpr int kDfSplits = 8;
                     const dim3 df_g1(static_cast<unsigned>(dc.n_kv), static_cast<unsigned>((M + 1) / 2), kDfSplits);
-                    if (use_fast_exp2) {
+                    if (use_fast_exp2 && !ref_f32_mode) {
                         kernels::k_gqa4_attention_fp16_split_s1<true><<<df_g1, 256, 0, w.stream>>>(
                             w.q, w.df_cache_k[l], w.df_cache_v[l],
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
@@ -4567,7 +4625,8 @@ struct GlimmerEngine::Impl {
 
             // FFN pre-conv + fused conv(side=0) + Q8_1 quantization
             project(w, dl.ffn_conv_proj, w.df_norm, w.df_delta, M, false);
-            const bool gu_quant = !is_float_qtype(dl.wffn_gate.qtype) && !is_float_qtype(dl.wffn_up.qtype) &&
+            const bool gu_quant = !ref_f32_mode &&
+                                  !is_float_qtype(dl.wffn_gate.qtype) && !is_float_qtype(dl.wffn_up.qtype) &&
                                   ((H & 31) == 0) &&
                                   !dl.wffn_gate.nvfp4_prepacked && !dl.wffn_up.nvfp4_prepacked &&
                                   !will_use_fp4_tc(w, dl.wffn_gate, M) && !will_use_fp4_tc(w, dl.wffn_up, M);
@@ -4584,7 +4643,8 @@ struct GlimmerEngine::Impl {
             project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
             project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
 
-            const bool dn_quant = !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
+            const bool dn_quant = !ref_f32_mode &&
+                                  !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
                                   !dl.wffn_down.nvfp4_prepacked &&
                                   !will_use_fp4_tc(w, dl.wffn_down, M);
             if (dn_quant) {
@@ -4603,7 +4663,7 @@ struct GlimmerEngine::Impl {
             const float* next_nw = last_df ? model.df_output_norm.d_ptr
                                            : model.df_layers[l + 1].attn_norm.d_ptr;
             const int norm_start = last_df ? 1 : 0;
-            const bool lm_q8 = last_df && !is_float_qtype(model.output_weight_draft.qtype) &&
+            const bool lm_q8 = !ref_f32_mode && last_df && !is_float_qtype(model.output_weight_draft.qtype) &&
                                !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
             kernels::launch_dflash_conv_add_rmsnorm_q8_1(
                 w.df_x, w.branch, w.df_delta, dl.ffn_conv_base.d_ptr,
@@ -4628,7 +4688,7 @@ struct GlimmerEngine::Impl {
 
         // Score 15 rows against target LM head: fast 4-bit INT8 TC bit-plane Top-16 when available,
         // else full LM head projection + fused logit epilogue topk16.
-        const bool reuse_lm_q8 = !is_float_qtype(model.output_weight_draft.qtype) &&
+        const bool reuse_lm_q8 = !ref_f32_mode && !is_float_qtype(model.output_weight_draft.qtype) &&
                                  !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
         project(w, model.output_weight_draft, w.df_norm, w.logits, 15, reuse_lm_q8);
         kernels::launch_logits_epilogue_topk16(
@@ -5578,7 +5638,7 @@ struct GlimmerEngine::Impl {
         for (int l = 0; l < dc.n_layers; ++l) {
             const auto& dl = model.df_layers[l];
             project(w, dl.attn_conv_proj, w.df_norm, w.df_delta, T_df, false);
-            const bool qkv_quant = can_q8_df && !is_float_qtype(dl.wq.qtype) && !is_float_qtype(dl.wk.qtype) &&
+            const bool qkv_quant = !ref_f32_mode && can_q8_df && !is_float_qtype(dl.wq.qtype) && !is_float_qtype(dl.wk.qtype) &&
                                    !is_float_qtype(dl.wv.qtype) && ((H & 31) == 0) &&
                                    !dl.wq.nvfp4_prepacked && !dl.wk.nvfp4_prepacked && !dl.wv.nvfp4_prepacked;
             kernels::launch_dflash_conv_q8_1(
@@ -5606,7 +5666,7 @@ struct GlimmerEngine::Impl {
             const dim3 df_g1(static_cast<unsigned>(dc.n_kv),
                              static_cast<unsigned>(B_df * ((M + 1) / 2)),
                              static_cast<unsigned>(df_splits));
-            if (use_fast_exp2) {
+            if (use_fast_exp2 && !ref_f32_mode) {
                 kernels::k_gqa4_attention_fp16_split_batched_df_s1<true><<<df_g1, 256, 0, w.stream>>>(
                     w.q, w.df_cache_k[l], w.df_cache_v[l],
                     w.kv_part_o, w.kv_part_m, w.kv_part_l,
@@ -5643,7 +5703,7 @@ struct GlimmerEngine::Impl {
                 dl.ffn_norm.d_ptr, w.df_norm, nullptr, T_df, H, 1, dc.rms_eps, w.stream, 0, M, 0);
 
             project(w, dl.ffn_conv_proj, w.df_norm, w.df_delta, T_df, false);
-            const bool gu_quant = can_q8_df && !is_float_qtype(dl.wffn_gate.qtype) && !is_float_qtype(dl.wffn_up.qtype) &&
+            const bool gu_quant = !ref_f32_mode && can_q8_df && !is_float_qtype(dl.wffn_gate.qtype) && !is_float_qtype(dl.wffn_up.qtype) &&
                                   ((H & 31) == 0) &&
                                   !dl.wffn_gate.nvfp4_prepacked && !dl.wffn_up.nvfp4_prepacked;
             kernels::launch_dflash_conv_q8_1(
@@ -5656,7 +5716,7 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            const bool dn_quant = can_q8_df && !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
+            const bool dn_quant = !ref_f32_mode && can_q8_df && !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
                                   !dl.wffn_down.nvfp4_prepacked;
             static const bool fuse_ffn_wmma_df = []() {
                 const char* e = std::getenv("GLIMMER_FUSE_FFN_WMMA");
@@ -5701,7 +5761,7 @@ struct GlimmerEngine::Impl {
             const bool last_df = (l == dc.n_layers - 1);
             const float* next_nw = last_df ? model.df_output_norm.d_ptr
                                            : model.df_layers[l + 1].attn_norm.d_ptr;
-            const bool lm_q8 = last_df && !is_float_qtype(model.output_weight_draft.qtype) &&
+            const bool lm_q8 = !ref_f32_mode && last_df && !is_float_qtype(model.output_weight_draft.qtype) &&
                                !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
             kernels::launch_dflash_conv_add_rmsnorm_q8_1(
                 w.df_x, w.branch, w.df_delta, dl.ffn_conv_base.d_ptr,
@@ -5715,7 +5775,7 @@ struct GlimmerEngine::Impl {
         }
 
         // Score ONLY K_tot = B_df * offer_k rows through the 202K LM head + selector!
-        const bool reuse_lm_q8 = !is_float_qtype(model.output_weight_draft.qtype) &&
+        const bool reuse_lm_q8 = !ref_f32_mode && !is_float_qtype(model.output_weight_draft.qtype) &&
                                  !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
         project(w, model.output_weight_draft, w.df_norm, w.logits, K_tot, reuse_lm_q8);
         kernels::launch_logits_epilogue_topk16(
@@ -6080,9 +6140,20 @@ struct GlimmerEngine::Impl {
                     cudaEventSynchronize(ev_op1.get());
                     float ms = 0.0f;
                     cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                    const double btot = static_cast<double>(lw.wq.bytes + lw.wkv.bytes + lw.wgate.bytes);
                     op_stats[0].ms += ms;
                     op_stats[0].calls += 3;
-                    op_stats[0].bytes += static_cast<double>(lw.wq.bytes + lw.wkv.bytes + lw.wgate.bytes);
+                    op_stats[0].bytes += btot;
+                    if (btot > 0.0) {
+                        const GpuMatrix* ms_arr[3] = {&lw.wq, &lw.wkv, &lw.wgate};
+                        for (const GpuMatrix* m : ms_arr) {
+                            if (m->qtype >= 0 && m->qtype < 64) {
+                                qtype_stats[m->qtype].ms += ms * (static_cast<double>(m->bytes) / btot);
+                                qtype_stats[m->qtype].calls += 1;
+                                qtype_stats[m->qtype].bytes += static_cast<double>(m->bytes);
+                            }
+                        }
+                    }
                 } else if (!ok_qkvg) {
                     project(w, lw.wq, w.x_norm, w.q, B, true, is_batched_decode);
                     project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
@@ -9214,9 +9285,15 @@ bool GlimmerEngine::eval_teacher_forced_ext(
     if (static_cast<int>(cont_ids.size()) < tf_count) return false;
     if (n_prompt + tf_count - 1 > impl_->max_ctx) return false;
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) return false;
-    if (mode == EvalMode::Prefill && tf_count > impl_->max_logit_rows) {
-        std::fprintf(stderr, "[glimmer][eval_ext] Prefill mode requires tf_count (%d) <= max_logit_rows (%d)\n",
-                     tf_count, impl_->max_logit_rows);
+    if (mode == EvalMode::Verify16 && impl_->max_logit_rows < 16) {
+        std::fprintf(stderr, "[glimmer][eval_ext] Verify16 mode requires max_logit_rows (%d) >= 16\n",
+                     impl_->max_logit_rows);
+        return false;
+    }
+    const int chunk_cap = impl_->solo_prefill_chunk_cap();
+    if (mode == EvalMode::Prefill && (tf_count > impl_->max_logit_rows || tf_count > chunk_cap)) {
+        std::fprintf(stderr, "[glimmer][eval_ext] Prefill mode requires tf_count (%d) <= min(max_logit_rows=%d, chunk_cap=%d)\n",
+                     tf_count, impl_->max_logit_rows, chunk_cap);
         return false;
     }
     if (mode == EvalMode::Batch4 && (!impl_->paged_batch_active || impl_->parallel_slots < 4)) {
@@ -9230,6 +9307,12 @@ bool GlimmerEngine::eval_teacher_forced_ext(
     }
     for (int i = 0; i < tf_count; ++i) {
         if (cont_ids[static_cast<size_t>(i)] < 0 || cont_ids[static_cast<size_t>(i)] >= vocab) return false;
+    }
+    if (mode == EvalMode::Batch4 && companion_prompt_ids != nullptr && !companion_prompt_ids->empty()) {
+        if (static_cast<int>(companion_prompt_ids->size()) + tf_count > impl_->max_ctx) return false;
+        for (int32_t id : *companion_prompt_ids) {
+            if (id < 0 || id >= vocab) return false;
+        }
     }
 
     std::ofstream f32_out;
@@ -9256,6 +9339,20 @@ bool GlimmerEngine::eval_teacher_forced_ext(
     } else {
         impl_->release_solo_paged_slot0();
     }
+    struct EvalExtCleanup {
+        Impl* imp;
+        ~EvalExtCleanup() {
+            imp->logit_tail_n = 1;
+            if (imp->paged_batch_active) {
+                for (int s = 0; s < imp->parallel_slots; ++s) {
+                    imp->drop_slot_completely(s, /*sync_release=*/true);
+                }
+            } else {
+                imp->release_solo_paged_slot0();
+            }
+            imp->invalidate_cache();
+        }
+    } eval_cleanup{impl_.get()};
     impl_->target_swa_oldest = 0;
     impl_->draft_kv_oldest = 0;
     impl_->draft_kv_valid_from = 0;
@@ -9336,8 +9433,6 @@ bool GlimmerEngine::eval_teacher_forced_ext(
             out_top_logits[base + static_cast<size_t>(k)] = heap[static_cast<size_t>(k)].val;
         }
     };
-
-    const int chunk_cap = impl_->solo_prefill_chunk_cap();
 
     if (mode == EvalMode::Decode1) {
         for (int off = 0; off < n_prompt; off += chunk_cap) {
@@ -9471,14 +9566,6 @@ bool GlimmerEngine::eval_teacher_forced_ext(
         }
     }
 
-    if (impl_->paged_batch_active) {
-        for (int s = 0; s < impl_->parallel_slots; ++s) {
-            impl_->drop_slot_completely(s, /*sync_release=*/true);
-        }
-    } else {
-        impl_->release_solo_paged_slot0();
-    }
-    impl_->invalidate_cache();
     if (f32_out.is_open()) {
         f32_out.flush();
         if (!f32_out.good()) return false;
@@ -9789,6 +9876,10 @@ std::vector<int32_t> GlimmerEngine::generate(
     }
 
     const double t_dec_start = now_sec();
+    if (!impl_->spec_trace_path.empty()) {
+        std::ofstream trunc_tr(impl_->spec_trace_path, std::ios::trunc);
+    }
+    int prof_matched_rounds = 0;
     if (impl_->prof_ops && !impl_->prof_prefill && impl_->model.num_gpus == 1) {
         for (auto& s : impl_->op_stats) s = {};
         for (auto& s : impl_->qtype_stats) s = {};
@@ -9841,6 +9932,7 @@ std::vector<int32_t> GlimmerEngine::generate(
         if (suffix_active) impl_->suffix.commit(1, &tok, -1);
         ++stats.rounds;
         if (on_delta && !on_delta({tok})) return false;
+        if (impl_->prof_ops_active && impl_->prof_t_matches(1)) ++prof_matched_rounds;
         return true;
     }
 ;
@@ -9980,6 +10072,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                 }
             }
             if (from_suffix) stats.suffix_accepted += accepted;
+            if (impl_->prof_ops_active && impl_->prof_t_matches(W)) ++prof_matched_rounds;
 
             if (dumping_trace && W <= Impl::kMaxDraft && !verified.empty()) {
                 auto& tw = impl_->ws[0];
@@ -9989,10 +10082,13 @@ std::vector<int32_t> GlimmerEngine::generate(
                 GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                 constexpr int kSplits = 8;
                 // Ensure w.topk_part holds exact Top-64 partials for all W rows.
-                if (!(impl_->verify_split_top64 && opts.top_k > 0 && opts.top_k <= 64 && opts.top_k < vocab)) {
+                if (!(impl_->verify_split_top64 && opts.top_k == 64 && opts.top_k < vocab)) {
                     kernels::k_top64_s1<<<dim3(kSplits, static_cast<unsigned>(W)), 256, 0, tw.stream>>>(
                         tw.logits, tw.topk_part, vocab, 64, kSplits);
                 }
+                const SuffixPeekResult sp_hint = (!from_suffix && suffix_active)
+                                                     ? impl_->suffix.peek_hint(tok, 15, 2, 1)
+                                                     : sp;
                 std::vector<kernels::DraftCand> h_part(static_cast<size_t>(W) * kSplits * 64u);
                 GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_part.data(), tw.topk_part,
                                                    h_part.size() * sizeof(kernels::DraftCand),
@@ -10038,10 +10134,10 @@ std::vector<int32_t> GlimmerEngine::generate(
                 tr << "{\"round\":" << stats.rounds << ",\"pos\":" << pos << ",\"anchor\":" << tok
                    << ",\"accepted\":" << accepted << ",\"verified\":" << verified[static_cast<size_t>(accepted)]
                    << ",\"from_suffix\":" << (from_suffix ? "true" : "false")
-                   << ",\"suf_match\":" << sp.matched_ctx_len << ",\"suf_len\":" << sp.draft_len
+                   << ",\"suf_match\":" << sp_hint.matched_ctx_len << ",\"suf_len\":" << sp_hint.draft_len
                    << ",\"suf_toks\":[";
-                const int s_lim = std::min(16, sp.draft_len);
-                for (int i = 0; i < s_lim; ++i) { if (i) tr << ','; tr << sp.draft_tokens[static_cast<size_t>(i)]; }
+                const int s_lim = std::min(16, sp_hint.draft_len);
+                for (int i = 0; i < s_lim; ++i) { if (i) tr << ','; tr << sp_hint.draft_tokens[static_cast<size_t>(i)]; }
                 tr << "],\"draft_ids\":[";
                 for (int i = 0; i < W; ++i) { if (i) tr << ','; tr << draft_ids[static_cast<size_t>(i)]; }
                 tr << "],\"target_top64\":[";
@@ -10284,14 +10380,15 @@ std::vector<int32_t> GlimmerEngine::generate(
                       : 0.0;
 
     if (did_prof_ops && stats.rounds > 1) {
-        const double r = static_cast<double>(stats.rounds - 1);
+        const double r = static_cast<double>(std::max(1, prof_matched_rounds));
+        const double r_all = static_cast<double>(stats.rounds - 1);
         static const char* kCatNames[12] = {
             "qkvg", "attn", "wo", "ffn_gu", "ffn_dn", "lm_head",
             "misc", "df_body", "df_lm", "df_sel", "pf_deq", "pf_gemm"};
         double sum_ms = 0.0;
-        std::fprintf(stderr, "[PROF_OPS] T=%d rounds=%.0f lm_head_qt=%d wall_ms/r=%.3f\n",
-                     impl_->prof_op_t_filter, r, impl_->model.output_weight.qtype,
-                     stats.decode_s * 1000.0 / r);
+        std::fprintf(stderr, "[PROF_OPS] T=%d matched_rounds=%.0f/%.0f lm_head_qt=%d wall_ms/r=%.3f\n",
+                     impl_->prof_op_t_filter, r, r_all, impl_->model.output_weight.qtype,
+                     stats.decode_s * 1000.0 / r_all);
         for (int i = 0; i < 12; ++i) {
             const auto& s = impl_->op_stats[i];
             if (s.calls == 0) continue;
