@@ -1623,7 +1623,7 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_prefill_gqa16_wmma_w16(
 // ALL 6 KV formats (0..5), and optional fused attn_gate epilogue (attn_gate != nullptr).
 // Key improvements vs legacy v1:
 //   - Q_WAVES=16, K_TILE=32: 4x fewer KV reads on solo global & ALL 39 SWA layers, 4x fewer barriers (1/32 keys vs 2/16 keys)!
-//   - Double-buffered LDS (49.0 KiB -> 2 WGs/WGP = 32 waves/WGP in 128 KiB RDNA3 WGP LDS): overlaps KV global loads with 32 WMMAs!
+//   - Double-buffered LDS (49.0 KiB static LDS; 1 WG/WGP = 16 waves/WGP under RDNA3 208-253 VGPR ceiling): overlaps KV global loads with 32 WMMAs!
 //   - Packed ds_write_b32 for s_vt (halves V LDS stores), LPT reverse causal block scheduling, exact -INFINITY mask & SWA skip!
 template <int KV_FMT, bool IS_PAGED, bool IS_SWA>
 __global__ void __launch_bounds__(512) k_hip_flash_prefill_gqa16_wmma_v2(
@@ -2392,7 +2392,8 @@ inline bool launch_paged_flash_prefill_wmma(
     int sw_win, int swa_cap, float scale, hipStream_t stream) {
     if (!strata::glimmer::hip_wmma::device_has_wmma() ||
         head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 ||
-        T < 16 || slot < 0 || pos0 < 0) {
+        T < 16 || slot < 0 || pos0 < 0 ||
+        (swa_cap <= 0 && (d_page_tables == nullptr || page_size <= 0 || max_pages_per_slot <= 0))) {
         return false;
     }
     const int sw_mask = (swa_cap <= 0) ? -1 : (((swa_cap & (swa_cap - 1)) == 0) ? (swa_cap - 1) : 0);
@@ -2408,7 +2409,7 @@ inline bool launch_paged_flash_prefill_wmma(
                     d_page_tables, max_pages_per_slot, page_size,
                     T, n_head, n_kv, sw_win, swa_cap, sw_mask, scale, stream);
             }
-        } else if (page_size > 0 && max_pages_per_slot > 0) {
+        } else if (d_page_tables != nullptr && page_size > 0 && max_pages_per_slot > 0) {
             return detail::dispatch_flash_prefill_v2_impl<true, false>(
                 kv_fmt, q, cache_k, cache_v, attn_gate, out, nullptr, slot, pos0,
                 d_page_tables, max_pages_per_slot, page_size,

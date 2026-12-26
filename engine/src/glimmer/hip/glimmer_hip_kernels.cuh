@@ -646,8 +646,12 @@ __device__ __forceinline__ float attn_exp2(float x, bool fast_ex2) {
     return exp2f(x);
 }
 
-__global__ void k_set_int(int* dst, int val) { *dst = val; }
-__global__ void k_add_int(int* dst, int delta) { *dst += delta; }
+__global__ void k_set_int(int* dst, int val) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *dst = val;
+}
+__global__ void k_add_int(int* dst, int delta) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *dst += delta;
+}
 
 // Fills contiguous paged prefill metadata (d_slot_ids[i] = slot, d_slot_pos[i] = pos0 + i) directly on GPU,
 // eliminating two unpinned host-to-device cudaMemcpyAsync calls per prefill chunk.

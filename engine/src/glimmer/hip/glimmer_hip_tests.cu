@@ -5300,6 +5300,19 @@ void test_hip_phase4_gates() {
     }
 }
 
+struct ScopedHipPtr {
+    void* p = nullptr;
+    ScopedHipPtr() = default;
+    ScopedHipPtr(const ScopedHipPtr&) = delete;
+    ScopedHipPtr& operator=(const ScopedHipPtr&) = delete;
+    ~ScopedHipPtr() { if (p) (void)hipFree(p); }
+    bool alloc(size_t bytes) {
+        if (p) { (void)hipFree(p); p = nullptr; }
+        return hipMalloc(&p, bytes) == hipSuccess;
+    }
+    template <typename T> T* as() const { return static_cast<T*>(p); }
+};
+
 void test_hip_phase5_gates() {
     using namespace strata::glimmer::kernels;
     if (!strata::glimmer::hip_wmma::device_has_wmma()) {
@@ -5463,9 +5476,9 @@ void test_hip_phase5_gates() {
         };
 
         auto cpu_attn_ref = [&](const std::vector<float>& k_deq, const std::vector<float>& v_deq,
-                                int pos0, int win, bool use_gate) -> std::vector<float> {
-            std::vector<float> ref(static_cast<size_t>(T) * n_head * D, 0.0f);
-            for (int r = 0; r < T; ++r) {
+                                int pos0, int win, bool use_gate, int t_len = T) -> std::vector<float> {
+            std::vector<float> ref(static_cast<size_t>(t_len) * n_head * D, 0.0f);
+            for (int r = 0; r < t_len; ++r) {
                 const int abs_p = pos0 + r;
                 const int ks = (win > 0) ? std::max(0, abs_p - win + 1) : 0;
                 for (int h = 0; h < n_head; ++h) {
@@ -5501,13 +5514,12 @@ void test_hip_phase5_gates() {
             return ref;
         };
 
-        float *d_q = nullptr, *d_g = nullptr, *d_out = nullptr;
-        int *d_pos = nullptr, *d_pt = nullptr;
-        CHECK_TRUE(hipMalloc(&d_q, h_q.size() * 4) == hipSuccess &&
-                   hipMalloc(&d_g, h_g.size() * 4) == hipSuccess &&
-                   hipMalloc(&d_out, h_q.size() * 4) == hipSuccess &&
-                   hipMalloc(&d_pos, 4) == hipSuccess &&
-                   hipMalloc(&d_pt, h_pt.size() * 4) == hipSuccess, "p5 fa2 malloc");
+        ScopedHipPtr b_q, b_g, b_out, b_pos, b_pt;
+        CHECK_TRUE(b_q.alloc(h_q.size() * 4) && b_g.alloc(h_g.size() * 4) &&
+                   b_out.alloc(h_q.size() * 4) && b_pos.alloc(4) && b_pt.alloc(h_pt.size() * 4),
+                   "p5 fa2 malloc");
+        float *d_q = b_q.as<float>(), *d_g = b_g.as<float>(), *d_out = b_out.as<float>();
+        int *d_pos = b_pos.as<int>(), *d_pt = b_pt.as<int>();
         (void)hipMemcpy(d_q, h_q.data(), h_q.size() * 4, hipMemcpyHostToDevice);
         (void)hipMemcpy(d_g, h_g.data(), h_g.size() * 4, hipMemcpyHostToDevice);
         (void)hipMemcpy(d_pt, h_pt.data(), h_pt.size() * 4, hipMemcpyHostToDevice);
@@ -5526,7 +5538,7 @@ void test_hip_phase5_gates() {
                                  cv_lin.data() + static_cast<size_t>(kp) * rb,
                                  v_deq.data() + static_cast<size_t>(kp) * n_kv * D);
             }
-            // Build paged global pool (shuffled pages), solo SWA ring (cap=96), and paged SWA pool (3 slots x 96)!
+            // Build paged global pool (shuffled pages), solo SWA ring (cap=120), and paged SWA pool (3 slots x 120)!
             std::vector<uint8_t> ck_pg(static_cast<size_t>(total_phys_pages) * page_size * rb, 0);
             std::vector<uint8_t> cv_pg(static_cast<size_t>(total_phys_pages) * page_size * rb, 0);
             for (int kp = 0; kp < total_g_pos; ++kp) {
@@ -5551,12 +5563,13 @@ void test_hip_phase5_gates() {
                 std::memcpy(cv_pswa.data() + poff, cv_lin.data() + static_cast<size_t>(kp) * rb, rb);
             }
 
-            uint8_t *d_ck = nullptr, *d_cv = nullptr;
+            ScopedHipPtr b_ck, b_cv;
             const size_t max_b = std::max({ck_lin.size(), ck_pg.size(), ck_pswa.size()});
-            CHECK_TRUE(hipMalloc(&d_ck, max_b) == hipSuccess && hipMalloc(&d_cv, max_b) == hipSuccess, "p5 fa2 kv malloc");
+            CHECK_TRUE(b_ck.alloc(max_b) && b_cv.alloc(max_b), "p5 fa2 kv malloc");
+            uint8_t *d_ck = b_ck.as<uint8_t>(), *d_cv = b_cv.as<uint8_t>();
 
             auto verify_ref = [&](const std::vector<float>& ref, const char* tag) {
-                (void)hipMemcpy(h_out.data(), d_out, h_out.size() * 4, hipMemcpyDeviceToHost);
+                (void)hipMemcpy(h_out.data(), d_out, ref.size() * 4, hipMemcpyDeviceToHost);
                 double max_err = 0.0;
                 for (size_t i = 0; i < ref.size(); ++i) {
                     CHECK_TRUE(std::isfinite(h_out[i]), std::string("p5 fa2 non-finite ") + tag);
@@ -5587,7 +5600,7 @@ void test_hip_phase5_gates() {
             CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 fa2 sync a2");
             verify_ref(ref_g_g, "solo_g_gate");
 
-            // (b) Solo contiguous SWA wrap (non-pow2 swa_cap=96, sw_mask=0, fused gate)
+            // (b) Solo contiguous SWA wrap (non-pow2 swa_cap=120, sw_mask=0, fused gate)
             (void)hipMemcpy(d_ck, ck_swa.data(), ck_swa.size(), hipMemcpyHostToDevice);
             (void)hipMemcpy(d_cv, cv_swa.data(), cv_swa.size(), hipMemcpyHostToDevice);
             (void)hipMemcpy(d_pos, &pos0_s, 4, hipMemcpyHostToDevice);
@@ -5606,7 +5619,7 @@ void test_hip_phase5_gates() {
             CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 fa2 sync c");
             verify_ref(ref_g_g, "paged_g");
 
-            // (d) Paged SWA wrap (test_slot=2, non-pow2 swa_cap=96, sw_mask=0, fused gate)
+            // (d) Paged SWA wrap (test_slot=2, non-pow2 swa_cap=120, sw_mask=0, fused gate)
             (void)hipMemcpy(d_ck, ck_pswa.data(), ck_pswa.size(), hipMemcpyHostToDevice);
             (void)hipMemcpy(d_cv, cv_pswa.data(), cv_pswa.size(), hipMemcpyHostToDevice);
             CHECK_TRUE((strata::glimmer::hip_fa::detail::dispatch_flash_prefill_v2_impl<true, true>(
@@ -5615,12 +5628,106 @@ void test_hip_phase5_gates() {
             CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 fa2 sync d");
             verify_ref(ref_s_g, "paged_swa_wrap");
 
-            (void)hipFree(d_ck); (void)hipFree(d_cv);
+            // (e) On fmt==0 (FP16), exercise public launchers, pos0_hint/out_fused_gate_done, pow2 SWA,
+            //     pos0=0 / T=16 / T=17, invalid shapes, phys_page=-1 / OOB page, and masked Inf/NaN V rows!
+            if (fmt == 0) {
+                // Invalid shape rejections on public launchers:
+                bool fg = true;
+                CHECK_TRUE(!strata::glimmer::hip_fa::launch_flash_prefill_wmma(
+                    0, d_q, d_ck, d_cv, d_out, d_pos, 15, n_head, n_kv, D, 0, 0, scale, nullptr, d_g, &fg, 0),
+                    "p5 launcher reject T=15");
+                CHECK_TRUE(!fg, "p5 launcher fg cleared on reject");
+                CHECK_TRUE(!strata::glimmer::hip_fa::launch_flash_prefill_wmma(
+                    0, d_q, d_ck, d_cv, d_out, d_pos, 16, n_head, n_kv, 64, 0, 0, scale, nullptr),
+                    "p5 launcher reject D=64");
+                CHECK_TRUE(!strata::glimmer::hip_fa::launch_flash_prefill_wmma(
+                    0, d_q, d_ck, d_cv, d_out, d_pos, 16, n_head, 0, D, 0, 0, scale, nullptr),
+                    "p5 launcher reject n_kv=0");
+                CHECK_TRUE(!strata::glimmer::hip_fa::launch_flash_prefill_wmma(
+                    0, d_q, d_ck, d_cv, d_out, d_pos, 16, 16, n_kv, D, 0, 0, scale, nullptr),
+                    "p5 launcher reject gqa!=16");
+                CHECK_TRUE(!strata::glimmer::hip_fa::launch_paged_flash_prefill_wmma(
+                    0, d_q, d_ck, d_cv, d_g, d_out, -1, 0, d_pt, max_pages, page_size,
+                    16, n_head, n_kv, D, 0, 0, scale, nullptr), "p5 paged launcher reject slot=-1");
+                CHECK_TRUE(!strata::glimmer::hip_fa::launch_paged_flash_prefill_wmma(
+                    0, d_q, d_ck, d_cv, d_g, d_out, 0, -1, d_pt, max_pages, page_size,
+                    16, n_head, n_kv, D, 0, 0, scale, nullptr), "p5 paged launcher reject pos0=-1");
+                CHECK_TRUE(!strata::glimmer::hip_fa::launch_paged_flash_prefill_wmma(
+                    0, d_q, d_ck, d_cv, d_g, d_out, 0, 0, nullptr, max_pages, page_size,
+                    16, n_head, n_kv, D, 0, 0, scale, nullptr), "p5 paged launcher reject null pt");
+
+                // Public launch_flash_prefill_wmma global + fused gate + pos0=0, T=16 & T=17 + masked NaN/Inf in V!
+                const int pos0_zero = 0;
+                (void)hipMemcpy(d_pos, &pos0_zero, 4, hipMemcpyHostToDevice);
+                std::vector<uint8_t> cv_nan = cv_lin;
+                // Put NaN (0x7E00) and +Inf (0x7C00) in rows 17..31 (strictly masked for T=16/17 causal rows 0..16)!
+                for (int kp = 17; kp < 32; ++kp) {
+                    auto* vp = reinterpret_cast<uint16_t*>(cv_nan.data() + static_cast<size_t>(kp) * rb);
+                    for (int i = 0; i < n_kv * D; ++i) vp[i] = (i & 1) ? 0x7E00u : 0x7C00u;
+                }
+                (void)hipMemcpy(d_ck, ck_lin.data(), ck_lin.size(), hipMemcpyHostToDevice);
+                (void)hipMemcpy(d_cv, cv_nan.data(), cv_nan.size(), hipMemcpyHostToDevice);
+                for (int t_edge : {16, 17}) {
+                    fg = false;
+                    CHECK_TRUE(strata::glimmer::hip_fa::launch_flash_prefill_wmma(
+                        0, d_q, d_ck, d_cv, d_out, d_pos, t_edge, n_head, n_kv, D,
+                        0, 0, scale, nullptr, d_g, &fg, 0), "p5 solo launcher global edge");
+                    CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 solo launcher global sync");
+                    const auto ref_e = cpu_attn_ref(k_deq, v_deq, 0, 0, fg, t_edge);
+                    verify_ref(ref_e, "solo_launcher_pos0_nanv");
+                }
+
+                // Public launch_flash_prefill_wmma SWA pos0_hint gating (pos0_hint=-1 vs pos0_hint=0 <= sw_win):
+                constexpr int pow2_cap = 128;
+                std::vector<uint8_t> ck_pow2(static_cast<size_t>(pow2_cap) * rb, 0);
+                std::vector<uint8_t> cv_pow2(static_cast<size_t>(pow2_cap) * rb, 0);
+                for (int kp = 0; kp < 17; ++kp) {
+                    std::memcpy(ck_pow2.data() + static_cast<size_t>(kp) * rb, ck_lin.data() + static_cast<size_t>(kp) * rb, rb);
+                    std::memcpy(cv_pow2.data() + static_cast<size_t>(kp) * rb, cv_lin.data() + static_cast<size_t>(kp) * rb, rb);
+                }
+                (void)hipMemcpy(d_ck, ck_pow2.data(), ck_pow2.size(), hipMemcpyHostToDevice);
+                (void)hipMemcpy(d_cv, cv_pow2.data(), cv_pow2.size(), hipMemcpyHostToDevice);
+                fg = false;
+                CHECK_TRUE(strata::glimmer::hip_fa::launch_flash_prefill_wmma(
+                    0, d_q, d_ck, d_cv, d_out, d_pos, 17, n_head, n_kv, D,
+                    sw_win, pow2_cap, scale, nullptr, d_g, &fg, 0), "p5 solo launcher pow2 swa hint0");
+                CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 solo launcher pow2 swa sync0");
+                verify_ref(cpu_attn_ref(k_deq, v_deq, 0, sw_win, fg, 17), "solo_pow2_swa_hint0");
+
+                bool fg_nohint = true;
+                CHECK_TRUE(strata::glimmer::hip_fa::launch_flash_prefill_wmma(
+                    0, d_q, d_ck, d_cv, d_out, d_pos, 17, n_head, n_kv, D,
+                    sw_win, pow2_cap, scale, nullptr, d_g, &fg_nohint, -1), "p5 solo launcher swa nohint");
+                CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 solo launcher swa nohint sync");
+                verify_ref(cpu_attn_ref(k_deq, v_deq, 0, sw_win, fg_nohint, 17), "solo_pow2_swa_nohint");
+
+                // Public launch_paged_flash_prefill_wmma global + pow2 SWA + unmapped phys_page=-1/OOB bounds check:
+                (void)hipMemcpy(d_ck, ck_pg.data(), ck_pg.size(), hipMemcpyHostToDevice);
+                (void)hipMemcpy(d_cv, cv_pg.data(), cv_pg.size(), hipMemcpyHostToDevice);
+                CHECK_TRUE(strata::glimmer::hip_fa::launch_paged_flash_prefill_wmma(
+                    0, d_q, d_ck, d_cv, d_g, d_out, test_slot, pos0_g, d_pt, max_pages, page_size,
+                    T, n_head, n_kv, D, 0, 0, scale, nullptr), "p5 paged launcher global");
+                CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 paged launcher global sync");
+                verify_ref(ref_g_g, "paged_launcher_global");
+
+                // Unmapped page (-1) & OOB p_idx >= max_pages must produce finite outputs without faulting:
+                std::vector<int> h_pt_holes(static_cast<size_t>(n_slots) * max_pages, -1);
+                h_pt_holes[test_slot * max_pages + 0] = 9; // page 1..3 unmapped (-1)
+                (void)hipMemcpy(d_pt, h_pt_holes.data(), h_pt_holes.size() * 4, hipMemcpyHostToDevice);
+                CHECK_TRUE(strata::glimmer::hip_fa::launch_paged_flash_prefill_wmma(
+                    0, d_q, d_ck, d_cv, d_g, d_out, test_slot, 64, d_pt, 1 /* max_pages=1 -> p_idx=1 OOB */, page_size,
+                    16, n_head, n_kv, D, 0, 0, scale, nullptr), "p5 paged launcher holes/oob");
+                CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 paged launcher holes sync");
+                (void)hipMemcpy(h_out.data(), d_out, static_cast<size_t>(16) * n_head * D * 4, hipMemcpyDeviceToHost);
+                for (size_t i = 0; i < static_cast<size_t>(16) * n_head * D; ++i) {
+                    CHECK_TRUE(std::isfinite(h_out[i]), "p5 paged holes non-finite");
+                }
+                (void)hipMemcpy(d_pt, h_pt.data(), h_pt.size() * 4, hipMemcpyHostToDevice);
+            }
         }
-        (void)hipFree(d_q); (void)hipFree(d_g); (void)hipFree(d_out); (void)hipFree(d_pos); (void)hipFree(d_pt);
     }
 
-    // 3b) Long-context (T=1024, pos0=4096) FA2_v2 vs FA2_v1 parity for BOTH Global Q4_1 AND SWA Q8_0 (sw_win=2048, cap=3072)!
+    // 2) Long-context (T=1024, pos0=4096 & odd pos0=1343) FA2_v2 vs FA2_v1 parity for Global Q4_1 & SWA Q8_0 (sw_win=2048, cap=3072)!
     {
         constexpr int T = 1024, n_head = 32, n_kv = 2, D = 128, pos0 = 4096, sw_win = 2048, swa_cap = 3072;
         const float scale = 1.0f / std::sqrt(static_cast<float>(D));
@@ -5633,7 +5740,6 @@ void test_hip_phase5_gates() {
         const size_t rb_q80 = static_cast<size_t>(n_kv * D) + (static_cast<size_t>(n_kv * D) / 32u) * 2u;
         std::vector<uint8_t> gk(static_cast<size_t>(tot_g) * rb_q41), gv(static_cast<size_t>(tot_g) * rb_q41);
         std::vector<uint8_t> sk(static_cast<size_t>(swa_cap) * rb_q80), sv(static_cast<size_t>(swa_cap) * rb_q80);
-        // Fill valid Q4_1 / Q8_0 random blocks (small finite FP16 scales ~0.05)
         for (int p = 0; p < tot_g; ++p) {
             for (int b = 0; b < (n_kv * D) / 32; ++b) {
                 uint8_t* bk = gk.data() + static_cast<size_t>(p) * rb_q41 + b * 20;
@@ -5654,18 +5760,18 @@ void test_hip_phase5_gates() {
                 std::memcpy(rv + n_kv * D + b * 2, &d16, 2);
             }
         }
-        float *dq = nullptr, *do1 = nullptr, *do2 = nullptr;
-        uint8_t *dck = nullptr, *dcv = nullptr;
-        int* dpos = nullptr;
-        CHECK_TRUE(hipMalloc(&dq, hq.size() * 4) == hipSuccess && hipMalloc(&do1, hq.size() * 4) == hipSuccess &&
-                   hipMalloc(&do2, hq.size() * 4) == hipSuccess && hipMalloc(&dpos, 4) == hipSuccess &&
-                   hipMalloc(&dck, std::max(gk.size(), sk.size())) == hipSuccess &&
-                   hipMalloc(&dcv, std::max(gv.size(), sv.size())) == hipSuccess, "p5 long fa2 malloc");
+        ScopedHipPtr bq, bo1, bo2, bck, bcv, bpos;
+        CHECK_TRUE(bq.alloc(hq.size() * 4) && bo1.alloc(hq.size() * 4) && bo2.alloc(hq.size() * 4) &&
+                   bpos.alloc(4) && bck.alloc(std::max(gk.size(), sk.size())) && bcv.alloc(std::max(gv.size(), sv.size())),
+                   "p5 long fa2 malloc");
+        float *dq = bq.as<float>(), *do1 = bo1.as<float>(), *do2 = bo2.as<float>();
+        uint8_t *dck = bck.as<uint8_t>(), *dcv = bcv.as<uint8_t>();
+        int* dpos = bpos.as<int>();
         (void)hipMemcpy(dq, hq.data(), hq.size() * 4, hipMemcpyHostToDevice);
         (void)hipMemcpy(dpos, &pos0, 4, hipMemcpyHostToDevice);
         std::vector<float> ho1(hq.size()), ho2(hq.size());
 
-        // Test 1: Global Q4_1 (pos0=4096, T=1024)
+        // Test 2a: Global Q4_1 (pos0=4096, T=1024)
         (void)hipMemcpy(dck, gk.data(), gk.size(), hipMemcpyHostToDevice);
         (void)hipMemcpy(dcv, gv.data(), gv.size(), hipMemcpyHostToDevice);
         strata::glimmer::hip_fa::detail::k_hip_flash_prefill_gqa16_wmma<4><<<dim3((T + 3) / 4, n_kv), 128>>>(
@@ -5681,7 +5787,7 @@ void test_hip_phase5_gates() {
             eg = std::max(eg, static_cast<double>(std::fabs(ho1[idx] - ho2[idx])));
         }
 
-        // Test 1b: Odd pos0=1343, T=1024 Global Q4_1 AND pos0=1024, T=319 SWA Q8_0 (exact f12_swa_wrap_2304 prefill shapes!)
+        // Test 2b: Odd pos0=1343, T=1024 Global Q4_1 AND pos0=1024, T=319 SWA Q8_0 (f12_swa_wrap_2304 shapes!)
         double eo = 0.0, ec1 = 0.0;
         {
             const int pos_odd = 1343;
@@ -5719,7 +5825,7 @@ void test_hip_phase5_gates() {
             (void)hipMemcpy(dpos, &pos0, 4, hipMemcpyHostToDevice);
         }
 
-        // Test 2: SWA Q8_0 (pos0=4096, T=1024, sw_win=2048, swa_cap=3072)
+        // Test 2c: SWA Q8_0 (pos0=4096, T=1024, sw_win=2048, swa_cap=3072)
         (void)hipMemcpy(dck, sk.data(), sk.size(), hipMemcpyHostToDevice);
         (void)hipMemcpy(dcv, sv.data(), sv.size(), hipMemcpyHostToDevice);
         strata::glimmer::hip_fa::detail::k_hip_flash_prefill_gqa16_wmma<1><<<dim3((T + 3) / 4, n_kv), 128>>>(
@@ -5737,20 +5843,19 @@ void test_hip_phase5_gates() {
         CHECK_TRUE(eg == 0.0 && eo <= 1e-6 && ec1 == 0.0 && es < 5e-5,
                    "p5 long FA2_v2 mismatch eg=" + std::to_string(eg) + " eo=" + std::to_string(eo) +
                    " ec1=" + std::to_string(ec1) + " es=" + std::to_string(es));
-        (void)hipFree(dq); (void)hipFree(do1); (void)hipFree(do2); (void)hipFree(dck); (void)hipFree(dcv); (void)hipFree(dpos);
     }
 
-    // 4) k_fill_paged_prefill_meta & k_add_int parity
+    // 3) k_fill_paged_prefill_meta & k_add_int parity (incl. multi-thread safety guard on k_add_int)
     {
         constexpr int T = 300;
-        int32_t *d_s = nullptr, *d_p = nullptr;
-        int* d_i = nullptr;
-        CHECK_TRUE(hipMalloc(&d_s, T * 4) == hipSuccess && hipMalloc(&d_p, T * 4) == hipSuccess &&
-                   hipMalloc(&d_i, 4) == hipSuccess, "p5 meta malloc");
+        ScopedHipPtr bs, bp, bi;
+        CHECK_TRUE(bs.alloc(T * 4) && bp.alloc(T * 4) && bi.alloc(4), "p5 meta malloc");
+        int32_t *d_s = bs.as<int32_t>(), *d_p = bp.as<int32_t>();
+        int* d_i = bi.as<int>();
         k_fill_paged_prefill_meta<<<(T + 255) / 256, 256>>>(d_s, d_p, 3, 4096, T);
-        k_set_int<<<1, 1>>>(d_i, 100);
-        k_add_int<<<1, 1>>>(d_i, 52);
-        k_add_int<<<1, 1>>>(d_i, -52);
+        k_set_int<<<1, 32>>>(d_i, 100);
+        k_add_int<<<1, 32>>>(d_i, 52);
+        k_add_int<<<1, 32>>>(d_i, -52);
         CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 meta sync");
         std::vector<int32_t> hs(T), hp(T);
         int hi = 0;
@@ -5761,70 +5866,129 @@ void test_hip_phase5_gates() {
             CHECK_TRUE(hs[i] == 3 && hp[i] == 4096 + i, "p5 fill_paged_prefill_meta mismatch");
         }
         CHECK_TRUE(hi == 100, "p5 k_add_int roundtrip mismatch");
-        (void)hipFree(d_s); (void)hipFree(d_p); (void)hipFree(d_i);
     }
 
-    // 5) k_gather_embed_unit_rmsnorm_f32 0-ULP parity vs CPU double dequant_embeddings_to_f32 (BF16, n_embd=6656, T=90, incl. outlier)
+    // 4) k_gather_embed_unit_rmsnorm_f32<true> 0-ULP parity across ALL 4 qtypes (F32=0, F16=1, Q8_0=8, BF16=30),
+    //    n_embd=6656 (smem) & n_embd=8448 (>8192 global fallback), OOB token IDs (-1, V), and all-zero row!
     {
-        constexpr int T = 90, H = 6656, V = 256;
         constexpr float eps = 1e-5f;
         std::mt19937 grng(20260509u);
         std::uniform_real_distribution<float> gd(-0.25f, 0.25f);
-        std::vector<uint16_t> h_bf16(static_cast<size_t>(V) * H);
-        for (size_t i = 0; i < h_bf16.size(); ++i) {
-            float v = gd(grng);
-            if ((i % H) == 2400) v = 1.625f; // realistic Glimmer outlier channel (~25.2 after unit RMSNorm)
-            uint32_t u = 0;
-            std::memcpy(&u, &v, 4);
-            h_bf16[i] = static_cast<uint16_t>(u >> 16);
-        }
-        std::vector<int32_t> h_ids(T);
-        for (int t = 0; t < T; ++t) h_ids[t] = (t * 37 + 13) % V;
-        std::vector<float> ref(static_cast<size_t>(T) * H, 0.0f);
-        for (int t = 0; t < T; ++t) {
-            const uint16_t* row = h_bf16.data() + static_cast<size_t>(h_ids[t]) * H;
-            float* out = ref.data() + static_cast<size_t>(t) * H;
-            double sum = 0.0;
-            for (int c = 0; c < H; ++c) {
-                uint32_t u = static_cast<uint32_t>(row[c]) << 16;
-                float v = 0.0f;
-                std::memcpy(&v, &u, 4);
-                out[c] = v;
-                sum += static_cast<double>(v) * v;
+
+        auto run_gemb_case = [&](int qtype, int H, int V, bool check_f32_fast) {
+            std::vector<int32_t> h_ids = {0, 1, 2, 7, -1, V, 3}; // row 0 = all-zero, rows 4..5 = OOB!
+            const int T = static_cast<int>(h_ids.size());
+            std::vector<float> src_f32(static_cast<size_t>(V) * H, 0.0f);
+            for (int v = 1; v < V; ++v) {
+                for (int c = 0; c < H; ++c) {
+                    float val = gd(grng);
+                    if (c == 2400) val = 1.625f; // realistic Glimmer outlier channel
+                    src_f32[static_cast<size_t>(v) * H + c] = val;
+                }
             }
-            const float inv = 1.0f / std::sqrt(static_cast<float>(sum / H) + eps);
-            for (int c = 0; c < H; ++c) out[c] *= inv;
-        }
-        uint16_t* d_tab = nullptr;
-        int32_t* d_ids = nullptr;
-        float* d_out = nullptr;
-        CHECK_TRUE(hipMalloc(&d_tab, h_bf16.size() * 2) == hipSuccess &&
-                   hipMalloc(&d_ids, T * 4) == hipSuccess &&
-                   hipMalloc(&d_out, ref.size() * 4) == hipSuccess, "p5 gemb malloc");
-        (void)hipMemcpy(d_tab, h_bf16.data(), h_bf16.size() * 2, hipMemcpyHostToDevice);
-        (void)hipMemcpy(d_ids, h_ids.data(), T * 4, hipMemcpyHostToDevice);
-        launch_gather_embed_f32(d_tab, 30, d_ids, d_out, T, H, V, nullptr, /*rms_norm=*/true, eps, /*exact_f64=*/true);
-        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 gemb sync");
-        std::vector<float> got(ref.size());
-        (void)hipMemcpy(got.data(), d_out, got.size() * 4, hipMemcpyDeviceToHost);
-        double max_e = 0.0;
-        for (size_t i = 0; i < ref.size(); ++i) {
-            max_e = std::max(max_e, std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i])));
-        }
-        CHECK_TRUE(max_e == 0.0, "p5 gemb BF16 0-ULP mismatch err=" + std::to_string(max_e));
-        // Also verify fast FP32 path (exact_f64=false) stays within 1e-5!
-        launch_gather_embed_f32(d_tab, 30, d_ids, d_out, T, H, V, nullptr, /*rms_norm=*/true, eps, /*exact_f64=*/false);
-        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 gemb f32 sync");
-        (void)hipMemcpy(got.data(), d_out, got.size() * 4, hipMemcpyDeviceToHost);
-        double max_e32 = 0.0;
-        for (size_t i = 0; i < ref.size(); ++i) {
-            max_e32 = std::max(max_e32, std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i])));
-        }
-        CHECK_TRUE(max_e32 < 1e-5, "p5 gemb BF16 f32 mismatch err=" + std::to_string(max_e32));
-        (void)hipFree(d_tab); (void)hipFree(d_ids); (void)hipFree(d_out);
+
+            std::vector<uint8_t> raw_tab;
+            std::vector<float> deq_tab(src_f32.size(), 0.0f);
+            if (qtype == 0) {
+                raw_tab.resize(src_f32.size() * 4u);
+                std::memcpy(raw_tab.data(), src_f32.data(), raw_tab.size());
+                deq_tab = src_f32;
+            } else if (qtype == 1) {
+                raw_tab.resize(src_f32.size() * 2u);
+                auto* hp = reinterpret_cast<__half*>(raw_tab.data());
+                for (size_t i = 0; i < src_f32.size(); ++i) {
+                    hp[i] = __float2half(src_f32[i]);
+                    deq_tab[i] = __half2float(hp[i]);
+                }
+            } else if (qtype == 30) {
+                raw_tab.resize(src_f32.size() * 2u);
+                auto* bp = reinterpret_cast<uint16_t*>(raw_tab.data());
+                for (size_t i = 0; i < src_f32.size(); ++i) {
+                    uint32_t u = 0;
+                    std::memcpy(&u, &src_f32[i], 4);
+                    bp[i] = static_cast<uint16_t>(u >> 16);
+                    u = static_cast<uint32_t>(bp[i]) << 16;
+                    std::memcpy(&deq_tab[i], &u, 4);
+                }
+            } else { // Q8_0 (qtype == 8)
+                const int n_blks = H / 32;
+                const size_t row_b = static_cast<size_t>(n_blks) * 34u;
+                raw_tab.assign(static_cast<size_t>(V) * row_b, 0u);
+                for (int v = 0; v < V; ++v) {
+                    for (int b = 0; b < n_blks; ++b) {
+                        uint8_t* blk = raw_tab.data() + static_cast<size_t>(v) * row_b + static_cast<size_t>(b) * 34u;
+                        const float* s = src_f32.data() + static_cast<size_t>(v) * H + b * 32;
+                        float* d_out_r = deq_tab.data() + static_cast<size_t>(v) * H + b * 32;
+                        float amax = 0.0f;
+                        for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(s[j]));
+                        const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+                        const uint16_t du = __half_as_ushort(__float2half(d));
+                        blk[0] = static_cast<uint8_t>(du & 0xFFu);
+                        blk[1] = static_cast<uint8_t>(du >> 8);
+                        const float dh = __half2float(__ushort_as_half(du));
+                        const float id = (dh > 0.0f) ? (1.0f / dh) : 0.0f;
+                        for (int j = 0; j < 32; ++j) {
+                            const int q = std::clamp(static_cast<int>(std::lrintf(s[j] * id)), -127, 127);
+                            blk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(q));
+                            d_out_r[j] = static_cast<float>(q) * dh;
+                        }
+                    }
+                }
+            }
+
+            std::vector<float> ref(static_cast<size_t>(T) * H, 0.0f);
+            for (int t = 0; t < T; ++t) {
+                const int tok = h_ids[t];
+                if (tok < 0 || tok >= V) continue; // OOB -> 0.0f
+                const float* row = deq_tab.data() + static_cast<size_t>(tok) * H;
+                float* out = ref.data() + static_cast<size_t>(t) * H;
+                double sum = 0.0;
+                for (int c = 0; c < H; ++c) {
+                    out[c] = row[c];
+                    sum += static_cast<double>(row[c]) * row[c];
+                }
+                const float sq = static_cast<float>(std::sqrt(static_cast<double>(static_cast<float>(sum / H) + eps)));
+                const float inv = static_cast<float>(1.0 / static_cast<double>(sq));
+                for (int c = 0; c < H; ++c) out[c] *= inv;
+            }
+
+            ScopedHipPtr b_tab, b_ids, b_out;
+            CHECK_TRUE(b_tab.alloc(raw_tab.size()) && b_ids.alloc(T * 4) && b_out.alloc(ref.size() * 4), "p5 gemb malloc");
+            (void)hipMemcpy(b_tab.p, raw_tab.data(), raw_tab.size(), hipMemcpyHostToDevice);
+            (void)hipMemcpy(b_ids.p, h_ids.data(), T * 4, hipMemcpyHostToDevice);
+            launch_gather_embed_f32(b_tab.p, qtype, b_ids.as<int32_t>(), b_out.as<float>(),
+                                    T, H, V, nullptr, /*rms_norm=*/true, eps, /*exact_f64=*/true);
+            CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 gemb sync");
+            std::vector<float> got(ref.size());
+            (void)hipMemcpy(got.data(), b_out.p, got.size() * 4, hipMemcpyDeviceToHost);
+            double max_e = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                CHECK_TRUE(std::isfinite(got[i]), "p5 gemb non-finite");
+                max_e = std::max(max_e, std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i])));
+            }
+            CHECK_TRUE(max_e == 0.0, "p5 gemb 0-ULP mismatch qtype=" + std::to_string(qtype) +
+                       " H=" + std::to_string(H) + " err=" + std::to_string(max_e));
+            if (check_f32_fast) {
+                launch_gather_embed_f32(b_tab.p, qtype, b_ids.as<int32_t>(), b_out.as<float>(),
+                                        T, H, V, nullptr, /*rms_norm=*/true, eps, /*exact_f64=*/false);
+                CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p5 gemb f32 sync");
+                (void)hipMemcpy(got.data(), b_out.p, got.size() * 4, hipMemcpyDeviceToHost);
+                double max_e32 = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    max_e32 = std::max(max_e32, std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i])));
+                }
+                CHECK_TRUE(max_e32 < 1e-5, "p5 gemb f32 mismatch err=" + std::to_string(max_e32));
+            }
+        };
+
+        run_gemb_case(30, 6656, 16, true);   // BF16 smem + fast f32
+        run_gemb_case(8,  6656, 16, false);  // Q8_0 smem
+        run_gemb_case(1,  6656, 16, false);  // F16  smem
+        run_gemb_case(0,  6656, 16, false);  // F32  smem
+        run_gemb_case(30, 8448, 16, false);  // BF16 > 8192 global fallback (use_smem=false)
     }
 
-    std::printf("[PASS] test_hip_phase5_gates (FA2_v2 6-fmt solo/paged global/SWA-wrap/gate T=53 worst_err=%.2e + paged_prefill_meta + k_add_int + gemb_f64 0-ULP)\n",
+    std::printf("[PASS] test_hip_phase5_gates (FA2_v2 6-fmt solo/paged global/SWA-wrap/pow2/launchers/holes/NaN-V worst_err=%.2e + paged_prefill_meta + k_add_int + gemb_f64 4-qtype+8448+OOB 0-ULP)\n",
                 worst_fa_err);
 }
 
