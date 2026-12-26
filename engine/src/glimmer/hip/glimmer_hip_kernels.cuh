@@ -5579,9 +5579,19 @@ struct LeviathanSmem {
 
 // Phase 4A: Online Full-Information DFlash temp_scale Calibration (exact Rao-Blackwellized E[accept] = sum min(p, q_theta)).
 static constexpr int kOnlineCalN = 8;
-__device__ __constant__ inline float kOnlineCalScales[kOnlineCalN] = {
-    0.45f, 0.58f, 0.70f, 0.85f, 1.00f, 1.15f, 1.35f, 1.60f
-};
+__host__ __device__ __forceinline__ constexpr float online_cal_scale(int k) noexcept {
+    switch (k) {
+        case 0: return 0.45f;
+        case 1: return 0.58f;
+        case 2: return 0.70f;
+        case 3: return 0.85f;
+        case 4: return 1.00f;
+        case 5: return 1.15f;
+        case 6: return 1.35f;
+        case 7: return 1.60f;
+        default: return 1.00f;
+    }
+}
 
 __device__ __forceinline__ void eval_online_cal_top64(
     const LeviathanSmem& sm,
@@ -5592,7 +5602,8 @@ __device__ __forceinline__ void eval_online_cal_top64(
     int vocab, float* __restrict__ out_row) {
     const int tid = static_cast<int>(threadIdx.x);
     if (!valid_draft || cand_scores == nullptr || cand_row < 0 ||
-        inv_temp <= 0.0f || n_keep <= 0 || inv_z <= 0.0f) {
+        !(inv_temp > 0.0f && isfinite(inv_temp)) || n_keep <= 0 ||
+        !(inv_z > 0.0f && isfinite(inv_z))) {
         if (tid < kOnlineCalN) out_row[tid] = -1.0f;
         return;
     }
@@ -5613,7 +5624,7 @@ __device__ __forceinline__ void eval_online_cal_top64(
     }
     __syncthreads();
     if (tid < kOnlineCalN) {
-        const float theta = kOnlineCalScales[tid];
+        const float theta = online_cal_scale(tid);
         const float inv_t_k = inv_temp / theta;
         float max_s = -INFINITY;
         int argmax_c = -1;
@@ -5622,7 +5633,7 @@ __device__ __forceinline__ void eval_online_cal_top64(
         for (int c = 0; c < 16; ++c) {
             const int32_t cid = sm.s_q_id[c];
             const float sc = s_sc[c];
-            if (cid >= 0 && cid < vocab && isfinite(sc)) {
+            if (cid >= 0 && cid < vocab && !isnan(sc)) {
                 if (argmax_c < 0 || sc > max_s || (sc == max_s && cid < argmax_id)) {
                     max_s = sc;
                     argmax_c = c;
@@ -5630,8 +5641,13 @@ __device__ __forceinline__ void eval_online_cal_top64(
                 }
             }
         }
-        if (argmax_c < 0 || !isfinite(max_s)) {
+        if (argmax_c < 0 || max_s == -INFINITY) {
             out_row[tid] = -1.0f;
+            return;
+        }
+        if (!isfinite(max_s)) {
+            // +INFINITY score: matches select_cand16_step one-hot fallback on lowest-ID argmax_c.
+            out_row[tid] = fminf(s_tgt_p[argmax_c], 1.0f);
             return;
         }
         const float min_cut = (min_p > 0.0f) ? (max_s + logf(min_p) / inv_t_k) : -INFINITY;
@@ -6755,7 +6771,7 @@ __global__ void __launch_bounds__(32) k_batch_zs_knapsack_scatter(
     __shared__ int32_t s_tok[16];
     __shared__ int32_t s_sid[16];
     __shared__ int32_t s_spos[16];
-    __shared__ alignas(8) uint8_t s_prm_raw[16 * sizeof(BatchSpecVerifyParam)];
+    __shared__ alignas(BatchSpecVerifyParam) uint8_t s_prm_raw[16 * sizeof(BatchSpecVerifyParam)];
     BatchSpecVerifyParam* s_prm = reinterpret_cast<BatchSpecVerifyParam*>(s_prm_raw);
     __shared__ int32_t s_gs[12];
     __shared__ int32_t s_gp[12];
@@ -6795,7 +6811,7 @@ __global__ void __launch_bounds__(32) k_batch_zs_knapsack_scatter(
         }
     }
     s_h[t] = h_val;
-    __syncwarp();
+    hip_dev::lds_barrier();
 
     if (t == 0) {
         for (int b = 0; b < B_df; ++b) {
@@ -6892,7 +6908,7 @@ __global__ void __launch_bounds__(32) k_batch_zs_knapsack_scatter(
             s_gl[g] = 0;
         }
     }
-    __syncwarp();
+    hip_dev::lds_barrier();
 
     if (t < 16) {
         d_tok_ids[t] = s_tok[t];
