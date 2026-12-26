@@ -5577,13 +5577,126 @@ struct LeviathanSmem {
     float s_prob[64];
 };
 
+// Phase 4A: Online Full-Information DFlash temp_scale Calibration (exact Rao-Blackwellized E[accept] = sum min(p, q_theta)).
+static constexpr int kOnlineCalN = 8;
+__device__ __constant__ inline float kOnlineCalScales[kOnlineCalN] = {
+    0.45f, 0.58f, 0.70f, 0.85f, 1.00f, 1.15f, 1.35f, 1.60f
+};
+
+__device__ __forceinline__ void eval_online_cal_top64(
+    const LeviathanSmem& sm,
+    int n_keep, float inv_z,
+    float s_tgt_p[16], float s_sc[16],
+    bool valid_draft, float inv_temp, float top_p, float min_p,
+    const float* __restrict__ cand_scores, int cand_row,
+    int vocab, float* __restrict__ out_row) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (!valid_draft || cand_scores == nullptr || cand_row < 0 ||
+        inv_temp <= 0.0f || n_keep <= 0 || inv_z <= 0.0f) {
+        if (tid < kOnlineCalN) out_row[tid] = -1.0f;
+        return;
+    }
+    if (tid < 16) {
+        const int32_t cid = sm.s_q_id[tid];
+        float tp = 0.0f;
+        if (cid >= 0 && cid < vocab) {
+#pragma unroll 1
+            for (int j = 0; j < n_keep; ++j) {
+                if (sm.s_wtop[0][j].id == cid) {
+                    tp = sm.s_prob[j] * inv_z;
+                    break;
+                }
+            }
+        }
+        s_tgt_p[tid] = tp;
+        s_sc[tid] = cand_scores[static_cast<size_t>(cand_row) * 16u + static_cast<size_t>(tid)];
+    }
+    __syncthreads();
+    if (tid < kOnlineCalN) {
+        const float theta = kOnlineCalScales[tid];
+        const float inv_t_k = inv_temp / theta;
+        float max_s = -INFINITY;
+        int argmax_c = -1;
+        int argmax_id = 0x7fffffff;
+#pragma unroll
+        for (int c = 0; c < 16; ++c) {
+            const int32_t cid = sm.s_q_id[c];
+            const float sc = s_sc[c];
+            if (cid >= 0 && cid < vocab && isfinite(sc)) {
+                if (argmax_c < 0 || sc > max_s || (sc == max_s && cid < argmax_id)) {
+                    max_s = sc;
+                    argmax_c = c;
+                    argmax_id = cid;
+                }
+            }
+        }
+        if (argmax_c < 0 || !isfinite(max_s)) {
+            out_row[tid] = -1.0f;
+            return;
+        }
+        const float min_cut = (min_p > 0.0f) ? (max_s + logf(min_p) / inv_t_k) : -INFINITY;
+        float w[16];
+        float tot_w = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 16; ++c) {
+            const int32_t cid = sm.s_q_id[c];
+            const float sc = s_sc[c];
+            const bool ok = (cid >= 0 && cid < vocab && isfinite(sc) && (sc >= min_cut || c == argmax_c));
+            const float wc = ok ? safe_logit_weight_f(sc, max_s, inv_t_k) : 0.0f;
+            w[c] = wc;
+            tot_w += wc;
+        }
+        if (top_p > 0.0f && top_p < 1.0f && tot_w > 0.0f) {
+            uint8_t ord[16];
+#pragma unroll
+            for (int c = 0; c < 16; ++c) ord[c] = static_cast<uint8_t>(c);
+#pragma unroll 1
+            for (int i = 1; i < 16; ++i) {
+                const uint8_t key = ord[i];
+                const float kw = w[key];
+                int j = i - 1;
+                while (j >= 0 && (w[ord[j]] < kw || (w[ord[j]] == kw && ord[j] > key))) {
+                    ord[j + 1] = ord[j];
+                    --j;
+                }
+                ord[j + 1] = key;
+            }
+            float cum = 0.0f;
+            const float cut = top_p * tot_w;
+#pragma unroll 1
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t idx = ord[j];
+                const float wj = w[idx];
+                const bool keep = (j == 0) || (wj > 0.0f && cum < cut);
+                cum += wj;
+                if (!keep) w[idx] = 0.0f;
+            }
+        }
+        float z = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 16; ++c) z += w[c];
+        float overlap = 0.0f;
+        if (z > 0.0f) {
+            const float inv_zk = 1.0f / z;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                overlap += fminf(s_tgt_p[c], w[c] * inv_zk);
+            }
+        } else {
+            overlap = fminf(s_tgt_p[argmax_c], 1.0f);
+        }
+        out_row[tid] = overlap;
+    }
+}
+
 __device__ __forceinline__ void verify_or_sample_leviathan_top64_finish(
     LeviathanSmem& sm,
     int row, bool has_draft, int32_t draft_x,
     int32_t* __restrict__ out_ids,
     int32_t* __restrict__ out_accept,
     int vocab, float inv_temp, int top_k, float top_p, float min_p,
-    uint64_t seed, uint32_t step_idx) {
+    uint64_t seed, uint32_t step_idx,
+    int* out_n_keep = nullptr, float* out_inv_z = nullptr) {
     auto& s_q_id = sm.s_q_id;
     auto& s_q_val = sm.s_q_val;
     auto& s_wtop = sm.s_wtop;
@@ -5630,6 +5743,8 @@ __device__ __forceinline__ void verify_or_sample_leviathan_top64_finish(
     }
     const double z_d = exact_weight_to_double(z);
     const double inv_z = (z_d > 0.0) ? (1.0 / z_d) : 0.0;
+    if (out_n_keep) *out_n_keep = n_keep;
+    if (out_inv_z)  *out_inv_z  = static_cast<float>(inv_z);
 
     const uint4 r4 = philox4x32_10(
         make_uint4(static_cast<uint32_t>(row), step_idx, 0u, 0u),
@@ -6327,8 +6442,14 @@ __global__ void __launch_bounds__(256) k_verify_leviathan_s2(
     int32_t* __restrict__ out_ids,          // [count]
     int32_t* __restrict__ out_accept,       // [count] or nullptr
     int vocab, float inv_temp, int top_k, float top_p, float min_p,
-    uint64_t seed, uint32_t step_idx, int splits) {
+    uint64_t seed, uint32_t step_idx, int splits,
+    const float* __restrict__ cand_scores = nullptr, // [15, 16] optional post-bilinear scores for online calibration
+    float* __restrict__ out_cal_acc = nullptr) {     // [count * 8] optional expected acceptance per temp_scale
     __shared__ LeviathanSmem sm;
+    __shared__ int s_cal_nkeep;
+    __shared__ float s_cal_invz;
+    __shared__ float s_cal_tgt_p[16];
+    __shared__ float s_cal_sc[16];
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const bool solo_suffix_onehot = (draft_ids != nullptr && cand_ids == nullptr && cand_q == nullptr &&
@@ -6351,9 +6472,21 @@ __global__ void __launch_bounds__(256) k_verify_leviathan_s2(
     }
     merge_split_top64(part, row, top_k, splits, sm.s_wtop);
     if (tid == 0) {
+        s_cal_nkeep = 0;
+        s_cal_invz = 0.0f;
         verify_or_sample_leviathan_top64_finish(
             sm, row, has_draft, draft_x, out_ids, out_accept,
-            vocab, inv_temp, top_k, top_p, min_p, seed, step_idx);
+            vocab, inv_temp, top_k, top_p, min_p, seed, step_idx,
+            out_cal_acc ? &s_cal_nkeep : nullptr,
+            out_cal_acc ? &s_cal_invz : nullptr);
+    }
+    if (out_cal_acc != nullptr) {
+        __syncthreads();
+        eval_online_cal_top64(
+            sm, s_cal_nkeep, s_cal_invz, s_cal_tgt_p, s_cal_sc,
+            solo_multi_mode, inv_temp, top_p, min_p,
+            cand_scores, solo_multi_mode ? row : -1,
+            vocab, out_cal_acc + static_cast<size_t>(row) * kOnlineCalN);
     }
 }
 
@@ -6434,8 +6567,14 @@ __global__ void __launch_bounds__(256) k_verify_batch_spec_gpu_s2(
     int vocab, uint32_t step_idx, int top_k, int splits,
     const DraftCand* __restrict__ cand_ids = nullptr,
     const float* __restrict__ cand_q = nullptr,
-    const uint32_t* __restrict__ d_step_idx = nullptr) {
+    const uint32_t* __restrict__ d_step_idx = nullptr,
+    const float* __restrict__ cand_scores = nullptr,
+    float* __restrict__ out_cal_acc = nullptr) {
     __shared__ LeviathanSmem sm;
+    __shared__ int s_cal_nkeep;
+    __shared__ float s_cal_invz;
+    __shared__ float s_cal_tgt_p[16];
+    __shared__ float s_cal_sc[16];
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const uint32_t eff_step = (d_step_idx != nullptr) ? (*d_step_idx) : step_idx;
@@ -6456,6 +6595,8 @@ __global__ void __launch_bounds__(256) k_verify_batch_spec_gpu_s2(
     }
     merge_split_top64(part, row, top_k, splits, sm.s_wtop);
     if (tid == 0) {
+        s_cal_nkeep = 0;
+        s_cal_invz = 0.0f;
         if (p.inv_temp <= 0.0f) {
             const int32_t winner = (sm.s_wtop[0][0].id >= 0 && sm.s_wtop[0][0].id < vocab &&
                                     !isnan(sm.s_wtop[0][0].score))
@@ -6466,12 +6607,22 @@ __global__ void __launch_bounds__(256) k_verify_batch_spec_gpu_s2(
         } else {
             verify_or_sample_leviathan_top64_finish(
                 sm, row, has_draft, p.draft_tok, out_ids, out_accept,
-                vocab, p.inv_temp, p.top_k, p.top_p, p.min_p, p.seed, eff_step);
+                vocab, p.inv_temp, p.top_k, p.top_p, p.min_p, p.seed, eff_step,
+                out_cal_acc ? &s_cal_nkeep : nullptr,
+                out_cal_acc ? &s_cal_invz : nullptr);
         }
+    }
+    if (out_cal_acc != nullptr) {
+        __syncthreads();
+        eval_online_cal_top64(
+            sm, s_cal_nkeep, s_cal_invz, s_cal_tgt_p, s_cal_sc,
+            batch_multi && (p.inv_temp > 0.0f), p.inv_temp, p.top_p, p.min_p,
+            cand_scores, p.cand_row,
+            vocab, out_cal_acc + static_cast<size_t>(row) * kOnlineCalN);
     }
 }
 
-// Phase 3B: Packed Batch-4 Zero-Sync Super-Graph metadata & GPU glue kernels (1 H2D + 1 Graph + 1 D2H + 1 Sync!).
+// Phase 3B + 4C: Packed Batch-4 Zero-Sync Super-Graph metadata & GPU glue kernels (1 H2D + 1 Graph + 1 D2H + 1 Sync!).
 struct BatchZeroSyncMeta {
     int32_t df_anchors[8];
     int32_t df_batch_slots[8];
@@ -6488,6 +6639,17 @@ struct BatchZeroSyncMeta {
     int32_t row_df_src[16];          // index in w.df_ids for d_tok_ids[r], or -1 -> -1
     int32_t row_draft_next_src[16];  // index in w.df_ids for spec_params[r].draft_tok, or -1 -> -1
     BatchSpecVerifyParam spec_params[16];
+    // Phase 4C: Unbiased GPU-side dynamic k_i knapsack inputs (used only by k_batch_zs_knapsack_scatter).
+    int32_t adapt_slot_id[8];
+    int32_t adapt_slot_pos0[8];
+    int32_t adapt_max_v[8];          // max pre-prepared V_b in [1, propose_k + 1]
+    int32_t adapt_use_stoch[8];      // 1 if slot uses stochastic multi-cand Leviathan, 0 if greedy
+    float   adapt_conf_inv_t[8];     // fallback softmax inv_temp for greedy confidence peak
+    BatchSpecVerifyParam adapt_slot_param[8]; // base verify param + pre-drawn RNG seed per slot
+    float   adapt_min_p;             // optional confidence cutoff (0.0f = fill full 16 budget)
+    int32_t propose_k;               // drafts proposed per slot (1..15)
+    int32_t adapt_grp_sz;            // 4 (w4) or 16 (w16)
+    int32_t adapt_uni_topk;          // fallback top_k for padded rows
     uint32_t step_idx;
     int32_t B_df;
     int32_t T_df;
@@ -6499,6 +6661,9 @@ struct BatchZeroSyncOut {
     int32_t tokens[16];
     int32_t accept[16];
     int32_t df_ids[32];
+    int32_t slot_v[8];               // Phase 4C: GPU-chosen V_b per slot (1..adapt_max_v[b])
+    int32_t slot_row0[8];            // Phase 4C: GPU-chosen starting row in [0..15]
+    float   cal_acc[16 * kOnlineCalN]; // Phase 4A: optional per-row expected acceptance across 8 temp_scales
 };
 
 __global__ void __launch_bounds__(32) k_unpack_batch_zs_meta(
@@ -6557,6 +6722,192 @@ __global__ void __launch_bounds__(32) k_scatter_df_to_batch_verify(
     }
 }
 
+// Phase 4C: Unbiased GPU-Side Dynamic k_i Knapsack & Verify Scatter (inside 1-sync BatchZeroSync super-graph!).
+// Priority P(b, d) = prod_{j=0..d} h(q_{b,j}) with h(q) in [0,1] depending strictly on the proposal distribution q
+// (NEVER on sampled token x_{b,d+1}) and strict lexicographic tie-breaking (P desc, d asc, b asc).
+// Proven mathematically 0-KLD exact across all slots and depths!
+// Launch: <<<1, 32>>> (1 Wave32, < 1 us).
+__global__ void __launch_bounds__(32) k_batch_zs_knapsack_scatter(
+    const BatchZeroSyncMeta* __restrict__ meta,
+    const int32_t* __restrict__ df_ids,
+    const float* __restrict__ df_cand_q,
+    const float* __restrict__ df_cand_scores,
+    int32_t* __restrict__ d_tok_ids,
+    int32_t* __restrict__ d_slot_ids,
+    int32_t* __restrict__ d_slot_pos,
+    int32_t* __restrict__ d_group_slots,
+    int32_t* __restrict__ d_group_pos0,
+    int32_t* __restrict__ d_group_row0,
+    int32_t* __restrict__ d_group_len,
+    BatchSpecVerifyParam* __restrict__ d_spec_params,
+    BatchZeroSyncOut* __restrict__ out) {
+    const int t = static_cast<int>(threadIdx.x);
+    const int B_df = min(max(meta->B_df, 0), 8);
+    const int propose_k = min(max(meta->propose_k, 0), 15);
+    const int K_tot = min(B_df * propose_k, 32);
+    const int n_ge = min(max(meta->n_groups_exec, 0), 12);
+    const int grp_sz = (meta->adapt_grp_sz == 16) ? 16 : 4;
+
+    __shared__ float s_h[32];
+    __shared__ float s_cum_p[8][15];
+    __shared__ int s_assigned[8];
+    __shared__ int s_max_d[8];
+    __shared__ int32_t s_tok[16];
+    __shared__ int32_t s_sid[16];
+    __shared__ int32_t s_spos[16];
+    __shared__ alignas(8) uint8_t s_prm_raw[16 * sizeof(BatchSpecVerifyParam)];
+    BatchSpecVerifyParam* s_prm = reinterpret_cast<BatchSpecVerifyParam*>(s_prm_raw);
+    __shared__ int32_t s_gs[12];
+    __shared__ int32_t s_gp[12];
+    __shared__ int32_t s_gr[12];
+    __shared__ int32_t s_gl[12];
+
+    float h_val = 0.0f;
+    if (t < K_tot && propose_k > 0) {
+        const int b = t / propose_k;
+        if (meta->adapt_use_stoch[b] != 0 && df_cand_q != nullptr) {
+            const float* qr = df_cand_q + static_cast<size_t>(t) * 16u;
+            float mx = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                const float qv = qr[c];
+                if (isfinite(qv)) mx = fmaxf(mx, qv);
+            }
+            h_val = fminf(fmaxf(mx, 0.0f), 1.0f);
+        } else if (df_cand_scores != nullptr) {
+            const float* sr = df_cand_scores + static_cast<size_t>(t) * 16u;
+            const float inv_t = (meta->adapt_conf_inv_t[b] > 0.0f) ? meta->adapt_conf_inv_t[b] : 1.0f;
+            float mx = -INFINITY;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                const float sc = sr[c];
+                if (isfinite(sc)) mx = fmaxf(mx, sc);
+            }
+            if (isfinite(mx)) {
+                float sum_e = 0.0f;
+#pragma unroll
+                for (int c = 0; c < 16; ++c) {
+                    const float sc = sr[c];
+                    if (isfinite(sc)) sum_e += safe_logit_weight_f(sc, mx, inv_t);
+                }
+                h_val = (sum_e > 0.0f) ? fminf(fmaxf(1.0f / sum_e, 0.0f), 1.0f) : 0.0f;
+            }
+        }
+    }
+    s_h[t] = h_val;
+    __syncwarp();
+
+    if (t == 0) {
+        for (int b = 0; b < B_df; ++b) {
+            s_assigned[b] = 0;
+            const int cap_v = max(1, min(meta->adapt_max_v[b], propose_k + 1));
+            s_max_d[b] = cap_v - 1;
+            float acc = 1.0f;
+            for (int d = 0; d < propose_k; ++d) {
+                const int idx = b * propose_k + d;
+                const float hd = (idx < 32) ? s_h[idx] : 0.0f;
+                acc *= hd;
+                s_cum_p[b][d] = acc;
+            }
+        }
+        int budget = max(0, 16 - B_df);
+        int cur_groups = B_df; // each slot starts with V=1 (1 group)
+        const float min_p = meta->adapt_min_p;
+        while (budget > 0) {
+            int best_b = -1;
+            int best_d = 99;
+            float best_p = -1.0f;
+            for (int b = 0; b < B_df; ++b) {
+                const int d = s_assigned[b];
+                if (d >= s_max_d[b]) continue;
+                const int cur_v = 1 + d;
+                const int add_g = ((cur_v % grp_sz) == 0) ? 1 : 0;
+                if (cur_groups + add_g > n_ge) continue;
+                const float p = s_cum_p[b][d];
+                if (min_p > 0.0f && p <= min_p) continue;
+                const bool better = (best_b < 0) || (p > best_p) ||
+                                    (p == best_p && (d < best_d || (d == best_d && b < best_b)));
+                if (better) {
+                    best_b = b;
+                    best_d = d;
+                    best_p = p;
+                }
+            }
+            if (best_b < 0) break;
+            const int cur_v = 1 + s_assigned[best_b];
+            if ((cur_v % grp_sz) == 0) ++cur_groups;
+            s_assigned[best_b] += 1;
+            --budget;
+        }
+
+        int cur_r = 0;
+        int cur_g = 0;
+        for (int b = 0; b < B_df; ++b) {
+            const int vb = 1 + s_assigned[b];
+            const int row0 = cur_r;
+            if (out != nullptr) {
+                out->slot_v[b] = vb;
+                out->slot_row0[b] = row0;
+            }
+            const int df_base = b * (propose_k + 1);
+            const int slot = meta->adapt_slot_id[b];
+            const int pos0 = meta->adapt_slot_pos0[b];
+            const BatchSpecVerifyParam bp = meta->adapt_slot_param[b];
+            const bool use_stoch = (meta->adapt_use_stoch[b] != 0);
+            for (int v = 0; v < vb && cur_r < 16; ++v) {
+                s_tok[cur_r] = df_ids[df_base + v];
+                s_sid[cur_r] = slot;
+                s_spos[cur_r] = pos0 + v;
+                BatchSpecVerifyParam pr = bp;
+                pr.draft_tok = (v < vb - 1) ? df_ids[df_base + v + 1] : -1;
+                pr.cand_row = (v < vb - 1 && use_stoch) ? (b * propose_k + v) : -1;
+                s_prm[cur_r] = pr;
+                ++cur_r;
+            }
+            for (int v0 = 0; v0 < vb && cur_g < n_ge; v0 += grp_sz) {
+                s_gs[cur_g] = slot;
+                s_gp[cur_g] = pos0 + v0;
+                s_gr[cur_g] = row0 + v0;
+                s_gl[cur_g] = min(grp_sz, vb - v0);
+                ++cur_g;
+            }
+        }
+        if (out != nullptr) {
+            for (int b = B_df; b < 8; ++b) {
+                out->slot_v[b] = 0;
+                out->slot_row0[b] = 0;
+            }
+        }
+        const int pad_topk = (meta->adapt_uni_topk > 0) ? meta->adapt_uni_topk : 1;
+        for (int r = cur_r; r < 16; ++r) {
+            s_tok[r] = -1;
+            s_sid[r] = -1;
+            s_spos[r] = -1;
+            s_prm[r] = BatchSpecVerifyParam{0.0f, 1.0f, 0.0f, pad_topk, -1, 0ULL, -1};
+        }
+        for (int g = cur_g; g < n_ge; ++g) {
+            s_gs[g] = -1;
+            s_gp[g] = -1;
+            s_gr[g] = 0;
+            s_gl[g] = 0;
+        }
+    }
+    __syncwarp();
+
+    if (t < 16) {
+        d_tok_ids[t] = s_tok[t];
+        d_slot_ids[t] = s_sid[t];
+        d_slot_pos[t] = s_spos[t];
+        d_spec_params[t] = s_prm[t];
+    }
+    if (t < n_ge) {
+        d_group_slots[t] = s_gs[t];
+        d_group_pos0[t]  = s_gp[t];
+        d_group_row0[t]  = s_gr[t];
+        d_group_len[t]   = s_gl[t];
+    }
+}
+
 __global__ void __launch_bounds__(32) k_pack_batch_zs_out(
     const BatchZeroSyncMeta* __restrict__ meta,
     const int32_t* __restrict__ out_ids,
@@ -6564,7 +6915,8 @@ __global__ void __launch_bounds__(32) k_pack_batch_zs_out(
     const BatchSpecVerifyParam* __restrict__ d_spec_params,
     const int32_t* __restrict__ df_ids,
     BatchZeroSyncOut* __restrict__ out,
-    bool compute_greedy_accept) {
+    bool compute_greedy_accept,
+    const float* __restrict__ d_cal_acc = nullptr) {
     const int i = static_cast<int>(threadIdx.x);
     if (i < 16) {
         const int32_t tok = out_ids[i];
@@ -6579,6 +6931,12 @@ __global__ void __launch_bounds__(32) k_pack_batch_zs_out(
     const int n_df = min(meta->n_df_ids, 32);
     if (i < n_df) {
         out->df_ids[i] = df_ids[i];
+    }
+    if (d_cal_acc != nullptr) {
+#pragma unroll
+        for (int j = i; j < 16 * kOnlineCalN; j += 32) {
+            out->cal_acc[j] = d_cal_acc[j];
+        }
     }
 }
 
@@ -7087,7 +7445,8 @@ __global__ void k_dflash_selector_chain15(
     const int32_t* GLIMMER_PDL_RESTRICT d_anchor,
     int rank, int vocab,
     const uint8_t* GLIMMER_PDL_RESTRICT cand_cnt = nullptr,
-    const DraftSampleState* __restrict__ d_sample = nullptr) {
+    const DraftSampleState* __restrict__ d_sample = nullptr,
+    float* __restrict__ out_cand_scores = nullptr) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     __shared__ float s_scores[2][16];
@@ -7161,6 +7520,9 @@ __global__ void k_dflash_selector_chain15(
         const bool l_real = (lane < 16) && (s_cand_real[buf][lane] != 0u);
         const float l_score = (lane < 16) ? s_scores[buf][lane] : -INFINITY;
         const int l_id = (lane < 16) ? s_cand_id[buf][lane] : 0;
+        if (warp == 0 && out_cand_scores != nullptr && lane < 16) {
+            out_cand_scores[r * 16 + lane] = l_real ? l_score : -INFINITY;
+        }
         const int32_t safe_win_id = select_cand16_step(
             l_real, l_score, l_id, r, vocab, warp, lane, st,
             out_cand_q ? (out_cand_q + r * 16) : nullptr);
@@ -7180,14 +7542,15 @@ inline void launch_dflash_selector_chain15(
     int rank, int vocab,
     const uint8_t* cand_cnt,
     cudaStream_t stream,
-    const DraftSampleState* d_sample = nullptr) {
+    const DraftSampleState* d_sample = nullptr,
+    float* out_cand_scores = nullptr) {
     pdl::launch(k_dflash_selector_chain15, dim3(1), dim3(512), 0, stream,
-                pred_cb, succ_cb, cand, gate, out_ids, out_cand_q, d_anchor, rank, vocab, cand_cnt, d_sample);
+                pred_cb, succ_cb, cand, gate, out_ids, out_cand_q, d_anchor, rank, vocab, cand_cnt, d_sample, out_cand_scores);
 }
 
 // Batched DFlash-2 rank-256 chain selector: B slots in parallel, offer_k steps each (1..15).
 // Grid: (B), Block: 512 (16 warps per slot). Writes out_ids[b * (offer_k + 1) + 0..offer_k]
-// and optional out_cand_q[(b * offer_k + r) * 16 + 0..15].
+// and optional out_cand_q[(b * offer_k + r) * 16 + 0..15] / out_cand_scores[(b * offer_k + r) * 16 + 0..15].
 __global__ void k_dflash_selector_chain_batched(
     const __nv_bfloat16* __restrict__ pred_cb,
     const __nv_bfloat16* __restrict__ succ_cb,
@@ -7198,7 +7561,8 @@ __global__ void k_dflash_selector_chain_batched(
     int offer_k, int rank, int vocab,
     const uint8_t* __restrict__ cand_cnt = nullptr,
     float* __restrict__ out_cand_q = nullptr,
-    const DraftSampleState* __restrict__ d_samples = nullptr) {
+    const DraftSampleState* __restrict__ d_samples = nullptr,
+    float* __restrict__ out_cand_scores = nullptr) {
     const int b = static_cast<int>(blockIdx.x);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -7270,6 +7634,9 @@ __global__ void k_dflash_selector_chain_batched(
         const bool l_real = (lane < 16) && (s_cand_real[buf][lane] != 0u);
         const float l_score = (lane < 16) ? s_scores[buf][lane] : -INFINITY;
         const int l_id = (lane < 16) ? s_cand_id[buf][lane] : 0;
+        if (warp == 0 && out_cand_scores != nullptr && lane < 16) {
+            out_cand_scores[gr * 16 + lane] = l_real ? l_score : -INFINITY;
+        }
         const int32_t safe_win_id = select_cand16_step(
             l_real, l_score, l_id, r, vocab, warp, lane, st,
             out_cand_q ? (out_cand_q + gr * 16) : nullptr);

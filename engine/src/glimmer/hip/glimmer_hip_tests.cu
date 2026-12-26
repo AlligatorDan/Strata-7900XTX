@@ -4463,6 +4463,576 @@ void test_hip_phase3_gates() {
     std::printf("[PASS] test_hip_phase3_gates (w16 solo+paged 6-fmt/wrap/partial/guards + parallel reduce 0-ULP/Q8_1/NaN-Inf/H1 + w32 QK solo/paged/null-q/nkv1/fallback + compact_to_q8_1 ties + BatchZeroSync 13-buf/d_step_idx)\n");
 }
 
+void test_hip_phase4_gates() {
+    using namespace strata::glimmer::kernels;
+
+    // 1) Online Full-Information Calibration (eval_online_cal_top64 in k_verify_leviathan_s2 & k_verify_batch_spec_gpu_s2):
+    //    Exact parity vs CPU FP64 across all 8 temp_scales (with top_p & min_p), -1.0f sentinel on greedy/no-draft rows,
+    //    AND 100% bit-exact out_ids/out_accept parity when out_cal_acc != nullptr vs nullptr!
+    {
+        constexpr int V = 256, kRows = 16, kRank = 16, kSplits = 4, kTopK = 64;
+        constexpr float kInvTemp = 1.0f, kTopP = 0.92f, kMinP = 0.02f;
+        const float cal_scales[kOnlineCalN] = {0.45f, 0.58f, 0.70f, 0.85f, 1.00f, 1.15f, 1.35f, 1.60f};
+
+        std::mt19937 rng(20260401u);
+        std::uniform_real_distribution<float> udist(-0.4f, 0.4f);
+        std::vector<__nv_bfloat16> h_pred(static_cast<size_t>(V) * kRank), h_succ(static_cast<size_t>(V) * kRank);
+        for (size_t i = 0; i < h_pred.size(); ++i) {
+            h_pred[i] = __float2bfloat16_rn(udist(rng));
+            h_succ[i] = __float2bfloat16_rn(udist(rng));
+        }
+        std::vector<float> h_gate(15u * kRank);
+        for (float& g : h_gate) g = udist(rng);
+        std::vector<DraftCand> h_dfc(15u * 16u);
+        std::vector<uint8_t> h_dfcnt(15u, 16u);
+        h_dfcnt[13] = 10u; // test partial candidate row (<16)
+        for (int r = 0; r < 15; ++r) {
+            for (int c = 0; c < 16; ++c) {
+                h_dfc[r * 16 + c] = DraftCand{3.2f - 0.17f * static_cast<float>(c) + 0.03f * static_cast<float>(r), (c + r * 3) % 48};
+            }
+        }
+        std::vector<float> h_logits(static_cast<size_t>(kRows) * V, -20.0f);
+        for (int r = 0; r < kRows; ++r) {
+            for (int i = 0; i < 48; ++i) {
+                h_logits[static_cast<size_t>(r) * V + i] = 3.5f - 0.12f * static_cast<float>(i) + 0.2f * std::sin(static_cast<float>(r * 7 + i));
+            }
+        }
+        const int32_t h_anchor = 5;
+        DraftSampleState h_st{99887766ULL, 11u, kInvTemp, kTopP, kMinP};
+
+        __nv_bfloat16 *d_pred = nullptr, *d_succ = nullptr;
+        float *d_gate = nullptr, *d_logits = nullptr, *d_candq = nullptr, *d_candsc = nullptr, *d_cal = nullptr;
+        DraftCand *d_dfc = nullptr, *d_part = nullptr;
+        uint8_t* d_dfcnt = nullptr;
+        int32_t *d_anchor = nullptr, *d_dfids = nullptr, *d_id0 = nullptr, *d_ac0 = nullptr, *d_id1 = nullptr, *d_ac1 = nullptr;
+        DraftSampleState* d_st = nullptr;
+        BatchSpecVerifyParam* d_bp = nullptr;
+        CHECK_TRUE(hipMalloc(&d_pred, h_pred.size() * 2) == hipSuccess && hipMalloc(&d_succ, h_succ.size() * 2) == hipSuccess &&
+                   hipMalloc(&d_gate, h_gate.size() * 4) == hipSuccess && hipMalloc(&d_logits, h_logits.size() * 4) == hipSuccess &&
+                   hipMalloc(&d_dfc, h_dfc.size() * sizeof(DraftCand)) == hipSuccess && hipMalloc(&d_dfcnt, 15) == hipSuccess &&
+                   hipMalloc(&d_candq, 15u * 16u * 4) == hipSuccess && hipMalloc(&d_candsc, 15u * 16u * 4) == hipSuccess &&
+                   hipMalloc(&d_cal, static_cast<size_t>(kRows) * kOnlineCalN * 4) == hipSuccess &&
+                   hipMalloc(&d_part, static_cast<size_t>(kRows) * kSplits * 64u * sizeof(DraftCand)) == hipSuccess &&
+                   hipMalloc(&d_anchor, 4) == hipSuccess && hipMalloc(&d_dfids, 16 * 4) == hipSuccess &&
+                   hipMalloc(&d_id0, kRows * 4) == hipSuccess && hipMalloc(&d_ac0, kRows * 4) == hipSuccess &&
+                   hipMalloc(&d_id1, kRows * 4) == hipSuccess && hipMalloc(&d_ac1, kRows * 4) == hipSuccess &&
+                   hipMalloc(&d_st, sizeof(DraftSampleState)) == hipSuccess &&
+                   hipMalloc(&d_bp, kRows * sizeof(BatchSpecVerifyParam)) == hipSuccess, "p4 cal malloc");
+        (void)hipMemcpy(d_pred, h_pred.data(), h_pred.size() * 2, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_succ, h_succ.data(), h_succ.size() * 2, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_gate, h_gate.data(), h_gate.size() * 4, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_logits, h_logits.data(), h_logits.size() * 4, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_dfc, h_dfc.data(), h_dfc.size() * sizeof(DraftCand), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_dfcnt, h_dfcnt.data(), 15, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_anchor, &h_anchor, 4, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_st, &h_st, sizeof(DraftSampleState), hipMemcpyHostToDevice);
+
+        launch_dflash_selector_chain15(d_pred, d_succ, d_dfc, d_gate, d_dfids, d_candq, d_anchor, kRank, V, d_dfcnt, nullptr, d_st, d_candsc);
+        k_top64_s1<<<dim3(kSplits, kRows), 256>>>(d_logits, d_part, V, kTopK, kSplits, 1.0f, 0.0f);
+        k_verify_leviathan_s2<<<kRows, 256>>>(d_part, d_dfids, d_dfc, d_candq, d_id0, d_ac0, V, kInvTemp, kTopK, kTopP, kMinP, 12345ULL, 7u, kSplits);
+        k_verify_leviathan_s2<<<kRows, 256>>>(d_part, d_dfids, d_dfc, d_candq, d_id1, d_ac1, V, kInvTemp, kTopK, kTopP, kMinP, 12345ULL, 7u, kSplits, d_candsc, d_cal);
+        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p4 solo cal sync");
+
+        std::vector<int32_t> id0(kRows), ac0(kRows), id1(kRows), ac1(kRows), dfids(16);
+        std::vector<float> h_candsc(15u * 16u), h_cal(static_cast<size_t>(kRows) * kOnlineCalN);
+        (void)hipMemcpy(id0.data(), d_id0, kRows * 4, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(ac0.data(), d_ac0, kRows * 4, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(id1.data(), d_id1, kRows * 4, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(ac1.data(), d_ac1, kRows * 4, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(dfids.data(), d_dfids, 16 * 4, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_candsc.data(), d_candsc, h_candsc.size() * 4, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_cal.data(), d_cal, h_cal.size() * 4, hipMemcpyDeviceToHost);
+        CHECK_TRUE(id0 == id1 && ac0 == ac1, "p4 solo cal altered verify out_ids/out_accept");
+        // Row 15 has no draft -> must emit -1.0f sentinel across all 8 scales!
+        for (int k = 0; k < kOnlineCalN; ++k) CHECK_TRUE(h_cal[15 * kOnlineCalN + k] == -1.0f, "p4 solo cal row15 sentinel");
+
+        // CPU FP64 exact reference for rows 0..14 across all 8 scales
+        auto cpu_cal_ref = [&](int r, int cand_r, int k) -> double {
+            std::vector<std::pair<double, int>> tc;
+            for (int i = 0; i < V; ++i) tc.push_back({static_cast<double>(h_logits[static_cast<size_t>(r) * V + i]), i});
+            std::sort(tc.begin(), tc.end(), [](const auto& a, const auto& b) {
+                return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+            });
+            tc.resize(kTopK);
+            const double rmx = tc[0].first;
+            const double mcut = rmx + std::log(static_cast<double>(kMinP)) / kInvTemp;
+            std::vector<double> pw(kTopK, 0.0);
+            int nk = 0;
+            double z = 0.0;
+            for (int j = 0; j < kTopK; ++j) {
+                if (j > 0 && tc[j].first < mcut) break;
+                pw[j] = std::exp((tc[j].first - rmx) * kInvTemp);
+                z += pw[j];
+                ++nk;
+            }
+            double cum = 0.0;
+            int kp = 0;
+            for (int j = 0; j < nk; ++j) {
+                cum += pw[j];
+                kp = j + 1;
+                if (cum >= static_cast<double>(kTopP) * z) break;
+            }
+            double z2 = 0.0;
+            for (int j = 0; j < kp; ++j) z2 += pw[j];
+            std::vector<double> p_tgt(V, 0.0);
+            for (int j = 0; j < kp; ++j) p_tgt[tc[j].second] = pw[j] / z2;
+
+            const double inv_tk = static_cast<double>(kInvTemp) / static_cast<double>(cal_scales[k]);
+            double smx = -1e30;
+            int arg_c = -1, arg_id = 0x7fffffff;
+            for (int c = 0; c < 16; ++c) {
+                const float sc = h_candsc[cand_r * 16 + c];
+                const int cid = h_dfc[cand_r * 16 + c].id;
+                if (cid >= 0 && cid < V && std::isfinite(sc)) {
+                    if (arg_c < 0 || sc > smx || (sc == smx && cid < arg_id)) { smx = sc; arg_c = c; arg_id = cid; }
+                }
+            }
+            const double qcut = smx + std::log(static_cast<double>(kMinP)) / inv_tk;
+            double qw[16]{}, qtot = 0.0;
+            for (int c = 0; c < 16; ++c) {
+                const float sc = h_candsc[cand_r * 16 + c];
+                const int cid = h_dfc[cand_r * 16 + c].id;
+                if (cid >= 0 && cid < V && std::isfinite(sc) && (sc >= qcut || c == arg_c)) {
+                    qw[c] = std::exp((static_cast<double>(sc) - smx) * inv_tk);
+                    qtot += qw[c];
+                }
+            }
+            std::vector<int> ord(16);
+            for (int c = 0; c < 16; ++c) ord[c] = c;
+            std::sort(ord.begin(), ord.end(), [&](int a, int b) { return (qw[a] > qw[b]) || (qw[a] == qw[b] && a < b); });
+            double qcum = 0.0;
+            for (int j = 0; j < 16; ++j) {
+                const int idx = ord[j];
+                const bool keep = (j == 0) || (qw[idx] > 0.0 && qcum < static_cast<double>(kTopP) * qtot);
+                qcum += qw[idx];
+                if (!keep) qw[idx] = 0.0;
+            }
+            double qz = 0.0;
+            for (int c = 0; c < 16; ++c) qz += qw[c];
+            double ov = 0.0;
+            for (int c = 0; c < 16; ++c) {
+                const int cid = h_dfc[cand_r * 16 + c].id;
+                if (cid >= 0 && cid < V) ov += std::min(p_tgt[cid], qz > 0.0 ? (qw[c] / qz) : (c == arg_c ? 1.0 : 0.0));
+            }
+            return ov;
+        };
+
+        double max_cal_err = 0.0;
+        for (int r = 0; r < 15; ++r) {
+            for (int k = 0; k < kOnlineCalN; ++k) {
+                const double ref = cpu_cal_ref(r, r, k);
+                const double got = static_cast<double>(h_cal[r * kOnlineCalN + k]);
+                CHECK_TRUE(got >= 0.0 && got <= 1.0001, "p4 solo cal out of [0,1]");
+                max_cal_err = std::max(max_cal_err, std::fabs(got - ref));
+            }
+        }
+        CHECK_TRUE(max_cal_err <= 2e-5, "p4 solo cal parity err=" + std::to_string(max_cal_err));
+
+        // Also test k_verify_batch_spec_gpu_s2 with mixed stochastic (rows 0..9), greedy (10..12), and no-draft (13..15)
+        std::vector<BatchSpecVerifyParam> h_bp(kRows);
+        for (int r = 0; r < kRows; ++r) {
+            const bool is_greedy = (r >= 10 && r <= 12);
+            const bool is_nodraft = (r >= 13);
+            h_bp[r] = BatchSpecVerifyParam{
+                is_greedy ? 0.0f : kInvTemp, kTopP, kMinP, kTopK,
+                is_nodraft ? -1 : dfids[std::min(r + 1, 15)],
+                54321ULL + r,
+                (is_greedy || is_nodraft) ? -1 : r};
+        }
+        (void)hipMemcpy(d_bp, h_bp.data(), kRows * sizeof(BatchSpecVerifyParam), hipMemcpyHostToDevice);
+        k_verify_batch_spec_gpu_s2<<<kRows, 256>>>(d_part, d_bp, d_id0, d_ac0, V, 7u, kTopK, kSplits, d_dfc, d_candq);
+        k_verify_batch_spec_gpu_s2<<<kRows, 256>>>(d_part, d_bp, d_id1, d_ac1, V, 7u, kTopK, kSplits, d_dfc, d_candq, nullptr, d_candsc, d_cal);
+        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p4 batch cal sync");
+        (void)hipMemcpy(id0.data(), d_id0, kRows * 4, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(ac0.data(), d_ac0, kRows * 4, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(id1.data(), d_id1, kRows * 4, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(ac1.data(), d_ac1, kRows * 4, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_cal.data(), d_cal, h_cal.size() * 4, hipMemcpyDeviceToHost);
+        CHECK_TRUE(id0 == id1 && ac0 == ac1, "p4 batch cal altered out_ids/out_accept");
+        for (int r = 0; r < kRows; ++r) {
+            for (int k = 0; k < kOnlineCalN; ++k) {
+                if (r >= 10) {
+                    CHECK_TRUE(h_cal[r * kOnlineCalN + k] == -1.0f, "p4 batch cal greedy/nodraft sentinel");
+                } else {
+                    const double ref = cpu_cal_ref(r, r, k);
+                    CHECK_TRUE(std::fabs(h_cal[r * kOnlineCalN + k] - ref) <= 2e-5, "p4 batch cal mismatch");
+                }
+            }
+        }
+        (void)hipFree(d_pred); (void)hipFree(d_succ); (void)hipFree(d_gate); (void)hipFree(d_logits);
+        (void)hipFree(d_dfc); (void)hipFree(d_dfcnt); (void)hipFree(d_candq); (void)hipFree(d_candsc);
+        (void)hipFree(d_cal); (void)hipFree(d_part); (void)hipFree(d_anchor); (void)hipFree(d_dfids);
+        (void)hipFree(d_id0); (void)hipFree(d_ac0); (void)hipFree(d_id1); (void)hipFree(d_ac1);
+        (void)hipFree(d_st); (void)hipFree(d_bp);
+    }
+
+    // 2) k_batch_zs_knapsack_scatter unit tests: heterogeneous confidence, h==1.0 strict (P desc, d asc, b asc) ties,
+    //    adapt_max_v cap + adapt_min_p cutoff + padded rows, AND B=2 w16 greedy df_cand_scores fallback!
+    {
+        BatchZeroSyncMeta* d_meta = nullptr;
+        BatchZeroSyncOut* d_out = nullptr;
+        int32_t *d_dfids = nullptr, *d_tok = nullptr, *d_sid = nullptr, *d_spos = nullptr;
+        int32_t *d_gs = nullptr, *d_gp = nullptr, *d_gr = nullptr, *d_gl = nullptr;
+        float *d_candq = nullptr, *d_candsc = nullptr;
+        BatchSpecVerifyParam* d_prm = nullptr;
+        CHECK_TRUE(hipMalloc(&d_meta, sizeof(BatchZeroSyncMeta)) == hipSuccess &&
+                   hipMalloc(&d_out, sizeof(BatchZeroSyncOut)) == hipSuccess &&
+                   hipMalloc(&d_dfids, 32 * 4) == hipSuccess && hipMalloc(&d_tok, 16 * 4) == hipSuccess &&
+                   hipMalloc(&d_sid, 16 * 4) == hipSuccess && hipMalloc(&d_spos, 16 * 4) == hipSuccess &&
+                   hipMalloc(&d_gs, 12 * 4) == hipSuccess && hipMalloc(&d_gp, 12 * 4) == hipSuccess &&
+                   hipMalloc(&d_gr, 12 * 4) == hipSuccess && hipMalloc(&d_gl, 12 * 4) == hipSuccess &&
+                   hipMalloc(&d_candq, 32u * 16u * 4) == hipSuccess && hipMalloc(&d_candsc, 32u * 16u * 4) == hipSuccess &&
+                   hipMalloc(&d_prm, 16 * sizeof(BatchSpecVerifyParam)) == hipSuccess, "p4 knap malloc");
+
+        auto run_knap = [&](const BatchZeroSyncMeta& hm, const std::vector<int32_t>& hdf,
+                            const std::vector<float>& hq, const std::vector<float>& hsc,
+                            BatchZeroSyncOut& ho, std::vector<int32_t>& gtok, std::vector<int32_t>& gsid,
+                            std::vector<int32_t>& gspos, std::vector<int32_t>& ggs, std::vector<int32_t>& ggl,
+                            std::vector<BatchSpecVerifyParam>& gprm) {
+            (void)hipMemcpy(d_meta, &hm, sizeof(hm), hipMemcpyHostToDevice);
+            (void)hipMemcpy(d_dfids, hdf.data(), hdf.size() * 4, hipMemcpyHostToDevice);
+            (void)hipMemcpy(d_candq, hq.data(), hq.size() * 4, hipMemcpyHostToDevice);
+            (void)hipMemcpy(d_candsc, hsc.data(), hsc.size() * 4, hipMemcpyHostToDevice);
+            k_batch_zs_knapsack_scatter<<<1, 32>>>(d_meta, d_dfids, d_candq, d_candsc,
+                                                   d_tok, d_sid, d_spos, d_gs, d_gp, d_gr, d_gl, d_prm, d_out);
+            CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p4 knap sync");
+            gtok.resize(16); gsid.resize(16); gspos.resize(16); ggs.resize(12); ggl.resize(12); gprm.resize(16);
+            (void)hipMemcpy(&ho, d_out, sizeof(ho), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(gtok.data(), d_tok, 16 * 4, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(gsid.data(), d_sid, 16 * 4, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(gspos.data(), d_spos, 16 * 4, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(ggs.data(), d_gs, 12 * 4, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(ggl.data(), d_gl, 12 * 4, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(gprm.data(), d_prm, 16 * sizeof(BatchSpecVerifyParam), hipMemcpyDeviceToHost);
+        };
+
+        std::vector<int32_t> hdf(32);
+        for (int i = 0; i < 32; ++i) hdf[i] = 1000 + i;
+        std::vector<float> hq(32u * 16u, 0.0f), hsc(32u * 16u, -INFINITY);
+        BatchZeroSyncOut ho{};
+        std::vector<int32_t> gtok, gsid, gspos, ggs, ggl;
+        std::vector<BatchSpecVerifyParam> gprm;
+
+        // Case A: B=4, propose_k=5: slots 0,1 easy (h=0.95), slots 2,3 hard (h=0.25) -> V={6,6,2,2}, 6 groups <= 8!
+        {
+            BatchZeroSyncMeta hm{};
+            hm.B_df = 4; hm.propose_k = 5; hm.n_groups_exec = 8; hm.adapt_grp_sz = 4; hm.adapt_uni_topk = 64; hm.adapt_min_p = 0.0f;
+            for (int b = 0; b < 4; ++b) {
+                hm.adapt_slot_id[b] = b; hm.adapt_slot_pos0[b] = 100 + b * 20; hm.adapt_max_v[b] = 6; hm.adapt_use_stoch[b] = 1;
+                hm.adapt_slot_param[b] = BatchSpecVerifyParam{1.0f, 0.95f, 0.0f, 64, -1, 777ULL + b, -1};
+                const float hb = (b < 2) ? 0.95f : 0.25f;
+                for (int d = 0; d < 5; ++d) {
+                    hq[(b * 5 + d) * 16 + 0] = hb;
+                    hq[(b * 5 + d) * 16 + 1] = 1.0f - hb;
+                }
+            }
+            run_knap(hm, hdf, hq, hsc, ho, gtok, gsid, gspos, ggs, ggl, gprm);
+            CHECK_TRUE(ho.slot_v[0] == 6 && ho.slot_v[1] == 6 && ho.slot_v[2] == 2 && ho.slot_v[3] == 2, "p4 knap Case A V");
+            CHECK_TRUE(ho.slot_row0[0] == 0 && ho.slot_row0[1] == 6 && ho.slot_row0[2] == 12 && ho.slot_row0[3] == 14, "p4 knap Case A row0");
+            // Check group layout: (0,4),(0,2),(1,4),(1,2),(2,2),(3,2),(-1,0),(-1,0)
+            CHECK_TRUE(ggs[0] == 0 && ggl[0] == 4 && ggs[1] == 0 && ggl[1] == 2 &&
+                       ggs[2] == 1 && ggl[2] == 4 && ggs[3] == 1 && ggl[3] == 2 &&
+                       ggs[4] == 2 && ggl[4] == 2 && ggs[5] == 3 && ggl[5] == 2 &&
+                       ggs[6] == -1 && ggl[6] == 0 && ggs[7] == -1 && ggl[7] == 0, "p4 knap Case A groups");
+            CHECK_TRUE(gtok[0] == hdf[0] && gprm[0].draft_tok == hdf[1] && gprm[0].cand_row == 0 &&
+                       gtok[5] == hdf[5] && gprm[5].draft_tok == -1 && gprm[5].cand_row == -1, "p4 knap Case A scatter");
+        }
+        // Case B: h==1.0 ties across ALL 4 slots -> strict (P desc, d asc, b asc) MUST assign balanced V={4,4,4,4}!
+        {
+            std::fill(hq.begin(), hq.end(), 0.0f);
+            BatchZeroSyncMeta hm{};
+            hm.B_df = 4; hm.propose_k = 5; hm.n_groups_exec = 8; hm.adapt_grp_sz = 4; hm.adapt_uni_topk = 64; hm.adapt_min_p = 0.0f;
+            for (int b = 0; b < 4; ++b) {
+                hm.adapt_slot_id[b] = b; hm.adapt_slot_pos0[b] = 50; hm.adapt_max_v[b] = 6; hm.adapt_use_stoch[b] = 1;
+                for (int d = 0; d < 5; ++d) hq[(b * 5 + d) * 16 + 0] = 1.0f;
+            }
+            run_knap(hm, hdf, hq, hsc, ho, gtok, gsid, gspos, ggs, ggl, gprm);
+            CHECK_TRUE(ho.slot_v[0] == 4 && ho.slot_v[1] == 4 && ho.slot_v[2] == 4 && ho.slot_v[3] == 4, "p4 knap Case B h==1 tie-break");
+        }
+        // Case C: adapt_min_p=0.50 cutoff + adapt_max_v cap + padded rows slot_ids==-1!
+        {
+            std::fill(hq.begin(), hq.end(), 0.0f);
+            BatchZeroSyncMeta hm{};
+            hm.B_df = 4; hm.propose_k = 5; hm.n_groups_exec = 8; hm.adapt_grp_sz = 4; hm.adapt_uni_topk = 64; hm.adapt_min_p = 0.50f;
+            for (int b = 0; b < 4; ++b) {
+                hm.adapt_slot_id[b] = b; hm.adapt_slot_pos0[b] = 200; hm.adapt_max_v[b] = (b == 0) ? 3 : 6; hm.adapt_use_stoch[b] = 1;
+                const float hb = (b == 0) ? 0.9f : ((b == 1) ? 0.8f : 0.4f);
+                for (int d = 0; d < 5; ++d) hq[(b * 5 + d) * 16 + 0] = hb;
+            }
+            run_knap(hm, hdf, hq, hsc, ho, gtok, gsid, gspos, ggs, ggl, gprm);
+            // slot 0 capped at max_v=3; slot 1 gets d=0 (0.8), d=1 (0.64), d=2 (0.512) -> V=4; slots 2,3 <= 0.5 -> V=1! Total=9, rows 9..15 padded!
+            CHECK_TRUE(ho.slot_v[0] == 3 && ho.slot_v[1] == 4 && ho.slot_v[2] == 1 && ho.slot_v[3] == 1, "p4 knap Case C min_p/max_v");
+            for (int r = 9; r < 16; ++r) {
+                CHECK_TRUE(gsid[r] == -1 && gtok[r] == -1 && gprm[r].draft_tok == -1, "p4 knap Case C padded rows");
+            }
+        }
+        // Case D: B=2 w16 (grp_sz=16, n_groups_exec=2), greedy post-bilinear df_cand_scores fallback -> V={12,4}!
+        {
+            std::fill(hsc.begin(), hsc.end(), -INFINITY);
+            BatchZeroSyncMeta hm{};
+            hm.B_df = 2; hm.propose_k = 11; hm.n_groups_exec = 2; hm.adapt_grp_sz = 16; hm.adapt_uni_topk = 64; hm.adapt_min_p = 0.0f;
+            for (int b = 0; b < 2; ++b) {
+                hm.adapt_slot_id[b] = b; hm.adapt_slot_pos0[b] = 300; hm.adapt_max_v[b] = 12;
+                hm.adapt_use_stoch[b] = 0; hm.adapt_conf_inv_t[b] = 1.0f;
+                for (int d = 0; d < 11; ++d) {
+                    const int row = b * 11 + d;
+                    hsc[row * 16 + 0] = 5.0f;
+                    // Slot 0 very peaked (~0.97), slot 1 flatter (~0.50)
+                    hsc[row * 16 + 1] = (b == 0) ? 1.5f : 5.0f;
+                }
+            }
+            run_knap(hm, hdf, hq, hsc, ho, gtok, gsid, gspos, ggs, ggl, gprm);
+            CHECK_TRUE(ho.slot_v[0] == 12 && ho.slot_v[1] == 4 && ggs[0] == 0 && ggl[0] == 12 && ggs[1] == 1 && ggl[1] == 4,
+                       "p4 knap Case D B=2 w16 greedy");
+        }
+        (void)hipFree(d_meta); (void)hipFree(d_out); (void)hipFree(d_dfids); (void)hipFree(d_tok);
+        (void)hipFree(d_sid); (void)hipFree(d_spos); (void)hipFree(d_gs); (void)hipFree(d_gp);
+        (void)hipFree(d_gr); (void)hipFree(d_gl); (void)hipFree(d_candq); (void)hipFree(d_candsc); (void)hipFree(d_prm);
+    }
+
+    // 3) 204,800-Draw GPU Monte Carlo GoF across depths d=0,1,2 exercising BOTH:
+    //    (a) Causal online temp_scale adaptation switching across all 8 scales {0.45..1.60} from prior batches' out_cal_acc, AND
+    //    (b) Multi-slot B=4 unbiased dynamic k_i knapsack (strict (P desc, d asc, b asc) including h==1.0 ties) deciding
+    //        per-round whether each (slot, depth) is verified (draft_tok=x_d) vs dropped (draft_tok=-1 fresh sample)!
+    {
+        constexpr int V = 256, kActive = 20, kDepths = 3, kRank = 16, kSplits = 8, kTopK = 64;
+        constexpr float kTopP = 0.95f;
+        constexpr int B = 2048, kBatches = 100; // 204,800 draws per depth!
+        constexpr int64_t kDraws = static_cast<int64_t>(B) * kBatches;
+        const float cal_scales[kOnlineCalN] = {0.45f, 0.58f, 0.70f, 0.85f, 1.00f, 1.15f, 1.35f, 1.60f};
+
+        std::vector<float> h_tgt(static_cast<size_t>(kDepths) * V, -1e9f);
+        double p_ref[kDepths][V]{};
+        for (int d = 0; d < kDepths; ++d) {
+            const float slope = (d == 0) ? 0.24f : ((d == 1) ? 0.16f : 0.11f);
+            for (int i = 0; i < kActive; ++i) h_tgt[static_cast<size_t>(d) * V + i] = 4.0f - slope * static_cast<float>(i);
+            std::vector<std::pair<double, int>> tc;
+            for (int i = 0; i < V; ++i) tc.push_back({static_cast<double>(h_tgt[static_cast<size_t>(d) * V + i]), i});
+            std::sort(tc.begin(), tc.end(), [](const auto& a, const auto& b) {
+                return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+            });
+            tc.resize(kTopK);
+            const double mx = tc[0].first;
+            std::vector<double> w(kTopK);
+            double tot = 0.0;
+            for (int i = 0; i < kTopK; ++i) { w[i] = std::exp(tc[i].first - mx); tot += w[i]; }
+            double cum = 0.0, kept_sum = 0.0;
+            for (int i = 0; i < kTopK; ++i) {
+                const bool keep = (i == 0) || (cum < static_cast<double>(kTopP));
+                cum += w[i] / tot;
+                if (!keep) w[i] = 0.0;
+                kept_sum += w[i];
+            }
+            for (int i = 0; i < kTopK; ++i) p_ref[d][tc[i].second] = w[i] / kept_sum;
+        }
+
+        std::mt19937 rng(20260402u);
+        std::uniform_real_distribution<float> udist(-0.3f, 0.3f);
+        std::vector<__nv_bfloat16> h_pred(static_cast<size_t>(V) * kRank), h_succ(static_cast<size_t>(V) * kRank);
+        for (size_t i = 0; i < h_pred.size(); ++i) {
+            h_pred[i] = __float2bfloat16_rn(udist(rng));
+            h_succ[i] = __float2bfloat16_rn(udist(rng));
+        }
+        std::vector<float> h_gate(static_cast<size_t>(B) * kDepths * kRank, 0.4f);
+        std::vector<DraftCand> h_cands(static_cast<size_t>(B) * kDepths * 16u);
+        std::vector<uint8_t> h_cnt(static_cast<size_t>(B) * kDepths, 16u);
+        std::vector<int32_t> h_anchors(B, 0);
+        for (int b = 0; b < B; ++b) {
+            h_anchors[b] = b % kActive;
+            const int regime = b & 3; // 0: sharp h~0.95, 1: tied h==1.0, 2: hostile inverted, 3: medium flat
+            for (int d = 0; d < kDepths; ++d) {
+                for (int c = 0; c < 16; ++c) {
+                    const int id = (regime == 2) ? ((kActive + 3 - c) % V) : c;
+                    float sc = 3.5f - 0.15f * static_cast<float>(c);
+                    if (regime == 0) sc = (c == 0) ? 6.0f : (2.0f - 0.2f * static_cast<float>(c));
+                    else if (regime == 1) sc = (c == 0) ? 20.0f : -20.0f; // forces h == 1.0 exact tie!
+                    h_cands[(static_cast<size_t>(b) * kDepths + d) * 16u + c] = DraftCand{sc, id};
+                }
+            }
+        }
+
+        __nv_bfloat16 *d_pred = nullptr, *d_succ = nullptr;
+        float *d_tgt = nullptr, *d_gate = nullptr, *d_candq = nullptr, *d_candsc = nullptr, *d_cal = nullptr;
+        DraftCand *d_cands = nullptr, *d_part3 = nullptr, *d_partb = nullptr;
+        uint8_t* d_cnt = nullptr;
+        int32_t *d_anchors = nullptr, *d_dfids = nullptr, *d_outids = nullptr, *d_outacc = nullptr;
+        DraftSampleState* d_dst = nullptr;
+        BatchSpecVerifyParam* d_vprm = nullptr;
+        const size_t total_rows = static_cast<size_t>(B) * kDepths;
+        CHECK_TRUE(hipMalloc(&d_pred, h_pred.size() * 2) == hipSuccess && hipMalloc(&d_succ, h_succ.size() * 2) == hipSuccess &&
+                   hipMalloc(&d_tgt, h_tgt.size() * 4) == hipSuccess && hipMalloc(&d_gate, h_gate.size() * 4) == hipSuccess &&
+                   hipMalloc(&d_cands, h_cands.size() * sizeof(DraftCand)) == hipSuccess && hipMalloc(&d_cnt, h_cnt.size()) == hipSuccess &&
+                   hipMalloc(&d_candq, total_rows * 16u * 4) == hipSuccess && hipMalloc(&d_candsc, total_rows * 16u * 4) == hipSuccess &&
+                   hipMalloc(&d_cal, total_rows * kOnlineCalN * 4) == hipSuccess &&
+                   hipMalloc(&d_anchors, B * 4) == hipSuccess && hipMalloc(&d_dfids, static_cast<size_t>(B) * (kDepths + 1) * 4) == hipSuccess &&
+                   hipMalloc(&d_dst, B * sizeof(DraftSampleState)) == hipSuccess &&
+                   hipMalloc(&d_part3, static_cast<size_t>(kDepths) * kSplits * 64u * sizeof(DraftCand)) == hipSuccess &&
+                   hipMalloc(&d_partb, total_rows * kSplits * 64u * sizeof(DraftCand)) == hipSuccess &&
+                   hipMalloc(&d_vprm, total_rows * sizeof(BatchSpecVerifyParam)) == hipSuccess &&
+                   hipMalloc(&d_outids, total_rows * 4) == hipSuccess && hipMalloc(&d_outacc, total_rows * 4) == hipSuccess, "p4 gof malloc");
+        (void)hipMemcpy(d_pred, h_pred.data(), h_pred.size() * 2, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_succ, h_succ.data(), h_succ.size() * 2, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_tgt, h_tgt.data(), h_tgt.size() * 4, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_gate, h_gate.data(), h_gate.size() * 4, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_cands, h_cands.data(), h_cands.size() * sizeof(DraftCand), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_cnt, h_cnt.data(), h_cnt.size(), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_anchors, h_anchors.data(), B * 4, hipMemcpyHostToDevice);
+
+        k_top64_s1<<<dim3(kSplits, kDepths), 256>>>(d_tgt, d_part3, V, kTopK, kSplits, 1.0f, 0.0f);
+        CHECK_TRUE(hipDeviceSynchronize() == hipSuccess, "p4 gof top64");
+        std::vector<DraftCand> h_part3(static_cast<size_t>(kDepths) * kSplits * 64u);
+        (void)hipMemcpy(h_part3.data(), d_part3, h_part3.size() * sizeof(DraftCand), hipMemcpyDeviceToHost);
+        std::vector<DraftCand> h_partb(total_rows * kSplits * 64u);
+        for (int b = 0; b < B; ++b) {
+            std::memcpy(h_partb.data() + static_cast<size_t>(b) * h_part3.size(), h_part3.data(), h_part3.size() * sizeof(DraftCand));
+        }
+        (void)hipMemcpy(d_partb, h_partb.data(), h_partb.size() * sizeof(DraftCand), hipMemcpyHostToDevice);
+
+        std::vector<DraftSampleState> h_dst(B);
+        std::vector<int32_t> h_dfids(static_cast<size_t>(B) * (kDepths + 1));
+        std::vector<float> h_candq(total_rows * 16u);
+        std::vector<BatchSpecVerifyParam> h_vprm(total_rows);
+        std::vector<int32_t> h_outids(total_rows);
+        std::vector<float> h_cal(total_rows * kOnlineCalN);
+        int64_t hist[kDepths][V]{};
+        int64_t total_dropped_by_knap = 0;
+
+        // Causal online calibrator EWMA (updated strictly AFTER each batch completes!)
+        float ewma[kOnlineCalN]{};
+        int cur_cal_idx = 4; // starts at 1.00f
+        for (int batch = 0; batch < kBatches; ++batch) {
+            // Alternate between EWMA-selected scale and cycling all 8 scales strictly from PRIOR batch state!
+            const float active_ts = (batch % 3 == 0) ? cal_scales[cur_cal_idx] : cal_scales[batch % kOnlineCalN];
+            for (int b = 0; b < B; ++b) {
+                h_dst[b] = DraftSampleState{
+                    0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(batch * B + b + 1),
+                    static_cast<uint32_t>(batch + 1),
+                    1.0f / active_ts, kTopP, 0.0f};
+            }
+            (void)hipMemcpy(d_dst, h_dst.data(), B * sizeof(DraftSampleState), hipMemcpyHostToDevice);
+            k_dflash_selector_chain_batched<<<B, 512>>>(d_pred, d_succ, d_cands, d_gate, d_dfids, d_anchors,
+                                                        kDepths, kRank, V, d_cnt, d_candq, d_dst, d_candsc);
+            (void)hipMemcpy(h_dfids.data(), d_dfids, h_dfids.size() * 4, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(h_candq.data(), d_candq, h_candq.size() * 4, hipMemcpyDeviceToHost);
+
+            // Group the 2048 slots into 512 independent B=4 groups; run exact unbiased (P desc, d asc, b asc) knapsack
+            // with budget = 6 draft rows (out of 12 possible across 4 slots x 3 depths) so ~50% of drafts are dynamically dropped!
+            for (int g = 0; g < B / 4; ++g) {
+                float cp[4][kDepths];
+                int asgn[4] = {0, 0, 0, 0};
+                for (int s = 0; s < 4; ++s) {
+                    const int b = g * 4 + s;
+                    float acc = 1.0f;
+                    for (int d = 0; d < kDepths; ++d) {
+                        const float* qr = h_candq.data() + (static_cast<size_t>(b) * kDepths + d) * 16u;
+                        float h = 0.0f;
+                        for (int c = 0; c < 16; ++c) h = std::max(h, qr[c]);
+                        h = std::clamp(h, 0.0f, 1.0f);
+                        acc *= h;
+                        cp[s][d] = acc;
+                    }
+                }
+                int budget = 6;
+                while (budget > 0) {
+                    int bs = -1, bd = 99;
+                    float bp = -1.0f;
+                    for (int s = 0; s < 4; ++s) {
+                        const int d = asgn[s];
+                        if (d >= kDepths) continue;
+                        const float p = cp[s][d];
+                        if (bs < 0 || p > bp || (p == bp && (d < bd || (d == bd && s < bs)))) {
+                            bs = s; bd = d; bp = p;
+                        }
+                    }
+                    if (bs < 0) break;
+                    asgn[bs]++;
+                    --budget;
+                }
+                for (int s = 0; s < 4; ++s) {
+                    const int b = g * 4 + s;
+                    for (int d = 0; d < kDepths; ++d) {
+                        const size_t row = static_cast<size_t>(b) * kDepths + d;
+                        const bool keep_draft = (d < asgn[s]);
+                        if (!keep_draft) ++total_dropped_by_knap;
+                        h_vprm[row] = BatchSpecVerifyParam{
+                            1.0f, kTopP, 0.0f, kTopK,
+                            keep_draft ? h_dfids[static_cast<size_t>(b) * (kDepths + 1) + d + 1] : -1,
+                            0xBF58476D1CE4E5B9ULL * static_cast<uint64_t>(batch * B + b + 17),
+                            keep_draft ? static_cast<int32_t>(row) : -1};
+                    }
+                }
+            }
+            (void)hipMemcpy(d_vprm, h_vprm.data(), total_rows * sizeof(BatchSpecVerifyParam), hipMemcpyHostToDevice);
+            k_verify_batch_spec_gpu_s2<<<static_cast<unsigned>(total_rows), 256>>>(
+                d_partb, d_vprm, d_outids, d_outacc, V, static_cast<uint32_t>(batch + 1), kTopK, kSplits,
+                d_cands, d_candq, nullptr, d_candsc, d_cal);
+            (void)hipMemcpy(h_outids.data(), d_outids, total_rows * 4, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(h_cal.data(), d_cal, 32u * kOnlineCalN * 4, hipMemcpyDeviceToHost);
+
+            for (int b = 0; b < B; ++b) {
+                for (int d = 0; d < kDepths; ++d) {
+                    const int32_t tok = h_outids[static_cast<size_t>(b) * kDepths + d];
+                    CHECK_TRUE(tok >= 0 && tok < V && p_ref[d][tok] > 0.0, "p4 gof out-of-support token");
+                    hist[d][tok]++;
+                }
+            }
+            // Causal update strictly AFTER batch draws are finished
+            for (int r = 0; r < 32; ++r) {
+                if (h_cal[r * kOnlineCalN] >= 0.0f) {
+                    for (int k = 0; k < kOnlineCalN; ++k) ewma[k] = ewma[k] * 0.9f + h_cal[r * kOnlineCalN + k];
+                }
+            }
+            cur_cal_idx = static_cast<int>(std::max_element(ewma, ewma + kOnlineCalN) - ewma);
+        }
+        CHECK_TRUE(total_dropped_by_knap > 100000, "p4 gof knapsack must dynamically drop drafts");
+
+        double worst_kl_debias = -1.0, min_p_chi2 = 1.0, min_p_gtest = 1.0;
+        for (int d = 0; d < kDepths; ++d) {
+            std::vector<double> ob, eb;
+            double acc_o = 0.0, acc_e = 0.0;
+            for (int i = 0; i < V; ++i) {
+                const double e = static_cast<double>(kDraws) * p_ref[d][i];
+                if (e <= 0.0 && hist[d][i] == 0) continue;
+                if (e >= 5.0) { ob.push_back(static_cast<double>(hist[d][i])); eb.push_back(e); }
+                else {
+                    acc_o += static_cast<double>(hist[d][i]); acc_e += e;
+                    if (acc_e >= 5.0) { ob.push_back(acc_o); eb.push_back(acc_e); acc_o = 0.0; acc_e = 0.0; }
+                }
+            }
+            if (acc_e > 0.0) {
+                if (!ob.empty()) { ob.back() += acc_o; eb.back() += acc_e; }
+                else { ob.push_back(acc_o); eb.push_back(acc_e); }
+            }
+            const int k_eff = static_cast<int>(ob.size());
+            const int df = std::max(1, k_eff - 1);
+            double chi2 = 0.0, gtest = 0.0;
+            for (int i = 0; i < k_eff; ++i) {
+                const double diff = ob[i] - eb[i];
+                chi2 += (diff * diff) / eb[i];
+                if (ob[i] > 0.0) gtest += 2.0 * ob[i] * std::log(ob[i] / eb[i]);
+            }
+            const double p_chi2 = chi2_upper_tail_p(chi2, df);
+            const double p_gtest = chi2_upper_tail_p(gtest, df);
+            const double kl_debias = gtest / (2.0 * static_cast<double>(kDraws)) -
+                                     static_cast<double>(k_eff - 1) / (2.0 * static_cast<double>(kDraws));
+            worst_kl_debias = std::max(worst_kl_debias, kl_debias);
+            min_p_chi2 = std::min(min_p_chi2, p_chi2);
+            min_p_gtest = std::min(min_p_gtest, p_gtest);
+            CHECK_TRUE(p_chi2 >= 0.01 && p_gtest >= 0.01,
+                       "p4 gof depth " + std::to_string(d) + " fail: p_chi2=" + std::to_string(p_chi2) +
+                       " p_gtest=" + std::to_string(p_gtest));
+            CHECK_TRUE(kl_debias <= 1e-4, "p4 gof depth " + std::to_string(d) + " kl_debias=" + std::to_string(kl_debias));
+        }
+        (void)hipFree(d_pred); (void)hipFree(d_succ); (void)hipFree(d_tgt); (void)hipFree(d_gate);
+        (void)hipFree(d_cands); (void)hipFree(d_cnt); (void)hipFree(d_candq); (void)hipFree(d_candsc);
+        (void)hipFree(d_cal); (void)hipFree(d_anchors); (void)hipFree(d_dfids); (void)hipFree(d_dst);
+        (void)hipFree(d_part3); (void)hipFree(d_partb); (void)hipFree(d_vprm); (void)hipFree(d_outids); (void)hipFree(d_outacc);
+
+        std::printf("[PASS] test_hip_phase4_gates (online_cal FP64<=2e-5 + knapsack 4-case/ties/w16 + %lld-draw online_cal+B4_knap GoF x3 depths: min_p_chi2=%.3f, min_p_gtest=%.3f, max_kl_debias=%.2e)\n",
+                    static_cast<long long>(kDraws), min_p_chi2, min_p_gtest, worst_kl_debias);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4505,6 +5075,7 @@ int main(int argc, char** argv) {
         {"test_hip_phase1_gates", true, &test_hip_phase1_gates},
         {"test_hip_phase2_gates", true, &test_hip_phase2_gates},
         {"test_hip_phase3_gates", true, &test_hip_phase3_gates},
+        {"test_hip_phase4_gates", true, &test_hip_phase4_gates},
     };
 
     int ran = 0, failed = 0, skipped = 0;

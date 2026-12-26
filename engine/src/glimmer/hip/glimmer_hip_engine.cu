@@ -438,7 +438,9 @@ struct DeviceWorkspace {
     float* df_gate = nullptr;   // [15, selector_rank]
     kernels::DraftCand* df_cands = nullptr; // [15, 16]
     uint8_t* df_cand_cnt = nullptr; // [15]
-    float* df_cand_q = nullptr; // [15, 16]
+    float* df_cand_q = nullptr; // [15, 16] or [max_df_k_tot, 16]
+    float* df_cand_scores = nullptr; // [15, 16] or [max_df_k_tot, 16] post-bilinear selector scores
+    float* d_cal_acc = nullptr; // [kMaxSoloVerify * 8] online calibration expected acceptance
     int32_t* df_ids = nullptr;  // [16]
     int32_t* df_accept = nullptr; // [16]
     int32_t* df_anchor = nullptr; // [1] or [max_df_batch]
@@ -659,6 +661,60 @@ void prescan_gguf_for_planner(const std::string& target_gguf, const std::string&
     }
 }
 
+// Phase 4A: Strictly causal per-session/per-slot Online Full-Information DFlash temp_scale calibrator.
+// Observes Rao-Blackwellized expected acceptance E[accept](theta) = sum_c min(p(c), q_theta(c)) strictly from
+// COMPLETED prior rounds (never current round), preserving exact 0-KLD target distribution p.
+struct DflashOnlineCalState {
+    static constexpr int kN = kernels::kOnlineCalN;
+    static constexpr float kScales[kN] = {0.45f, 0.58f, 0.70f, 0.85f, 1.00f, 1.15f, 1.35f, 1.60f};
+    float ewma[kN] = {};
+    float weight = 0.0f;
+    int best_idx = 4;
+
+    void reset(float init_scale = 1.0f) {
+        best_idx = 4;
+        float best_d = 1e9f;
+        for (int k = 0; k < kN; ++k) {
+            ewma[k] = 0.0f;
+            const float d = std::fabs(kScales[k] - init_scale);
+            if (d < best_d) { best_d = d; best_idx = k; }
+        }
+        weight = 0.0f;
+    }
+
+    float current_scale(float fallback) const {
+        return (weight >= 2.0f) ? kScales[best_idx] : fallback;
+    }
+
+    void observe_rows(const float* cal_rows, int n_valid_rows) {
+        if (!cal_rows || n_valid_rows <= 0) return;
+        constexpr float kDecay = 0.88f;
+        constexpr float kHyst = 0.004f;
+        bool any = false;
+        for (int r = 0; r < n_valid_rows; ++r) {
+            const float* cr = cal_rows + static_cast<size_t>(r) * kN;
+            if (!(cr[0] >= 0.0f && std::isfinite(cr[0]))) continue;
+            weight = weight * kDecay + 1.0f;
+            for (int k = 0; k < kN; ++k) {
+                const float v = (std::isfinite(cr[k]) && cr[k] >= 0.0f) ? cr[k] : 0.0f;
+                ewma[k] = ewma[k] * kDecay + v;
+            }
+            any = true;
+        }
+        if (!any || weight < 2.0f) return;
+        int cand_best = best_idx;
+        float best_score = ewma[best_idx] / weight;
+        for (int k = 0; k < kN; ++k) {
+            const float sc = ewma[k] / weight;
+            if (sc > best_score + kHyst) {
+                best_score = sc;
+                cand_best = k;
+            }
+        }
+        best_idx = cand_best;
+    }
+};
+
 struct BatchSlotRuntime {
     bool active = false;
     bool retained = false;           // idle yet retains intact Global KV + SWA + optional DFlash ring for Turn 2+
@@ -679,6 +735,7 @@ struct BatchSlotRuntime {
     bool suffix_ready = false;
     int df_pos = 0;                  // per-slot DFlash-2 KV ring position
     bool df_ready = false;
+    DflashOnlineCalState online_cal{}; // Phase 4A: per-slot causal temp_scale calibrator
 };
 
 struct SwaRadixSnapshot {
@@ -750,6 +807,8 @@ struct GlimmerEngine::Impl {
     bool use_ze_spec = false;
     bool dflash_stochastic = true;      // GLIMMER_DFLASH_STOCHASTIC: 1=stochastic Leviathan draft (default), 0=one-hot argmax
     float dflash_temp_scale = 1.0f;     // GLIMMER_DFLASH_TEMP_SCALE: draft temperature multiplier (100% lossless via cand_q)
+    bool dflash_online_cal = false;     // GLIMMER_DFLASH_ONLINE_CAL: 1=causal online full-info temp_scale calibration (opt-in)
+    DflashOnlineCalState solo_online_cal{};
     bool verify_split_top64 = true;     // GLIMMER_VERIFY_SPLIT: 1=2-stage split-vocab Top-64 Leviathan (default), 0=1-stage
     bool solo_zero_sync = true;         // GLIMMER_SOLO_ZERO_SYNC: 1=keep df_ids on GPU between draft & verify (default), 0=sync
     bool batch_zero_sync = true;        // GLIMMER_BATCH_ZERO_SYNC: 1=1-sync full-step Batch-4 draft+verify super-graph (default)
@@ -904,6 +963,7 @@ struct GlimmerEngine::Impl {
     size_t h_batch_logits_cap = 0;
     PinnedBuf<int32_t> h_out_ids;
     PinnedBuf<int32_t> h_out_acc;
+    PinnedBuf<float> h_cal_acc;
     PinnedBuf<int32_t> h_df_ids_async;
     bool h_emb_busy = false;
     int h_emb_busy_dev = 0;
@@ -1002,6 +1062,8 @@ struct GlimmerEngine::Impl {
         bool all_greedy = false;
         bool any_stoch = false;
         bool precomputed_top64 = false;
+        bool use_adapt = false;
+        bool use_cal = false;
     };
     static constexpr int kBatchZsGraphCap = 16;
     BatchZsGraphEntry graph_batch_full_zs[kBatchZsGraphCap] = {};
@@ -1297,6 +1359,10 @@ struct GlimmerEngine::Impl {
             const float sc = static_cast<float>(std::atof(e));
             if (std::isfinite(sc) && sc > 0.05f && sc <= 10.0f) dflash_temp_scale = sc;
         }
+        if (const char* e = std::getenv("GLIMMER_DFLASH_ONLINE_CAL"); e && *e) {
+            dflash_online_cal = (std::atoi(e) != 0);
+        }
+        solo_online_cal.reset(dflash_temp_scale);
         if (const char* e = std::getenv("GLIMMER_VERIFY_SPLIT"); e && *e) {
             verify_split_top64 = (std::atoi(e) != 0);
         }
@@ -1966,9 +2032,11 @@ struct GlimmerEngine::Impl {
             }
             if (is_tail) {
                 w.argmax_ids = w.alloc<int32_t>(static_cast<size_t>(max_arg_rows));
+                w.d_cal_acc  = w.alloc<float>(static_cast<size_t>(kMaxSoloVerify) * kernels::kOnlineCalN);
                 if (model.df_cfg.enabled && !is_draft) {
                     w.df_cands  = w.alloc<kernels::DraftCand>(15u * 16u);
                     w.df_cand_q = w.alloc<float>(15u * 16u);
+                    w.df_cand_scores = w.alloc<float>(15u * 16u);
                     w.df_ids    = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
                     w.df_accept = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
                 }
@@ -1987,6 +2055,7 @@ struct GlimmerEngine::Impl {
                 w.df_cands = w.alloc<kernels::DraftCand>(static_cast<size_t>(max_df_k_tot) * 16u);
                 w.df_cand_cnt = w.alloc<uint8_t>(static_cast<size_t>(max_df_k_tot));
                 w.df_cand_q = w.alloc<float>(static_cast<size_t>(max_df_k_tot) * 16u);
+                w.df_cand_scores = w.alloc<float>(static_cast<size_t>(max_df_k_tot) * 16u);
                 w.df_ids   = w.alloc<int32_t>(static_cast<size_t>(std::max(kMaxSoloVerify, max_df_batch * 16)));
                 w.df_accept = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
                 w.df_anchor = w.alloc<int32_t>(static_cast<size_t>(max_df_batch));
@@ -2219,6 +2288,7 @@ struct GlimmerEngine::Impl {
         h_tok_ids.alloc(static_cast<size_t>(std::max(kMaxChunk, kMaxSoloVerify)));
         h_out_ids.alloc(static_cast<size_t>(std::max(kMaxSoloVerify, 64)));
         h_out_acc.alloc(static_cast<size_t>(kMaxSoloVerify));
+        h_cal_acc.alloc(static_cast<size_t>(kMaxSoloVerify) * kernels::kOnlineCalN);
         h_df_ids_async.alloc(static_cast<size_t>(kMaxSoloVerify));
         {
             const int emb_qt = model.tok_embd.qtype;
@@ -2348,6 +2418,8 @@ struct GlimmerEngine::Impl {
             dump_attr("k_compact_f32_to_q8_1", reinterpret_cast<const void*>(&kernels::k_compact_f32_to_q8_1));
             dump_attr("k_top64_s1", reinterpret_cast<const void*>(&kernels::k_top64_s1));
             dump_attr("k_verify_leviathan_s2", reinterpret_cast<const void*>(&kernels::k_verify_leviathan_s2));
+            dump_attr("k_verify_batch_spec_gpu_s2", reinterpret_cast<const void*>(&kernels::k_verify_batch_spec_gpu_s2));
+            dump_attr("k_batch_zs_knapsack_scatter", reinterpret_cast<const void*>(&kernels::k_batch_zs_knapsack_scatter));
         }
 
         // Enable PDL (Programmatic Dependent Launch) on Hopper / Blackwell (sm_90+).
@@ -2754,6 +2826,7 @@ struct GlimmerEngine::Impl {
         h_batch_logits_cap = 0;
         h_out_ids.reset();
         h_out_acc.reset();
+        h_cal_acc.reset();
         h_df_ids_async.reset();
         h_df_anchor.reset();
         h_df_sample_state.reset();
@@ -4669,16 +4742,21 @@ struct GlimmerEngine::Impl {
         }
         const kernels::DraftCand* cands_ptr = onehot_from_host ? nullptr : w.df_cands;
         const float* candq_ptr = onehot_from_host ? nullptr : w.df_cand_q;
+        const float* candsc_ptr = onehot_from_host ? nullptr : w.df_cand_scores;
         const bool use_split = verify_split_top64 &&
                                opts.top_k > 0 && opts.top_k <= 64 && opts.top_k < vocab &&
                                w.topk_part != nullptr && count <= kMaxSoloVerify;
+        const bool want_cal = dflash_online_cal && use_split && !onehot_from_host &&
+                              candsc_ptr != nullptr && w.d_cal_acc != nullptr && h_cal_acc.get() != nullptr;
+        float* cal_ptr = want_cal ? w.d_cal_acc : nullptr;
         if (use_split) {
             const bool precomputed_top64 = unscaled_logits && can_use_fused_lm_top64(w, count);
             if (precomputed_top64) {
                 kernels::k_verify_leviathan_s2<<<static_cast<unsigned>(count), 256, 0, w.stream>>>(
                     w.topk_part, w.df_ids, cands_ptr, candq_ptr,
                     w.argmax_ids, w.df_accept, vocab, inv_temp,
-                    opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx, /*splits=*/1);
+                    opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx, /*splits=*/1,
+                    candsc_ptr, cal_ptr);
             } else {
                 constexpr int kSplits = 8;
                 const float l_scale = unscaled_logits ? model.cfg.logit_scale : 1.0f;
@@ -4688,7 +4766,8 @@ struct GlimmerEngine::Impl {
                 kernels::k_verify_leviathan_s2<<<static_cast<unsigned>(count), 256, 0, w.stream>>>(
                     w.topk_part, w.df_ids, cands_ptr, candq_ptr,
                     w.argmax_ids, w.df_accept, vocab, inv_temp,
-                    opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx, kSplits);
+                    opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx, kSplits,
+                    candsc_ptr, cal_ptr);
             }
         } else {
             if (unscaled_logits) {
@@ -4707,9 +4786,18 @@ struct GlimmerEngine::Impl {
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_acc.get(), w.df_accept,
                                            static_cast<size_t>(count) * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, w.stream));
+        if (want_cal) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_cal_acc.get(), w.d_cal_acc,
+                                               static_cast<size_t>(count) * kernels::kOnlineCalN * sizeof(float),
+                                               cudaMemcpyDeviceToHost, w.stream));
+        }
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
         out_accepted = 0;
         while (out_accepted < count - 1 && h_out_acc.get()[out_accepted]) ++out_accepted;
+        if (want_cal) {
+            // Strictly causal: observe ONLY valid pre-rejection rows [0 .. min(accepted, count-2)] AFTER round finishes!
+            solo_online_cal.observe_rows(h_cal_acc.get(), std::min(out_accepted + 1, count - 1));
+        }
         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + count);
     }
 
@@ -5062,14 +5150,14 @@ struct GlimmerEngine::Impl {
                     reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
                     w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor,
                     dc.selector_rank, cfg.vocab_size, w.df_cand_cnt, w.stream,
-                    w.df_sample_state);
+                    w.df_sample_state, w.df_cand_scores);
             } else {
                 kernels::k_dflash_selector_chain_batched<<<1, 512, 0, w.stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
                     reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
                     w.df_cands, w.df_gate, w.df_ids, w.df_anchor,
                     df_k, dc.selector_rank, cfg.vocab_size, w.df_cand_cnt,
-                    w.df_cand_q, w.df_sample_state);
+                    w.df_cand_q, w.df_sample_state, w.df_cand_scores);
             }
         }
         if (time_df) {
@@ -5083,10 +5171,11 @@ struct GlimmerEngine::Impl {
     }
 
     kernels::DraftSampleState make_draft_sample_state(const SampleOptions* opts, std::mt19937_64* rng,
-                                                      uint32_t step_idx) const {
+                                                      uint32_t step_idx, float temp_scale_override = -1.0f) const {
         kernels::DraftSampleState st{};
         if (dflash_stochastic && opts != nullptr && opts->temperature > 0.0f && !use_ze_spec) {
-            const float eff_temp = std::max(1e-5f, opts->temperature * dflash_temp_scale);
+            const float ts = (temp_scale_override > 0.0f) ? temp_scale_override : dflash_temp_scale;
+            const float eff_temp = std::max(1e-5f, opts->temperature * ts);
             st.seed = rng ? (*rng)() : 0x517cc1b727220a95ULL;
             st.step_idx = step_idx;
             st.inv_temp = 1.0f / eff_temp;
@@ -5107,14 +5196,15 @@ struct GlimmerEngine::Impl {
     void draft_propose_device_async(int32_t anchor_id, int df_pos,
                                     const SampleOptions* smp_opts = nullptr,
                                     std::mt19937_64* rng = nullptr,
-                                    uint32_t step_idx = 0u) {
+                                    uint32_t step_idx = 0u,
+                                    float temp_scale_override = -1.0f) {
         const auto& dc = model.df_cfg;
         const int M = dc.block_size; // 16
         auto& w = ws[model.draft_device];
         GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
 
         h_df_anchor.get()[0] = anchor_id;
-        h_df_sample_state.get()[0] = make_draft_sample_state(smp_opts, rng, step_idx);
+        h_df_sample_state.get()[0] = make_draft_sample_state(smp_opts, rng, step_idx, temp_scale_override);
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_anchor, h_df_anchor.get(), sizeof(int32_t),
                                            cudaMemcpyHostToDevice, w.stream));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_sample_state, h_df_sample_state.get(),
@@ -5140,7 +5230,8 @@ struct GlimmerEngine::Impl {
     std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos,
                                        const SampleOptions* smp_opts = nullptr,
                                        std::mt19937_64* rng = nullptr,
-                                       uint32_t step_idx = 0u) {
+                                       uint32_t step_idx = 0u,
+                                       float temp_scale_override = -1.0f) {
         const auto& dc = model.df_cfg;
         const int M = dc.block_size; // 16
         const int H = dc.n_embd;
@@ -5150,7 +5241,7 @@ struct GlimmerEngine::Impl {
         const bool gpu_anchor_emb = can_gpu_embed() && model.num_gpus == 1;
         const bool gpu_sel_in_graph = !model.selector_on_host;
         if (gpu_sel_in_graph && w.df_sample_state) {
-            h_df_sample_state.get()[0] = make_draft_sample_state(smp_opts, rng, step_idx);
+            h_df_sample_state.get()[0] = make_draft_sample_state(smp_opts, rng, step_idx, temp_scale_override);
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_sample_state, h_df_sample_state.get(),
                                                sizeof(kernels::DraftSampleState),
                                                cudaMemcpyHostToDevice, w.stream));
@@ -5239,6 +5330,10 @@ struct GlimmerEngine::Impl {
                                                cudaMemcpyDefault, tw.stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cand_q, w.df_cand_q, static_cast<size_t>(df_k) * 16u * sizeof(float),
                                                cudaMemcpyDefault, tw.stream));
+            if (tw.df_cand_scores && w.df_cand_scores) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cand_scores, w.df_cand_scores, static_cast<size_t>(df_k) * 16u * sizeof(float),
+                                                   cudaMemcpyDefault, tw.stream));
+            }
             GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
         }
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.df_ids,
@@ -6345,7 +6440,7 @@ struct GlimmerEngine::Impl {
                 reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
                 w.df_cands, w.df_gate, w.df_ids, w.df_anchor,
                 offer_k, dc.selector_rank, cfg.vocab_size, w.df_cand_cnt,
-                w.df_cand_q, w.df_sample_state);
+                w.df_cand_q, w.df_sample_state, w.df_cand_scores);
         }
     }
 
@@ -6386,7 +6481,8 @@ struct GlimmerEngine::Impl {
             h_df_batch_kv_len.get()[b] = df_pos[static_cast<size_t>(b)] + M;
             if (gpu_sel_in_graph && w.df_sample_state && s >= 0 && s < parallel_slots) {
                 auto& sst = batch_slots_state[static_cast<size_t>(s)];
-                auto ds = make_draft_sample_state(&sst.opts, &sst.rng, static_cast<uint32_t>(sst.pos));
+                const float ts = dflash_online_cal ? sst.online_cal.current_scale(dflash_temp_scale) : dflash_temp_scale;
+                auto ds = make_draft_sample_state(&sst.opts, &sst.rng, static_cast<uint32_t>(sst.pos), ts);
                 if (ds.inv_temp > 0.0f) any_stoch = true;
                 h_df_sample_state.get()[b] = ds;
             }
@@ -7663,6 +7759,7 @@ struct GlimmerEngine::Impl {
         st.opts = opts;
         st.rng.seed(opts.seed ? opts.seed : 42ULL);
         st.ze_seed = opts.seed ? opts.seed : 42ULL;
+        st.online_cal.reset(dflash_temp_scale);
         st.pen_hist.clear();
         if (pen_on) st.pen_hist.push_back(prompt_ids.back());
 
@@ -8591,26 +8688,33 @@ struct GlimmerEngine::Impl {
         double t1 = t0;
         double t2 = t0;
 
-        // Phase 3B: 1-Sync Full-Step Batch-4 Super-Graph (1 H2D + 1 HIP Graph [DFlash + Target + Verify] + 1 D2H + 1 Sync).
-        // Exact RNG & token parity with the 2-sync path; falls back automatically for mixed Suffix, df_adapt, penalties, or page eviction.
+        // Phase 3B + 4C: 1-Sync Full-Step Batch-4 Super-Graph (1 H2D + 1 HIP Graph [DFlash + (Knapsack) + Target + Verify] + 1 D2H + 1 Sync).
+        // Exact RNG & token parity with the 2-sync path; supports both uniform width and unbiased GPU-side dynamic k_i knapsack (GLIMMER_BATCH_DF_ADAPT=1).
         bool zs_executed = false;
-        if (batch_zero_sync && !prof_ops_active && !all_strong_suffix && !df_adapt &&
+        bool batch_cal_ready = false;
+        const float* batch_cal_ptr = nullptr;
+        if (batch_zero_sync && !prof_ops_active && !all_strong_suffix &&
             model.num_gpus == 1 && d_bzs_meta != nullptr && d_bzs_out != nullptr &&
             can_gpu_embed() && !model.selector_on_host &&
             static_cast<int>(df_slots.size()) == B_actual && B_actual >= 1 && B_actual <= 8) {
             const auto& dc = model.df_cfg;
             const int B_df = B_actual;
-            const int min_even_m = ((offer_k + 1) + 1) & ~1;
+            const bool zs_use_adapt = df_adapt && B_df >= 2;
+            const int zs_offer_k = zs_use_adapt
+                                       ? std::min({std::max(offer_k, df_adapt_k), 32 / B_df, dc.block_size - 1})
+                                       : offer_k;
+            const int min_even_m = ((zs_offer_k + 1) + 1) & ~1;
             const int auto_m = std::clamp(((16 / std::max(1, B_df)) & ~1), min_even_m, dc.block_size);
             const int M = (batch_df_m_override > 0)
                               ? std::clamp(batch_df_m_override, min_even_m, dc.block_size)
                               : auto_m;
             const int T_df = B_df * M;
-            const int K_tot = B_df * offer_k;
-            const int n_df_ids = B_df * (offer_k + 1);
+            const int K_tot = B_df * zs_offer_k;
+            const int n_df_ids = B_df * (zs_offer_k + 1);
             auto& w = ws[0];
 
-            bool zs_ok = (offer_k >= 1 && offer_k <= 15 && K_tot <= 32 && T_df <= 32 && n_df_ids <= 32);
+            bool zs_ok = (zs_offer_k >= 1 && zs_offer_k <= 15 && K_tot <= 32 && K_tot <= max_logit_rows &&
+                          T_df <= 32 && n_df_ids <= 32);
             bool zs_all_greedy = true;
             int zs_uni_topk = -1;
             int zs_T_tot = 0;
@@ -8618,8 +8722,8 @@ struct GlimmerEngine::Impl {
             for (int b = 0; b < B_df && zs_ok; ++b) {
                 const auto& pl = plans[static_cast<size_t>(b)];
                 const auto& st = batch_slots_state[static_cast<size_t>(pl.slot)];
-                const int V_b = 1 + std::min(offer_k, pl.cap_v - 1);
-                zs_T_tot += V_b;
+                const int V_b = 1 + std::min(zs_offer_k, pl.cap_v - 1);
+                zs_T_tot += zs_use_adapt ? 1 : V_b;
                 zs_max_v = std::max(zs_max_v, V_b);
                 if (st.opts.penalties_active()) { zs_ok = false; break; }
                 if (st.opts.temperature > 0.0f) {
@@ -8642,19 +8746,24 @@ struct GlimmerEngine::Impl {
             const int zs_grp_sz = zs_use_w16 ? 16 : 4;
             int zs_n_groups = 0;
             if (zs_ok) {
-                for (int b = 0; b < B_df; ++b) {
-                    const int V_b = 1 + std::min(offer_k, plans[static_cast<size_t>(b)].cap_v - 1);
-                    zs_n_groups += (V_b + zs_grp_sz - 1) / zs_grp_sz;
+                if (zs_use_adapt) {
+                    zs_n_groups = zs_use_w16 ? B_df : (B_df + (16 - B_df) / 4);
+                } else {
+                    for (int b = 0; b < B_df; ++b) {
+                        const int V_b = 1 + std::min(zs_offer_k, plans[static_cast<size_t>(b)].cap_v - 1);
+                        zs_n_groups += (V_b + zs_grp_sz - 1) / zs_grp_sz;
+                    }
                 }
                 if (zs_n_groups > 12) zs_ok = false;
             }
             if (zs_ok) {
+                // Pre-prepare physical pages for the MAXIMUM possible V_b each slot could receive on GPU!
                 for (int b = 0; b < B_df; ++b) {
                     const auto& pl = plans[static_cast<size_t>(b)];
                     const auto& st = batch_slots_state[static_cast<size_t>(pl.slot)];
-                    const int V_b = 1 + std::min(offer_k, pl.cap_v - 1);
+                    const int max_v_b = 1 + std::min(zs_offer_k, pl.cap_v - 1);
                     std::string perr;
-                    if (!prepare_slot_pages(pl.slot, st.pos, V_b, perr)) {
+                    if (!prepare_slot_pages(pl.slot, st.pos, max_v_b, perr)) {
                         zs_ok = false;
                         break;
                     }
@@ -8681,7 +8790,8 @@ struct GlimmerEngine::Impl {
                     meta->df_anchors[b] = df_anchors[static_cast<size_t>(b)];
                     meta->df_batch_slots[b] = s;
                     meta->df_batch_kv_len[b] = df_pos_vec[static_cast<size_t>(b)] + M;
-                    auto ds = make_draft_sample_state(&sst.opts, &sst.rng, static_cast<uint32_t>(sst.pos));
+                    const float ts = dflash_online_cal ? sst.online_cal.current_scale(dflash_temp_scale) : dflash_temp_scale;
+                    auto ds = make_draft_sample_state(&sst.opts, &sst.rng, static_cast<uint32_t>(sst.pos), ts);
                     if (ds.inv_temp > 0.0f) zs_any_stoch = true;
                     meta->df_sample_state[b] = ds;
                     for (int m = 0; m < M; ++m) {
@@ -8690,78 +8800,114 @@ struct GlimmerEngine::Impl {
                     }
                 }
 
-                // Step 2: populate target verify metadata & RNG seeds in identical order to standard path.
+                // Step 2: populate target verify metadata (fixed layout OR GPU-side knapsack inputs).
                 int cur_r = 0;
                 int cur_g = 0;
                 std::vector<int> zs_run_slots;
                 zs_run_slots.reserve(static_cast<size_t>(B_df));
-                for (int b = 0; b < B_df; ++b) {
-                    auto pl = plans[static_cast<size_t>(b)];
-                    auto& st = batch_slots_state[static_cast<size_t>(pl.slot)];
-                    const int nd = std::min(offer_k, pl.cap_v - 1);
-                    pl.V = 1 + nd;
-                    pl.row0 = cur_r;
-                    pl.df_cand_base = zs_any_stoch ? (b * offer_k) : -1;
-                    zs_run_slots.push_back(pl.slot);
-                    const int df_base = b * (offer_k + 1);
-                    for (int v = 0; v < pl.V; ++v) {
-                        const int r = cur_r + v;
-                        meta->slot_ids[r] = pl.slot;
-                        meta->slot_pos[r] = st.pos + v;
-                        meta->row_df_src[r] = df_base + v;
-                        meta->row_draft_next_src[r] = (v < pl.V - 1) ? (df_base + v + 1) : -1;
-                        auto& p = meta->spec_params[r];
-                        p.inv_temp = (st.opts.temperature > 0.0f)
-                                         ? (1.0f / std::max(1e-5f, st.opts.temperature))
-                                         : 0.0f;
-                        p.top_p = st.opts.top_p;
-                        p.min_p = st.opts.min_p;
-                        p.top_k = st.opts.top_k;
-                        p.draft_tok = -1; // overwritten by k_scatter_df_to_batch_verify
-                        p.seed = (st.opts.temperature > 0.0f) ? st.rng() : 0ULL;
-                        p.cand_row = (v < pl.V - 1 && pl.df_cand_base >= 0 && st.opts.temperature > 0.0f)
-                                         ? (pl.df_cand_base + v)
-                                         : -1;
+                if (zs_use_adapt) {
+                    meta->adapt_min_p = df_min_p;
+                    meta->propose_k = zs_offer_k;
+                    meta->adapt_grp_sz = zs_grp_sz;
+                    meta->adapt_uni_topk = (zs_uni_topk > 0) ? zs_uni_topk : 1;
+                    for (int b = 0; b < B_df; ++b) {
+                        auto pl = plans[static_cast<size_t>(b)];
+                        auto& st = batch_slots_state[static_cast<size_t>(pl.slot)];
+                        const int max_v_b = 1 + std::min(zs_offer_k, pl.cap_v - 1);
+                        pl.V = max_v_b; // overwritten from GPU out->slot_v[b] after sync
+                        pl.row0 = 0;    // overwritten from GPU out->slot_row0[b] after sync
+                        pl.df_cand_base = zs_any_stoch ? (b * zs_offer_k) : -1;
+                        zs_run_slots.push_back(pl.slot);
+                        meta->adapt_slot_id[b] = pl.slot;
+                        meta->adapt_slot_pos0[b] = st.pos;
+                        meta->adapt_max_v[b] = max_v_b;
+                        const bool sl_stoch = zs_any_stoch && (st.opts.temperature > 0.0f);
+                        meta->adapt_use_stoch[b] = sl_stoch ? 1 : 0;
+                        meta->adapt_conf_inv_t[b] = (st.opts.temperature > 0.0f)
+                                                        ? std::clamp(1.0f / std::max(1e-5f, st.opts.temperature), 0.5f, 4.0f)
+                                                        : 1.0f;
+                        auto& bp = meta->adapt_slot_param[b];
+                        bp.inv_temp = (st.opts.temperature > 0.0f)
+                                          ? (1.0f / std::max(1e-5f, st.opts.temperature))
+                                          : 0.0f;
+                        bp.top_p = st.opts.top_p;
+                        bp.min_p = st.opts.min_p;
+                        bp.top_k = st.opts.top_k;
+                        bp.draft_tok = -1;
+                        bp.seed = (st.opts.temperature > 0.0f) ? st.rng() : 0ULL;
+                        bp.cand_row = -1;
+                        run_plans.push_back(std::move(pl));
                     }
-                    for (int v0 = 0; v0 < pl.V; v0 += zs_grp_sz) {
-                        const int glen = std::min(zs_grp_sz, pl.V - v0);
-                        meta->group_slots[cur_g] = pl.slot;
-                        meta->group_pos0[cur_g]  = st.pos + v0;
-                        meta->group_row0[cur_g]  = cur_r + v0;
+                    cur_r = 16;
+                } else {
+                    for (int b = 0; b < B_df; ++b) {
+                        auto pl = plans[static_cast<size_t>(b)];
+                        auto& st = batch_slots_state[static_cast<size_t>(pl.slot)];
+                        const int nd = std::min(zs_offer_k, pl.cap_v - 1);
+                        pl.V = 1 + nd;
+                        pl.row0 = cur_r;
+                        pl.df_cand_base = zs_any_stoch ? (b * zs_offer_k) : -1;
+                        zs_run_slots.push_back(pl.slot);
+                        const int df_base = b * (zs_offer_k + 1);
+                        for (int v = 0; v < pl.V; ++v) {
+                            const int r = cur_r + v;
+                            meta->slot_ids[r] = pl.slot;
+                            meta->slot_pos[r] = st.pos + v;
+                            meta->row_df_src[r] = df_base + v;
+                            meta->row_draft_next_src[r] = (v < pl.V - 1) ? (df_base + v + 1) : -1;
+                            auto& p = meta->spec_params[r];
+                            p.inv_temp = (st.opts.temperature > 0.0f)
+                                             ? (1.0f / std::max(1e-5f, st.opts.temperature))
+                                             : 0.0f;
+                            p.top_p = st.opts.top_p;
+                            p.min_p = st.opts.min_p;
+                            p.top_k = st.opts.top_k;
+                            p.draft_tok = -1; // overwritten by k_scatter_df_to_batch_verify
+                            p.seed = (st.opts.temperature > 0.0f) ? st.rng() : 0ULL;
+                            p.cand_row = (v < pl.V - 1 && pl.df_cand_base >= 0 && st.opts.temperature > 0.0f)
+                                             ? (pl.df_cand_base + v)
+                                             : -1;
+                        }
+                        for (int v0 = 0; v0 < pl.V; v0 += zs_grp_sz) {
+                            const int glen = std::min(zs_grp_sz, pl.V - v0);
+                            meta->group_slots[cur_g] = pl.slot;
+                            meta->group_pos0[cur_g]  = st.pos + v0;
+                            meta->group_row0[cur_g]  = cur_r + v0;
+                            meta->group_len[cur_g]   = glen;
+                            ++cur_g;
+                        }
+                        cur_r += pl.V;
+                        run_plans.push_back(std::move(pl));
+                    }
+                    for (int r = cur_r; r < 16; ++r) {
+                        meta->slot_ids[r] = -1;
+                        meta->slot_pos[r] = -1;
+                        meta->row_df_src[r] = -1;
+                        meta->row_draft_next_src[r] = -1;
+                        auto& p = meta->spec_params[r];
+                        p.inv_temp = 0.0f;
+                        p.top_p = 1.0f;
+                        p.min_p = 0.0f;
+                        p.top_k = (zs_uni_topk > 0) ? zs_uni_topk : 1;
+                        p.draft_tok = -1;
+                        p.seed = 0ULL;
+                        p.cand_row = -1;
+                    }
+                    for (int r = cur_r; r < 16 && cur_g < zs_n_groups_exec; r += zs_grp_sz) {
+                        const int glen = std::min(zs_grp_sz, 16 - r);
+                        meta->group_slots[cur_g] = -1;
+                        meta->group_pos0[cur_g]  = -1;
+                        meta->group_row0[cur_g]  = r;
                         meta->group_len[cur_g]   = glen;
                         ++cur_g;
                     }
-                    cur_r += pl.V;
-                    run_plans.push_back(std::move(pl));
-                }
-                for (int r = cur_r; r < 16; ++r) {
-                    meta->slot_ids[r] = -1;
-                    meta->slot_pos[r] = -1;
-                    meta->row_df_src[r] = -1;
-                    meta->row_draft_next_src[r] = -1;
-                    auto& p = meta->spec_params[r];
-                    p.inv_temp = 0.0f;
-                    p.top_p = 1.0f;
-                    p.min_p = 0.0f;
-                    p.top_k = (zs_uni_topk > 0) ? zs_uni_topk : 1;
-                    p.draft_tok = -1;
-                    p.seed = 0ULL;
-                    p.cand_row = -1;
-                }
-                for (int r = cur_r; r < 16 && cur_g < zs_n_groups_exec; r += zs_grp_sz) {
-                    const int glen = std::min(zs_grp_sz, 16 - r);
-                    meta->group_slots[cur_g] = -1;
-                    meta->group_pos0[cur_g]  = -1;
-                    meta->group_row0[cur_g]  = r;
-                    meta->group_len[cur_g]   = glen;
-                    ++cur_g;
-                }
-                while (cur_g < zs_n_groups_exec) {
-                    meta->group_slots[cur_g] = -1;
-                    meta->group_pos0[cur_g]  = -1;
-                    meta->group_row0[cur_g]  = 0;
-                    meta->group_len[cur_g]   = 0;
-                    ++cur_g;
+                    while (cur_g < zs_n_groups_exec) {
+                        meta->group_slots[cur_g] = -1;
+                        meta->group_pos0[cur_g]  = -1;
+                        meta->group_row0[cur_g]  = 0;
+                        meta->group_len[cur_g]   = 0;
+                        ++cur_g;
+                    }
                 }
                 meta->step_idx = zs_all_greedy ? 0u : ++gpu_sample_step;
 
@@ -8770,11 +8916,15 @@ struct GlimmerEngine::Impl {
                 const LogitMode zs_lm = zs_all_greedy ? LogitMode::AllGreedyArgmax : LogitMode::AllRawUnscaled;
                 const kernels::DraftCand* zs_cands = zs_any_stoch ? w.df_cands : nullptr;
                 const float* zs_candq = zs_any_stoch ? w.df_cand_q : nullptr;
+                const bool zs_use_cal = dflash_online_cal && !zs_all_greedy && zs_any_stoch &&
+                                        w.df_cand_scores != nullptr && w.d_cal_acc != nullptr;
+                const float* zs_candsc = zs_use_cal ? w.df_cand_scores : nullptr;
+                float* zs_cal_out = zs_use_cal ? w.d_cal_acc : nullptr;
                 const uint32_t* d_bzs_step_idx = reinterpret_cast<const uint32_t*>(
                     reinterpret_cast<const uint8_t*>(d_bzs_meta) +
                     offsetof(kernels::BatchZeroSyncMeta, step_idx));
 
-                // 1 H2D memcpy (~1.7 KiB)
+                // 1 H2D memcpy (~2.2 KiB)
                 GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                 GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                     d_bzs_meta, meta, sizeof(kernels::BatchZeroSyncMeta),
@@ -8788,9 +8938,17 @@ struct GlimmerEngine::Impl {
                         w.d_slot_ids, w.d_slot_pos,
                         w.d_group_slots, w.d_group_pos0, w.d_group_row0, w.d_group_len,
                         d_spec_params);
-                    draft_propose_batched_body_gpu(w, B_df, M, offer_k, /*gpu_anchor_emb=*/true, /*gpu_sel_in_graph=*/true);
-                    kernels::k_scatter_df_to_batch_verify<<<1, 32, 0, w.stream>>>(
-                        d_bzs_meta, w.df_ids, w.d_tok_ids, d_spec_params);
+                    draft_propose_batched_body_gpu(w, B_df, M, zs_offer_k, /*gpu_anchor_emb=*/true, /*gpu_sel_in_graph=*/true);
+                    if (zs_use_adapt) {
+                        kernels::k_batch_zs_knapsack_scatter<<<1, 32, 0, w.stream>>>(
+                            d_bzs_meta, w.df_ids, zs_any_stoch ? w.df_cand_q : nullptr, w.df_cand_scores,
+                            w.d_tok_ids, w.d_slot_ids, w.d_slot_pos,
+                            w.d_group_slots, w.d_group_pos0, w.d_group_row0, w.d_group_len,
+                            d_spec_params, d_bzs_out);
+                    } else {
+                        kernels::k_scatter_df_to_batch_verify<<<1, 32, 0, w.stream>>>(
+                            d_bzs_meta, w.df_ids, w.d_tok_ids, d_spec_params);
+                    }
                     kernels::launch_gather_embed_f32(
                         d_emb_table, model.tok_embd.qtype, w.d_tok_ids, w.res,
                         16, H, cfg.vocab_size, w.stream, /*rms_norm=*/true, cfg.rms_eps);
@@ -8802,13 +8960,13 @@ struct GlimmerEngine::Impl {
                     if (zs_all_greedy) {
                         kernels::k_pack_batch_zs_out<<<1, 32, 0, w.stream>>>(
                             d_bzs_meta, w.d_batch_argmax, nullptr, d_spec_params,
-                            w.df_ids, d_bzs_out, /*compute_greedy_accept=*/true);
+                            w.df_ids, d_bzs_out, /*compute_greedy_accept=*/true, nullptr);
                     } else {
                         if (zs_precomp_top64) {
                             kernels::k_verify_batch_spec_gpu_s2<<<16, 256, 0, w.stream>>>(
                                 w.topk_part, d_spec_params, w.argmax_ids, d_spec_accept,
                                 cfg.vocab_size, 0u, zs_uni_topk, /*splits=*/1,
-                                zs_cands, zs_candq, d_bzs_step_idx);
+                                zs_cands, zs_candq, d_bzs_step_idx, zs_candsc, zs_cal_out);
                         } else {
                             constexpr int kSplits = 8;
                             kernels::k_top64_s1<<<dim3(kSplits, 16u), 256, 0, w.stream>>>(
@@ -8817,11 +8975,11 @@ struct GlimmerEngine::Impl {
                             kernels::k_verify_batch_spec_gpu_s2<<<16, 256, 0, w.stream>>>(
                                 w.topk_part, d_spec_params, w.argmax_ids, d_spec_accept,
                                 cfg.vocab_size, 0u, zs_uni_topk, kSplits,
-                                zs_cands, zs_candq, d_bzs_step_idx);
+                                zs_cands, zs_candq, d_bzs_step_idx, zs_candsc, zs_cal_out);
                         }
                         kernels::k_pack_batch_zs_out<<<1, 32, 0, w.stream>>>(
                             d_bzs_meta, w.argmax_ids, d_spec_accept, d_spec_params,
-                            w.df_ids, d_bzs_out, /*compute_greedy_accept=*/false);
+                            w.df_ids, d_bzs_out, /*compute_greedy_accept=*/false, zs_cal_out);
                     }
                 };
 
@@ -8830,11 +8988,12 @@ struct GlimmerEngine::Impl {
                 for (int i = 0; i < kBatchZsGraphCap; ++i) {
                     auto& e = graph_batch_full_zs[i];
                     if (e.state != 0 &&
-                        e.B_df == B_df && e.offer_k == offer_k && e.M == M &&
+                        e.B_df == B_df && e.offer_k == zs_offer_k && e.M == M &&
                         e.n_groups_exec == zs_n_groups_exec && e.max_group_len == zs_grp_sz &&
                         e.uni_topk == zs_uni_topk && e.use_allrows == zs_use_allrows &&
                         e.all_greedy == zs_all_greedy && e.any_stoch == zs_any_stoch &&
-                        e.precomputed_top64 == zs_precomp_top64) {
+                        e.precomputed_top64 == zs_precomp_top64 &&
+                        e.use_adapt == zs_use_adapt && e.use_cal == zs_use_cal) {
                         entry = &e;
                         break;
                     }
@@ -8861,7 +9020,7 @@ struct GlimmerEngine::Impl {
                         entry = &graph_batch_full_zs[victim];
                     }
                     entry->B_df = B_df;
-                    entry->offer_k = offer_k;
+                    entry->offer_k = zs_offer_k;
                     entry->M = M;
                     entry->n_groups_exec = zs_n_groups_exec;
                     entry->max_group_len = zs_grp_sz;
@@ -8870,6 +9029,8 @@ struct GlimmerEngine::Impl {
                     entry->all_greedy = zs_all_greedy;
                     entry->any_stoch = zs_any_stoch;
                     entry->precomputed_top64 = zs_precomp_top64;
+                    entry->use_adapt = zs_use_adapt;
+                    entry->use_cal = zs_use_cal;
                 }
                 entry->last_used = ++batch_zs_graph_use_seq;
                 if (!run_or_capture_graph(0, w.stream, entry->exec, entry->state, run_zs_body, nullptr, /*warmup_first=*/true)) {
@@ -8878,7 +9039,7 @@ struct GlimmerEngine::Impl {
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
 
-                // 1 D2H memcpy (256 B) + 1 single stream sync for the ENTIRE draft+target+verify step!
+                // 1 D2H memcpy (< 1 KiB) + 1 single stream sync for the ENTIRE draft+knapsack+target+verify step!
                 GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                     h_bzs_out.get(), d_bzs_out, sizeof(kernels::BatchZeroSyncOut),
                     cudaMemcpyDeviceToHost, w.stream));
@@ -8887,7 +9048,12 @@ struct GlimmerEngine::Impl {
                 const auto* out = h_bzs_out.get();
                 for (int b = 0; b < B_df; ++b) {
                     auto& pl = run_plans[static_cast<size_t>(b)];
-                    const int df_base = b * (offer_k + 1);
+                    if (zs_use_adapt) {
+                        const int max_v_b = pl.V;
+                        pl.V = std::clamp(out->slot_v[b], 1, max_v_b);
+                        pl.row0 = std::clamp(out->slot_row0[b], 0, 16 - pl.V);
+                    }
+                    const int df_base = b * (zs_offer_k + 1);
                     pl.toks.resize(static_cast<size_t>(pl.V));
                     for (int v = 0; v < pl.V; ++v) {
                         pl.toks[static_cast<size_t>(v)] = out->df_ids[df_base + v];
@@ -8895,6 +9061,10 @@ struct GlimmerEngine::Impl {
                 }
                 std::memcpy(h_batch_tokens.get(), out->tokens, static_cast<size_t>(cur_r) * sizeof(int32_t));
                 std::memcpy(h_spec_accept.get(), out->accept, static_cast<size_t>(cur_r) * sizeof(int32_t));
+                if (zs_use_cal) {
+                    batch_cal_ready = true;
+                    batch_cal_ptr = out->cal_acc;
+                }
                 used_dflash = true;
                 batch_df_stochastic = zs_any_stoch;
                 T_exec = 16;
@@ -8951,15 +9121,21 @@ struct GlimmerEngine::Impl {
                     int budget = std::max(0, max_t - used_rows);
                     while (budget > 0) {
                         int best_b = -1;
-                        float best_p = df_min_p;
+                        int best_d = 99;
+                        float best_p = -1.0f;
                         for (int b = 0; b < B_df; ++b) {
                             const auto& pl = plans[static_cast<size_t>(df_plan_idx[static_cast<size_t>(b)])];
                             const int cur = assigned[static_cast<size_t>(b)];
                             const int rem_cap = std::min(propose_k, std::min(pl.cap_v - 1, model.df_cfg.block_size - 1));
                             if (cur < rem_cap) {
                                 const float p = cum_p[static_cast<size_t>(b)][static_cast<size_t>(cur)];
-                                if (p > best_p || (best_b < 0 && p >= best_p && df_min_p <= 0.0f)) {
+                                if (df_min_p > 0.0f && p <= df_min_p) continue;
+                                // Strict lexicographic (P desc, d asc, b asc) ensures 0-KLD unbiasedness even on h==1.0 ties!
+                                const bool better = (best_b < 0) || (p > best_p) ||
+                                                    (p == best_p && (cur < best_d || (cur == best_d && b < best_b)));
+                                if (better) {
                                     best_p = p;
+                                    best_d = cur;
                                     best_b = b;
                                 }
                             }
@@ -9237,11 +9413,17 @@ struct GlimmerEngine::Impl {
                 }
             }
             if (can_split_d && uni_topk > 0) {
+                const bool want_bcal = dflash_online_cal && batch_df_stochastic &&
+                                       tw.df_cand_scores != nullptr && tw.d_cal_acc != nullptr &&
+                                       h_cal_acc.get() != nullptr && T_tot <= kMaxSoloVerify;
+                const float* b_candsc = want_bcal ? tw.df_cand_scores : nullptr;
+                float* b_cal_out = want_bcal ? tw.d_cal_acc : nullptr;
                 const bool precomputed_top64_d = can_unscaled_d && can_use_fused_lm_top64(tw, T_exec);
                 if (precomputed_top64_d) {
                     kernels::k_verify_batch_spec_gpu_s2<<<static_cast<unsigned>(T_tot), 256, 0, tw.stream>>>(
                         tw.topk_part, d_spec_params, tw.argmax_ids, d_spec_accept,
-                        cfg.vocab_size, ++gpu_sample_step, uni_topk, /*splits=*/1, b_cands, b_candq);
+                        cfg.vocab_size, ++gpu_sample_step, uni_topk, /*splits=*/1, b_cands, b_candq,
+                        nullptr, b_candsc, b_cal_out);
                 } else {
                     constexpr int kSplits = 8;
                     const float l_scale = can_unscaled_d ? cfg.logit_scale : 1.0f;
@@ -9250,7 +9432,16 @@ struct GlimmerEngine::Impl {
                         tw.logits, tw.topk_part, cfg.vocab_size, uni_topk, kSplits, l_scale, l_cap);
                     kernels::k_verify_batch_spec_gpu_s2<<<static_cast<unsigned>(T_tot), 256, 0, tw.stream>>>(
                         tw.topk_part, d_spec_params, tw.argmax_ids, d_spec_accept,
-                        cfg.vocab_size, ++gpu_sample_step, uni_topk, kSplits, b_cands, b_candq);
+                        cfg.vocab_size, ++gpu_sample_step, uni_topk, kSplits, b_cands, b_candq,
+                        nullptr, b_candsc, b_cal_out);
+                }
+                if (want_bcal) {
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                        h_cal_acc.get(), tw.d_cal_acc,
+                        static_cast<size_t>(T_tot) * kernels::kOnlineCalN * sizeof(float),
+                        cudaMemcpyDeviceToHost, tw.stream));
+                    batch_cal_ready = true;
+                    batch_cal_ptr = h_cal_acc.get();
                 }
             } else {
                 if (can_unscaled_d) {
@@ -9292,6 +9483,13 @@ struct GlimmerEngine::Impl {
             int accepted = 0;
             while (accepted < pl.V - 1 && h_spec_accept.get()[pl.row0 + accepted] != 0) {
                 ++accepted;
+            }
+            if (used_dflash && batch_cal_ready && batch_cal_ptr != nullptr &&
+                pl.df_cand_base >= 0 && st.opts.temperature > 0.0f) {
+                // Strictly causal: observe ONLY pre-rejection rows [0 .. min(accepted, pl.V-2)] AFTER round finishes!
+                st.online_cal.observe_rows(
+                    batch_cal_ptr + static_cast<size_t>(pl.row0) * kernels::kOnlineCalN,
+                    std::min(accepted + 1, pl.V - 1));
             }
             const int commit_n = accepted + 1;
             const int old_pos = st.pos;
@@ -10596,6 +10794,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo generate while batch slots are active");
     }
+    impl_->solo_online_cal.reset(impl_->dflash_temp_scale);
 
     const auto mm_ctx = impl_->mm_gen_ctx;
     const std::vector<int32_t>& cache_prompt_ref =
@@ -11009,14 +11208,17 @@ std::vector<int32_t> GlimmerEngine::generate(
             const LogitMode solo_lm = greedy_fast ? LogitMode::AllGreedyArgmax
                                                   : (use_unscaled_solo ? LogitMode::AllRawUnscaled : LogitMode::AllRaw);
             int W = 0;
+            const float solo_ts = impl_->dflash_online_cal
+                                      ? impl_->solo_online_cal.current_scale(impl_->dflash_temp_scale)
+                                      : impl_->dflash_temp_scale;
             if (can_zero_sync) {
                 W = Impl::kMaxDraft;
-                impl_->draft_propose_device_async(tok, pos, &opts, &rng, static_cast<uint32_t>(stats.rounds));
+                impl_->draft_propose_device_async(tok, pos, &opts, &rng, static_cast<uint32_t>(stats.rounds), solo_ts);
                 impl_->ensure_kv_mapped(pos + W);
                 impl_->forward_target_from_df_ids(W, pos, solo_lm, /*capture_taps=*/true);
             } else {
                 if (!from_suffix) {
-                    draft_ids = impl_->draft_propose(tok, pos, &opts, &rng, static_cast<uint32_t>(stats.rounds));
+                    draft_ids = impl_->draft_propose(tok, pos, &opts, &rng, static_cast<uint32_t>(stats.rounds), solo_ts);
                     if (static_cast<int>(draft_ids.size()) > df_verify_w) {
                         draft_ids.resize(static_cast<size_t>(df_verify_w));
                     }
