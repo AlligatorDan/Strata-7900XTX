@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -35,6 +36,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+#include <immintrin.h>
+#endif
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -139,15 +143,31 @@ struct VmmBuffer {
 template <typename T>
 struct PinnedBuf {
     T* ptr = nullptr;
+    void* d_ptr_ = nullptr;
     size_t count_ = 0;
     PinnedBuf() = default;
     ~PinnedBuf() { reset(); }
     PinnedBuf(const PinnedBuf&) = delete;
     PinnedBuf& operator=(const PinnedBuf&) = delete;
 
-    void alloc(size_t count, unsigned flags = cudaHostAllocPortable) {
+    void alloc(size_t count, unsigned flags = cudaHostAllocPortable, bool try_map = false) {
         reset();
         if (count == 0) return;
+        if (try_map) {
+            const unsigned mflags = flags | cudaHostAllocMapped;
+            if (cudaHostAlloc(&ptr, count * sizeof(T), mflags) == cudaSuccess && ptr != nullptr) {
+                void* dp = nullptr;
+                if (cudaHostGetDevicePointer(&dp, ptr, 0) == cudaSuccess && dp != nullptr) {
+                    d_ptr_ = dp;
+                } else {
+                    (void)cudaGetLastError();
+                }
+                count_ = count;
+                return;
+            }
+            (void)cudaGetLastError();
+            ptr = nullptr;
+        }
         GLIMMER_CUDA_CHECK(cudaHostAlloc(&ptr, count * sizeof(T), flags));
         count_ = count;
     }
@@ -156,11 +176,13 @@ struct PinnedBuf {
         if (ptr) {
             cudaFreeHost(ptr);
             ptr = nullptr;
+            d_ptr_ = nullptr;
             count_ = 0;
         }
     }
 
     T* get() const { return ptr; }
+    void* dev_ptr() const { return d_ptr_; }
     size_t count() const { return count_; }
     explicit operator bool() const { return ptr != nullptr; }
 };
@@ -822,6 +844,13 @@ struct GlimmerEngine::Impl {
     bool verify_split_top64 = true;     // GLIMMER_VERIFY_SPLIT: 1=2-stage split-vocab Top-64 Leviathan (default), 0=1-stage
     bool solo_zero_sync = true;         // GLIMMER_SOLO_ZERO_SYNC: 1=keep df_ids on GPU between draft & verify (default), 0=sync
     bool batch_zero_sync = true;        // GLIMMER_BATCH_ZERO_SYNC: 1=1-sync full-step Batch-4 draft+verify super-graph (default)
+    bool use_win_poll_wait = false;     // GLIMMER_WIN_POLL_WAIT: opt-in mapped-memory _mm_pause() polled wait (default 0)
+    bool use_small_copy = false;        // GLIMMER_SMALL_COPY: opt-in compute-stream k_small_copy_4 for tiny H2D/D2H (default 0)
+    bool can_map_host_mem = false;
+    PinnedBuf<uint32_t> h_poll_fence;
+    uint32_t poll_fence_seq = 0u;
+    PinnedBuf<int32_t> h_df_pos_pair;
+    PinnedBuf<int32_t> h_solo_pos;
     bool attn_split_w16 = true;         // GLIMMER_ATTN_SPLIT_W16: 0=off, 1=paged solo/B=2 (default), 2=paged+contiguous
     bool kv_splits_align = false;       // GLIMMER_KV_SPLITS_ALIGN: 1=align global T=16 splits to min(64, w.sm_count) (48 on 7900 XTX), opt-in A/B
     bool fuse_lm_topk = false;          // GLIMMER_FUSE_LM_TOPK: opt-in persistent fused LM-head->TopK1/16/64 (default 0)
@@ -1186,20 +1215,131 @@ struct GlimmerEngine::Impl {
 
     void wait_h_emb() {
         if (!h_emb_busy) return;
-        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[h_emb_busy_dev].ev_emb_h2d.get()));
+        const cudaError_t q = cudaEventQuery(ws[h_emb_busy_dev].ev_emb_h2d.get());
+        if (q != cudaSuccess) {
+            if (q != cudaErrorNotReady) GLIMMER_CUDA_CHECK(q);
+            GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[h_emb_busy_dev].ev_emb_h2d.get()));
+        }
         h_emb_busy = false;
     }
 
     void wait_h_tok() {
         if (!h_tok_busy) return;
-        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[0].ev_tok_h2d.get()));
+        const cudaError_t q = cudaEventQuery(ws[0].ev_tok_h2d.get());
+        if (q != cudaSuccess) {
+            if (q != cudaErrorNotReady) GLIMMER_CUDA_CHECK(q);
+            GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[0].ev_tok_h2d.get()));
+        }
         h_tok_busy = false;
     }
 
     void wait_h_df_tap() {
         if (!h_df_tap_busy) return;
-        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[model.draft_device].ev_df_tap_h2d.get()));
+        const cudaError_t q = cudaEventQuery(ws[model.draft_device].ev_df_tap_h2d.get());
+        if (q != cudaSuccess) {
+            if (q != cudaErrorNotReady) GLIMMER_CUDA_CHECK(q);
+            GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[model.draft_device].ev_df_tap_h2d.get()));
+        }
         h_df_tap_busy = false;
+    }
+
+    bool can_small_copy() const noexcept {
+        return use_small_copy && model.num_gpus == 1 && can_map_host_mem;
+    }
+
+    bool can_poll_wait() const noexcept {
+        return use_win_poll_wait && model.num_gpus == 1 && h_poll_fence.dev_ptr() != nullptr;
+    }
+
+    uint32_t next_poll_fence_val() noexcept {
+        if (++poll_fence_seq == 0u) poll_fence_seq = 1u;
+        return poll_fence_seq;
+    }
+
+    void poll_fence_wait(cudaStream_t stream, uint32_t target) {
+        // Flush WDDM/ROCclr user-mode command buffer immediately and catch synchronous launch errors.
+        const cudaError_t q0 = cudaStreamQuery(stream);
+        auto* af = reinterpret_cast<std::atomic<uint32_t>*>(h_poll_fence.get());
+        if (q0 == cudaSuccess) {
+            if (af->load(std::memory_order_acquire) == target) return;
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+            return;
+        }
+        if (q0 != cudaErrorNotReady) {
+            GLIMMER_CUDA_CHECK(q0);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t spins = 0u;
+        while (af->load(std::memory_order_acquire) != target) {
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+            _mm_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+#endif
+            if ((++spins & 4095u) == 0u) {
+                const cudaError_t q = cudaStreamQuery(stream);
+                if (q == cudaSuccess) {
+                    if (af->load(std::memory_order_acquire) == target) return;
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    return;
+                }
+                if (q != cudaErrorNotReady) {
+                    GLIMMER_CUDA_CHECK(q);
+                }
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) {
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    return;
+                }
+            }
+        }
+    }
+
+    void wait_stream_fast(cudaStream_t stream) {
+        if (can_poll_wait()) {
+            const uint32_t target = next_poll_fence_val();
+            kernels::k_signal_fence<<<1, 1, 0, stream>>>(
+                static_cast<uint32_t*>(h_poll_fence.dev_ptr()), target);
+            poll_fence_wait(stream, target);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+    }
+
+    void small_copy_h2d_async(cudaStream_t stream,
+                              kernels::SmallCopyOp op0,
+                              kernels::SmallCopyOp op1 = {},
+                              kernels::SmallCopyOp op2 = {},
+                              kernels::SmallCopyOp op3 = {},
+                              int n_ops = 1) {
+        std::atomic_thread_fence(std::memory_order_release);
+        kernels::launch_small_copy_4(op0, op1, op2, op3, n_ops, nullptr, 0u, /*flush_sys=*/false, stream);
+    }
+
+    void small_copy_d2h_async(cudaStream_t stream,
+                              kernels::SmallCopyOp op0,
+                              kernels::SmallCopyOp op1 = {},
+                              kernels::SmallCopyOp op2 = {},
+                              kernels::SmallCopyOp op3 = {},
+                              int n_ops = 1) {
+        kernels::launch_small_copy_4(op0, op1, op2, op3, n_ops, nullptr, 0u, /*flush_sys=*/true, stream);
+    }
+
+    void small_copy_sync(cudaStream_t stream,
+                         kernels::SmallCopyOp op0,
+                         kernels::SmallCopyOp op1 = {},
+                         kernels::SmallCopyOp op2 = {},
+                         kernels::SmallCopyOp op3 = {},
+                         int n_ops = 1) {
+        if (can_poll_wait()) {
+            const uint32_t target = next_poll_fence_val();
+            kernels::launch_small_copy_4(
+                op0, op1, op2, op3, n_ops,
+                static_cast<uint32_t*>(h_poll_fence.dev_ptr()), target, /*flush_sys=*/true, stream);
+            poll_fence_wait(stream, target);
+        } else {
+            kernels::launch_small_copy_4(op0, op1, op2, op3, n_ops, nullptr, 0u, /*flush_sys=*/true, stream);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
     }
 
     void note_target_kv_write(int pos0, int T) {
@@ -1380,6 +1520,12 @@ struct GlimmerEngine::Impl {
         }
         if (const char* e = std::getenv("GLIMMER_BATCH_ZERO_SYNC"); e && *e) {
             batch_zero_sync = (std::atoi(e) != 0);
+        }
+        if (const char* e = std::getenv("GLIMMER_WIN_POLL_WAIT"); e && *e) {
+            use_win_poll_wait = (std::atoi(e) != 0);
+        }
+        if (const char* e = std::getenv("GLIMMER_SMALL_COPY"); e && *e) {
+            use_small_copy = (std::atoi(e) != 0);
         }
         if (const char* e = std::getenv("GLIMMER_ATTN_SPLIT_W16"); e && *e) {
             attn_split_w16 = (std::atoi(e) != 0);
@@ -2293,12 +2439,29 @@ struct GlimmerEngine::Impl {
 
         // 10. Host pinned I/O buffers & zero-copy host-mapped embedding registration.
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        {
+            int cm = 0;
+            if (cudaDeviceGetAttribute(&cm, cudaDevAttrCanMapHostMemory, 0) == cudaSuccess && cm != 0) {
+                can_map_host_mem = (model.num_gpus == 1);
+            } else {
+                (void)cudaGetLastError();
+                can_map_host_mem = false;
+            }
+        }
+        const bool map_hot = can_map_host_mem && (use_small_copy || use_win_poll_wait);
+        if (can_map_host_mem) {
+            h_poll_fence.alloc(16, cudaHostAllocPortable, /*try_map=*/true);
+            if (h_poll_fence.get()) {
+                std::memset(h_poll_fence.get(), 0, 16u * sizeof(uint32_t));
+            }
+        }
         h_emb.alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
-        h_tok_ids.alloc(static_cast<size_t>(std::max(kMaxChunk, kMaxSoloVerify)));
-        h_out_ids.alloc(static_cast<size_t>(std::max(kMaxSoloVerify, 64)));
-        h_out_acc.alloc(static_cast<size_t>(kMaxSoloVerify));
-        h_cal_acc.alloc(static_cast<size_t>(kMaxSoloVerify) * kernels::kOnlineCalN);
-        h_df_ids_async.alloc(static_cast<size_t>(kMaxSoloVerify));
+        h_tok_ids.alloc(static_cast<size_t>(std::max(kMaxChunk, kMaxSoloVerify)), cudaHostAllocPortable, map_hot);
+        h_solo_pos.alloc(1, cudaHostAllocPortable, map_hot);
+        h_out_ids.alloc(static_cast<size_t>(std::max(kMaxSoloVerify, 64)), cudaHostAllocPortable, map_hot);
+        h_out_acc.alloc(static_cast<size_t>(kMaxSoloVerify), cudaHostAllocPortable, map_hot);
+        h_cal_acc.alloc(static_cast<size_t>(kMaxSoloVerify) * kernels::kOnlineCalN, cudaHostAllocPortable, map_hot);
+        h_df_ids_async.alloc(static_cast<size_t>(kMaxSoloVerify), cudaHostAllocPortable, map_hot);
         {
             const int emb_qt = model.tok_embd.qtype;
             const bool emb_qt_ok = (emb_qt == 0 || emb_qt == 1 || emb_qt == 8 || emb_qt == 30) &&
@@ -2330,38 +2493,39 @@ struct GlimmerEngine::Impl {
             }
         }
         if (paged_batch_active) {
-            h_slot_ids.alloc(64);
-            h_slot_pos.alloc(64);
-            h_group_slots.alloc(64);
-            h_group_pos0.alloc(64);
-            h_group_row0.alloc(64);
-            h_group_len.alloc(64);
-            h_batch_tokens.alloc(64);
-            h_spec_params.alloc(64);
-            h_spec_accept.alloc(64);
+            h_slot_ids.alloc(64, cudaHostAllocPortable, map_hot);
+            h_slot_pos.alloc(64, cudaHostAllocPortable, map_hot);
+            h_group_slots.alloc(64, cudaHostAllocPortable, map_hot);
+            h_group_pos0.alloc(64, cudaHostAllocPortable, map_hot);
+            h_group_row0.alloc(64, cudaHostAllocPortable, map_hot);
+            h_group_len.alloc(64, cudaHostAllocPortable, map_hot);
+            h_batch_tokens.alloc(64, cudaHostAllocPortable, map_hot);
+            h_spec_params.alloc(64, cudaHostAllocPortable, map_hot);
+            h_spec_accept.alloc(64, cudaHostAllocPortable, map_hot);
             GLIMMER_CUDA_CHECK(cudaSetDevice(model.num_gpus - 1));
             GLIMMER_CUDA_CHECK(cudaMalloc(&d_spec_params, 64u * sizeof(kernels::BatchSpecVerifyParam)));
             GLIMMER_CUDA_CHECK(cudaMalloc(&d_spec_accept, 64u * sizeof(int32_t)));
             if (model.num_gpus == 1) {
-                h_bzs_meta.alloc(1);
-                h_bzs_out.alloc(1);
+                h_bzs_meta.alloc(1, cudaHostAllocPortable, map_hot);
+                h_bzs_out.alloc(1, cudaHostAllocPortable, map_hot);
                 GLIMMER_CUDA_CHECK(cudaMalloc(&d_bzs_meta, sizeof(kernels::BatchZeroSyncMeta)));
                 GLIMMER_CUDA_CHECK(cudaMalloc(&d_bzs_out, sizeof(kernels::BatchZeroSyncOut)));
             }
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         }
         if (model.df_cfg.enabled) {
-            h_df_anchor.alloc(1);
-            h_df_sample_state.alloc(16);
+            h_df_anchor.alloc(1, cudaHostAllocPortable, map_hot);
+            h_df_sample_state.alloc(16, cudaHostAllocPortable, map_hot);
+            h_df_pos_pair.alloc(2, cudaHostAllocPortable, map_hot);
             if (paged_batch_active && batch_draft_mode >= 2) {
                 const size_t df_row_cap = static_cast<size_t>(std::max(128, kMaxChunk));
                 h_df_row_slots.alloc(df_row_cap);
                 h_df_row_pos.alloc(df_row_cap);
                 h_df_batch_slots.alloc(16);
                 h_df_batch_kv_len.alloc(16);
-                h_df_tap_src_rows.alloc(64);
-                h_df_tap_slots.alloc(df_row_cap);
-                h_df_tap_pos.alloc(df_row_cap);
+                h_df_tap_src_rows.alloc(64, cudaHostAllocPortable, map_hot);
+                h_df_tap_slots.alloc(df_row_cap, cudaHostAllocPortable, map_hot);
+                h_df_tap_pos.alloc(df_row_cap, cudaHostAllocPortable, map_hot);
                 h_df_anchors.alloc(16);
             }
             const int32_t mask_tok = model.df_cfg.mask_id;
@@ -2433,6 +2597,8 @@ struct GlimmerEngine::Impl {
             dump_attr("k_verify_leviathan_s2", reinterpret_cast<const void*>(&kernels::k_verify_leviathan_s2));
             dump_attr("k_verify_batch_spec_gpu_s2", reinterpret_cast<const void*>(&kernels::k_verify_batch_spec_gpu_s2));
             dump_attr("k_batch_zs_knapsack_scatter", reinterpret_cast<const void*>(&kernels::k_batch_zs_knapsack_scatter));
+            dump_attr("k_small_copy_4", reinterpret_cast<const void*>(&kernels::k_small_copy_4));
+            dump_attr("k_signal_fence", reinterpret_cast<const void*>(&kernels::k_signal_fence));
         }
 
         // Enable PDL (Programmatic Dependent Launch) on Hopper / Blackwell (sm_90+).
@@ -4453,10 +4619,20 @@ struct GlimmerEngine::Impl {
             wait_h_tok();
             std::memcpy(h_tok_ids.get(), token_ids, static_cast<size_t>(T) * sizeof(int32_t));
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-            kernels::k_set_int<<<1, 1, 0, ws[0].stream>>>(ws[0].d_pos, pos0);
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].d_tok_ids, h_tok_ids.get(),
-                                               static_cast<size_t>(T) * sizeof(int32_t),
-                                               cudaMemcpyHostToDevice, ws[0].stream));
+            if (can_small_copy() && T <= kMaxSoloVerify && h_tok_ids.dev_ptr() && h_solo_pos.dev_ptr()) {
+                h_solo_pos.get()[0] = pos0;
+                small_copy_h2d_async(
+                    ws[0].stream,
+                    kernels::SmallCopyOp{ws[0].d_pos, h_solo_pos.dev_ptr(), static_cast<uint32_t>(sizeof(int32_t))},
+                    kernels::SmallCopyOp{ws[0].d_tok_ids, h_tok_ids.dev_ptr(),
+                                         static_cast<uint32_t>(static_cast<size_t>(T) * sizeof(int32_t))},
+                    {}, {}, 2);
+            } else {
+                kernels::k_set_int<<<1, 1, 0, ws[0].stream>>>(ws[0].d_pos, pos0);
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].d_tok_ids, h_tok_ids.get(),
+                                                   static_cast<size_t>(T) * sizeof(int32_t),
+                                                   cudaMemcpyHostToDevice, ws[0].stream));
+            }
             GLIMMER_CUDA_CHECK(cudaEventRecord(ws[0].ev_tok_h2d.get(), ws[0].stream));
             h_tok_busy = true;
         } else {
@@ -4746,10 +4922,16 @@ struct GlimmerEngine::Impl {
         const int td = model.num_gpus - 1;
         auto& w = ws[td];
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
-                                           static_cast<size_t>(count) * sizeof(int32_t),
-                                           cudaMemcpyDeviceToHost, w.stream));
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        const size_t bytes = static_cast<size_t>(count) * sizeof(int32_t);
+        if (can_small_copy() && h_out_ids.dev_ptr() && count > 0) {
+            small_copy_sync(w.stream,
+                            kernels::SmallCopyOp{h_out_ids.dev_ptr(), w.argmax_ids, static_cast<uint32_t>(bytes)},
+                            {}, {}, {}, 1);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
+                                               bytes, cudaMemcpyDeviceToHost, w.stream));
+            wait_stream_fast(w.stream);
+        }
         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + count);
     }
 
@@ -4757,9 +4939,15 @@ struct GlimmerEngine::Impl {
         const int td = model.num_gpus - 1;
         auto& w = ws[td];
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
-                                           sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        if (can_small_copy() && h_out_ids.dev_ptr()) {
+            small_copy_sync(w.stream,
+                            kernels::SmallCopyOp{h_out_ids.dev_ptr(), w.argmax_ids, static_cast<uint32_t>(sizeof(int32_t))},
+                            {}, {}, {}, 1);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
+                                               sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
+            wait_stream_fast(w.stream);
+        }
         return h_out_ids.get()[0];
     }
 
@@ -4780,10 +4968,7 @@ struct GlimmerEngine::Impl {
                     w.logits + static_cast<size_t>(row_idx) * static_cast<size_t>(model.cfg.vocab_size),
                     w.argmax_ids, model.cfg.vocab_size);
             }
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids, sizeof(int32_t),
-                                               cudaMemcpyDeviceToHost, w.stream));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            return h_out_ids.get()[0];
+            return read_argmax_one();
         }
         if (use_gpu_sample) {
             const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
@@ -4793,10 +4978,7 @@ struct GlimmerEngine::Impl {
                 nullptr, nullptr, nullptr, w.argmax_ids, nullptr,
                 model.cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
                 step_seed, ++gpu_sample_step);
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids, sizeof(int32_t),
-                                               cudaMemcpyDeviceToHost, w.stream));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            return h_out_ids.get()[0];
+            return read_argmax_one();
         }
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
             h_logits.data(),
@@ -4887,18 +5069,32 @@ struct GlimmerEngine::Impl {
                 w.argmax_ids, w.df_accept, vocab, inv_temp,
                 opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx);
         }
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
-                                           static_cast<size_t>(count) * sizeof(int32_t),
-                                           cudaMemcpyDeviceToHost, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_acc.get(), w.df_accept,
-                                           static_cast<size_t>(count) * sizeof(int32_t),
-                                           cudaMemcpyDeviceToHost, w.stream));
-        if (want_cal) {
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_cal_acc.get(), w.d_cal_acc,
-                                               static_cast<size_t>(count) * kernels::kOnlineCalN * sizeof(float),
+        if (can_small_copy() && h_out_ids.dev_ptr() && h_out_acc.dev_ptr() &&
+            (!want_cal || h_cal_acc.dev_ptr())) {
+            const uint32_t id_b = static_cast<uint32_t>(static_cast<size_t>(count) * sizeof(int32_t));
+            const uint32_t cal_b = want_cal
+                ? static_cast<uint32_t>(static_cast<size_t>(count) * kernels::kOnlineCalN * sizeof(float))
+                : 0u;
+            small_copy_sync(
+                w.stream,
+                kernels::SmallCopyOp{h_out_ids.dev_ptr(), w.argmax_ids, id_b},
+                kernels::SmallCopyOp{h_out_acc.dev_ptr(), w.df_accept, id_b},
+                want_cal ? kernels::SmallCopyOp{h_cal_acc.dev_ptr(), w.d_cal_acc, cal_b} : kernels::SmallCopyOp{},
+                {}, want_cal ? 3 : 2);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
+                                               static_cast<size_t>(count) * sizeof(int32_t),
                                                cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_acc.get(), w.df_accept,
+                                               static_cast<size_t>(count) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, w.stream));
+            if (want_cal) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_cal_acc.get(), w.d_cal_acc,
+                                                   static_cast<size_t>(count) * kernels::kOnlineCalN * sizeof(float),
+                                                   cudaMemcpyDeviceToHost, w.stream));
+            }
+            wait_stream_fast(w.stream);
         }
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
         out_accepted = 0;
         while (out_accepted < count - 1 && h_out_acc.get()[out_accepted]) ++out_accepted;
         if (want_cal) {
@@ -4931,15 +5127,24 @@ struct GlimmerEngine::Impl {
         kernels::k_verify_exp_race<<<static_cast<unsigned>(count), 256, 0, w.stream>>>(
             w.logits, d_draft, w.argmax_ids, h_draft_ids ? w.df_accept : nullptr,
             vocab, inv_temp, opts.top_k, opts.top_p, opts.min_p, ze_seed, abs_pos0);
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
-                                           static_cast<size_t>(count) * sizeof(int32_t),
-                                           cudaMemcpyDeviceToHost, w.stream));
-        if (h_draft_ids) {
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_acc.get(), w.df_accept,
+        if (can_small_copy() && h_out_ids.dev_ptr() && (!h_draft_ids || h_out_acc.dev_ptr())) {
+            const uint32_t id_b = static_cast<uint32_t>(static_cast<size_t>(count) * sizeof(int32_t));
+            small_copy_sync(
+                w.stream,
+                kernels::SmallCopyOp{h_out_ids.dev_ptr(), w.argmax_ids, id_b},
+                h_draft_ids ? kernels::SmallCopyOp{h_out_acc.dev_ptr(), w.df_accept, id_b} : kernels::SmallCopyOp{},
+                {}, {}, h_draft_ids ? 2 : 1);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
                                                static_cast<size_t>(count) * sizeof(int32_t),
                                                cudaMemcpyDeviceToHost, w.stream));
+            if (h_draft_ids) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_acc.get(), w.df_accept,
+                                                   static_cast<size_t>(count) * sizeof(int32_t),
+                                                   cudaMemcpyDeviceToHost, w.stream));
+            }
+            wait_stream_fast(w.stream);
         }
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
         out_accepted = 0;
         if (h_draft_ids) {
             while (out_accepted < count - 1 && h_out_acc.get()[out_accepted]) ++out_accepted;
@@ -5313,13 +5518,27 @@ struct GlimmerEngine::Impl {
 
         h_df_anchor.get()[0] = anchor_id;
         h_df_sample_state.get()[0] = make_draft_sample_state(smp_opts, rng, step_idx, temp_scale_override);
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_anchor, h_df_anchor.get(), sizeof(int32_t),
-                                           cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_sample_state, h_df_sample_state.get(),
-                                           sizeof(kernels::DraftSampleState),
-                                           cudaMemcpyHostToDevice, w.stream));
-        kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, df_pos);
-        kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.df_d_kv_len, df_pos + M);
+        if (can_small_copy() && h_df_anchor.dev_ptr() && h_df_sample_state.dev_ptr() && h_df_pos_pair.dev_ptr()) {
+            h_df_pos_pair.get()[0] = df_pos;
+            h_df_pos_pair.get()[1] = df_pos + M;
+            const auto* d_pos_pair = static_cast<const int32_t*>(h_df_pos_pair.dev_ptr());
+            small_copy_h2d_async(
+                w.stream,
+                kernels::SmallCopyOp{w.df_anchor, h_df_anchor.dev_ptr(), static_cast<uint32_t>(sizeof(int32_t))},
+                kernels::SmallCopyOp{w.df_sample_state, h_df_sample_state.dev_ptr(),
+                                     static_cast<uint32_t>(sizeof(kernels::DraftSampleState))},
+                kernels::SmallCopyOp{w.d_pos, d_pos_pair + 0, static_cast<uint32_t>(sizeof(int32_t))},
+                kernels::SmallCopyOp{w.df_d_kv_len, d_pos_pair + 1, static_cast<uint32_t>(sizeof(int32_t))},
+                4);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_anchor, h_df_anchor.get(), sizeof(int32_t),
+                                               cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_sample_state, h_df_sample_state.get(),
+                                               sizeof(kernels::DraftSampleState),
+                                               cudaMemcpyHostToDevice, w.stream));
+            kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, df_pos);
+            kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.df_d_kv_len, df_pos + M);
+        }
         note_draft_kv_write(df_pos, M);
 
         auto draft_propose_body = [&]() {
@@ -5330,9 +5549,17 @@ struct GlimmerEngine::Impl {
                                   draft_propose_body, raw_draft_out, /*warmup_first=*/true)) {
             draft_propose_body();
         }
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_df_ids_async.get(), w.df_ids,
-                                           static_cast<size_t>(M) * sizeof(int32_t),
-                                           cudaMemcpyDeviceToHost, w.stream));
+        if (can_small_copy() && h_df_ids_async.dev_ptr()) {
+            small_copy_d2h_async(
+                w.stream,
+                kernels::SmallCopyOp{h_df_ids_async.dev_ptr(), w.df_ids,
+                                     static_cast<uint32_t>(static_cast<size_t>(M) * sizeof(int32_t))},
+                {}, {}, {}, 1);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_df_ids_async.get(), w.df_ids,
+                                               static_cast<size_t>(M) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, w.stream));
+        }
     }
 
     std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos,
@@ -5444,10 +5671,18 @@ struct GlimmerEngine::Impl {
             }
             GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
         }
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.df_ids,
-                                           static_cast<size_t>(df_k + 1) * sizeof(int32_t),
-                                           cudaMemcpyDeviceToHost, w.stream));
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        if (can_small_copy() && h_out_ids.dev_ptr()) {
+            small_copy_sync(
+                w.stream,
+                kernels::SmallCopyOp{h_out_ids.dev_ptr(), w.df_ids,
+                                     static_cast<uint32_t>(static_cast<size_t>(df_k + 1) * sizeof(int32_t))},
+                {}, {}, {}, 1);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.df_ids,
+                                               static_cast<size_t>(df_k + 1) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, w.stream));
+            wait_stream_fast(w.stream);
+        }
         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + (df_k + 1));
     }
 
@@ -6208,12 +6443,21 @@ struct GlimmerEngine::Impl {
             h_df_tap_pos.get()[i] = pos0 + i;
         }
         GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_df_row_slots, h_df_tap_slots.get(), static_cast<size_t>(T) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_df_row_pos, h_df_tap_pos.get(), static_cast<size_t>(T) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
+        if (can_small_copy() && h_df_tap_slots.dev_ptr() && h_df_tap_pos.dev_ptr()) {
+            const uint32_t tb = static_cast<uint32_t>(static_cast<size_t>(T) * sizeof(int32_t));
+            small_copy_h2d_async(
+                w.stream,
+                kernels::SmallCopyOp{w.d_df_row_slots, h_df_tap_slots.dev_ptr(), tb},
+                kernels::SmallCopyOp{w.d_df_row_pos, h_df_tap_pos.dev_ptr(), tb},
+                {}, {}, 2);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_df_row_slots, h_df_tap_slots.get(), static_cast<size_t>(T) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_df_row_pos, h_df_tap_pos.get(), static_cast<size_t>(T) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+        }
         GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_df_tap_h2d.get(), w.stream));
         h_df_tap_busy = true;
         project(w, model.df_fc, w.taps, w.df_ctx, T, false);
@@ -6261,15 +6505,25 @@ struct GlimmerEngine::Impl {
             h_df_tap_pos.get()[i] = -1;
         }
         GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_df_tap_src_rows, h_df_tap_src_rows.get(), static_cast<size_t>(T_tap) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_df_row_slots, h_df_tap_slots.get(), static_cast<size_t>(T_tap) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_df_row_pos, h_df_tap_pos.get(), static_cast<size_t>(T_tap) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
+        if (can_small_copy() && h_df_tap_src_rows.dev_ptr() && h_df_tap_slots.dev_ptr() && h_df_tap_pos.dev_ptr()) {
+            const uint32_t tb = static_cast<uint32_t>(static_cast<size_t>(T_tap) * sizeof(int32_t));
+            small_copy_h2d_async(
+                w.stream,
+                kernels::SmallCopyOp{w.d_df_tap_src_rows, h_df_tap_src_rows.dev_ptr(), tb},
+                kernels::SmallCopyOp{w.d_df_row_slots, h_df_tap_slots.dev_ptr(), tb},
+                kernels::SmallCopyOp{w.d_df_row_pos, h_df_tap_pos.dev_ptr(), tb},
+                {}, 3);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_df_tap_src_rows, h_df_tap_src_rows.get(), static_cast<size_t>(T_tap) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_df_row_slots, h_df_tap_slots.get(), static_cast<size_t>(T_tap) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_df_row_pos, h_df_tap_pos.get(), static_cast<size_t>(T_tap) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+        }
         GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_df_tap_h2d.get(), w.stream));
         h_df_tap_busy = true;
 
@@ -8603,37 +8857,69 @@ struct GlimmerEngine::Impl {
         }
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_slot_ids, h_slot_ids.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_slot_pos, h_slot_pos.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_group_slots, h_group_slots.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_group_pos0, h_group_pos0.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_group_row0, h_group_row0.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_group_len, h_group_len.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        if (gpu_emb) {
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                w.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
-                cudaMemcpyHostToDevice, w.stream));
-            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
-            h_tok_busy = true;
+        if (can_small_copy() && h_slot_ids.dev_ptr() && h_slot_pos.dev_ptr() &&
+            h_group_slots.dev_ptr() && h_group_pos0.dev_ptr() &&
+            h_group_row0.dev_ptr() && h_group_len.dev_ptr() &&
+            (!gpu_emb || h_tok_ids.dev_ptr())) {
+            const uint32_t tb = static_cast<uint32_t>(static_cast<size_t>(T_exec) * sizeof(int32_t));
+            const uint32_t gb = static_cast<uint32_t>(static_cast<size_t>(n_groups_exec) * sizeof(int32_t));
+            small_copy_h2d_async(
+                w.stream,
+                kernels::SmallCopyOp{w.d_slot_ids, h_slot_ids.dev_ptr(), tb},
+                kernels::SmallCopyOp{w.d_slot_pos, h_slot_pos.dev_ptr(), tb},
+                kernels::SmallCopyOp{w.d_group_slots, h_group_slots.dev_ptr(), gb},
+                kernels::SmallCopyOp{w.d_group_pos0, h_group_pos0.dev_ptr(), gb},
+                4);
+            small_copy_h2d_async(
+                w.stream,
+                kernels::SmallCopyOp{w.d_group_row0, h_group_row0.dev_ptr(), gb},
+                kernels::SmallCopyOp{w.d_group_len, h_group_len.dev_ptr(), gb},
+                gpu_emb ? kernels::SmallCopyOp{w.d_tok_ids, h_tok_ids.dev_ptr(), tb} : kernels::SmallCopyOp{},
+                {}, gpu_emb ? 3 : 2);
+            if (gpu_emb) {
+                GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
+                h_tok_busy = true;
+            } else {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    w.res, h_emb.get(), static_cast<size_t>(T_exec) * static_cast<size_t>(H) * sizeof(float),
+                    cudaMemcpyHostToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
+                h_emb_busy = true;
+                h_emb_busy_dev = 0;
+            }
         } else {
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                w.res, h_emb.get(), static_cast<size_t>(T_exec) * static_cast<size_t>(H) * sizeof(float),
+                w.d_slot_ids, h_slot_ids.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
                 cudaMemcpyHostToDevice, w.stream));
-            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
-            h_emb_busy = true;
-            h_emb_busy_dev = 0;
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_slot_pos, h_slot_pos.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_group_slots, h_group_slots.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_group_pos0, h_group_pos0.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_group_row0, h_group_row0.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_group_len, h_group_len.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            if (gpu_emb) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    w.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
+                h_tok_busy = true;
+            } else {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    w.res, h_emb.get(), static_cast<size_t>(T_exec) * static_cast<size_t>(H) * sizeof(float),
+                    cudaMemcpyHostToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
+                h_emb_busy = true;
+                h_emb_busy_dev = 0;
+            }
         }
 
         std::vector<int> run_slots_suf;
@@ -8685,11 +8971,19 @@ struct GlimmerEngine::Impl {
 
         // Verify all T_tot rows with zero logit D2H!
         if (all_greedy_no_pen) {
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_batch_tokens.get(), w.d_batch_argmax,
-                static_cast<size_t>(T_tot) * sizeof(int32_t),
-                cudaMemcpyDeviceToHost, w.stream));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            if (can_small_copy() && h_batch_tokens.dev_ptr()) {
+                small_copy_sync(
+                    w.stream,
+                    kernels::SmallCopyOp{h_batch_tokens.dev_ptr(), w.d_batch_argmax,
+                                         static_cast<uint32_t>(static_cast<size_t>(T_tot) * sizeof(int32_t))},
+                    {}, {}, {}, 1);
+            } else {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    h_batch_tokens.get(), w.d_batch_argmax,
+                    static_cast<size_t>(T_tot) * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, w.stream));
+                wait_stream_fast(w.stream);
+            }
             for (const auto& pl : run_plans) {
                 for (int v = 0; v < pl.V; ++v) {
                     const int r = pl.row0 + v;
@@ -8720,10 +9014,18 @@ struct GlimmerEngine::Impl {
                     p.cand_row = -1;
                 }
             }
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                d_spec_params, h_spec_params.get(),
-                static_cast<size_t>(T_tot) * sizeof(kernels::BatchSpecVerifyParam),
-                cudaMemcpyHostToDevice, tw.stream));
+            if (can_small_copy() && h_spec_params.dev_ptr()) {
+                small_copy_h2d_async(
+                    tw.stream,
+                    kernels::SmallCopyOp{d_spec_params, h_spec_params.dev_ptr(),
+                                         static_cast<uint32_t>(static_cast<size_t>(T_tot) * sizeof(kernels::BatchSpecVerifyParam))},
+                    {}, {}, {}, 1);
+            } else {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    d_spec_params, h_spec_params.get(),
+                    static_cast<size_t>(T_tot) * sizeof(kernels::BatchSpecVerifyParam),
+                    cudaMemcpyHostToDevice, tw.stream));
+            }
             int uni_topk = -1;
             bool can_split_s = verify_split_top64 && tw.topk_part != nullptr && T_tot <= kMaxSoloVerify;
             for (int r = 0; r < T_tot && can_split_s; ++r) {
@@ -8759,15 +9061,24 @@ struct GlimmerEngine::Impl {
                 kernels::k_verify_batch_spec_gpu<<<static_cast<unsigned>(T_tot), 256, 0, tw.stream>>>(
                     tw.logits, d_spec_params, tw.argmax_ids, d_spec_accept, cfg.vocab_size, ++gpu_sample_step);
             }
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_batch_tokens.get(), tw.argmax_ids,
-                static_cast<size_t>(T_tot) * sizeof(int32_t),
-                cudaMemcpyDeviceToHost, tw.stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_spec_accept.get(), d_spec_accept,
-                static_cast<size_t>(T_tot) * sizeof(int32_t),
-                cudaMemcpyDeviceToHost, tw.stream));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+            if (can_small_copy() && h_batch_tokens.dev_ptr() && h_spec_accept.dev_ptr()) {
+                const uint32_t tb = static_cast<uint32_t>(static_cast<size_t>(T_tot) * sizeof(int32_t));
+                small_copy_sync(
+                    tw.stream,
+                    kernels::SmallCopyOp{h_batch_tokens.dev_ptr(), tw.argmax_ids, tb},
+                    kernels::SmallCopyOp{h_spec_accept.dev_ptr(), d_spec_accept, tb},
+                    {}, {}, 2);
+            } else {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    h_batch_tokens.get(), tw.argmax_ids,
+                    static_cast<size_t>(T_tot) * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, tw.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    h_spec_accept.get(), d_spec_accept,
+                    static_cast<size_t>(T_tot) * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, tw.stream));
+                wait_stream_fast(tw.stream);
+            }
         }
 
         // Commit accepted tokens + bonus token per slot (implicit zero-cost KV rollback for rejected tail).
@@ -9192,11 +9503,19 @@ struct GlimmerEngine::Impl {
                     reinterpret_cast<const uint8_t*>(d_bzs_meta) +
                     offsetof(kernels::BatchZeroSyncMeta, step_idx));
 
-                // 1 H2D memcpy (~2.2 KiB)
+                // 1 H2D copy (~2.2 KiB, 100% compute-stream via k_small_copy_4 on WDDM)
                 GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                    d_bzs_meta, meta, sizeof(kernels::BatchZeroSyncMeta),
-                    cudaMemcpyHostToDevice, w.stream));
+                if (can_small_copy() && h_bzs_meta.dev_ptr()) {
+                    small_copy_h2d_async(
+                        w.stream,
+                        kernels::SmallCopyOp{d_bzs_meta, h_bzs_meta.dev_ptr(),
+                                             static_cast<uint32_t>(sizeof(kernels::BatchZeroSyncMeta))},
+                        {}, {}, {}, 1);
+                } else {
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                        d_bzs_meta, meta, sizeof(kernels::BatchZeroSyncMeta),
+                        cudaMemcpyHostToDevice, w.stream));
+                }
 
                 auto run_zs_body = [&]() {
                     kernels::k_unpack_batch_zs_meta<<<1, 32, 0, w.stream>>>(
@@ -9307,11 +9626,19 @@ struct GlimmerEngine::Impl {
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
 
-                // 1 D2H memcpy (< 1 KiB) + 1 single stream sync for the ENTIRE draft+knapsack+target+verify step!
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                    h_bzs_out.get(), d_bzs_out, sizeof(kernels::BatchZeroSyncOut),
-                    cudaMemcpyDeviceToHost, w.stream));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                // 1 D2H copy (< 1 KiB) + 1 single wait (fused k_small_copy_4 + MappedWait on WDDM) for the ENTIRE step!
+                if (can_small_copy() && h_bzs_out.dev_ptr()) {
+                    small_copy_sync(
+                        w.stream,
+                        kernels::SmallCopyOp{h_bzs_out.dev_ptr(), d_bzs_out,
+                                             static_cast<uint32_t>(sizeof(kernels::BatchZeroSyncOut))},
+                        {}, {}, {}, 1);
+                } else {
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                        h_bzs_out.get(), d_bzs_out, sizeof(kernels::BatchZeroSyncOut),
+                        cudaMemcpyDeviceToHost, w.stream));
+                    wait_stream_fast(w.stream);
+                }
 
                 const auto* out = h_bzs_out.get();
                 for (int b = 0; b < B_df; ++b) {
@@ -9544,37 +9871,69 @@ struct GlimmerEngine::Impl {
         }
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_slot_ids, h_slot_ids.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_slot_pos, h_slot_pos.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_group_slots, h_group_slots.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_group_pos0, h_group_pos0.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_group_row0, h_group_row0.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_group_len, h_group_len.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        if (gpu_emb) {
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                w.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
-                cudaMemcpyHostToDevice, w.stream));
-            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
-            h_tok_busy = true;
+        if (can_small_copy() && h_slot_ids.dev_ptr() && h_slot_pos.dev_ptr() &&
+            h_group_slots.dev_ptr() && h_group_pos0.dev_ptr() &&
+            h_group_row0.dev_ptr() && h_group_len.dev_ptr() &&
+            (!gpu_emb || h_tok_ids.dev_ptr())) {
+            const uint32_t tb = static_cast<uint32_t>(static_cast<size_t>(T_exec) * sizeof(int32_t));
+            const uint32_t gb = static_cast<uint32_t>(static_cast<size_t>(n_groups_exec) * sizeof(int32_t));
+            small_copy_h2d_async(
+                w.stream,
+                kernels::SmallCopyOp{w.d_slot_ids, h_slot_ids.dev_ptr(), tb},
+                kernels::SmallCopyOp{w.d_slot_pos, h_slot_pos.dev_ptr(), tb},
+                kernels::SmallCopyOp{w.d_group_slots, h_group_slots.dev_ptr(), gb},
+                kernels::SmallCopyOp{w.d_group_pos0, h_group_pos0.dev_ptr(), gb},
+                4);
+            small_copy_h2d_async(
+                w.stream,
+                kernels::SmallCopyOp{w.d_group_row0, h_group_row0.dev_ptr(), gb},
+                kernels::SmallCopyOp{w.d_group_len, h_group_len.dev_ptr(), gb},
+                gpu_emb ? kernels::SmallCopyOp{w.d_tok_ids, h_tok_ids.dev_ptr(), tb} : kernels::SmallCopyOp{},
+                {}, gpu_emb ? 3 : 2);
+            if (gpu_emb) {
+                GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
+                h_tok_busy = true;
+            } else {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    w.res, h_emb.get(), static_cast<size_t>(T_exec) * static_cast<size_t>(H) * sizeof(float),
+                    cudaMemcpyHostToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
+                h_emb_busy = true;
+                h_emb_busy_dev = 0;
+            }
         } else {
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                w.res, h_emb.get(), static_cast<size_t>(T_exec) * static_cast<size_t>(H) * sizeof(float),
+                w.d_slot_ids, h_slot_ids.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
                 cudaMemcpyHostToDevice, w.stream));
-            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
-            h_emb_busy = true;
-            h_emb_busy_dev = 0;
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_slot_pos, h_slot_pos.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_group_slots, h_group_slots.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_group_pos0, h_group_pos0.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_group_row0, h_group_row0.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_group_len, h_group_len.get(), static_cast<size_t>(n_groups_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            if (gpu_emb) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    w.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(T_exec) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
+                h_tok_busy = true;
+            } else {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    w.res, h_emb.get(), static_cast<size_t>(T_exec) * static_cast<size_t>(H) * sizeof(float),
+                    cudaMemcpyHostToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
+                h_emb_busy = true;
+                h_emb_busy_dev = 0;
+            }
         }
 
         std::vector<int> run_slots_df;
@@ -9627,11 +9986,19 @@ struct GlimmerEngine::Impl {
 
         // Verify all T_tot rows with zero logit D2H!
         if (all_greedy_no_pen) {
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_batch_tokens.get(), w.d_batch_argmax,
-                static_cast<size_t>(T_tot) * sizeof(int32_t),
-                cudaMemcpyDeviceToHost, w.stream));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            if (can_small_copy() && h_batch_tokens.dev_ptr()) {
+                small_copy_sync(
+                    w.stream,
+                    kernels::SmallCopyOp{h_batch_tokens.dev_ptr(), w.d_batch_argmax,
+                                         static_cast<uint32_t>(static_cast<size_t>(T_tot) * sizeof(int32_t))},
+                    {}, {}, {}, 1);
+            } else {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    h_batch_tokens.get(), w.d_batch_argmax,
+                    static_cast<size_t>(T_tot) * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, w.stream));
+                wait_stream_fast(w.stream);
+            }
             for (const auto& pl : run_plans) {
                 for (int v = 0; v < pl.V; ++v) {
                     const int r = pl.row0 + v;
@@ -9664,10 +10031,18 @@ struct GlimmerEngine::Impl {
                                      : -1;
                 }
             }
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                d_spec_params, h_spec_params.get(),
-                static_cast<size_t>(T_tot) * sizeof(kernels::BatchSpecVerifyParam),
-                cudaMemcpyHostToDevice, tw.stream));
+            if (can_small_copy() && h_spec_params.dev_ptr()) {
+                small_copy_h2d_async(
+                    tw.stream,
+                    kernels::SmallCopyOp{d_spec_params, h_spec_params.dev_ptr(),
+                                         static_cast<uint32_t>(static_cast<size_t>(T_tot) * sizeof(kernels::BatchSpecVerifyParam))},
+                    {}, {}, {}, 1);
+            } else {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    d_spec_params, h_spec_params.get(),
+                    static_cast<size_t>(T_tot) * sizeof(kernels::BatchSpecVerifyParam),
+                    cudaMemcpyHostToDevice, tw.stream));
+            }
             const kernels::DraftCand* b_cands = batch_df_stochastic ? tw.df_cands : nullptr;
             const float* b_candq = batch_df_stochastic ? tw.df_cand_q : nullptr;
             int uni_topk = -1;
@@ -9704,10 +10079,6 @@ struct GlimmerEngine::Impl {
                         nullptr, b_candsc, b_cal_out);
                 }
                 if (want_bcal) {
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                        h_cal_acc.get(), tw.d_cal_acc,
-                        static_cast<size_t>(T_tot) * kernels::kOnlineCalN * sizeof(float),
-                        cudaMemcpyDeviceToHost, tw.stream));
                     batch_cal_ready = true;
                     batch_cal_ptr = h_cal_acc.get();
                 }
@@ -9721,15 +10092,35 @@ struct GlimmerEngine::Impl {
                     tw.logits, d_spec_params, tw.argmax_ids, d_spec_accept,
                     cfg.vocab_size, ++gpu_sample_step, b_cands, b_candq);
             }
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_batch_tokens.get(), tw.argmax_ids,
-                static_cast<size_t>(T_tot) * sizeof(int32_t),
-                cudaMemcpyDeviceToHost, tw.stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_spec_accept.get(), d_spec_accept,
-                static_cast<size_t>(T_tot) * sizeof(int32_t),
-                cudaMemcpyDeviceToHost, tw.stream));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+            if (can_small_copy() && h_batch_tokens.dev_ptr() && h_spec_accept.dev_ptr() &&
+                (!batch_cal_ready || h_cal_acc.dev_ptr())) {
+                const uint32_t tb = static_cast<uint32_t>(static_cast<size_t>(T_tot) * sizeof(int32_t));
+                const uint32_t cb = batch_cal_ready
+                    ? static_cast<uint32_t>(static_cast<size_t>(T_tot) * kernels::kOnlineCalN * sizeof(float))
+                    : 0u;
+                small_copy_sync(
+                    tw.stream,
+                    kernels::SmallCopyOp{h_batch_tokens.dev_ptr(), tw.argmax_ids, tb},
+                    kernels::SmallCopyOp{h_spec_accept.dev_ptr(), d_spec_accept, tb},
+                    batch_cal_ready ? kernels::SmallCopyOp{h_cal_acc.dev_ptr(), tw.d_cal_acc, cb} : kernels::SmallCopyOp{},
+                    {}, batch_cal_ready ? 3 : 2);
+            } else {
+                if (batch_cal_ready) {
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                        h_cal_acc.get(), tw.d_cal_acc,
+                        static_cast<size_t>(T_tot) * kernels::kOnlineCalN * sizeof(float),
+                        cudaMemcpyDeviceToHost, tw.stream));
+                }
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    h_batch_tokens.get(), tw.argmax_ids,
+                    static_cast<size_t>(T_tot) * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, tw.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    h_spec_accept.get(), d_spec_accept,
+                    static_cast<size_t>(T_tot) * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, tw.stream));
+                wait_stream_fast(tw.stream);
+            }
         }
         t2 = prof ? now_sec() : 0.0;
         } // end if (!zs_executed)
