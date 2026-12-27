@@ -1356,7 +1356,7 @@ struct GlimmerEngine::Impl {
 #elif defined(__aarch64__)
             asm volatile("yield" ::: "memory");
 #endif
-            if ((++spins & 16383u) == 0u) {
+            if ((++spins & 131071u) == 0u) {
                 const cudaError_t q = cudaStreamQuery(stream);
                 if (q == cudaSuccess) {
                     if (atomic_load_u32_acq(fp) == target) return;
@@ -2784,6 +2784,16 @@ struct GlimmerEngine::Impl {
             repack_iq_weights_on_gpu();
             iq_repack_done = true;
         }
+
+        // 10c. Pre-warm the glimmer_hip_engine.cu HIP code object & stream queue during startup
+        // so the very first prompt's TTFT / pp_s never pays ROCclr lazy fatbin loading (~65 ms).
+        for (int d = 0; d < model.num_gpus; ++d) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            kernels::k_set_int<<<1, 1, 0, ws[d].stream>>>(ws[d].d_pos, 0);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
 
         // 11. Populate EngineRuntimeInfo diagnostic summary.
         rt_info.arch_class = glimmer_arch_name(plan.arch);
