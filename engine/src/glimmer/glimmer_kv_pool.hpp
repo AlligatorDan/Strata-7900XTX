@@ -630,14 +630,25 @@ struct SharedKvPageCore {
     }
 
     // Demand-aware idle-slot eviction order: uncached -> prefer_slot -> LRU cached.
+    // Optional hysteresis excludes slots touched within [lru_clock - hysteresis_window .. lru_clock]
+    // on the first pass (falling back to all eligible slots if every candidate is inside the window).
     static std::vector<int> pick_idle_evict_order(const std::vector<KvSlotCandidate>& candidates,
-                                                  int prefer_slot = -1) {
+                                                  int prefer_slot = -1,
+                                                  uint64_t hysteresis_window = 0,
+                                                  uint64_t lru_clock = 0) {
         std::vector<KvSlotCandidate> elig;
+        std::vector<KvSlotCandidate> cool;
         for (const auto& c : candidates) {
             if (c.slot < 0 || c.active || c.protected_slot || c.held_pages <= 0) continue;
             elig.push_back(c);
+            if (hysteresis_window > 0 && lru_clock >= c.last_used &&
+                (lru_clock - c.last_used) < hysteresis_window) {
+                continue;
+            }
+            cool.push_back(c);
         }
-        std::sort(elig.begin(), elig.end(),
+        auto& pool = (hysteresis_window > 0 && !cool.empty()) ? cool : elig;
+        std::sort(pool.begin(), pool.end(),
                   [prefer_slot](const KvSlotCandidate& a, const KvSlotCandidate& b) {
                       if (a.cached != b.cached) return !a.cached;
                       const bool pa = (prefer_slot >= 0 && a.slot == prefer_slot);
@@ -648,8 +659,8 @@ struct SharedKvPageCore {
                       return a.slot < b.slot;
                   });
         std::vector<int> order;
-        order.reserve(elig.size());
-        for (const auto& c : elig) order.push_back(c.slot);
+        order.reserve(pool.size());
+        for (const auto& c : pool) order.push_back(c.slot);
         return order;
     }
 

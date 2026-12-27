@@ -146,6 +146,49 @@ if COALESCE_PREFILL == 0 and sys.platform == "darwin" and not os.environ.get("ST
 _KQP_METAL_SAID: set = set()
 
 
+def apply_cfg_server_env(cfg_env: dict) -> None:
+    """Honor explicit server-side STRATA_COALESCE_* and STRATA_ADMIT_PREFIX_FIRST keys from config['env']
+    when the parent process environment did not already set them (process os.environ always wins)."""
+    global COALESCE_PREFILL, COALESCE_TOKENS, COALESCE_WAIT_MS, COALESCE_MIN_REQS
+    global COALESCE_SOLO_WAIT_MS, COALESCE_DELTA_BUDGET, ADMIT_PREFIX_FIRST
+    if not cfg_env:
+        return
+    def _get(k: str):
+        if k in os.environ and os.environ.get(k) not in (None, ""):
+            return None
+        v = cfg_env.get(k)
+        return None if v in (None, "") else str(v).strip()
+    if (v := _get("STRATA_COALESCE_PREFILL")) is not None:
+        try:
+            COALESCE_PREFILL = max(0, int(v))
+        except ValueError:
+            pass
+    if (v := _get("STRATA_COALESCE_TOKENS")) is not None:
+        try:
+            COALESCE_TOKENS = max(256, int(v))
+        except ValueError:
+            pass
+    if (v := _get("STRATA_COALESCE_WAIT_MS")) is not None:
+        try:
+            COALESCE_WAIT_MS = max(0, int(v))
+        except ValueError:
+            pass
+    if (v := _get("STRATA_COALESCE_MIN_REQS")) is not None:
+        try:
+            COALESCE_MIN_REQS = max(2, int(v))
+        except ValueError:
+            pass
+    if (v := _get("STRATA_COALESCE_SOLO_WAIT_MS")) is not None:
+        try:
+            COALESCE_SOLO_WAIT_MS = max(0, int(v))
+        except ValueError:
+            pass
+    if (v := _get("STRATA_COALESCE_DELTA_BUDGET")) is not None:
+        COALESCE_DELTA_BUDGET = v.lower() in ("1", "on", "true", "yes")
+    if (v := _get("STRATA_ADMIT_PREFIX_FIRST")) is not None:
+        ADMIT_PREFIX_FIRST = v.lower() in ("1", "on", "true", "yes")
+
+
 def kqp_metal_coalesce(env: dict, *, platform_name: str | None = None) -> bool:
     """A Qwen4 Mac start whose engine env has STRATA_KQP_METAL on (the Control's default or the person's value): BCO joint multi-slot prefill (coalesce 64, wait 20 ms), unless STRATA_COALESCE_PREFILL names a value
     (0 too) or the process already coalesces.  True when it was turned on."""
@@ -550,6 +593,7 @@ try:
     ADMIT_SHORT_FIRST = max(0, int(os.environ.get("STRATA_ADMIT_SHORT_FIRST") or 0))
 except ValueError:
     ADMIT_SHORT_FIRST = 0
+ADMIT_PREFIX_FIRST = os.environ.get("STRATA_ADMIT_PREFIX_FIRST", "0").strip().lower() in ("1", "on", "true", "yes")
 ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
 
 
@@ -2240,12 +2284,13 @@ class StrataEngine:
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
-                      arrival=None):
+                      arrival=None, can_coalesce: bool = False):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission, including retries with the original `arrival` until it gets a slot."""
         # A read returning after a give-way keeps its slot. A retry after finding no slot does not.
         parked = after_epoch is not None
+        cancel._strata_can_bco = bool(can_coalesce)
         entry = [plen, time.monotonic() if arrival is None else arrival, new, prompt, cancel, parked]
         with self.slot_cv:
             self.waiting += 1
@@ -2267,12 +2312,12 @@ class StrataEngine:
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                    if turn and new and ADMIT_SHORT_FIRST > 0:
+                    if turn and new and (ADMIT_PREFIX_FIRST or ADMIT_SHORT_FIRST > 0):
                         turn = self._admit_next() is entry
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
-                    if new and ADMIT_SHORT_FIRST > 0:
-                        with self.slot_cv:              # a shorter one came while this one waited in acquire()
+                    if new and (ADMIT_PREFIX_FIRST or ADMIT_SHORT_FIRST > 0):
+                        with self.slot_cv:              # a shorter/prefix-matching one came while this one waited in acquire()
                             first = self._admit_next() is entry
                         if not first:
                             self.ctl.release()
@@ -2292,7 +2337,7 @@ class StrataEngine:
                         # notification sent in between is gone.  Read it again under the lock and only wait when this
                         # request still has to.
                         eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                        if eligible and new and ADMIT_SHORT_FIRST > 0:
+                        if eligible and new and (ADMIT_PREFIX_FIRST or ADMIT_SHORT_FIRST > 0):
                             eligible = self._admit_next() is entry
                         if not eligible or not self.alive():
                             self.slot_cv.wait(timeout=min(0.5, max(0, left)))
@@ -2307,7 +2352,7 @@ class StrataEngine:
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
-                if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
+                if (previous_waiting > 1 and self.waiting <= 1) or (new and (ADMIT_PREFIX_FIRST or ADMIT_SHORT_FIRST > 0)):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
         with self.slot_cv:
@@ -2329,11 +2374,17 @@ class StrataEngine:
                 self.slot_claims.discard(slot)
                 self.slot_cv.notify_all()
 
+    def _can_coalesce_engine(self) -> bool:
+        """True when this engine accepts BCO coalesced prefill lines."""
+        if not getattr(self, "muse_engine", False):
+            return True
+        return (getattr(self, "info", None) or {}).get("bco") in (1, True, "1")
+
     def _coalesce(self, cancel, lead_prompt, lead_slot=None):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
-        if getattr(self, "muse_engine", False):
+        if not self._can_coalesce_engine():
             return
         cold_only = os.environ.get("STRATA_COALESCE_COLD_ONLY", "0").strip().lower() in ("1", "on", "true", "yes")
 
@@ -2380,7 +2431,8 @@ class StrataEngine:
                     break
                 prompt = e[3] if len(e) > 4 else None
                 rq = e[4] if len(e) > 4 else None
-                if prompt is None or rq is None or rq is cancel or getattr(rq, "_strata_preslot", None) is not None:
+                eligible_bco = bool(getattr(rq, "_strata_can_bco", True)) if rq is not None else False
+                if not eligible_bco or prompt is None or rq is None or rq is cancel or rq.is_set() or getattr(rq, "_strata_preslot", None) is not None:
                     continue
                 if getattr(rq, "_strata_co", False) or len(prompt) < 32:
                     continue
@@ -2432,24 +2484,42 @@ class StrataEngine:
                       f"request's {len(lead_prompt)}", flush=True)
 
     def _admit_next(self):
-        """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): the new request that takes the control lines
-        next - one whose prompt is at most that long (it reads little) before a longer one, in arrival order within
-        each; a longer one that has waited STRATA_ADMIT_MAX_WAIT_S counts as short (it is never held back for good).
-        Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
+        """STRATA_ADMIT_SHORT_FIRST / STRATA_ADMIT_PREFIX_FIRST (caller holds slot_cv): chooses the next new request
+        to take the control lines. Aged waiters (>= STRATA_ADMIT_MAX_WAIT_S) always win to prevent starvation.
+        With STRATA_ADMIT_PREFIX_FIRST=1, waiters matching a free slot's held prefix (>= SLOT_PREFIX_MIN) precede
+        cold arrivals before short-first and FIFO order."""
         now = time.monotonic()
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
-        # A waiter woken by a free slot may still be asleep when another one gets here. A coalesced
-        # follower already owns its slot and must be able to run even when there are no free slots.
+        # A coalesced follower already owns its prefilled slot and must run immediately even when _slot_waiters is empty.
+        assigned = [e for e in ordered if len(e) > 4 and getattr(e[4], "_strata_preslot", None) is not None]
+        if assigned:
+            return min(assigned, key=lambda e: e[1])
+        # A waiter woken by a free slot may still be asleep when another one gets here.
         sleeping = getattr(self, "_slot_waiters", None)
         if sleeping:
-            assigned = [e for e in ordered if len(e) > 4 and getattr(e[4], "_strata_preslot", None) is not None]
-            if assigned:
-                return min(assigned, key=lambda e: e[1])
             ordered.extend(sleeping.values())
         if not ordered:
             return None
-        return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
-                                           e[1]))
+        if not ADMIT_PREFIX_FIRST:
+            return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
+                                               e[1]))
+        busy = getattr(self, "slot_busy", None) or ()
+        held = getattr(self, "slot_held", None) or ()
+        n_slots = min(getattr(self, "batch", 0), len(busy), len(held))
+        free_slots = [b for b in range(n_slots) if not busy[b]]
+        def _rank(e):
+            if ADMIT_MAX_WAIT_S <= 0 or now - e[1] >= ADMIT_MAX_WAIT_S:
+                # Strict FIFO once aged past ADMIT_MAX_WAIT_S (prevents starvation across multiple aged waiters).
+                return (0, 0, 0, 0, e[1])
+            prompt = e[3] if len(e) > 3 else None
+            best_pfx = 0
+            if prompt and free_slots:
+                agreed = {}
+                best_pfx = max((self._slot_prefix(b, prompt, agreed) for b in free_slots), default=0)
+            pfx_tier = 0 if best_pfx >= self.SLOT_PREFIX_MIN else 1
+            short_tier = 0 if (ADMIT_SHORT_FIRST > 0 and e[0] <= ADMIT_SHORT_FIRST) else 1
+            return (1, pfx_tier, -best_pfx if pfx_tier == 0 else 0, short_tier, e[1])
+        return min(ordered, key=_rank)
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
@@ -2607,10 +2677,13 @@ class StrataEngine:
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
-        arrival = time.monotonic() if ADMIT_SHORT_FIRST > 0 else None
+        arrival = time.monotonic() if (ADMIT_PREFIX_FIRST or ADMIT_SHORT_FIRST > 0) else None
+        can_bco = (COALESCE_PREFILL > 1 and not embeddings and not has_muse_images and self._can_coalesce_engine())
+        want_prompt_wait = ADMIT_PREFIX_FIRST or can_bco
         try:
             ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
-                                               prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False)) else None)
+                                               prompt=prompt if want_prompt_wait else None,
+                                               can_coalesce=can_bco)
         except BaseException:
             self._release_preslot(cancel)
             raise
@@ -2647,6 +2720,14 @@ class StrataEngine:
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
                 if has_muse_images:
+                    # Defense-in-depth: release any pre-assigned slot before draining all slots for exclusive solo GEN.
+                    if slot is not None:
+                        with self.slot_cv:
+                            if self.gen == born and slot < len(self.slot_busy):
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                        slot = None
                     # Glimmer rejects image-bearing BGEN: block _may_go_solo() while draining active slots
                     # and holding ctl (preventing new BGEN admissions), then run an exclusive solo GEN.
                     if not image_drain_held:
@@ -2673,7 +2754,7 @@ class StrataEngine:
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
                     if (solo and COALESCE_PREFILL > 1 and COALESCE_SOLO_WAIT_MS > 0 and not embeddings
-                            and not getattr(self, "muse_engine", False) and len(prompt) >= 512 and not out):
+                            and self._can_coalesce_engine() and len(prompt) >= 512 and not out):
                         probe_end = time.monotonic() + COALESCE_SOLO_WAIT_MS / 1000.0
                         with self.slot_cv:
                             while not any(self.slot_busy) and self.waiting == 0 and not cancel.is_set():
@@ -2816,7 +2897,8 @@ class StrataEngine:
                                     self.admitting += 1
                                 if arrival is not None:
                                     # Keep first admissions in order while they give back the control lines.
-                                    self._slot_waiters[cancel] = [len(prompt), arrival, True, None, cancel, False]
+                                    self._slot_waiters[cancel] = [len(prompt), arrival, True,
+                                                                  prompt if ADMIT_PREFIX_FIRST else None, cancel, False]
                             if holding:
                                 self.progress, self.progress_ms = None, 0
                                 self.ctl.release()
@@ -2839,7 +2921,9 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt), new=arrival is not None, arrival=arrival)
+                                ok = yield from self._take_control(cancel, len(prompt), new=arrival is not None, arrival=arrival,
+                                                                   prompt=prompt if ADMIT_PREFIX_FIRST else None,
+                                                                   can_coalesce=False)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -2888,7 +2972,7 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    if COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and not getattr(cancel, "_strata_co", False):
+                    if COALESCE_PREFILL > 1 and not embeddings and self._can_coalesce_engine() and not getattr(cancel, "_strata_co", False):
                         self._coalesce(cancel, prompt, lead_slot=slot)
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
@@ -3043,6 +3127,7 @@ class StrataEngine:
         finally:
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
+            self._release_preslot(cancel)
             undrained = None                            # the line this request's exchange still owes, from an engine that runs
             try:
                 if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
@@ -3175,7 +3260,7 @@ class StrataEngine:
         h = self.slot_held[b]
         if not h:
             return 0
-        if len(h) < len(prompt) and prompt[:len(h)] == h:
+        if len(h) < len(prompt) and prompt[0] == h[0] and prompt[len(h) - 1] == h[-1] and prompt[:len(h)] == h:
             return len(h)
         if getattr(self, "inkling_engine", False):
             # the engine's prompt-end checkpoint (ink_serve.h prompt_ckpt_prefix): the previous prompt but its last token, or, with
@@ -3183,7 +3268,7 @@ class StrataEngine:
             # token in front of that turn (#7241): the next request keeps the history, not the old level turn
             ck = self.slot_prompt[b]
             n = inkling_dialect.ckpt_position(ck, getattr(self, "tail_role_token", -1))
-            if n >= 1 and len(prompt) > n and prompt[:n] == ck[:n]:
+            if n >= 1 and len(prompt) > n and prompt[0] == ck[0] and prompt[n - 1] == ck[n - 1] and prompt[:n] == ck[:n]:
                 return n
             return 0
         if getattr(self, "muse_engine", False):
@@ -3194,7 +3279,7 @@ class StrataEngine:
             # clobbering sibling chats (paged Glimmer shares system prefixes zero-copy across slots).
             ck = self.slot_prompt[b] if b < len(self.slot_prompt) else []
             n = len(ck) - 1
-            if n >= 1 and len(prompt) > n and prompt[:n] == ck[:n]:
+            if n >= 1 and len(prompt) > n and prompt[0] == ck[0] and prompt[n - 1] == ck[n - 1] and prompt[:n] == ck[:n]:
                 return n
             return 0
         if self.TURN_ID not in h:
@@ -5019,6 +5104,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    apply_cfg_server_env(cfg.get("env") or {})
     setup_lanecell_dropped(cfg, env)                 # 0.2.34: an older setup's STRATA_ATTN_LANECELL=1 (780M / 890M switch set) is not passed on
     qwen4_kind.with_exact_default_env(cfg, env)     # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
     hip_graph_env.with_gfx103_graph_env(cfg, env)    # 0.2.34: an engine on an RX 6000 card (gfx103x): the HIP runtime's graph segment scheduling off (a name of the person's wins)
@@ -7398,6 +7484,44 @@ class Service:
                   f"{el:.0f} s", flush=True)
         return now
 
+    @classmethod
+    def _canonicalize_tool_arg(cls, value, depth: int = 0):
+        """Normalize tool arguments so client re-serialization (stringified scalars, nested JSON strings,
+        integral floats like 1.0/1e2/-0.0) matches the coerced ToolCall values written by frontend.parse_tool_call."""
+        if depth > 16:
+            return value
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, float):
+            if math.isfinite(value):
+                if value == 0.0:
+                    return 0
+                if value.is_integer():
+                    return int(value)
+            return value
+        if isinstance(value, str):
+            s = value.strip()
+            if s in ("true", "false", "null"):
+                return {"true": True, "false": False, "null": None}[s]
+            if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+                try:
+                    return cls._canonicalize_tool_arg(json.loads(s), depth + 1)
+                except ValueError:
+                    return value
+            if s and (s[0].isdigit() or (s[0] == "-" and len(s) > 1 and s[1].isdigit())):
+                try:
+                    n = json.loads(s)
+                    if isinstance(n, (int, float)) and not isinstance(n, bool) and math.isfinite(n):
+                        return cls._canonicalize_tool_arg(n, depth + 1)
+                except ValueError:
+                    pass
+            return value
+        if isinstance(value, dict):
+            return {k: cls._canonicalize_tool_arg(v, depth + 1) for k, v in value.items()}
+        if isinstance(value, list):
+            return [cls._canonicalize_tool_arg(v, depth + 1) for v in value]
+        return value
+
     @staticmethod
     def _answer_key(content, calls=()) -> str:
         """An assistant turn's answer text and its tool calls (name and arguments), as the reply wrote them or as a
@@ -7419,7 +7543,10 @@ class Service:
                     args = json.loads(args)
                 except ValueError:
                     pass
+            args = Service._canonicalize_tool_arg(args)
             norm.append([name, args])
+        if len(norm) > 1:
+            norm.sort(key=lambda item: (str(item[0] or ""), json.dumps(item[1], sort_keys=True, ensure_ascii=False)))
         return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
 
     def _remember_reasoning(self, ids, thinking, content, calls, reasoning):
@@ -7430,7 +7557,7 @@ class Service:
         if not key or not reasoning:
             return
         written = self.recent_reasoning.setdefault(key, [])
-        written.append((self.tok.decode(ids[-160:]), reasoning))
+        written.append((self.tok.decode(ids[-512:]), reasoning))
         del written[:-32]
         self.recent_reasoning.move_to_end(key)
         # every turn of a long agent thread keeps its thinking: a turn whose thinking was forgotten renders without it,
@@ -7473,12 +7600,67 @@ class Service:
         if isinstance(text, list):
             text = "".join(p.get("text", "") for p in text if isinstance(p, dict) and p.get("type") == "text")
         tail = text.strip()[-48:] if isinstance(text, str) else ""
-        if not tail:
-            return None
-        for ctx, r in reversed(written):   # only the template's turn markers may follow it
-            at = ctx.rfind(tail)
-            if at >= 0 and len(ctx) - at - len(tail) <= 80:
-                return r
+        prev_calls = before.get("tool_calls")
+        has_calls = isinstance(prev_calls, (list, tuple)) and len(prev_calls) > 0
+        if tail:
+            # Allow <=160 trailing chars for longer tool responses (<tool_response> + turn-marker wrappers),
+            # keeping short tails tight (<=96) to avoid accidental boilerplate matches.
+            if before.get("role") == "tool":
+                max_trail = 96 if len(tail) < 8 else 160
+            else:
+                max_trail = 120
+            for ctx, r in reversed(written):
+                at = ctx.rfind(tail)
+                if at >= 0 and len(ctx) - at - len(tail) <= max_trail:
+                    return r
+            if not has_calls:
+                return None
+        # Tool-only (or mixed content + tool_calls) assistant predecessor: match last call's opener AND
+        # (when arguments are non-empty) a concrete argument value tail to prevent cross-conversation leakage.
+        if has_calls:
+            last_c = prev_calls[-1]
+            fn = last_c.get("function") if isinstance(last_c, dict) and isinstance(last_c.get("function"), dict) else last_c
+            cname = fn.get("name") if isinstance(fn, dict) else getattr(fn, "name", None)
+            if isinstance(cname, str) and cname:
+                raw_args = fn.get("arguments") if isinstance(fn, dict) else getattr(fn, "arguments", None)
+                parsed_args = raw_args
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args = json.loads(raw_args)
+                    except ValueError:
+                        parsed_args = raw_args
+                # Collect concrete argument value needles (longest/last scalar tail) so grep("alpha") != grep("beta").
+                val_needles = []
+                if isinstance(parsed_args, dict) and parsed_args:
+                    for v in parsed_args.values():
+                        sv = v if isinstance(v, str) else json.dumps(v, sort_keys=True, ensure_ascii=False)
+                        sv = sv.strip()
+                        if sv:
+                            val_needles.append(sv[-40:])
+                elif isinstance(parsed_args, str) and parsed_args.strip() not in ("", "{}"):
+                    val_needles.append(parsed_args.strip()[-40:])
+                markers = (
+                    f'<atem:invoke name="{cname}">',
+                    f"to={cname}<|message|>",
+                    f"<function={cname}>",
+                    f"call:{cname}",
+                    f'"name": "{cname}"',
+                    f'"name":"{cname}"',
+                )
+                for ctx, r in reversed(written):
+                    if val_needles:
+                        # Require a tool-call marker AND at least one concrete argument tail near the end of ctx.
+                        if any(mk in ctx for mk in markers):
+                            for vn in reversed(val_needles):
+                                vat = ctx.rfind(vn)
+                                if vat >= 0 and len(ctx) - vat - len(vn) <= 220:
+                                    return r
+                    else:
+                        # Empty-argument call: opener must appear right at the turn boundary.
+                        for mk in markers:
+                            at = ctx.rfind(mk)
+                            if at >= 0 and len(ctx) - at - len(mk) <= 160:
+                                return r
         return None
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,

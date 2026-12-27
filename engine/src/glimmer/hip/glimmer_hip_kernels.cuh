@@ -6322,6 +6322,7 @@ __global__ void __launch_bounds__(256) k_top64_s1(
         const bool hit = valid && ((v > thresh) || (v == thresh && idx < last_id));
         if (valid && !hit) lane_rej_max = fmaxf(lane_rej_max, v);
         uint32_t mask = __ballot_sync(0xffffffffu, hit);
+        if (mask == 0u) return;
         while (mask) {
             const int src = __ffs(mask) - 1;
             mask &= (mask - 1u);
@@ -6700,7 +6701,7 @@ __global__ void __launch_bounds__(256) k_verify_batch_spec_gpu_s2(
     }
 }
 
-// Phase 3B + 4C: Packed Batch-4 Zero-Sync Super-Graph metadata & GPU glue kernels (1 H2D + 1 Graph + 1 D2H + 1 Sync!).
+// Phase 3B + 4C + Sprint G: Packed Batch-1..8 Zero-Sync Super-Graph metadata & GPU glue kernels (T=16 or T=32, 1 Sync!).
 struct BatchZeroSyncMeta {
     int32_t df_anchors[8];
     int32_t df_batch_slots[8];
@@ -6708,15 +6709,15 @@ struct BatchZeroSyncMeta {
     int32_t df_row_slots[32];
     int32_t df_row_pos[32];
     DraftSampleState df_sample_state[8];
-    int32_t slot_ids[16];
-    int32_t slot_pos[16];
-    int32_t group_slots[12];
-    int32_t group_pos0[12];
-    int32_t group_row0[12];
-    int32_t group_len[12];
-    int32_t row_df_src[16];          // index in w.df_ids for d_tok_ids[r], or -1 -> -1
-    int32_t row_draft_next_src[16];  // index in w.df_ids for spec_params[r].draft_tok, or -1 -> -1
-    BatchSpecVerifyParam spec_params[16];
+    int32_t slot_ids[32];
+    int32_t slot_pos[32];
+    int32_t group_slots[16];
+    int32_t group_pos0[16];
+    int32_t group_row0[16];
+    int32_t group_len[16];
+    int32_t row_df_src[32];          // index in w.df_ids for d_tok_ids[r], or -1 -> -1
+    int32_t row_draft_next_src[32];  // index in w.df_ids for spec_params[r].draft_tok, or -1 -> -1
+    BatchSpecVerifyParam spec_params[32];
     // Phase 4C: Unbiased GPU-side dynamic k_i knapsack inputs (used only by k_batch_zs_knapsack_scatter).
     int32_t adapt_slot_id[8];
     int32_t adapt_slot_pos0[8];
@@ -6724,7 +6725,7 @@ struct BatchZeroSyncMeta {
     int32_t adapt_use_stoch[8];      // 1 if slot uses stochastic multi-cand Leviathan, 0 if greedy
     float   adapt_conf_inv_t[8];     // fallback softmax inv_temp for greedy confidence peak
     BatchSpecVerifyParam adapt_slot_param[8]; // base verify param + pre-drawn RNG seed per slot
-    float   adapt_min_p;             // optional confidence cutoff (0.0f = fill full 16 budget)
+    float   adapt_min_p;             // optional confidence cutoff (0.0f = fill full verify_rows budget)
     int32_t propose_k;               // drafts proposed per slot (1..15)
     int32_t adapt_grp_sz;            // 4 (w4) or 16 (w16)
     int32_t adapt_uni_topk;          // fallback top_k for padded rows
@@ -6733,15 +6734,16 @@ struct BatchZeroSyncMeta {
     int32_t T_df;
     int32_t n_groups_exec;
     int32_t n_df_ids;                // B_df * (offer_k + 1) <= 32
+    int32_t verify_rows;             // target verify width: 16 (default) or 32 (GLIMMER_BATCH_SPEC_MAX_T=32)
 };
 
 struct BatchZeroSyncOut {
-    int32_t tokens[16];
-    int32_t accept[16];
+    int32_t tokens[32];
+    int32_t accept[32];
     int32_t df_ids[32];
     int32_t slot_v[8];               // Phase 4C: GPU-chosen V_b per slot (1..adapt_max_v[b])
-    int32_t slot_row0[8];            // Phase 4C: GPU-chosen starting row in [0..15]
-    float   cal_acc[16 * kOnlineCalN]; // Phase 4A: optional per-row expected acceptance across 8 temp_scales
+    int32_t slot_row0[8];            // Phase 4C: GPU-chosen starting row in [0..verify_rows-1]
+    float   cal_acc[32 * kOnlineCalN]; // Phase 4A: optional per-row expected acceptance across 8 temp_scales
 };
 
 __global__ void __launch_bounds__(32) k_unpack_batch_zs_meta(
@@ -6762,7 +6764,8 @@ __global__ void __launch_bounds__(32) k_unpack_batch_zs_meta(
     const int i = static_cast<int>(threadIdx.x);
     const int n_b  = min(meta->B_df, 8);
     const int n_t  = min(meta->T_df, 32);
-    const int n_ge = min(meta->n_groups_exec, 12);
+    const int n_vr = (meta->verify_rows > 0) ? min(meta->verify_rows, 32) : 16;
+    const int n_ge = min(meta->n_groups_exec, 16);
     if (i < n_b) {
         df_anchor[i] = meta->df_anchors[i];
         if (df_sample_state) df_sample_state[i] = meta->df_sample_state[i];
@@ -6773,7 +6776,7 @@ __global__ void __launch_bounds__(32) k_unpack_batch_zs_meta(
         d_df_row_slots[i] = meta->df_row_slots[i];
         d_df_row_pos[i] = meta->df_row_pos[i];
     }
-    if (i < 16) {
+    if (i < n_vr) {
         d_slot_ids[i] = meta->slot_ids[i];
         d_slot_pos[i] = meta->slot_pos[i];
         d_spec_params[i] = meta->spec_params[i];
@@ -6792,7 +6795,8 @@ __global__ void __launch_bounds__(32) k_scatter_df_to_batch_verify(
     int32_t* __restrict__ d_tok_ids,
     BatchSpecVerifyParam* __restrict__ d_spec_params) {
     const int r = static_cast<int>(threadIdx.x);
-    if (r < 16) {
+    const int n_vr = (meta->verify_rows > 0) ? min(meta->verify_rows, 32) : 16;
+    if (r < n_vr) {
         const int src = meta->row_df_src[r];
         d_tok_ids[r] = (src >= 0) ? df_ids[src] : -1;
         const int nxt = meta->row_draft_next_src[r];
@@ -6800,7 +6804,7 @@ __global__ void __launch_bounds__(32) k_scatter_df_to_batch_verify(
     }
 }
 
-// Phase 4C: Unbiased GPU-Side Dynamic k_i Knapsack & Verify Scatter (inside 1-sync BatchZeroSync super-graph!).
+// Phase 4C + Sprint G: Unbiased GPU-Side Dynamic k_i Knapsack & Verify Scatter (T=16 or T=32 inside 1-sync super-graph!).
 // Priority P(b, d) = prod_{j=0..d} h(q_{b,j}) with h(q) in [0,1] depending strictly on the proposal distribution q
 // (NEVER on sampled token x_{b,d+1}) and strict lexicographic tie-breaking (P desc, d asc, b asc).
 // Proven mathematically 0-KLD exact across all slots and depths!
@@ -6823,22 +6827,23 @@ __global__ void __launch_bounds__(32) k_batch_zs_knapsack_scatter(
     const int B_df = min(max(meta->B_df, 0), 8);
     const int propose_k = min(max(meta->propose_k, 0), 15);
     const int K_tot = min(B_df * propose_k, 32);
-    const int n_ge = min(max(meta->n_groups_exec, 0), 12);
+    const int n_vr = (meta->verify_rows > 0) ? min(max(meta->verify_rows, 1), 32) : 16;
+    const int n_ge = min(max(meta->n_groups_exec, 0), 16);
     const int grp_sz = (meta->adapt_grp_sz == 16) ? 16 : 4;
 
     __shared__ float s_h[32];
     __shared__ float s_cum_p[8][15];
     __shared__ int s_assigned[8];
     __shared__ int s_max_d[8];
-    __shared__ int32_t s_tok[16];
-    __shared__ int32_t s_sid[16];
-    __shared__ int32_t s_spos[16];
-    __shared__ alignas(BatchSpecVerifyParam) uint8_t s_prm_raw[16 * sizeof(BatchSpecVerifyParam)];
+    __shared__ int32_t s_tok[32];
+    __shared__ int32_t s_sid[32];
+    __shared__ int32_t s_spos[32];
+    __shared__ alignas(BatchSpecVerifyParam) uint8_t s_prm_raw[32 * sizeof(BatchSpecVerifyParam)];
     BatchSpecVerifyParam* s_prm = reinterpret_cast<BatchSpecVerifyParam*>(s_prm_raw);
-    __shared__ int32_t s_gs[12];
-    __shared__ int32_t s_gp[12];
-    __shared__ int32_t s_gr[12];
-    __shared__ int32_t s_gl[12];
+    __shared__ int32_t s_gs[16];
+    __shared__ int32_t s_gp[16];
+    __shared__ int32_t s_gr[16];
+    __shared__ int32_t s_gl[16];
 
     float h_val = 0.0f;
     if (t < K_tot && propose_k > 0) {
@@ -6895,7 +6900,7 @@ __global__ void __launch_bounds__(32) k_batch_zs_knapsack_scatter(
                 s_cum_p[b][d] = acc;
             }
         }
-        int budget = max(0, 16 - B_df);
+        int budget = max(0, n_vr - B_df);
         int cur_groups = B_df; // each slot starts with V=1 (1 group)
         const float min_p = meta->adapt_min_p;
         while (budget > 0) {
@@ -6939,7 +6944,7 @@ __global__ void __launch_bounds__(32) k_batch_zs_knapsack_scatter(
             const int pos0 = meta->adapt_slot_pos0[b];
             const BatchSpecVerifyParam bp = meta->adapt_slot_param[b];
             const bool use_stoch = (meta->adapt_use_stoch[b] != 0);
-            for (int v = 0; v < vb && cur_r < 16; ++v) {
+            for (int v = 0; v < vb && cur_r < n_vr; ++v) {
                 s_tok[cur_r] = df_ids[df_base + v];
                 s_sid[cur_r] = slot;
                 s_spos[cur_r] = pos0 + v;
@@ -6964,7 +6969,7 @@ __global__ void __launch_bounds__(32) k_batch_zs_knapsack_scatter(
             }
         }
         const int pad_topk = (meta->adapt_uni_topk > 0) ? meta->adapt_uni_topk : 1;
-        for (int r = cur_r; r < 16; ++r) {
+        for (int r = cur_r; r < n_vr; ++r) {
             s_tok[r] = -1;
             s_sid[r] = -1;
             s_spos[r] = -1;
@@ -6979,7 +6984,7 @@ __global__ void __launch_bounds__(32) k_batch_zs_knapsack_scatter(
     }
     hip_dev::lds_barrier();
 
-    if (t < 16) {
+    if (t < n_vr) {
         d_tok_ids[t] = s_tok[t];
         d_slot_ids[t] = s_sid[t];
         d_slot_pos[t] = s_spos[t];
@@ -7003,7 +7008,8 @@ __global__ void __launch_bounds__(32) k_pack_batch_zs_out(
     bool compute_greedy_accept,
     const float* __restrict__ d_cal_acc = nullptr) {
     const int i = static_cast<int>(threadIdx.x);
-    if (i < 16) {
+    const int n_vr = (meta->verify_rows > 0) ? min(meta->verify_rows, 32) : 16;
+    if (i < n_vr) {
         const int32_t tok = out_ids[i];
         out->tokens[i] = tok;
         if (compute_greedy_accept) {
@@ -7018,8 +7024,8 @@ __global__ void __launch_bounds__(32) k_pack_batch_zs_out(
         out->df_ids[i] = df_ids[i];
     }
     if (d_cal_acc != nullptr) {
-#pragma unroll
-        for (int j = i; j < 16 * kOnlineCalN; j += 32) {
+        const int cal_n = n_vr * kOnlineCalN;
+        for (int j = i; j < cal_n; j += 32) {
             out->cal_acc[j] = d_cal_acc[j];
         }
     }
@@ -10663,6 +10669,64 @@ inline void launch_small_copy_4(
         op0, op1, op2, op3, n_ops, d_fence, fence_val, flush_sys, chain_ops);
 }
 
+__global__ void __launch_bounds__(256) k_small_copy_5(
+    SmallCopyOp op0,
+    SmallCopyOp op1,
+    SmallCopyOp op2,
+    SmallCopyOp op3,
+    SmallCopyOp op4,
+    int n_ops,
+    uint32_t* __restrict__ d_fence,
+    uint32_t fence_val,
+    bool flush_sys,
+    bool chain_ops = false) {
+    const int tid = static_cast<int>(threadIdx.x);
+    auto run_one = [tid](const SmallCopyOp& op) __attribute__((always_inline)) {
+        const uint32_t n = op.bytes;
+        uint8_t* dst = static_cast<uint8_t*>(op.dst);
+        const uint8_t* src = static_cast<const uint8_t*>(op.src);
+        if (n > 0u && dst != nullptr && src != nullptr && dst != src) {
+            const bool aligned4 = ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0u) &&
+                                  ((reinterpret_cast<uintptr_t>(src) & 3u) == 0u);
+            if (aligned4) {
+                const size_t n4 = static_cast<size_t>(n >> 2);
+                uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
+                const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
+                for (size_t i = static_cast<size_t>(tid); i < n4; i += 256u) d4[i] = s4[i];
+                const uint32_t tail = n & 3u;
+                if (static_cast<uint32_t>(tid) < tail) {
+                    const size_t off = (n4 << 2) + static_cast<size_t>(tid);
+                    dst[off] = src[off];
+                }
+            } else {
+                const size_t nb = static_cast<size_t>(n);
+                for (size_t i = static_cast<size_t>(tid); i < nb; i += 256u) dst[i] = src[i];
+            }
+        }
+    };
+    if (n_ops >= 1) run_one(op0);
+    if (n_ops >= 2) { if (chain_ops) { __threadfence_block(); __syncthreads(); } run_one(op1); }
+    if (n_ops >= 3) { if (chain_ops) { __threadfence_block(); __syncthreads(); } run_one(op2); }
+    if (n_ops >= 4) { if (chain_ops) { __threadfence_block(); __syncthreads(); } run_one(op3); }
+    if (n_ops >= 5) { if (chain_ops) { __threadfence_block(); __syncthreads(); } run_one(op4); }
+    if (d_fence != nullptr || flush_sys) {
+        __threadfence_system();
+        __syncthreads();
+        if (d_fence != nullptr && tid == 0) {
+            __hip_atomic_store(d_fence, fence_val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+inline void launch_small_copy_5(
+    SmallCopyOp op0, SmallCopyOp op1, SmallCopyOp op2, SmallCopyOp op3, SmallCopyOp op4,
+    int n_ops, uint32_t* d_fence, uint32_t fence_val, bool flush_sys,
+    cudaStream_t stream, bool chain_ops = false) {
+    if (n_ops <= 0 && d_fence == nullptr) return;
+    k_small_copy_5<<<1, 256, 0, stream>>>(
+        op0, op1, op2, op3, op4, n_ops, d_fence, fence_val, flush_sys, chain_ops);
+}
+
 // ============================================================================
 // Sprint C: Lossless 16-Node Best-First DFlash-2 Tree Speculation
 // Supports BOTH exact greedy (T=0) AND exact lossless Leviathan stochastic
@@ -10716,7 +10780,8 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
     const DraftSampleState* __restrict__ d_sample = nullptr,
     int max_sibs = 4,
     float greedy_temp_inv = 1.0f,
-    float alpha_base = 0.55f) {
+    float alpha_base = 0.55f,
+    const int32_t* __restrict__ d_graft = nullptr) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -10741,6 +10806,9 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
     __shared__ uint8_t  s_real[kTreeMaxNodes][16];
     __shared__ int32_t  s_n_nodes;
     __shared__ int32_t  s_expand_target;
+    __shared__ int32_t  s_graft_tok[4];
+    __shared__ int32_t  s_graft_cnt;
+    __shared__ uint8_t  s_graft_used;
 
     pdl::wait();
     pdl::trigger();
@@ -10791,6 +10859,17 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
         s_reach[0] = 1.0f;
         s_n_nodes = 1;
         s_expand_target = 0;
+        s_graft_cnt = 0;
+        s_graft_used = 0u;
+        if (d_graft != nullptr) {
+            const int raw_cnt = min(max(d_graft[0], 0), 4);
+            int valid_cnt = 0;
+            for (int gi = 0; gi < raw_cnt; ++gi) {
+                const int32_t gt = d_graft[1 + gi];
+                if (gt >= 0 && gt < vocab) s_graft_tok[valid_cnt++] = gt;
+            }
+            s_graft_cnt = valid_cnt;
+        }
     }
     __syncthreads();
 
@@ -10960,8 +11039,35 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
             const int cur_n = s_n_nodes;
             int best_v = -1;
             int best_is_prim = 0;
+            int best_is_graft = 0;
             int best_c = -1;
             float best_prio = -1.0f;
+
+            // Option C (GLIMMER_DFLASH_GRAFT=1): root-only depth-1 deterministic SAM sibling leaves.
+            // Runs only after root primary is placed; verified by the exact lossless residual step.
+            if (s_prim_done[0] && s_sib_cnt[0] < sib_cap && s_graft_cnt > 0) {
+                for (int gi = 0; gi < s_graft_cnt; ++gi) {
+                    if (((s_graft_used >> gi) & 1u) != 0u) continue;
+                    const int32_t gt = s_graft_tok[gi];
+                    bool dup = false;
+                    const int pc = s_prim_child[0];
+                    if (pc >= 0 && s_tok[pc] == gt) dup = true;
+                    for (int si = 0; !dup && si < s_sib_cnt[0]; ++si) {
+                        const int sn = s_sib_node[0][si];
+                        if (sn >= 0 && s_tok[sn] == gt) dup = true;
+                    }
+                    if (dup) {
+                        s_graft_used |= static_cast<uint8_t>(1u << gi);
+                        continue;
+                    }
+                    best_v = 0;
+                    best_is_prim = 0;
+                    best_is_graft = 1;
+                    best_c = gi;
+                    best_prio = s_reach[0];
+                    break;
+                }
+            }
 
             for (int v = 0; v < cur_n; ++v) {
                 if (!s_expanded[v] || s_dep[v] >= 15) continue;
@@ -10973,6 +11079,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
                             best_prio = prio;
                             best_v = v;
                             best_is_prim = 1;
+                            best_is_graft = 0;
                             best_c = -1;
                         }
                     }
@@ -11014,6 +11121,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
                             best_prio = prio;
                             best_v = v;
                             best_is_prim = 0;
+                            best_is_graft = 0;
                             best_c = cand_c;
                         }
                     }
@@ -11021,7 +11129,20 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
             }
 
             s_expand_target = -1;
-            if (best_v >= 0) {
+            if (best_v >= 0 && best_is_graft) {
+                const int u = cur_n;
+                s_tok[u] = s_graft_tok[best_c];
+                s_par[u] = 0;
+                s_dep[u] = 1;
+                s_mask[u] = s_mask[0] | static_cast<uint16_t>(1u << u);
+                s_reach[u] = best_prio;
+                s_graft_used |= static_cast<uint8_t>(1u << best_c);
+                const int si = static_cast<int>(s_sib_cnt[0]);
+                s_sib_node[0][si] = static_cast<int8_t>(u);
+                s_sib_cnt[0] = static_cast<int8_t>(si + 1);
+                s_n_nodes = cur_n + 1;
+                // Root-only graft siblings stay leaves (s_expand_target remains -1).
+            } else if (best_v >= 0) {
                 int chosen_c = best_c;
                 if (best_is_prim) {
                     if (!stoch) {

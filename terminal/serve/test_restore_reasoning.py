@@ -149,6 +149,40 @@ class RestoreReasoningToolCall(unittest.TestCase):
                                {"role": "tool", "tool_call_id": calls[0]["id"], "content": "x is 1"}])
         self.assertIn("<think>\nplan the call\n</think>", prompt)
 
+    def test_canonicalized_tool_args_and_reordered_parallel_calls(self):
+        # Stringified scalars, integral floats (1.0/1e2/-0.0), & nested JSON strings match; non-finite stays distinct.
+        k_written = Service._answer_key("", [
+            {"name": "read", "arguments": {"limit": 100, "offset": 0, "verbose": True, "meta": {"a": 1}}},
+            {"name": "grep", "arguments": {"pattern": "foo", "count": 3}},
+        ])
+        k_client = Service._answer_key("", [
+            {"function": {"name": "grep", "arguments": json.dumps({"pattern": "foo", "count": "3.0"})}},
+            {"function": {"name": "read", "arguments": json.dumps({"limit": "1e2", "offset": -0.0, "verbose": "true", "meta": '{"a": "1.0"}'})}},
+        ])
+        self.assertEqual(k_written, k_client)
+        self.assertNotEqual(
+            Service._answer_key("", [{"name": "x", "arguments": {"v": "1e999"}}]),
+            Service._answer_key("", [{"name": "x", "arguments": {"v": "1e1000"}}]),
+        )
+
+    def test_tool_only_predecessor_restores_reasoning(self):
+        # Supports both Qwen <function=...> and Muse Glimmer ATEM <atem:invoke name="..."> and prevents arg cross-leak!
+        written_empty = [("<tool_call>\n<function=grep>\n</function>\n</tool_call>\n<|im_end|>\n", "empty plan")]
+        before_empty = {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "grep", "arguments": "{}"}}]}
+        self.assertEqual(Service._reasoning_for(written_empty, before_empty), "empty plan")
+        before_other = {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "write", "arguments": "{}"}}]}
+        self.assertIsNone(Service._reasoning_for(written_empty, before_other))
+
+        # ATEM format + >256-char tool call + strict argument isolation (alpha != beta) + malformed tool_calls guard!
+        long_pad = "x" * 300
+        written_atem = [(f'<atem:invoke name="grep"><atem:parameter name="pad">{long_pad}</atem:parameter><atem:parameter name="q">alpha</atem:parameter></atem:invoke><|end|>', "alpha plan")]
+        before_alpha = {"role": "assistant", "content": "checking...", "tool_calls": [{"function": {"name": "grep", "arguments": json.dumps({"pad": long_pad, "q": "alpha"})}}]}
+        before_beta = {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "grep", "arguments": json.dumps({"q": "beta"})}}]}
+        before_bad = {"role": "assistant", "content": None, "tool_calls": {"name": "grep"}}
+        self.assertEqual(Service._reasoning_for(written_atem, before_alpha), "alpha plan")
+        self.assertIsNone(Service._reasoning_for(written_atem, before_beta))
+        self.assertIsNone(Service._reasoning_for(written_atem, before_bad))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -523,9 +523,25 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     const auto& ri = engine.runtime_info();
     const int n_slots = std::max(1, engine.batch_slots());
     std::vector<BatchSlotState> slots(static_cast<size_t>(n_slots));
+#if defined(STRATA_GLIMMER_HIP)
+    const bool bco_enabled = []() {
+        const char* e = std::getenv("GLIMMER_BCO");
+        return e && e[0] == '1';
+    }() && (n_slots > 1);
+    std::vector<GlimmerEngine::CoalescePrompt> pending_bco;
+    struct BcoFollowerAccounting {
+        bool valid = false;
+        std::vector<int32_t> prompt_ids;
+        int true_reused = 0;
+        double attributed_ms = 0.0;
+    };
+    std::vector<BcoFollowerAccounting> bco_follower_acct(static_cast<size_t>(n_slots));
+#else
+    const bool bco_enabled = false;
+#endif
 
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 bco=%d\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -533,7 +549,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 ri.global_kv_name.empty() ? "auto" : ri.global_kv_name.c_str(),
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
-                engine.has_mmproj() ? 1 : 0);
+                engine.has_mmproj() ? 1 : 0,
+                bco_enabled ? 1 : 0);
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 
@@ -619,6 +636,10 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             return 0;
         }
         if (line == "STOP") {
+#if defined(STRATA_GLIMMER_HIP)
+            pending_bco.clear();
+            for (auto& a : bco_follower_acct) a = BcoFollowerAccounting{};
+#endif
             for (int s = 0; s < n_slots; ++s) {
                 if (slots[static_cast<size_t>(s)].active) cancel_slot(s, "cancel");
             }
@@ -637,10 +658,69 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 std::fflush(stdout);
                 continue;
             }
+#if defined(STRATA_GLIMMER_HIP)
+            pending_bco.erase(
+                std::remove_if(pending_bco.begin(), pending_bco.end(),
+                               [slot](const GlimmerEngine::CoalescePrompt& p) { return p.slot == slot; }),
+                pending_bco.end());
+            bco_follower_acct[static_cast<size_t>(slot)] = BcoFollowerAccounting{};
+#endif
             cancel_slot(slot, "cancel");
             continue;
         }
+#if defined(STRATA_GLIMMER_HIP)
+        if (line.rfind("BCO ", 0) == 0) {
+            // BCO is sent fire-and-forget immediately before the lead BGEN: NEVER emit ERR on stdout
+            // (which would poison the lead BGEN's control queue in server.py). Log rejections to stderr
+            // and let the follower seamlessly fall back to its own ordinary BGEN.
+            if (!bco_enabled) {
+                std::fprintf(stderr, "[glimmer] BCO ignored: GLIMMER_BCO=0\n");
+                continue;
+            }
+            const auto f = split_ws(line);
+            int bco_slot = -1;
+            std::vector<int32_t> bco_ids;
+            std::string bco_err;
+            if (f.size() != 3 || !parse_strict_int(f[1], bco_slot) || bco_slot < 0 || bco_slot >= n_slots) {
+                std::fprintf(stderr, "[glimmer] BCO ignored: invalid slot/args\n");
+                continue;
+            }
+            if (slots[static_cast<size_t>(bco_slot)].active) {
+                std::fprintf(stderr, "[glimmer] BCO ignored: slot %d active\n", bco_slot);
+                continue;
+            }
+            if (!parse_csv_ids(f[2], bco_ids, bco_err) || bco_ids.size() < 2) {
+                std::fprintf(stderr, "[glimmer] BCO ignored: %s\n", bco_err.empty() ? "prompt < 2 tokens" : bco_err.c_str());
+                continue;
+            }
+            if (static_cast<int>(bco_ids.size()) > capacity) {
+                std::fprintf(stderr, "[glimmer] BCO ignored: slot %d prompt %zu > capacity %d\n", bco_slot, bco_ids.size(), capacity);
+                continue;
+            }
+            bool bad_id = false;
+            for (int32_t id : bco_ids) bad_id = bad_id || id < 0 || id >= cfg.vocab_size;
+            if (bad_id) {
+                std::fprintf(stderr, "[glimmer] BCO ignored: token outside vocabulary\n");
+                continue;
+            }
+            // Replace any stale queued entry for bco_slot rather than rejecting.
+            pending_bco.erase(
+                std::remove_if(pending_bco.begin(), pending_bco.end(),
+                               [bco_slot](const GlimmerEngine::CoalescePrompt& p) { return p.slot == bco_slot; }),
+                pending_bco.end());
+            bco_follower_acct[static_cast<size_t>(bco_slot)] = BcoFollowerAccounting{};
+            pending_bco.push_back(GlimmerEngine::CoalescePrompt{bco_slot, std::move(bco_ids)});
+            std::printf("BCOK %d %d\n", bco_slot, static_cast<int>(pending_bco.back().prompt_ids.size()));
+            std::fflush(stdout);
+            continue;
+        }
+#endif
         if (line.rfind("BGEN ", 0) == 0) {
+#if defined(STRATA_GLIMMER_HIP)
+            // Always take ownership of pending_bco at BGEN entry so validation/cancel errors never leak stale followers.
+            std::vector<GlimmerEngine::CoalescePrompt> bco_batch = std::move(pending_bco);
+            pending_bco.clear();
+#endif
             ServeRequest r;
             std::string err;
             if (!parse_bgen(line, r, err)) {
@@ -673,6 +753,17 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 int reused = 0;
                 std::string berr;
 #if defined(STRATA_GLIMMER_HIP)
+                // Consume any saved follower accounting from a preceding coalesced pass on this slot.
+                double bco_ms = 0.0;
+                int bco_true_reused = -1;
+                {
+                    auto& fa = bco_follower_acct[static_cast<size_t>(r.slot)];
+                    if (fa.valid && fa.prompt_ids == r.ids) {
+                        bco_true_reused = fa.true_reused;
+                        bco_ms = fa.attributed_ms;
+                    }
+                    fa = BcoFollowerAccounting{};
+                }
                 bool admit_cancelled = false;
                 {
                     // Drain any STOP/BSTOP already queued before prefill begins so an already-disconnected
@@ -681,6 +772,11 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     bool pre_stop_seen = false;
                     in->drain_async_batch_ctl(pre_stops, &pre_stop_seen);
                     for (int s : pre_stops) {
+                        bco_batch.erase(
+                            std::remove_if(bco_batch.begin(), bco_batch.end(),
+                                           [s](const GlimmerEngine::CoalescePrompt& p) { return p.slot == s; }),
+                            bco_batch.end());
+                        if (s >= 0 && s < n_slots) bco_follower_acct[static_cast<size_t>(s)] = BcoFollowerAccounting{};
                         if (s == r.slot) admit_cancelled = true;
                         else cancel_slot(s, "cancel");
                     }
@@ -697,6 +793,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     bool stop_seen = false;
                     in->drain_async_batch_ctl(stops, &stop_seen);
                     for (int s : stops) {
+                        if (s >= 0 && s < n_slots) bco_follower_acct[static_cast<size_t>(s)] = BcoFollowerAccounting{};
                         if (s == r.slot) admit_cancelled = true;
                         else cancel_slot(s, "cancel");
                     }
@@ -720,14 +817,60 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     stop_seen = false;
                     in->drain_async_batch_ctl(stops, &stop_seen);
                     for (int s : stops) {
+                        if (s >= 0 && s < n_slots) bco_follower_acct[static_cast<size_t>(s)] = BcoFollowerAccounting{};
                         if (s == r.slot) admit_cancelled = true;
                         else cancel_slot(s, "cancel");
                     }
                     if (stop_seen) admit_cancelled = true;
                     return !admit_cancelled;
                 };
+                if (bco_enabled && !bco_batch.empty()) {
+                    // Consume all queued BCO followers excluding any stale entry matching r.slot.
+                    std::vector<GlimmerEngine::CoalescePrompt> followers;
+                    for (auto& p : bco_batch) {
+                        if (p.slot != r.slot) followers.push_back(std::move(p));
+                    }
+                    if (!followers.empty()) {
+                        double co_ms = 0.0;
+                        int co_lead_reused = -1;
+                        std::vector<GlimmerEngine::CoalesceResult> co_fres;
+                        std::string cerr;
+                        const bool co_ok = engine.batch_prefill_coalesced(
+                            r.slot, r.ids, followers, co_ms, co_lead_reused, co_fres, cerr, on_slice);
+                        if (co_ms > 0.0) bco_ms += co_ms;
+                        if (co_lead_reused >= 0) bco_true_reused = co_lead_reused;
+                        for (const auto& fr : co_fres) {
+                            if (fr.slot >= 0 && fr.slot < n_slots) {
+                                for (const auto& f : followers) {
+                                    if (f.slot == fr.slot) {
+                                        auto& fa = bco_follower_acct[static_cast<size_t>(fr.slot)];
+                                        fa.valid = true;
+                                        fa.prompt_ids = f.prompt_ids;
+                                        fa.true_reused = fr.true_reused;
+                                        fa.attributed_ms = fr.attributed_ms;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (!co_ok) {
+                            if (admit_cancelled) {
+                                const int cancel_reused = std::max(0, bco_true_reused);
+                                if (cancel_reused > 0) std::printf("RESUME %d\n", cancel_reused);
+                                std::printf("DONE 0 %d %.1f 0.0 cancel 0 0 %d\n",
+                                            static_cast<int>(r.ids.size()), bco_ms, cancel_reused);
+                                std::printf("BADM %d 0\n", r.slot);
+                                std::fflush(stdout);
+                                continue;
+                            }
+                            std::fprintf(stderr, "[glimmer] BCO fallback to sequential BGEN: %s\n", cerr.c_str());
+                        }
+                    }
+                }
                 const bool admitted = engine.batch_admit(
                     r.slot, r.ids, r.max_new, r.smp, first_tok, done, prompt_ms, reused, berr, on_slice);
+                if (bco_ms > 0.0) prompt_ms += bco_ms;
+                if (bco_true_reused >= 0) reused = bco_true_reused;
                 if (!admitted && admit_cancelled) {
                     if (reused > 0) {
                         std::printf("RESUME %d\n", reused);
@@ -897,6 +1040,10 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             std::fflush(stdout);
             continue;
         }
+#if defined(STRATA_GLIMMER_HIP)
+        pending_bco.clear();
+        for (auto& a : bco_follower_acct) a = BcoFollowerAccounting{};
+#endif
         if (engine.batch_active_count() > 0) {
             std::printf("ERR batch slots are active; use BGEN or wait for completion\n");
             std::fflush(stdout);

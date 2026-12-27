@@ -254,6 +254,26 @@ public:
                      bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
                      std::string& out_err,
                      const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill_slice);
+
+    struct CoalescePrompt {
+        int slot = -1;
+        std::vector<int32_t> prompt_ids;
+    };
+
+    struct CoalesceResult {
+        int slot = -1;
+        int true_reused = 0;
+        double attributed_ms = 0.0;
+    };
+
+    // Opt-in GLIMMER_BCO=1: lockstep-to-LCP shared prefix prefill + packed multi-slot suffix/warm-delta prefill.
+    // Retains lead + follower slots at [0 .. len-2] so each slot's BGEN immediately hits Case A and emits its T=1 token.
+    bool batch_prefill_coalesced(int lead_slot, const std::vector<int32_t>& lead_ids,
+                                 const std::vector<CoalescePrompt>& followers,
+                                 double& out_coalesce_ms, int& out_lead_true_reused,
+                                 std::vector<CoalesceResult>& out_follower_results,
+                                 std::string& out_err,
+                                 const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill_slice = nullptr);
 #endif
 
     // Run ONE single-stream batched decode step across all currently active slots (1..64) using bucketed CUDA Graphs.

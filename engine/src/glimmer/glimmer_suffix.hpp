@@ -636,6 +636,65 @@ public:
         return match_self(hist_len, min_match, need_cont, need_cont, hist_len);
     }
 
+    // Read-only bounded multi-match lookup for root-only SAM -> Tree-16 sibling grafting.
+    // Walks <=64 suffix links and collects up to max_k distinct end positions scored by match length.
+    int match_all(size_t hist_len, int min_match, int min_cont, int max_k,
+                  size_t gen_start, MatchResult* out, int* out_n) const noexcept {
+        if (out_n) *out_n = 0;
+        if (!out || max_k <= 0 || stats_dirty_) return 0;
+        const size_t n = pos_to_state_.size();
+        if (n != hist_len || n < static_cast<size_t>(min_match) + 1) return 0;
+        const int64_t live_end = static_cast<int64_t>(n) - 1;
+        const int64_t gs = static_cast<int64_t>(gen_start);
+
+        struct ScoredHit {
+            int64_t score = -1;
+            MatchResult res{};
+        };
+        constexpr int kMaxCap = 16;
+        const int cap = std::min(max_k, kMaxCap);
+        ScoredHit hits[kMaxCap];
+        int nh = 0;
+
+        int32_t v = states_[static_cast<size_t>(last_)].link;
+        int hops = 0;
+        while (v > 0 && states_[static_cast<size_t>(v)].len >= min_match && hops < 64) {
+            ++hops;
+            const State& sv = states_[static_cast<size_t>(v)];
+            const int mlen = sv.len;
+            const uint32_t cands[3] = {sv.last_end, sv.prev_end, sv.first_end};
+            for (uint32_t p : cands) {
+                if (p == kNoPos) continue;
+                const int64_t ep = static_cast<int64_t>(p);
+                if (ep >= live_end) continue;
+                const int64_t avail = live_end - ep;
+                if (avail < min_cont) continue;
+                bool dup = false;
+                for (int i = 0; i < nh; ++i) {
+                    if (hits[i].res.end_pos == static_cast<int>(ep)) { dup = true; break; }
+                }
+                if (dup) continue;
+                const bool is_gen = (ep >= gs);
+                const int64_t score = static_cast<int64_t>(mlen) * 256 + (is_gen ? 128 : 0) + std::min<int64_t>(avail, 16);
+                if (nh < cap) {
+                    hits[nh++] = ScoredHit{score, MatchResult{static_cast<int>(ep), mlen, is_gen}};
+                    for (int i = nh - 1; i > 0 && hits[i].score > hits[i - 1].score; --i) {
+                        std::swap(hits[i], hits[i - 1]);
+                    }
+                } else if (score > hits[cap - 1].score) {
+                    hits[cap - 1] = ScoredHit{score, MatchResult{static_cast<int>(ep), mlen, is_gen}};
+                    for (int i = cap - 1; i > 0 && hits[i].score > hits[i - 1].score; --i) {
+                        std::swap(hits[i], hits[i - 1]);
+                    }
+                }
+            }
+            v = sv.link;
+        }
+        for (int i = 0; i < nh; ++i) out[i] = hits[i].res;
+        if (out_n) *out_n = nh;
+        return nh;
+    }
+
     // Read-only match of the tail of an external token sequence `hist` against this shadow automaton.
     // Returns the end position inside `shadow_toks` whose continuation does not cross `sentinel`.
     MatchResult match_external(const std::vector<int32_t>& hist,
@@ -1066,6 +1125,28 @@ public:
     SuffixProposal peek(int32_t anchor_tok, int max_width) const {
         if (hist_.empty() || hist_.back() != anchor_tok) return SuffixProposal{};
         return peek(max_width);
+    }
+
+    // Read-only top-k distinct depth-1 continuation tokens from CompactSam for root-only Tree-16 grafting.
+    int graft_tokens(int32_t anchor_tok, int32_t* out_toks, int max_k = 4, int min_match = 4) const noexcept {
+        if (!out_toks || max_k <= 0 || hist_.empty() || hist_.back() != anchor_tok) return 0;
+        detail::CompactSam::MatchResult hits[16];
+        int nh = 0;
+        const int want = std::min(max_k * 2, 16);
+        raw_sam_.match_all(hist_.size(), min_match, 1, want, static_cast<size_t>(std::max(0, gen_start_)), hits, &nh);
+        int out_n = 0;
+        const size_t n = hist_.size();
+        for (int i = 0; i < nh && out_n < max_k; ++i) {
+            const int ep = hits[i].end_pos;
+            if (ep < 0 || static_cast<size_t>(ep + 1) >= n) continue;
+            const int32_t tok = hist_[static_cast<size_t>(ep + 1)];
+            bool dup = false;
+            for (int j = 0; j < out_n; ++j) {
+                if (out_toks[j] == tok) { dup = true; break; }
+            }
+            if (!dup) out_toks[out_n++] = tok;
+        }
+        return out_n;
     }
 
     // Strictly read-only wide suffix lookup returning exact unpadded continuation tokens (up to 63)

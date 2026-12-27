@@ -11,6 +11,7 @@
 #include "../glimmer_gguf.hpp"
 #include "../glimmer_kv_pool.hpp"
 #include "../glimmer_planner.hpp"
+#include "../glimmer_suffix.hpp"
 #include "../glimmer_vision_cuda.hpp"
 #include "../nc_image_ids.hpp"
 
@@ -8363,6 +8364,571 @@ void test_hip_sprint_d_gates() {
                 worst_fa_err);
 }
 
+// CPU-only Sprint E & G gates: idle eviction hysteresis + CompactSam::match_all / SuffixDrafter::graft_tokens.
+void test_sprints_efg_cpu_gates() {
+    using namespace strata::glimmer;
+
+    // 1. pick_idle_evict_order hysteresis window (excludes slots within window, falls back cleanly when all inside).
+    {
+        const std::vector<KvSlotCandidate> cands = {
+            {0, false, true, false, 10, 4, 0, 4},  // old (age 10)
+            {1, false, true, false, 18, 4, 0, 4},  // recent (age 2)
+            {2, false, false, false, 19, 2, 0, 2}, // uncached recent (age 1)
+            {3, false, true, true,   1, 8, 0, 8},  // protected
+        };
+        // Window=5 at clock=20: slots 1 & 2 have lru_seq >= 15 (protected by hysteresis), only slot 0 outside window!
+        const auto ord_h = SharedKvPageCore::pick_idle_evict_order(cands, /*prefer_slot=*/-1, /*hysteresis=*/5, /*lru_clock=*/20);
+        CHECK_TRUE(ord_h.size() == 1u && ord_h[0] == 0,
+                   "hysteresis window must exclude recently-used idle slots when older victim exists");
+        // Window=50 at clock=20: ALL non-protected slots inside window -> MUST fall back cleanly to normal LRU order!
+        const auto ord_fb = SharedKvPageCore::pick_idle_evict_order(cands, /*prefer_slot=*/-1, /*hysteresis=*/50, /*lru_clock=*/20);
+        CHECK_TRUE(ord_fb.size() == 3u && ord_fb[0] == 2 && ord_fb[1] == 0 && ord_fb[2] == 1,
+                   "hysteresis fallback when all slots inside window must restore normal uncached->LRU order");
+        // Window=0 (default): unchanged behavior
+        const auto ord_0 = SharedKvPageCore::pick_idle_evict_order(cands, /*prefer_slot=*/1, /*hysteresis=*/0, /*lru_clock=*/20);
+        CHECK_TRUE(ord_0.size() == 3u && ord_0[0] == 2 && ord_0[1] == 1 && ord_0[2] == 0,
+                   "hysteresis=0 must match default uncached->prefer->LRU ordering");
+    }
+
+    // 2. CompactSam::match_all & SuffixDrafter::graft_tokens: multi-continuation distinctness, scoring & bounds.
+    {
+        SuffixDrafter sd;
+        // Build history with repeated 5-token pattern [10,11,12,13,14] followed by distinct continuations 101, 102, 103, 102 (dup)
+        std::vector<int32_t> prompt = {
+            10, 11, 12, 13, 14, 101, 50, 51,
+            10, 11, 12, 13, 14, 102, 60, 61,
+            10, 11, 12, 13, 14, 103, 70, 71,
+            10, 11, 12, 13, 14, 102, 80, 81,
+            10, 11, 12, 13, 14 // live tail ending at anchor=14
+        };
+        sd.reset(prompt);
+        int32_t out_toks[4] = {-1, -1, -1, -1};
+        const int n_g = sd.graft_tokens(/*anchor=*/14, out_toks, /*max_k=*/4, /*min_match=*/4);
+        CHECK_TRUE(n_g >= 2 && n_g <= 3, "graft_tokens expected 2..3 distinct continuations, got " + std::to_string(n_g));
+        for (int i = 0; i < n_g; ++i) {
+            CHECK_TRUE(out_toks[i] == 101 || out_toks[i] == 102 || out_toks[i] == 103,
+                       "graft_tokens returned unexpected continuation " + std::to_string(out_toks[i]));
+            for (int j = i + 1; j < n_g; ++j) {
+                CHECK_TRUE(out_toks[i] != out_toks[j], "graft_tokens returned duplicate token");
+            }
+        }
+        // Wrong anchor must return 0 cleanly
+        CHECK_TRUE(sd.graft_tokens(/*anchor=*/999, out_toks, 4, 4) == 0,
+                   "graft_tokens must return 0 when anchor != hist.back()");
+    }
+
+    std::printf("[PASS] test_sprints_efg_cpu_gates (eviction hysteresis + fallback + CompactSam::match_all / SuffixDrafter::graft_tokens)\n");
+}
+
+// GPU Sprint G & H gates:
+//   1. BatchZeroSync T=32 (unpack/scatter/knapsack/pack for B=4 offer_k=7 & B=8 offer_k=3 + 32*8 cal_acc)
+//   2. Fused gate_up_q81 T=28 & T=32 0-ULP parity vs two T<=16 slices
+//   3. k_small_copy_5 5-op + k_dflash_selector_tree16 SAM root-graft (distinctness + depth-1 + dedup vs primary)
+//   4. k_hip_wmma_q256_lm_topk SLC_MODE=0 vs 1 vs 2 0-ULP parity (QT=23/14 x TOPK=1/16/64) + lm_head_fused_groups(96)
+//   5. dispatch_prefill_fused_f16 parity for Q2_K (10) & Q3_K (11) vs dequant_fp16 + gemm_f16
+//   6. k_hip_wmma_q256 USE_DWORDX4=true vs false 0-ULP parity (QT=12 Q4_K, QT=13 Q5_K, QT=50 RP_Q2) + 0-spill
+//   7. k_top64_s1 fast-prefilter tie-break / NaN / softcap saturation parity
+void test_hip_sprints_gh_gates() {
+    using namespace strata::glimmer;
+    if (!hip_wmma::device_has_wmma()) {
+        std::printf("[SKIP] test_hip_sprints_gh_gates (no WMMA)\n");
+        return;
+    }
+    CHECK_TRUE(hipSetDevice(0) == hipSuccess, "sprints_gh setDevice");
+    hipStream_t stream = nullptr;
+    CHECK_TRUE(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess, "sprints_gh stream");
+    struct StreamGuard {
+        hipStream_t s;
+        ~StreamGuard() { if (s) (void)hipStreamDestroy(s); }
+    } sg{stream};
+
+    auto check_zero_spill = [](const char* name, const void* fn) {
+        hipFuncAttributes attr{};
+        CHECK_TRUE(hipFuncGetAttributes(&attr, fn) == hipSuccess, std::string("hipFuncGetAttributes failed: ") + name);
+        CHECK_TRUE(attr.localSizeBytes == 0, std::string("Sprint G/H kernel spilled: ") + name +
+                   " localB=" + std::to_string(attr.localSizeBytes));
+    };
+    check_zero_spill("k_small_copy_5", reinterpret_cast<const void*>(&kernels::k_small_copy_5));
+    check_zero_spill("k_unpack_batch_zs_meta", reinterpret_cast<const void*>(&kernels::k_unpack_batch_zs_meta));
+    check_zero_spill("k_batch_zs_knapsack_scatter", reinterpret_cast<const void*>(&kernels::k_batch_zs_knapsack_scatter));
+    check_zero_spill("k_pack_batch_zs_out", reinterpret_cast<const void*>(&kernels::k_pack_batch_zs_out));
+    check_zero_spill("lm_topk<23,64,1>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 64, 1>));
+    check_zero_spill("lm_topk<14,64,1>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<14, 64, 1>));
+    check_zero_spill("q256_dx4<12>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<12, 1, 4, false, false, 1, false, true>));
+    check_zero_spill("q256_dx4<13>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<13, 1, 4, false, false, 1, false, true>));
+    check_zero_spill("q256_dx4<50>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256<50, 1, 4, false, false, 1, false, true>));
+    check_zero_spill("pf_kq<10,128>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_prefill_kq<10, 128>));
+    check_zero_spill("pf_kq<10,256>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_prefill_kq<10, 256>));
+    check_zero_spill("pf_kq<11,128>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_prefill_kq<11, 128>));
+    check_zero_spill("pf_kq<11,256>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_prefill_kq<11, 256>));
+
+    // 1. BatchZeroSync T=32 knapsack + unpack + pack (B=4 offer_k=7 & B=8 offer_k=3 + 32*8 cal_acc)
+    {
+        using namespace kernels;
+        ScopedHipPtr d_meta, d_out, d_dfids, d_candq, d_candsc, d_tok, d_sid, d_spos;
+        ScopedHipPtr d_gs, d_gp, d_gr, d_gl, d_prm, d_oids, d_oacc, d_cal;
+        CHECK_TRUE(d_meta.alloc(sizeof(BatchZeroSyncMeta)) && d_out.alloc(sizeof(BatchZeroSyncOut)) &&
+                   d_dfids.alloc(32 * 4) && d_candq.alloc(32u * 16u * 4) && d_candsc.alloc(32u * 16u * 4) &&
+                   d_tok.alloc(32 * 4) && d_sid.alloc(32 * 4) && d_spos.alloc(32 * 4) &&
+                   d_gs.alloc(16 * 4) && d_gp.alloc(16 * 4) && d_gr.alloc(16 * 4) && d_gl.alloc(16 * 4) &&
+                   d_prm.alloc(32 * sizeof(BatchSpecVerifyParam)) &&
+                   d_oids.alloc(32 * 4) && d_oacc.alloc(32 * 4) && d_cal.alloc(32u * kOnlineCalN * 4),
+                   "sprints_gh bzs32 alloc");
+
+        std::vector<int32_t> hdf(32);
+        for (int i = 0; i < 32; ++i) hdf[i] = 2000 + i;
+        std::vector<float> hq(32u * 16u, 0.0f), hsc(32u * 16u, -INFINITY);
+        CHECK_TRUE(hipMemcpy(d_dfids.p, hdf.data(), 32 * 4, hipMemcpyHostToDevice) == hipSuccess, "bzs32 dfids");
+
+        // Case 1A: B=4, propose_k=7, verify_rows=32 -> slots 0,1 easy (h=0.96), slots 2,3 medium (h=0.55)
+        BatchZeroSyncMeta hm{};
+        hm.B_df = 4; hm.T_df = 32; hm.propose_k = 7; hm.verify_rows = 32; hm.n_df_ids = 32;
+        hm.n_groups_exec = 8; hm.adapt_grp_sz = 4; hm.adapt_uni_topk = 64; hm.adapt_min_p = 0.0f;
+        for (int b = 0; b < 4; ++b) {
+            hm.adapt_slot_id[b] = b;
+            hm.adapt_slot_pos0[b] = 1000 + b * 100;
+            hm.adapt_max_v[b] = 8;
+            hm.adapt_use_stoch[b] = 1;
+            hm.adapt_slot_param[b] = BatchSpecVerifyParam{1.0f, 0.95f, 0.0f, 64, -1, 100ULL + b, -1};
+            const float hb = (b < 2) ? 0.96f : 0.55f;
+            for (int d = 0; d < 7; ++d) {
+                hq[(b * 7 + d) * 16 + 0] = hb;
+                hq[(b * 7 + d) * 16 + 1] = 1.0f - hb;
+            }
+        }
+        CHECK_TRUE(hipMemcpy(d_meta.p, &hm, sizeof(hm), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_candq.p, hq.data(), hq.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_candsc.p, hsc.data(), hsc.size() * 4, hipMemcpyHostToDevice) == hipSuccess, "bzs32 h2d");
+        k_batch_zs_knapsack_scatter<<<1, 32, 0, stream>>>(
+            d_meta.as<BatchZeroSyncMeta>(), d_dfids.as<int32_t>(), d_candq.as<float>(), d_candsc.as<float>(),
+            d_tok.as<int32_t>(), d_sid.as<int32_t>(), d_spos.as<int32_t>(),
+            d_gs.as<int32_t>(), d_gp.as<int32_t>(), d_gr.as<int32_t>(), d_gl.as<int32_t>(),
+            d_prm.as<BatchSpecVerifyParam>(), d_out.as<BatchZeroSyncOut>());
+
+        std::vector<int32_t> h_oids(32), h_oacc(32);
+        std::vector<float> h_cal(32u * kOnlineCalN);
+        for (int i = 0; i < 32; ++i) { h_oids[i] = 500 + i; h_oacc[i] = (i & 1); }
+        for (size_t i = 0; i < h_cal.size(); ++i) h_cal[i] = 0.001f * static_cast<float>(i + 1);
+        CHECK_TRUE(hipMemcpyAsync(d_oids.p, h_oids.data(), 32 * 4, hipMemcpyHostToDevice, stream) == hipSuccess &&
+                   hipMemcpyAsync(d_oacc.p, h_oacc.data(), 32 * 4, hipMemcpyHostToDevice, stream) == hipSuccess &&
+                   hipMemcpyAsync(d_cal.p, h_cal.data(), h_cal.size() * 4, hipMemcpyHostToDevice, stream) == hipSuccess, "bzs32 out h2d");
+        k_pack_batch_zs_out<<<1, 32, 0, stream>>>(
+            d_meta.as<BatchZeroSyncMeta>(), d_oids.as<int32_t>(), d_oacc.as<int32_t>(),
+            d_prm.as<BatchSpecVerifyParam>(), d_dfids.as<int32_t>(), d_out.as<BatchZeroSyncOut>(),
+            false, d_cal.as<float>());
+        CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "bzs32 sync");
+
+        BatchZeroSyncOut ho{};
+        CHECK_TRUE(hipMemcpy(&ho, d_out.p, sizeof(ho), hipMemcpyDeviceToHost) == hipSuccess, "bzs32 d2h");
+        const int vsum = ho.slot_v[0] + ho.slot_v[1] + ho.slot_v[2] + ho.slot_v[3];
+        CHECK_TRUE(vsum == 32 && ho.slot_v[0] == 8 && ho.slot_v[1] == 8 && ho.slot_v[2] == 8 && ho.slot_v[3] == 8,
+                   "bzs32 B=4 max_v=8 must fill all 32 rows (got sum=" + std::to_string(vsum) + ")");
+        CHECK_TRUE(ho.tokens[31] == 531 && ho.accept[31] == 1 && ho.df_ids[31] == 2031, "bzs32 pack row 31");
+        for (size_t i = 0; i < h_cal.size(); ++i) {
+            CHECK_TRUE(ho.cal_acc[i] == h_cal[i], "bzs32 pack cal_acc[32*8] mismatch at " + std::to_string(i));
+        }
+
+        // Case 1B: B=8, propose_k=3, verify_rows=32, n_groups_exec=14 -> heterogeneous allocation summing to 32
+        BatchZeroSyncMeta hm8{};
+        hm8.B_df = 8; hm8.T_df = 32; hm8.propose_k = 3; hm8.verify_rows = 32; hm8.n_df_ids = 32;
+        hm8.n_groups_exec = 14; hm8.adapt_grp_sz = 4; hm8.adapt_uni_topk = 64; hm8.adapt_min_p = 0.0f;
+        std::fill(hq.begin(), hq.end(), 0.0f);
+        for (int b = 0; b < 8; ++b) {
+            hm8.adapt_slot_id[b] = b;
+            hm8.adapt_slot_pos0[b] = 500 + b * 50;
+            hm8.adapt_max_v[b] = 4;
+            hm8.adapt_use_stoch[b] = 1;
+            const float hb = 0.90f - 0.05f * static_cast<float>(b);
+            for (int d = 0; d < 3; ++d) { hq[(b * 3 + d) * 16 + 0] = hb; hq[(b * 3 + d) * 16 + 1] = 1.0f - hb; }
+        }
+        CHECK_TRUE(hipMemcpy(d_meta.p, &hm8, sizeof(hm8), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_candq.p, hq.data(), hq.size() * 4, hipMemcpyHostToDevice) == hipSuccess, "bzs32 b8 h2d");
+        k_batch_zs_knapsack_scatter<<<1, 32, 0, stream>>>(
+            d_meta.as<BatchZeroSyncMeta>(), d_dfids.as<int32_t>(), d_candq.as<float>(), d_candsc.as<float>(),
+            d_tok.as<int32_t>(), d_sid.as<int32_t>(), d_spos.as<int32_t>(),
+            d_gs.as<int32_t>(), d_gp.as<int32_t>(), d_gr.as<int32_t>(), d_gl.as<int32_t>(),
+            d_prm.as<BatchSpecVerifyParam>(), d_out.as<BatchZeroSyncOut>());
+        CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess &&
+                   hipMemcpy(&ho, d_out.p, sizeof(ho), hipMemcpyDeviceToHost) == hipSuccess, "bzs32 b8 d2h");
+        int sum8 = 0;
+        for (int b = 0; b < 8; ++b) {
+            CHECK_TRUE(ho.slot_v[b] == 4 && ho.slot_row0[b] == b * 4, "bzs32 b8 slot_v/row0");
+            sum8 += ho.slot_v[b];
+        }
+        CHECK_TRUE(sum8 == 32, "bzs32 b8 total rows == 32");
+
+        // Case 1C: B=2, propose_k=15, verify_rows=32, adapt_grp_sz=16 + k_unpack_batch_zs_meta & k_scatter_df_to_batch_verify at vr=32
+        BatchZeroSyncMeta hm2{};
+        hm2.B_df = 2; hm2.T_df = 32; hm2.propose_k = 15; hm2.verify_rows = 32; hm2.n_df_ids = 32;
+        hm2.n_groups_exec = 2; hm2.adapt_grp_sz = 16; hm2.adapt_uni_topk = 64; hm2.adapt_min_p = 0.0f;
+        std::fill(hq.begin(), hq.end(), 0.0f);
+        for (int b = 0; b < 2; ++b) {
+            hm2.adapt_slot_id[b] = b; hm2.adapt_slot_pos0[b] = 200 + b * 40;
+            hm2.adapt_max_v[b] = 16; hm2.adapt_use_stoch[b] = 1;
+            for (int d = 0; d < 15; ++d) { hq[(b * 15 + d) * 16 + 0] = 0.92f; hq[(b * 15 + d) * 16 + 1] = 0.08f; }
+        }
+        for (int r = 0; r < 32; ++r) {
+            hm2.slot_ids[r] = r / 16; hm2.slot_pos[r] = 200 + r;
+            hm2.row_df_src[r] = r; hm2.row_draft_next_src[r] = ((r & 15) < 15) ? (r + 1) : -1;
+        }
+        CHECK_TRUE(hipMemcpyAsync(d_meta.p, &hm2, sizeof(hm2), hipMemcpyHostToDevice, stream) == hipSuccess &&
+                   hipMemcpyAsync(d_candq.p, hq.data(), hq.size() * 4, hipMemcpyHostToDevice, stream) == hipSuccess, "bzs32 b2 h2d");
+        k_batch_zs_knapsack_scatter<<<1, 32, 0, stream>>>(
+            d_meta.as<BatchZeroSyncMeta>(), d_dfids.as<int32_t>(), d_candq.as<float>(), d_candsc.as<float>(),
+            d_tok.as<int32_t>(), d_sid.as<int32_t>(), d_spos.as<int32_t>(),
+            d_gs.as<int32_t>(), d_gp.as<int32_t>(), d_gr.as<int32_t>(), d_gl.as<int32_t>(),
+            d_prm.as<BatchSpecVerifyParam>(), d_out.as<BatchZeroSyncOut>());
+        k_scatter_df_to_batch_verify<<<1, 32, 0, stream>>>(
+            d_meta.as<BatchZeroSyncMeta>(), d_dfids.as<int32_t>(), d_tok.as<int32_t>(), d_prm.as<BatchSpecVerifyParam>());
+        CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess &&
+                   hipMemcpy(&ho, d_out.p, sizeof(ho), hipMemcpyDeviceToHost) == hipSuccess, "bzs32 b2 d2h");
+        std::vector<int32_t> htok32(32);
+        CHECK_TRUE(hipMemcpy(htok32.data(), d_tok.p, 32 * 4, hipMemcpyDeviceToHost) == hipSuccess, "bzs32 tok32 d2h");
+        CHECK_TRUE(ho.slot_v[0] == 16 && ho.slot_v[1] == 16 && htok32[31] == 2031, "bzs32 B=2 w16 + scatter row 31");
+    }
+
+    // 2. Fused gate_up_q81 T=28 & T=32 0-ULP parity vs two T<=16 calls!
+    {
+        constexpr int K = 512, N = 256, Tmax = 32;
+        constexpr int QT = 52; // RP_Q4_IQ3S (136B/256)
+        const size_t rb = static_cast<size_t>(K / 256) * 136u;
+        std::vector<uint8_t> hwg(N * rb), hwu(N * rb);
+        uint32_t rng = 0x55AA1234u;
+        auto fill_rp = [&](std::vector<uint8_t>& buf) {
+            for (size_t i = 0; i < buf.size(); ++i) { rng = rng * 1664525u + 1013904223u; buf[i] = static_cast<uint8_t>(rng >> 24); }
+            const uint16_t d = __half_as_ushort(__float2half(0.03125f));
+            for (int r = 0; r < N; ++r)
+                for (int b = 0; b < K / 256; ++b)
+                    std::memcpy(buf.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * 136u + 132u, &d, 2);
+        };
+        fill_rp(hwg); fill_rp(hwu);
+        std::vector<float> hx(Tmax * K);
+        for (int i = 0; i < Tmax * K; ++i) hx[i] = 0.05f * static_cast<float>(((i * 29 + 7) % 31) - 15);
+
+        ScopedHipPtr d_wg, d_wu, d_x, d_xq, d_qref, d_q32;
+        const size_t xq_b = static_cast<size_t>(Tmax) * (K / 32) * 36u;
+        const size_t oq_b = static_cast<size_t>(Tmax) * (N / 32) * 36u;
+        CHECK_TRUE(d_wg.alloc(hwg.size()) && d_wu.alloc(hwu.size()) && d_x.alloc(hx.size() * 4) &&
+                   d_xq.alloc(xq_b) && d_qref.alloc(oq_b) && d_q32.alloc(oq_b), "gu32 alloc");
+        CHECK_TRUE(hipMemcpy(d_wg.p, hwg.data(), hwg.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_wu.p, hwu.data(), hwu.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_x.p, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess, "gu32 h2d");
+        glimmer_quantize_q8_1(d_x.as<float>(), d_xq.p, K, Tmax, stream);
+
+        for (int T : {28, 32}) {
+            const size_t slice_xq_b = 16u * static_cast<size_t>(K / 32) * 36u;
+            const size_t slice_oq_b = 16u * static_cast<size_t>(N / 32) * 36u;
+            CHECK_TRUE(hip_wmma::dispatch_ffn_swiglu_to_q8_1(QT, QT, d_wg.p, d_wu.p, d_xq.p, d_qref.p, K, N, 16, stream), "gu32 ref lo");
+            CHECK_TRUE(hip_wmma::dispatch_ffn_swiglu_to_q8_1(
+                           QT, QT, d_wg.p, d_wu.p,
+                           static_cast<const uint8_t*>(d_xq.p) + slice_xq_b,
+                           static_cast<uint8_t*>(d_qref.p) + slice_oq_b, K, N, T - 16, stream), "gu32 ref hi");
+            CHECK_TRUE(hip_wmma::dispatch_ffn_swiglu_to_q8_1(QT, QT, d_wg.p, d_wu.p, d_xq.p, d_q32.p, K, N, T, stream), "gu32 full");
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "gu32 sync");
+            const size_t chk_b = static_cast<size_t>(T) * static_cast<size_t>(N / 32) * 36u;
+            std::vector<uint8_t> r(chk_b), g(chk_b);
+            CHECK_TRUE(hipMemcpy(r.data(), d_qref.p, chk_b, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(g.data(), d_q32.p, chk_b, hipMemcpyDeviceToHost) == hipSuccess, "gu32 d2h");
+            CHECK_TRUE(std::memcmp(r.data(), g.data(), chk_b) == 0,
+                       "gate_up_q81 T=" + std::to_string(T) + " not 0-ULP exact vs two T<=16 slices");
+        }
+    }
+
+    // 3. k_small_copy_5 + k_dflash_selector_tree16 SAM root-graft (root-only depth-1 distinct leaves)
+    {
+        ScopedHipPtr d_src, d_dst;
+        CHECK_TRUE(d_src.alloc(512) && d_dst.alloc(512), "sc5 alloc");
+        std::vector<uint8_t> hsrc(512), hdst(512, 0xAAu);
+        for (size_t i = 0; i < 512; ++i) hsrc[i] = static_cast<uint8_t>((i * 73u + 5u) & 0xFFu);
+        CHECK_TRUE(hipMemcpyAsync(d_src.p, hsrc.data(), 512, hipMemcpyHostToDevice, stream) == hipSuccess &&
+                   hipMemsetAsync(d_dst.p, 0xAA, 512, stream) == hipSuccess, "sc5 init");
+        auto* sp = static_cast<const uint8_t*>(d_src.p);
+        auto* dp = static_cast<uint8_t*>(d_dst.p);
+        kernels::launch_small_copy_5(
+            kernels::SmallCopyOp{dp + 0,   sp + 0,   16u},
+            kernels::SmallCopyOp{dp + 32,  sp + 32,  24u},
+            kernels::SmallCopyOp{dp + 64,  sp + 64,  33u},
+            kernels::SmallCopyOp{dp + 128, sp + 128, 7u},
+            kernels::SmallCopyOp{dp + 200, sp + 200, 20u},
+            5, nullptr, 0u, false, stream);
+        CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess &&
+                   hipMemcpy(hdst.data(), d_dst.p, 512, hipMemcpyDeviceToHost) == hipSuccess, "sc5 d2h");
+        CHECK_TRUE(std::memcmp(hdst.data() + 0,   hsrc.data() + 0,   16u) == 0 && hdst[16] == 0xAAu &&
+                   std::memcmp(hdst.data() + 32,  hsrc.data() + 32,  24u) == 0 && hdst[56] == 0xAAu &&
+                   std::memcmp(hdst.data() + 64,  hsrc.data() + 64,  33u) == 0 && hdst[97] == 0xAAu &&
+                   std::memcmp(hdst.data() + 128, hsrc.data() + 128, 7u)  == 0 && hdst[135] == 0xAAu &&
+                   std::memcmp(hdst.data() + 200, hsrc.data() + 200, 20u) == 0 && hdst[220] == 0xAAu,
+                   "k_small_copy_5 5-op exact + guard");
+
+        // Tree-16 SAM root graft: very sharp draft (normally builds deep chain with 0 siblings), graft 2 distinct tokens + 1 dup of primary!
+        constexpr int kRank = 32, V = 256;
+        std::vector<uint16_t> h_pred(static_cast<size_t>(V) * kRank, 0u);
+        std::vector<uint16_t> h_succ(static_cast<size_t>(V) * kRank, 0u);
+        std::vector<float> h_gate(15u * kRank, 0.0f);
+        std::vector<kernels::DraftCand> h_dfc(15u * 16u);
+        std::vector<uint8_t> h_cnt(15u, 16u);
+        for (int s = 0; s < 15; ++s) {
+            for (int c = 0; c < 16; ++c) {
+                h_dfc[s * 16 + c] = kernels::DraftCand{(c == 0) ? 12.0f : -2.0f, 20 + s + c};
+            }
+        }
+        const int32_t h_anchor = 7;
+        kernels::DraftSampleState h_st{};
+        h_st.inv_temp = 1.0f; h_st.top_p = 0.95f; h_st.min_p = 0.0f; h_st.seed = 42ULL; h_st.step_idx = 1u;
+        // Grafts: {count=3, tok0=20 (dup of primary!), tok1=201 (valid!), tok2=202 (valid!), tok3=202 (dup!)}
+        const int32_t h_graft[5] = {4, 20, 201, 202, 202};
+
+        ScopedHipPtr d_pred, d_succ, d_dfc, d_gate, d_cnt, d_anch, d_st, d_graft, d_tm, d_tq, d_tn, d_tt;
+        CHECK_TRUE(d_pred.alloc(h_pred.size() * 2) && d_succ.alloc(h_succ.size() * 2) &&
+                   d_dfc.alloc(h_dfc.size() * sizeof(kernels::DraftCand)) && d_gate.alloc(h_gate.size() * 4) &&
+                   d_cnt.alloc(15) && d_anch.alloc(4) && d_st.alloc(sizeof(h_st)) && d_graft.alloc(5 * 4) &&
+                   d_tm.alloc(sizeof(kernels::DflashTreeMeta)) && d_tq.alloc(16u * 16u * 4) &&
+                   d_tn.alloc(16 * 4) && d_tt.alloc(16 * 4), "tree_graft alloc");
+        CHECK_TRUE(hipMemcpyAsync(d_pred.p, h_pred.data(), h_pred.size() * 2, hipMemcpyHostToDevice, stream) == hipSuccess &&
+                   hipMemcpyAsync(d_succ.p, h_succ.data(), h_succ.size() * 2, hipMemcpyHostToDevice, stream) == hipSuccess &&
+                   hipMemcpyAsync(d_dfc.p, h_dfc.data(), h_dfc.size() * sizeof(kernels::DraftCand), hipMemcpyHostToDevice, stream) == hipSuccess &&
+                   hipMemcpyAsync(d_gate.p, h_gate.data(), h_gate.size() * 4, hipMemcpyHostToDevice, stream) == hipSuccess &&
+                   hipMemcpyAsync(d_cnt.p, h_cnt.data(), 15, hipMemcpyHostToDevice, stream) == hipSuccess &&
+                   hipMemcpyAsync(d_anch.p, &h_anchor, 4, hipMemcpyHostToDevice, stream) == hipSuccess &&
+                   hipMemcpyAsync(d_st.p, &h_st, sizeof(h_st), hipMemcpyHostToDevice, stream) == hipSuccess &&
+                   hipMemcpyAsync(d_graft.p, h_graft, 5 * 4, hipMemcpyHostToDevice, stream) == hipSuccess, "tree_graft h2d");
+        kernels::k_dflash_selector_tree16<<<1, 512, 0, stream>>>(
+            d_pred.as<__nv_bfloat16>(), d_succ.as<__nv_bfloat16>(), d_dfc.as<kernels::DraftCand>(), d_gate.as<float>(),
+            d_tt.as<int32_t>(), d_tm.as<kernels::DflashTreeMeta>(), d_tq.as<float>(),
+            d_anch.as<int32_t>(), kRank, V, d_cnt.as<uint8_t>(), d_st.as<kernels::DraftSampleState>(),
+            /*max_sibs=*/4, /*greedy_temp_inv=*/1.0f, /*alpha_base=*/0.55f, d_graft.as<int32_t>());
+        CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "tree_graft sync");
+        kernels::DflashTreeMeta htm{};
+        CHECK_TRUE(hipMemcpy(&htm, d_tm.p, sizeof(htm), hipMemcpyDeviceToHost) == hipSuccess, "tree_graft d2h");
+        bool saw_201 = false, saw_202 = false;
+        int root_depth1_cnt = 0;
+        const int prim_node = htm.child_primary[0];
+        CHECK_TRUE(prim_node > 0 && prim_node < htm.n_nodes && htm.tokens[prim_node] == 20, "tree_graft primary == 20");
+        for (int n = 1; n < htm.n_nodes; ++n) {
+            if (htm.parent[n] == 0) {
+                ++root_depth1_cnt;
+                CHECK_TRUE(htm.depth[n] == 1 && htm.mask[n] == ((1u << 0) | (1u << n)), "tree_graft mask/depth");
+                if (htm.tokens[n] == 201) { CHECK_TRUE(!saw_201 && n != prim_node, "tree_graft 201"); saw_201 = true; }
+                if (htm.tokens[n] == 202) { CHECK_TRUE(!saw_202 && n != prim_node, "tree_graft 202"); saw_202 = true; }
+                // Confirm primary 20 appears only ONCE among root's children!
+                if (htm.tokens[n] == 20) CHECK_TRUE(n == prim_node, "tree_graft dup of primary suppressed");
+            }
+        }
+        CHECK_TRUE(saw_201 && saw_202 && root_depth1_cnt >= 3 && htm.child_sib_cnt[0] >= 2,
+                   "tree_graft must insert both distinct SAM siblings 201 & 202 at root depth 1");
+    }
+
+    // 4. k_hip_wmma_q256_lm_topk SLC_MODE=0 vs 1 vs 2 0-ULP parity (QT=23 & QT=14) + lm_head_fused_groups(96) == 384
+    {
+        CHECK_TRUE(hip_wmma::lm_head_fused_groups(202048, 96) == 384,
+                   "lm_head_fused_groups(202048, 96) expected 384, got " +
+                       std::to_string(hip_wmma::lm_head_fused_groups(202048, 96)));
+        constexpr int K = 512, V = 4099, T = 13;
+        std::vector<float> hx(T * K);
+        for (int i = 0; i < T * K; ++i) hx[i] = 0.6f * std::sin(static_cast<float>(i) * 0.023f);
+        ScopedHipPtr d_x, d_xq, d_part0, d_part1, d_part2, d_c0, d_c1, d_c2, d_a0, d_a1, d_a2;
+        const size_t scr_b = 384u * 16u * 64u * sizeof(kernels::DraftCand);
+        CHECK_TRUE(d_x.alloc(hx.size() * 4) && d_xq.alloc(static_cast<size_t>(T) * (K / 32) * 36u) &&
+                   d_part0.alloc(scr_b) && d_part1.alloc(scr_b) && d_part2.alloc(scr_b) &&
+                   d_c0.alloc(T * 64u * 8u) && d_c1.alloc(T * 64u * 8u) && d_c2.alloc(T * 64u * 8u) &&
+                   d_a0.alloc(T * 4) && d_a1.alloc(T * 4) && d_a2.alloc(T * 4), "lm_slc alloc");
+        CHECK_TRUE(hipMemcpyAsync(d_x.p, hx.data(), hx.size() * 4, hipMemcpyHostToDevice, stream) == hipSuccess, "lm_slc x h2d");
+        glimmer_quantize_q8_1(d_x.as<float>(), d_xq.p, K, T, stream);
+
+        for (int qt : {23, 14}) {
+            const size_t bbytes = (qt == 23) ? 136u : 210u;
+            const size_t rb = static_cast<size_t>(K / 256) * bbytes;
+            std::vector<uint8_t> hw(V * rb);
+            uint32_t rng = 0xCAFE0000u ^ static_cast<uint32_t>(qt * 997);
+            for (size_t i = 0; i < hw.size(); ++i) { rng = rng * 1664525u + 1013904223u; hw[i] = static_cast<uint8_t>(rng >> 24); }
+            const uint16_t d = __half_as_ushort(__float2half(0.03125f));
+            const size_t d_off = (qt == 14) ? 208u : 0u;
+            for (int r = 0; r < V; ++r)
+                for (int b = 0; b < K / 256; ++b)
+                    std::memcpy(hw.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * bbytes + d_off, &d, 2);
+            ScopedHipPtr d_w;
+            CHECK_TRUE(d_w.alloc(hw.size()) && hipMemcpyAsync(d_w.p, hw.data(), hw.size(), hipMemcpyHostToDevice, stream) == hipSuccess, "lm_slc w");
+            const int g = hip_wmma::lm_head_fused_groups(V, 96);
+            auto run_slc = [&](auto slc_tag, void* d_part, void* d_c64, void* d_arg) {
+                constexpr int S = decltype(slc_tag)::value;
+                auto* p_cand = static_cast<hip_wmma::detail::LmCand*>(d_part);
+                if (qt == 23) {
+                    hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 64, S><<<g, 128, 0, stream>>>(
+                        d_w.as<uint8_t>(), d_xq.as<hip_wmma::detail::Q81Block>(), p_cand, K, V, T, 0.9f, 20.0f);
+                    hip_wmma::detail::k_lm_merge_topk<64><<<T, 256, 0, stream>>>(
+                        p_cand, static_cast<hip_wmma::detail::LmCand*>(d_c64), nullptr, g, T, V);
+                    hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 1, S><<<g, 128, 0, stream>>>(
+                        d_w.as<uint8_t>(), d_xq.as<hip_wmma::detail::Q81Block>(), p_cand, K, V, T, 0.9f, 20.0f);
+                    hip_wmma::detail::k_lm_merge_argmax<<<T, 256, 0, stream>>>(
+                        p_cand, static_cast<int32_t*>(d_arg), g, T, V);
+                } else {
+                    hip_wmma::detail::k_hip_wmma_q256_lm_topk<14, 64, S><<<g, 128, 0, stream>>>(
+                        d_w.as<uint8_t>(), d_xq.as<hip_wmma::detail::Q81Block>(), p_cand, K, V, T, 0.9f, 20.0f);
+                    hip_wmma::detail::k_lm_merge_topk<64><<<T, 256, 0, stream>>>(
+                        p_cand, static_cast<hip_wmma::detail::LmCand*>(d_c64), nullptr, g, T, V);
+                    hip_wmma::detail::k_hip_wmma_q256_lm_topk<14, 1, S><<<g, 128, 0, stream>>>(
+                        d_w.as<uint8_t>(), d_xq.as<hip_wmma::detail::Q81Block>(), p_cand, K, V, T, 0.9f, 20.0f);
+                    hip_wmma::detail::k_lm_merge_argmax<<<T, 256, 0, stream>>>(
+                        p_cand, static_cast<int32_t*>(d_arg), g, T, V);
+                }
+            };
+            run_slc(std::integral_constant<int, 0>{}, d_part0.p, d_c0.p, d_a0.p);
+            run_slc(std::integral_constant<int, 1>{}, d_part1.p, d_c1.p, d_a1.p);
+            run_slc(std::integral_constant<int, 2>{}, d_part2.p, d_c2.p, d_a2.p);
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "lm_slc sync");
+            std::vector<uint8_t> c0(T * 64u * 8u), c1(T * 64u * 8u), c2(T * 64u * 8u);
+            std::vector<int32_t> a0(T), a1(T), a2(T);
+            CHECK_TRUE(hipMemcpy(c0.data(), d_c0.p, c0.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(c1.data(), d_c1.p, c1.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(c2.data(), d_c2.p, c2.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(a0.data(), d_a0.p, T * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(a1.data(), d_a1.p, T * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(a2.data(), d_a2.p, T * 4, hipMemcpyDeviceToHost) == hipSuccess, "lm_slc d2h");
+            CHECK_TRUE(c0 == c1 && c0 == c2 && a0 == a1 && a0 == a2,
+                       "lm_topk SLC_MODE=0/1/2 not 0-ULP exact qt=" + std::to_string(qt));
+        }
+    }
+
+    // 5. dispatch_prefill_fused_f16 parity for opt-in Q2_K (10) & Q3_K (11) vs glimmer_dequant_tile_fp16 + gemm_f16!
+    {
+        CHECK_TRUE(!hip_wmma::supports_prefill_fused_f16(10, 512) && !hip_wmma::supports_prefill_fused_f16(11, 512),
+                   "Q2_K/Q3_K fused prefill must stay opt-in (default OFF) when GLIMMER_PREFILL_FUSED_Q23 is unset");
+        set_env_var("GLIMMER_PREFILL_FUSED_Q23", "1");
+        struct EnvReset { ~EnvReset() { set_env_var("GLIMMER_PREFILL_FUSED_Q23", ""); } } er_q23;
+        constexpr int T = 144, K = 512, N = 272;
+        std::vector<__half> h_x(T * K);
+        for (int i = 0; i < T * K; ++i) h_x[i] = __float2half(0.04f * static_cast<float>(((i * 37 + 13) % 41) - 20));
+        ScopedHipPtr d_x, d_wf16, d_y, d_yref;
+        CHECK_TRUE(d_x.alloc(h_x.size() * 2) && d_wf16.alloc(static_cast<size_t>(N) * K * 2) &&
+                   d_y.alloc(static_cast<size_t>(T) * N * 4) && d_yref.alloc(static_cast<size_t>(T) * N * 4), "pf_q23 alloc");
+        CHECK_TRUE(hipMemcpyAsync(d_x.p, h_x.data(), h_x.size() * 2, hipMemcpyHostToDevice, stream) == hipSuccess, "pf_q23 x");
+        for (int qt : {10, 11}) {
+            CHECK_TRUE(hip_wmma::supports_prefill_fused_f16(qt, K), "supports_prefill_fused_f16 missing qt=" + std::to_string(qt));
+            const size_t bbytes = (qt == 10) ? 84u : 110u;
+            const size_t rb = static_cast<size_t>(K / 256) * bbytes;
+            std::vector<uint8_t> hw(N * rb);
+            uint32_t rng = 0x87654321u ^ static_cast<uint32_t>(qt * 131);
+            for (size_t i = 0; i < hw.size(); ++i) { rng = rng * 1664525u + 1013904223u; hw[i] = static_cast<uint8_t>(rng >> 24); }
+            const uint16_t clean_d = __half_as_ushort(__float2half(0.03125f));
+            const uint16_t clean_dm = __half_as_ushort(__float2half(0.015625f));
+            for (int r = 0; r < N; ++r) {
+                for (int b = 0; b < K / 256; ++b) {
+                    uint8_t* p = hw.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * bbytes;
+                    if (qt == 10) { std::memcpy(p + 80, &clean_d, 2); std::memcpy(p + 82, &clean_dm, 2); }
+                    else          { std::memcpy(p + 108, &clean_d, 2); }
+                }
+            }
+            ScopedHipPtr d_w;
+            CHECK_TRUE(d_w.alloc(hw.size()) && hipMemcpyAsync(d_w.p, hw.data(), hw.size(), hipMemcpyHostToDevice, stream) == hipSuccess, "pf_q23 w");
+            CHECK_TRUE(glimmer_dequant_tile_fp16(qt, d_w.p, d_wf16.as<__half>(), 0, N, K, stream), "pf_q23 deq");
+            CHECK_TRUE(hip_wmma::gemm_f16(d_x.as<__half>(), d_wf16.as<__half>(), d_yref.as<float>(), T, N, K, N, 1.0f, stream, true), "pf_q23 ref");
+            CHECK_TRUE(hip_wmma::dispatch_prefill_fused_f16(qt, d_w.p, d_x.as<__half>(), d_y.as<float>(), K, N, T, 1.0f, stream), "pf_q23 fus");
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "pf_q23 sync");
+            std::vector<float> hy(T * N), href(T * N);
+            CHECK_TRUE(hipMemcpy(hy.data(), d_y.p, hy.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(href.data(), d_yref.p, href.size() * 4, hipMemcpyDeviceToHost) == hipSuccess, "pf_q23 d2h");
+            double max_abs = 0.0, max_ref = 1e-6;
+            for (size_t i = 0; i < hy.size(); ++i) {
+                CHECK_TRUE(std::isfinite(hy[i]), "pf_q23 non-finite qt=" + std::to_string(qt));
+                max_abs = std::max(max_abs, static_cast<double>(std::fabs(hy[i] - href[i])));
+                max_ref = std::max(max_ref, static_cast<double>(std::fabs(href[i])));
+            }
+            CHECK_TRUE(max_abs / max_ref < 2e-3,
+                       "pf_q23 parity failed qt=" + std::to_string(qt) + " rel=" + std::to_string(max_abs / max_ref));
+        }
+    }
+
+    // 6. k_hip_wmma_q256 USE_DWORDX4=true vs false 0-ULP parity on 16B-aligned qtypes (Q4_K=12, Q5_K=13, RP_Q2=50)
+    {
+        constexpr int K = 512, N = 275, T = 13;
+        std::vector<float> hx(T * K);
+        for (int i = 0; i < T * K; ++i) hx[i] = 0.05f * static_cast<float>(((i * 19 + 3) % 37) - 18);
+        ScopedHipPtr d_x, d_xq, d_y0, d_y1, d_y2;
+        CHECK_TRUE(d_x.alloc(hx.size() * 4) && d_xq.alloc(static_cast<size_t>(T) * (K / 32) * 36u) &&
+                   d_y0.alloc(T * N * 4) && d_y1.alloc(T * N * 4) && d_y2.alloc(T * N * 4), "dx4 alloc");
+        CHECK_TRUE(hipMemcpyAsync(d_x.p, hx.data(), hx.size() * 4, hipMemcpyHostToDevice, stream) == hipSuccess, "dx4 x");
+        glimmer_quantize_q8_1(d_x.as<float>(), d_xq.p, K, T, stream);
+
+        auto test_dx4 = [&](auto qt_tag) {
+            constexpr int QT = decltype(qt_tag)::value;
+            constexpr size_t bbytes = hip_wmma::detail::Quant256Traits<QT>::kBlockBytes;
+            const size_t rb = static_cast<size_t>(K / 256) * bbytes;
+            std::vector<uint8_t> hw(N * rb);
+            uint32_t rng = 0x13572468u ^ static_cast<uint32_t>(QT * 257);
+            for (size_t i = 0; i < hw.size(); ++i) { rng = rng * 1664525u + 1013904223u; hw[i] = static_cast<uint8_t>(rng >> 24); }
+            const uint16_t d = __half_as_ushort(__float2half(0.03125f));
+            const uint16_t dm = __half_as_ushort(__float2half(0.015625f));
+            for (int r = 0; r < N; ++r) {
+                for (int b = 0; b < K / 256; ++b) {
+                    uint8_t* p = hw.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * bbytes;
+                    if constexpr (QT == 50) { std::memcpy(p + 76, &d, 2); }
+                    else { std::memcpy(p + 0, &d, 2); std::memcpy(p + 2, &dm, 2); }
+                }
+            }
+            ScopedHipPtr d_w;
+            CHECK_TRUE(d_w.alloc(hw.size()) && hipMemcpyAsync(d_w.p, hw.data(), hw.size(), hipMemcpyHostToDevice, stream) == hipSuccess, "dx4 w");
+            const dim3 grid(static_cast<unsigned>((N + 63) / 64));
+            hip_wmma::detail::k_hip_wmma_q256<QT, 1, 4, false, false, 0, false, false><<<grid, 128, 0, stream>>>(
+                d_w.as<uint8_t>(), d_xq.as<hip_wmma::detail::Q81Block>(), d_y0.as<float>(), K, N, T, 0, 1);
+            hip_wmma::detail::k_hip_wmma_q256<QT, 1, 4, false, false, 0, false, true><<<grid, 128, 0, stream>>>(
+                d_w.as<uint8_t>(), d_xq.as<hip_wmma::detail::Q81Block>(), d_y1.as<float>(), K, N, T, 0, 1);
+            hip_wmma::detail::k_hip_wmma_q256<QT, 1, 4, false, false, 1, false, true><<<grid, 128, 0, stream>>>(
+                d_w.as<uint8_t>(), d_xq.as<hip_wmma::detail::Q81Block>(), d_y2.as<float>(), K, N, T, 0, 1);
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "dx4 sync");
+            std::vector<float> y0(T * N), y1(T * N), y2(T * N);
+            CHECK_TRUE(hipMemcpy(y0.data(), d_y0.p, y0.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(y1.data(), d_y1.p, y1.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(y2.data(), d_y2.p, y2.size() * 4, hipMemcpyDeviceToHost) == hipSuccess, "dx4 d2h");
+            CHECK_TRUE(std::memcmp(y0.data(), y1.data(), y0.size() * 4) == 0 &&
+                       std::memcmp(y0.data(), y2.data(), y0.size() * 4) == 0,
+                       "q256 USE_DWORDX4 not 0-ULP bit-exact qt=" + std::to_string(QT));
+        };
+        test_dx4(std::integral_constant<int, 12>{});
+        test_dx4(std::integral_constant<int, 13>{});
+        test_dx4(std::integral_constant<int, 50>{});
+    }
+
+    // 7. k_top64_s1 fast-prefilter adversarial parity (exact score ties, NaNs, +Inf, softcap saturation!)
+    {
+        constexpr int V = 2048, K = 64;
+        std::vector<float> hlog(V, -5.0f);
+        for (int i = 0; i < V; ++i) hlog[i] = -3.0f + 0.002f * static_cast<float>(i % 97);
+        // Inject exact ties around cutoff, NaNs, -Inf, and saturated logits (> 3 * softcap)
+        for (int i = 100; i < 190; ++i) hlog[i] = 1.25f; // 90-way exact tie (smallest ids must win!)
+        hlog[5] = std::numeric_limits<float>::quiet_NaN();
+        hlog[17] = -std::numeric_limits<float>::infinity();
+        hlog[300] = 95.0f;
+        hlog[301] = 120.0f; // both saturate softcap=20.0f -> tie on softcap(20.0f), lower id 300 must precede 301!
+        ScopedHipPtr d_log, d_out;
+        CHECK_TRUE(d_log.alloc(V * 4) && d_out.alloc(K * sizeof(kernels::DraftCand)) &&
+                   hipMemcpyAsync(d_log.p, hlog.data(), V * 4, hipMemcpyHostToDevice, stream) == hipSuccess, "top64 adv h2d");
+        kernels::k_top64_s1<<<dim3(1, 1), 256, 0, stream>>>(
+            d_log.as<float>(), d_out.as<kernels::DraftCand>(), V, K, 1, 1.0f, 20.0f);
+        CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "top64 adv sync");
+        std::vector<kernels::DraftCand> got(K);
+        CHECK_TRUE(hipMemcpy(got.data(), d_out.p, K * sizeof(kernels::DraftCand), hipMemcpyDeviceToHost) == hipSuccess, "top64 adv d2h");
+        // Exact CPU reference
+        std::vector<kernels::DraftCand> ref;
+        ref.reserve(V);
+        for (int i = 0; i < V; ++i) {
+            if (!std::isnan(hlog[i])) {
+                const float sc = 20.0f * std::tanh(hlog[i] / 20.0f);
+                ref.push_back(kernels::DraftCand{sc, i});
+            }
+        }
+        std::sort(ref.begin(), ref.end(), [](const kernels::DraftCand& a, const kernels::DraftCand& b) {
+            return (a.score > b.score) || (a.score == b.score && a.id < b.id);
+        });
+        for (int i = 0; i < K; ++i) {
+            CHECK_TRUE(got[i].id == ref[i].id && std::fabs(got[i].score - ref[i].score) <= 1e-5f,
+                       "top64 prefilter adversarial mismatch at rank " + std::to_string(i) +
+                           " got_id=" + std::to_string(got[i].id) + " ref_id=" + std::to_string(ref[i].id));
+        }
+    }
+
+    std::printf("[PASS] test_hip_sprints_gh_gates (0-spill x9 + BZS T=32 B=4/8 + gate_up_q81 T=28/32 0-ULP + k_small_copy_5 + Tree-16 SAM graft + LM_SLC=0/1/2 0-ULP + Q2_K/Q3_K fused prefill + DWORDX4 0-ULP + Top64 prefilter adv)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -8411,6 +8977,8 @@ int main(int argc, char** argv) {
         {"test_hip_sprint_b_gates", true, &test_hip_sprint_b_gates},
         {"test_hip_sprint_c_gates", true, &test_hip_sprint_c_gates},
         {"test_hip_sprint_d_gates", true, &test_hip_sprint_d_gates},
+        {"test_sprints_efg_cpu_gates", false, &test_sprints_efg_cpu_gates},
+        {"test_hip_sprints_gh_gates", true, &test_hip_sprints_gh_gates},
     };
 
     int ran = 0, failed = 0, skipped = 0;
