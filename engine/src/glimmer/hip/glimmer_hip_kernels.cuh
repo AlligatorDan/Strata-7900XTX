@@ -8013,7 +8013,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
     int page_size,
     int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool is_local, int ring_cap,
-    bool interleaved_rope = true) {
+    bool interleaved_rope = true,
+    const int32_t* __restrict__ d_tree_depth = nullptr) {
     const int h = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -8029,6 +8030,9 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
     } else {
         abs_pos = (*d_pos) + row;
     }
+    const int rope_pos = (d_tree_depth != nullptr)
+        ? ((PAGED ? (abs_pos - row) : (*d_pos)) + d_tree_depth[row])
+        : abs_pos;
 
     const int half_d = head_dim >> 1;
     const int i0 = interleaved_rope ? (2 * tid) : tid;
@@ -8065,7 +8069,7 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
     if (is_local) {
         const float freq = rope_inv_freq(tid, head_dim, rope_base);
         float sn, cs;
-        rope_sincos(abs_pos, freq, sn, cs);
+        rope_sincos(rope_pos, freq, sn, cs);
         const float rx0 = x0 * cs - x1 * sn;
         const float rx1 = x0 * sn + x1 * cs;
         x0 = rx0;
@@ -8278,7 +8282,8 @@ __global__ void __launch_bounds__(32) k_qk_norm_rope_kv_stacked_w32(
     int max_pages_per_slot,
     int page_size,
     int n_head, int n_kv,
-    float eps, float rope_base, bool is_local, int ring_cap) {
+    float eps, float rope_base, bool is_local, int ring_cap,
+    const int32_t* __restrict__ d_tree_depth = nullptr) {
     constexpr int D = 128;
     const int h = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
@@ -8295,6 +8300,9 @@ __global__ void __launch_bounds__(32) k_qk_norm_rope_kv_stacked_w32(
     } else {
         abs_pos = (*d_pos) + row;
     }
+    const int rope_pos = (d_tree_depth != nullptr)
+        ? ((PAGED ? (abs_pos - row) : (*d_pos)) + d_tree_depth[row])
+        : abs_pos;
 
     const size_t kv_row_stride = static_cast<size_t>(2 * n_kv) * D;
     float4 xv;
@@ -8330,8 +8338,8 @@ __global__ void __launch_bounds__(32) k_qk_norm_rope_kv_stacked_w32(
         const float f0 = rope_inv_freq(2 * lane,     D, rope_base);
         const float f1 = rope_inv_freq(2 * lane + 1, D, rope_base);
         float sn0, cs0, sn1, cs1;
-        rope_sincos(abs_pos, f0, sn0, cs0);
-        rope_sincos(abs_pos, f1, sn1, cs1);
+        rope_sincos(rope_pos, f0, sn0, cs0);
+        rope_sincos(rope_pos, f1, sn1, cs1);
         const float rk0 = k0 * cs0 - k1 * sn0;
         const float rk1 = k0 * sn0 + k1 * cs0;
         const float rk2 = k2 * cs1 - k3 * sn1;
@@ -8454,7 +8462,8 @@ inline void launch_qk_norm_rope_kv_stacked(
     void* cache_k, void* cache_v,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool is_local, int ring_cap,
-    cudaStream_t stream, bool interleaved_rope = true) {
+    cudaStream_t stream, bool interleaved_rope = true,
+    const int32_t* d_tree_depth = nullptr) {
     const dim3 grid(static_cast<unsigned>((q ? n_head : 0) + n_kv), static_cast<unsigned>(T));
     static const bool use_qk_w32 = []() {
         const char* e = std::getenv("GLIMMER_QK_W32");
@@ -8470,19 +8479,19 @@ inline void launch_qk_norm_rope_kv_stacked(
         if (fmt == KvCacheFmt::Fp16) {
             k_qk_norm_rope_kv_stacked_w32<KvCacheFmt::Fp16, false><<<grid, 32, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, eps, rope_base, is_local, ring_cap);
+                n_head, n_kv, eps, rope_base, is_local, ring_cap, d_tree_depth);
             return;
         }
         if (fmt == KvCacheFmt::Q8_0) {
             k_qk_norm_rope_kv_stacked_w32<KvCacheFmt::Q8_0, false><<<grid, 32, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, eps, rope_base, is_local, ring_cap);
+                n_head, n_kv, eps, rope_base, is_local, ring_cap, d_tree_depth);
             return;
         }
         if (fmt == KvCacheFmt::Q4_1) {
             k_qk_norm_rope_kv_stacked_w32<KvCacheFmt::Q4_1, false><<<grid, 32, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, eps, rope_base, is_local, ring_cap);
+                n_head, n_kv, eps, rope_base, is_local, ring_cap, d_tree_depth);
             return;
         }
     }
@@ -8491,32 +8500,32 @@ inline void launch_qk_norm_rope_kv_stacked(
         case KvCacheFmt::Fp16:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Fp16, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
             break;
         case KvCacheFmt::Q8_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q8_0, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
             break;
         case KvCacheFmt::Q5_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q5_0, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
             break;
         case KvCacheFmt::Q4_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q4_0, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
             break;
         case KvCacheFmt::Q4_1:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q4_1, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
             break;
         case KvCacheFmt::NvFp4:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::NvFp4, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
             break;
     }
 }
@@ -8530,7 +8539,8 @@ inline void launch_qk_norm_rope_kv_stacked_paged(
     const int* d_page_tables, int max_pages_per_slot, int page_size,
     int B, int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool is_local, int swa_cap,
-    cudaStream_t stream, bool interleaved_rope = true) {
+    cudaStream_t stream, bool interleaved_rope = true,
+    const int32_t* d_tree_depth = nullptr) {
     const dim3 grid(static_cast<unsigned>((q ? n_head : 0) + n_kv), static_cast<unsigned>(B));
     static const bool use_qk_w32_p = []() {
         const char* e = std::getenv("GLIMMER_QK_W32");
@@ -8547,21 +8557,21 @@ inline void launch_qk_norm_rope_kv_stacked_paged(
             k_qk_norm_rope_kv_stacked_w32<KvCacheFmt::Fp16, true><<<grid, 32, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, nullptr, d_slot_ids, d_slot_pos,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, eps, rope_base, is_local, swa_cap);
+                n_head, n_kv, eps, rope_base, is_local, swa_cap, d_tree_depth);
             return;
         }
         if (fmt == KvCacheFmt::Q8_0) {
             k_qk_norm_rope_kv_stacked_w32<KvCacheFmt::Q8_0, true><<<grid, 32, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, nullptr, d_slot_ids, d_slot_pos,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, eps, rope_base, is_local, swa_cap);
+                n_head, n_kv, eps, rope_base, is_local, swa_cap, d_tree_depth);
             return;
         }
         if (fmt == KvCacheFmt::Q4_1) {
             k_qk_norm_rope_kv_stacked_w32<KvCacheFmt::Q4_1, true><<<grid, 32, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, nullptr, d_slot_ids, d_slot_pos,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, eps, rope_base, is_local, swa_cap);
+                n_head, n_kv, eps, rope_base, is_local, swa_cap, d_tree_depth);
             return;
         }
     }
@@ -8571,37 +8581,37 @@ inline void launch_qk_norm_rope_kv_stacked_paged(
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Fp16, true><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, nullptr, d_slot_ids, d_slot_pos,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope, d_tree_depth);
             break;
         case KvCacheFmt::Q8_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q8_0, true><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, nullptr, d_slot_ids, d_slot_pos,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope, d_tree_depth);
             break;
         case KvCacheFmt::Q5_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q5_0, true><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, nullptr, d_slot_ids, d_slot_pos,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope, d_tree_depth);
             break;
         case KvCacheFmt::Q4_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q4_0, true><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, nullptr, d_slot_ids, d_slot_pos,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope, d_tree_depth);
             break;
         case KvCacheFmt::Q4_1:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q4_1, true><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, nullptr, d_slot_ids, d_slot_pos,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope, d_tree_depth);
             break;
         case KvCacheFmt::NvFp4:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::NvFp4, true><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, nullptr, d_slot_ids, d_slot_pos,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope, d_tree_depth);
             break;
     }
 }
@@ -10600,6 +10610,801 @@ inline void launch_small_copy_4(
     if (n_ops <= 0 && d_fence == nullptr) return;
     k_small_copy_4<<<1, 256, 0, stream>>>(
         op0, op1, op2, op3, n_ops, d_fence, fence_val, flush_sys, chain_ops);
+}
+
+// ============================================================================
+// Sprint C: Lossless 16-Node Best-First DFlash-2 Tree Speculation
+// Supports BOTH exact greedy (T=0) AND exact lossless Leviathan stochastic
+// multi-branch tree verification (T>0, 0-KLD to target distribution p).
+// ============================================================================
+
+static constexpr int kTreeMaxNodes = 16;
+static constexpr int kTreeMaxSibs  = 7;
+
+struct DflashTreeMeta {
+    int32_t  tokens[kTreeMaxNodes];
+    int32_t  parent[kTreeMaxNodes];
+    int32_t  depth[kTreeMaxNodes];
+    uint16_t mask[kTreeMaxNodes];
+    int8_t   child_primary[kTreeMaxNodes];
+    int8_t   child_sib_cnt[kTreeMaxNodes];
+    int8_t   child_sib_node[kTreeMaxNodes][kTreeMaxSibs];
+    int32_t  n_nodes;
+};
+
+struct DflashTreeVerifyOut {
+    int32_t path_nodes[kTreeMaxNodes];
+    int32_t emit_tokens[kTreeMaxNodes];
+    int32_t accepted;
+    int32_t needs_compact;
+};
+
+struct TreeKvLayerDesc {
+    void*   k;
+    void*   v;
+    int32_t row_bytes;
+    int32_t ring_cap;
+    uint8_t is_paged_global;
+};
+
+// Best-first 16-node DFlash-2 tree builder (1 CTA, 512 threads = 16 warps, 0 spills, HIP-Graph safe).
+// Strictly unbiased under stochastic verification: a node's primary-child priority depends ONLY on its
+// pre-sample distribution q_v (never on the drawn token x_1), x_1 is sampled only when committed, and
+// extra deterministic siblings are added after x_1 with distinct token IDs.
+__global__ void __launch_bounds__(512) k_dflash_selector_tree16(
+    const __nv_bfloat16* __restrict__ pred_cb,
+    const __nv_bfloat16* __restrict__ succ_cb,
+    const DraftCand* GLIMMER_PDL_RESTRICT cand,  // [15, 16]
+    const float* __restrict__ gate,              // [15, rank]
+    int32_t* GLIMMER_PDL_RESTRICT out_ids,       // [16] == tree->tokens[0..15]
+    DflashTreeMeta* __restrict__ out_tree,
+    float* __restrict__ out_tree_cand_q,         // [16, 16] per-node q_v over cand[depth[v]*16 + 0..15]
+    const int32_t* GLIMMER_PDL_RESTRICT d_anchor,
+    int rank, int vocab,
+    const uint8_t* GLIMMER_PDL_RESTRICT cand_cnt = nullptr,
+    const DraftSampleState* __restrict__ d_sample = nullptr,
+    int max_sibs = 4,
+    float greedy_temp_inv = 1.0f,
+    float alpha_base = 0.55f) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ int32_t  s_tok[kTreeMaxNodes];
+    __shared__ int32_t  s_par[kTreeMaxNodes];
+    __shared__ int32_t  s_dep[kTreeMaxNodes];
+    __shared__ uint16_t s_mask[kTreeMaxNodes];
+    __shared__ float    s_reach[kTreeMaxNodes];
+    __shared__ float    s_h1[kTreeMaxNodes];
+    __shared__ float    s_q_prim[kTreeMaxNodes];
+    __shared__ uint16_t s_used[kTreeMaxNodes];
+    __shared__ int8_t   s_expanded[kTreeMaxNodes];
+    __shared__ int8_t   s_prim_done[kTreeMaxNodes];
+    __shared__ int8_t   s_prim_child[kTreeMaxNodes];
+    __shared__ int8_t   s_sib_cnt[kTreeMaxNodes];
+    __shared__ int8_t   s_sib_node[kTreeMaxNodes][kTreeMaxSibs];
+    __shared__ float    s_sc[kTreeMaxNodes][16];
+    __shared__ float    s_q[kTreeMaxNodes][16];
+    __shared__ int32_t  s_id[kTreeMaxNodes][16];
+    __shared__ uint8_t  s_real[kTreeMaxNodes][16];
+    __shared__ int32_t  s_n_nodes;
+    __shared__ int32_t  s_expand_target;
+
+    pdl::wait();
+    pdl::trigger();
+
+    const DraftSampleState st = d_sample ? *d_sample : DraftSampleState{0ULL, 0u, 0.0f, 1.0f, 0.0f};
+    const bool stoch = (st.inv_temp > 0.0f);
+    const int sib_cap = (max_sibs < 0) ? 0 : ((max_sibs > kTreeMaxSibs) ? kTreeMaxSibs : max_sibs);
+    const float g_inv_t = (greedy_temp_inv > 1e-4f) ? greedy_temp_inv : 1.0f;
+    const float a_base  = fminf(0.95f, fmaxf(0.05f, alpha_base));
+    const bool vec4_ok = ((rank & 3) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(pred_cb) & 7u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(succ_cb) & 7u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(gate) & 15u) == 0u);
+    const int rank4 = rank >> 2;
+
+    if (tid < kTreeMaxNodes) {
+        s_tok[tid] = 0;
+        s_par[tid] = -1;
+        s_dep[tid] = 0;
+        s_mask[tid] = 0u;
+        s_reach[tid] = 0.0f;
+        s_h1[tid] = 0.0f;
+        s_q_prim[tid] = 0.0f;
+        s_used[tid] = 0u;
+        s_expanded[tid] = 0;
+        s_prim_done[tid] = 0;
+        s_prim_child[tid] = -1;
+        s_sib_cnt[tid] = 0;
+        for (int s = 0; s < kTreeMaxSibs; ++s) s_sib_node[tid][s] = -1;
+    }
+    if (tid < kTreeMaxNodes * 16) {
+        const int v = tid >> 4;
+        const int c = tid & 15;
+        s_sc[v][c] = -INFINITY;
+        s_q[v][c] = 0.0f;
+        s_id[v][c] = 0;
+        s_real[v][c] = 0u;
+        if (out_tree_cand_q != nullptr) out_tree_cand_q[tid] = 0.0f;
+    }
+    if (tid == 0) {
+        int32_t anc = pdl::ld_act(d_anchor);
+        if (anc < 0 || anc >= vocab) anc = 0;
+        s_tok[0] = anc;
+        s_par[0] = -1;
+        s_dep[0] = 0;
+        s_mask[0] = 1u;
+        s_reach[0] = 1.0f;
+        s_n_nodes = 1;
+        s_expand_target = 0;
+    }
+    __syncthreads();
+
+    auto expand_node = [&](int v) {
+        const int d = s_dep[v];
+        if (d < 0 || d >= 15) return;
+        const int32_t pred_id = s_tok[v];
+        const int row_cnt = cand_cnt ? static_cast<int>(pdl::ld_act(cand_cnt + d)) : 16;
+        const DraftCand* cp = cand + d * 16 + warp;
+        const DraftCand succ{pdl::ld_act(&cp->score), pdl::ld_act(&cp->id)};
+        const bool real_cand = (warp < row_cnt && succ.id >= 0 && succ.id < vocab && !isnan(succ.score));
+        float acc = 0.0f;
+        if (real_cand) {
+            const __nv_bfloat16* p_row = pred_cb + static_cast<size_t>(pred_id) * rank;
+            const __nv_bfloat16* s_row = succ_cb + static_cast<size_t>(succ.id) * rank;
+            const float* g_row = gate + static_cast<size_t>(d) * rank;
+            if (vec4_ok) {
+                const uint2* p4 = reinterpret_cast<const uint2*>(p_row);
+                const uint2* s4 = reinterpret_cast<const uint2*>(s_row);
+                const float4* g4 = reinterpret_cast<const float4*>(g_row);
+                for (int k4 = lane; k4 < rank4; k4 += 32) {
+                    const uint2 pv = __ldg(p4 + k4);
+                    const uint2 sv = __ldg(s4 + k4);
+                    const float4 gv = __ldg(g4 + k4);
+                    const float px0 = __uint_as_float((pv.x & 0xFFFFu) << 16);
+                    const float px1 = __uint_as_float(pv.x & 0xFFFF0000u);
+                    const float px2 = __uint_as_float((pv.y & 0xFFFFu) << 16);
+                    const float px3 = __uint_as_float(pv.y & 0xFFFF0000u);
+                    const float sx0 = __uint_as_float((sv.x & 0xFFFFu) << 16);
+                    const float sx1 = __uint_as_float(sv.x & 0xFFFF0000u);
+                    const float sx2 = __uint_as_float((sv.y & 0xFFFFu) << 16);
+                    const float sx3 = __uint_as_float(sv.y & 0xFFFF0000u);
+                    acc = fmaf(px0 * gv.x, sx0, acc);
+                    acc = fmaf(px1 * gv.y, sx1, acc);
+                    acc = fmaf(px2 * gv.z, sx2, acc);
+                    acc = fmaf(px3 * gv.w, sx3, acc);
+                }
+            } else {
+                for (int k = lane; k < rank; k += 32) {
+                    const float a = glimmer_bf16_to_f32(__ushort_as_bfloat16(__ldg(reinterpret_cast<const uint16_t*>(p_row + k)))) * __ldg(g_row + k);
+                    acc = fmaf(a, glimmer_bf16_to_f32(__ushort_as_bfloat16(__ldg(reinterpret_cast<const uint16_t*>(s_row + k)))), acc);
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0) {
+            s_sc[v][warp] = real_cand ? (succ.score + acc) : -INFINITY;
+            s_id[v][warp] = real_cand ? succ.id : 0;
+            s_real[v][warp] = real_cand ? 1u : 0u;
+        }
+        __syncthreads();
+
+        // Warp 0 computes exact proposal distribution q_v[0..15] (stochastic min_p/top_p or greedy softmax reach).
+        if (warp == 0) {
+            const bool l_real = (lane < 16) && (s_real[v][lane] != 0u);
+            const float l_score = (lane < 16) ? s_sc[v][lane] : -INFINITY;
+            const int l_id = (lane < 16) ? s_id[v][lane] : 0;
+            int bval = (l_real && !isnan(l_score)) ? 1 : 0;
+            float bv = bval ? l_score : -INFINITY;
+            int bi = bval ? lane : 0;
+            int bid = bval ? l_id : 0;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                const int oval = __shfl_xor_sync(0xffffffffu, bval, off);
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                const int oid = __shfl_xor_sync(0xffffffffu, bid, off);
+                if (oval && (!bval || ov > bv || (ov == bv && oid < bid))) {
+                    bval = oval; bv = ov; bi = oi; bid = oid;
+                }
+            }
+            const int win_valid = __shfl_sync(0xffffffffu, bval, 0);
+            int argmax_lane = __shfl_sync(0xffffffffu, bi, 0);
+            const float max_s = __shfl_sync(0xffffffffu, bv, 0);
+            const uint32_t real_mask = __ballot_sync(0xffffffffu, l_real);
+            bool has_q = (win_valid != 0);
+            if (!win_valid) {
+                if (real_mask != 0u) {
+                    argmax_lane = __ffs(static_cast<int>(real_mask)) - 1;
+                    has_q = true;
+                } else {
+                    argmax_lane = -1;
+                    has_q = false;
+                }
+            }
+
+            float q = 0.0f;
+            if (has_q) {
+                const float eff_inv_t = stoch ? st.inv_temp : g_inv_t;
+                if (!win_valid || !isfinite(max_s)) {
+                    q = (lane == argmax_lane) ? 1.0f : 0.0f;
+                } else {
+                    const float min_cut = (stoch && st.min_p > 0.0f)
+                        ? (max_s + logf(st.min_p) / st.inv_temp)
+                        : -INFINITY;
+                    float w = (l_real && !isnan(l_score) && (l_score >= min_cut || lane == argmax_lane))
+                        ? safe_logit_weight_f(l_score, max_s, eff_inv_t)
+                        : 0.0f;
+                    if (stoch && st.top_p > 0.0f && st.top_p < 1.0f) {
+                        float sw = (lane < 16) ? w : -1.0f;
+                        int oi = lane & 15;
+#pragma unroll
+                        for (int k = 2; k <= 16; k <<= 1) {
+#pragma unroll
+                            for (int j = k >> 1; j > 0; j >>= 1) {
+                                const int other = lane ^ j;
+                                const float osw = __shfl_xor_sync(0xffffffffu, sw, j);
+                                const int o_oi = __shfl_xor_sync(0xffffffffu, oi, j);
+                                const bool want_desc = ((lane & k) == 0);
+                                const bool a_better = (sw > osw) || (sw == osw && oi < o_oi);
+                                const bool take_other = ((lane < other) == want_desc) ? (!a_better) : a_better;
+                                if (lane < 16 && take_other) { sw = osw; oi = o_oi; }
+                            }
+                        }
+                        float sw_pos = (lane < 16 && sw > 0.0f) ? sw : 0.0f;
+                        float tot_w = sw_pos;
+#pragma unroll
+                        for (int off = 8; off > 0; off >>= 1) tot_w += __shfl_xor_sync(0xffffffffu, tot_w, off);
+                        tot_w = __shfl_sync(0xffffffffu, tot_w, 0);
+                        float cum = sw_pos;
+#pragma unroll
+                        for (int off = 1; off < 16; off <<= 1) {
+                            const float prev = __shfl_up_sync(0xffffffffu, cum, off);
+                            if ((lane & 15) >= off) cum += prev;
+                        }
+                        const float prev_cum = cum - sw_pos;
+                        const bool kept = (lane < 16) && ((lane == 0) || (sw_pos > 0.0f && prev_cum < st.top_p * tot_w));
+                        uint32_t keep_mask = kept ? (1u << oi) : 0u;
+#pragma unroll
+                        for (int off = 8; off > 0; off >>= 1) keep_mask |= __shfl_xor_sync(0xffffffffu, keep_mask, off);
+                        keep_mask = __shfl_sync(0xffffffffu, keep_mask, 0);
+                        if (lane < 16 && ((keep_mask >> lane) & 1u) == 0u) w = 0.0f;
+                    }
+                    float z = (lane < 16) ? w : 0.0f;
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) z += __shfl_xor_sync(0xffffffffu, z, off);
+                    z = __shfl_sync(0xffffffffu, z, 0);
+                    q = (lane < 16) ? ((z > 0.0f) ? (w / z) : ((lane == argmax_lane) ? 1.0f : 0.0f)) : 0.0f;
+                }
+            }
+            if (lane < 16) {
+                s_q[v][lane] = q;
+                if (out_tree_cand_q != nullptr) {
+                    out_tree_cand_q[v * 16 + lane] = stoch ? q : ((has_q && lane == argmax_lane) ? 1.0f : 0.0f);
+                }
+            }
+            float q_max = (lane < 16) ? q : 0.0f;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) q_max = fmaxf(q_max, __shfl_xor_sync(0xffffffffu, q_max, off));
+            if (lane == 0) {
+                s_h1[v] = has_q ? (stoch ? (a_base + (0.98f - a_base) * q_max) : q_max) : 0.0f;
+                s_expanded[v] = 1;
+            }
+        }
+        __syncthreads();
+    };
+
+    // Expand root node 0 first, then grow tree best-first up to 16 nodes (at most 15 total expansions).
+    expand_node(0);
+
+    for (int step = 1; step < kTreeMaxNodes; ++step) {
+        if (tid == 0) {
+            const int cur_n = s_n_nodes;
+            int best_v = -1;
+            int best_is_prim = 0;
+            int best_c = -1;
+            float best_prio = -1.0f;
+
+            for (int v = 0; v < cur_n; ++v) {
+                if (!s_expanded[v] || s_dep[v] >= 15) continue;
+                if (!s_prim_done[v]) {
+                    // Option A: primary child of v (strictly pre-sample priority using q_v only!).
+                    if (s_h1[v] > 0.0f) {
+                        const float prio = s_reach[v] * s_h1[v];
+                        if (prio > best_prio) {
+                            best_prio = prio;
+                            best_v = v;
+                            best_is_prim = 1;
+                            best_c = -1;
+                        }
+                    }
+                } else if (s_sib_cnt[v] < sib_cap) {
+                    // Option B: next best unused deterministic sibling of v with distinct token ID.
+                    int cand_c = -1;
+                    float cand_q = -1.0f;
+                    float cand_sc = -INFINITY;
+                    int32_t cand_id = 0x7fffffff;
+                    for (int c = 0; c < 16; ++c) {
+                        if (!s_real[v][c] || ((s_used[v] >> c) & 1u) != 0u) continue;
+                        const float qc = s_q[v][c];
+                        if (stoch && qc <= 0.0f) continue;
+                        const int32_t tid_c = s_id[v][c];
+                        // Ensure distinct token ID from primary child & existing siblings.
+                        bool dup = false;
+                        const int pc = s_prim_child[v];
+                        if (pc >= 0 && s_tok[pc] == tid_c) dup = true;
+                        for (int si = 0; !dup && si < s_sib_cnt[v]; ++si) {
+                            const int sn = s_sib_node[v][si];
+                            if (sn >= 0 && s_tok[sn] == tid_c) dup = true;
+                        }
+                        if (dup) continue;
+                        const float sc_c = s_sc[v][c];
+                        if (cand_c < 0 || qc > cand_q ||
+                            (qc == cand_q && (sc_c > cand_sc || (sc_c == cand_sc && tid_c < cand_id)))) {
+                            cand_c = c;
+                            cand_q = qc;
+                            cand_sc = sc_c;
+                            cand_id = tid_c;
+                        }
+                    }
+                    if (cand_c >= 0) {
+                        const float prio = stoch
+                            ? (s_reach[v] * (1.0f - s_h1[v]) * fminf(1.0f, cand_q / fmaxf(1e-4f, 1.0f - s_q_prim[v])))
+                            : (s_reach[v] * cand_q);
+                        if (prio > best_prio) {
+                            best_prio = prio;
+                            best_v = v;
+                            best_is_prim = 0;
+                            best_c = cand_c;
+                        }
+                    }
+                }
+            }
+
+            s_expand_target = -1;
+            if (best_v >= 0) {
+                int chosen_c = best_c;
+                if (best_is_prim) {
+                    if (!stoch) {
+                        float bs = -INFINITY;
+                        int32_t bid = 0x7fffffff;
+                        for (int c = 0; c < 16; ++c) {
+                            if (!s_real[best_v][c]) continue;
+                            const float sc_c = s_sc[best_v][c];
+                            const int32_t id_c = s_id[best_v][c];
+                            if (chosen_c < 0 || sc_c > bs || (sc_c == bs && id_c < bid)) {
+                                chosen_c = c;
+                                bs = sc_c;
+                                bid = id_c;
+                            }
+                        }
+                    } else {
+                        const uint4 r4 = philox4x32_10(
+                            make_uint4(static_cast<uint32_t>(best_v), st.step_idx, 0xDF72EEu, 0u),
+                            make_uint2(static_cast<uint32_t>(st.seed), static_cast<uint32_t>(st.seed >> 32)));
+                        const float u = u01_from_u32(r4.x);
+                        float cdf = 0.0f;
+                        int last_pos = -1;
+                        for (int c = 0; c < 16; ++c) {
+                            const float qc = s_q[best_v][c];
+                            if (qc > 0.0f) {
+                                last_pos = c;
+                                cdf += qc;
+                                if (chosen_c < 0 && cdf > u) chosen_c = c;
+                            }
+                        }
+                        if (chosen_c < 0) chosen_c = last_pos;
+                    }
+                }
+                if (chosen_c >= 0 && chosen_c < 16) {
+                    const int u = cur_n;
+                    int32_t tok_u = s_id[best_v][chosen_c];
+                    if (tok_u < 0 || tok_u >= vocab) tok_u = 0;
+                    s_tok[u] = tok_u;
+                    s_par[u] = best_v;
+                    s_dep[u] = s_dep[best_v] + 1;
+                    s_mask[u] = s_mask[best_v] | static_cast<uint16_t>(1u << u);
+                    s_reach[u] = best_prio;
+                    s_used[best_v] |= static_cast<uint16_t>(1u << chosen_c);
+                    if (best_is_prim) {
+                        s_prim_done[best_v] = 1;
+                        s_prim_child[best_v] = static_cast<int8_t>(u);
+                        s_q_prim[best_v] = s_q[best_v][chosen_c];
+                    } else {
+                        const int si = static_cast<int>(s_sib_cnt[best_v]);
+                        s_sib_node[best_v][si] = static_cast<int8_t>(u);
+                        s_sib_cnt[best_v] = static_cast<int8_t>(si + 1);
+                    }
+                    s_n_nodes = cur_n + 1;
+                    if (s_n_nodes < kTreeMaxNodes && s_dep[u] < 15) {
+                        s_expand_target = u;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const int next_exp = s_expand_target;
+        if (next_exp >= 0) {
+            expand_node(next_exp);
+        } else if (s_n_nodes == step) {
+            break; // no legal frontier actions remain
+        }
+    }
+
+    if (tid < kTreeMaxNodes) {
+        const int n_real = s_n_nodes;
+        const bool is_real_node = (tid < n_real);
+        const int32_t tok_i = is_real_node ? s_tok[tid] : s_tok[0];
+        if (out_ids != nullptr) out_ids[tid] = tok_i;
+        if (out_tree != nullptr) {
+            out_tree->tokens[tid] = tok_i;
+            out_tree->parent[tid] = is_real_node ? s_par[tid] : 0;
+            out_tree->depth[tid] = is_real_node ? s_dep[tid] : 1;
+            out_tree->mask[tid] = is_real_node ? s_mask[tid] : static_cast<uint16_t>(1u | (1u << tid));
+            out_tree->child_primary[tid] = is_real_node ? s_prim_child[tid] : -1;
+            out_tree->child_sib_cnt[tid] = is_real_node ? s_sib_cnt[tid] : 0;
+            for (int s = 0; s < kTreeMaxSibs; ++s) {
+                out_tree->child_sib_node[tid][s] = is_real_node ? s_sib_node[tid][s] : -1;
+            }
+            if (tid == 0) out_tree->n_nodes = n_real;
+        }
+    }
+}
+
+// Greedy (T=0) tree walk over target argmax_ids[0..15] -> DflashTreeVerifyOut (1 CTA, 32 threads, 0 spills).
+__global__ void __launch_bounds__(32) k_verify_tree_greedy(
+    const DflashTreeMeta* __restrict__ tree,
+    const int32_t* __restrict__ argmax_ids,
+    DflashTreeVerifyOut* __restrict__ out) {
+    if (threadIdx.x != 0) return;
+    int cur = 0;
+    int acc = 0;
+    int needs_compact = 0;
+    out->path_nodes[0] = 0;
+    for (int step = 0; step < kTreeMaxNodes; ++step) {
+        const int32_t target_tok = argmax_ids[cur];
+        int next_node = -1;
+        const int pc = static_cast<int>(tree->child_primary[cur]);
+        if (pc >= 0 && pc < kTreeMaxNodes && tree->tokens[pc] == target_tok) {
+            next_node = pc;
+        } else {
+            const int sc = static_cast<int>(tree->child_sib_cnt[cur]);
+            for (int s = 0; s < sc && s < kTreeMaxSibs; ++s) {
+                const int sn = static_cast<int>(tree->child_sib_node[cur][s]);
+                if (sn >= 0 && sn < kTreeMaxNodes && tree->tokens[sn] == target_tok) {
+                    next_node = sn;
+                    break;
+                }
+            }
+        }
+        if (next_node >= 0 && acc + 1 < kTreeMaxNodes) {
+            out->emit_tokens[acc] = target_tok;
+            ++acc;
+            out->path_nodes[acc] = next_node;
+            if (next_node != acc) needs_compact = 1;
+            cur = next_node;
+        } else {
+            out->emit_tokens[acc] = target_tok;
+            break;
+        }
+    }
+    out->accepted = acc;
+    out->needs_compact = needs_compact;
+}
+
+// Stage 2 exact lossless stochastic Leviathan tree verification (Grid 16, Block 256, 0 spills).
+// At each tree node v:
+//   1) Primary child x1 ~ q_v accepted iff u_prim * q_v(x1) < p(x1); else p <- norm(max(0, p - q_v)).
+//   2) Each extra deterministic sibling s_k verified sequentially: accept iff u_sib[k] < p(s_k);
+//      else set p(s_k) = 0 and renormalize remaining mass.
+//   3) If all children reject (or v is a leaf), sample y ~ p in ascending token-ID order.
+// Mathematical proof: exact marginal distribution p at every node regardless of q_v or siblings.
+__global__ void __launch_bounds__(256) k_verify_tree_leviathan_s2(
+    const DraftCand* __restrict__ part,            // [16 * splits * 64]
+    const DflashTreeMeta* __restrict__ tree,
+    const DraftCand* __restrict__ cand_ids,        // [15, 16]
+    const float* __restrict__ tree_cand_q,         // [16, 16]
+    int32_t* __restrict__ out_node_next,           // [16] accepted child node or -1
+    int32_t* __restrict__ out_node_tok,            // [16] accepted or resampled token
+    int vocab, float inv_temp, int top_k, float top_p, float min_p,
+    uint64_t seed, uint32_t step_idx, int splits) {
+    __shared__ LeviathanSmem sm;
+    __shared__ double  s_pcur[64];
+    __shared__ int32_t s_qid[16];
+    __shared__ double  s_qval[16];
+
+    const int v = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int pc = static_cast<int>(tree->child_primary[v]);
+    const int dep = tree->depth[v];
+    const bool has_prim = (pc >= 0 && pc < kTreeMaxNodes && dep >= 0 && dep < 15 &&
+                           cand_ids != nullptr && tree_cand_q != nullptr);
+    if (tid < 16) {
+        if (has_prim) {
+            s_qid[tid] = cand_ids[dep * 16 + tid].id;
+            s_qval[tid] = static_cast<double>(tree_cand_q[v * 16 + tid]);
+        } else {
+            s_qid[tid] = -1;
+            s_qval[tid] = 0.0;
+        }
+    }
+    merge_split_top64(part, v, top_k, splits, sm.s_wtop);
+
+    if (tid != 0) return;
+
+    auto& s_wtop = sm.s_wtop;
+    auto& s_prob = sm.s_prob;
+    const float row_max = s_wtop[0][0].score;
+    if (isnan(row_max) || row_max <= -INFINITY) {
+        out_node_next[v] = -1;
+        out_node_tok[v] = 0;
+        return;
+    }
+
+    const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -INFINITY;
+    int n_keep = 0;
+    ExactWeightSum z = exact_weight_zero();
+#pragma unroll 1
+    for (int j = 0; j < top_k; ++j) {
+        const DraftCand c = s_wtop[0][j];
+        if (c.id < 0 || c.id >= vocab || isnan(c.score)) break;
+        if (j > 0 && c.score < min_cut) break;
+        const float pw = safe_logit_weight_f(c.score, row_max, inv_temp);
+        s_prob[j] = pw;
+        exact_weight_add_f(z, pw);
+        ++n_keep;
+    }
+    if (top_p < 1.0f && exact_weight_nonzero(z) && n_keep > 1) {
+        ExactWeightSum cum = exact_weight_zero();
+        int keep_p = 0;
+#pragma unroll 1
+        for (int j = 0; j < n_keep; ++j) {
+            exact_weight_add_f(cum, s_prob[j]);
+            keep_p = j + 1;
+            if (exact_weight_ge_top_p(cum, z, top_p)) break;
+        }
+        n_keep = keep_p;
+        z = exact_weight_zero();
+#pragma unroll 1
+        for (int j = 0; j < n_keep; ++j) exact_weight_add_f(z, s_prob[j]);
+    }
+    const double z_d = exact_weight_to_double(z);
+    const double inv_z = (z_d > 0.0) ? (1.0 / z_d) : 0.0;
+    if (n_keep <= 0 || inv_z <= 0.0) {
+        out_node_next[v] = -1;
+        out_node_tok[v] = 0;
+        return;
+    }
+    for (int j = 0; j < n_keep; ++j) {
+        s_pcur[j] = static_cast<double>(s_prob[j]) * inv_z;
+    }
+
+    auto lookup_q = [&](int32_t tok) -> double {
+        if (!has_prim) return 0.0;
+        double qsum = 0.0;
+        for (int c = 0; c < 16; ++c) {
+            if (s_qid[c] == tok) qsum += s_qval[c];
+        }
+        return qsum;
+    };
+
+    const uint2 key = make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
+    const uint4 r0 = philox4x32_10(make_uint4(static_cast<uint32_t>(v), step_idx, 0x54524530u, 0u), key);
+    const double u_prim = static_cast<double>(u01_from_u32(r0.x));
+    const double u_res  = static_cast<double>(u01_from_u32(r0.y));
+
+    // Step 1: Primary stochastic child verification.
+    if (has_prim) {
+        const int32_t x1 = tree->tokens[pc];
+        const double q_x1 = lookup_q(x1);
+        double p_x1 = 0.0;
+        for (int j = 0; j < n_keep; ++j) {
+            if (s_wtop[0][j].id == x1) { p_x1 = s_pcur[j]; break; }
+        }
+        if (q_x1 > 0.0 && p_x1 > 0.0 && u_prim * q_x1 < p_x1) {
+            out_node_next[v] = pc;
+            out_node_tok[v] = x1;
+            return;
+        }
+        // Rejected: form exact residual distribution p_1 = norm(max(0, p - q_v)).
+        double z_res = 0.0;
+        for (int j = 0; j < n_keep; ++j) {
+            const double r = fmax(0.0, s_pcur[j] - lookup_q(s_wtop[0][j].id));
+            z_res += r;
+        }
+        if (z_res > 1e-12) {
+            const double inv_r = 1.0 / z_res;
+            for (int j = 0; j < n_keep; ++j) {
+                s_pcur[j] = fmax(0.0, s_pcur[j] - lookup_q(s_wtop[0][j].id)) * inv_r;
+            }
+        }
+    }
+
+    // Step 2: Extra deterministic siblings verified sequentially against exact updated residual p_cur.
+    const int sib_cnt = static_cast<int>(tree->child_sib_cnt[v]);
+    if (sib_cnt > 0) {
+        const uint4 r1 = (sib_cnt > 2)
+            ? philox4x32_10(make_uint4(static_cast<uint32_t>(v), step_idx, 0x54524531u, 1u), key)
+            : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 r2 = (sib_cnt > 6)
+            ? philox4x32_10(make_uint4(static_cast<uint32_t>(v), step_idx, 0x54524532u, 2u), key)
+            : make_uint4(0u, 0u, 0u, 0u);
+        for (int s = 0; s < sib_cnt && s < kTreeMaxSibs; ++s) {
+            const int sn = static_cast<int>(tree->child_sib_node[v][s]);
+            if (sn < 0 || sn >= kTreeMaxNodes) continue;
+            const int32_t xs = tree->tokens[sn];
+            int idx_s = -1;
+            for (int j = 0; j < n_keep; ++j) {
+                if (s_wtop[0][j].id == xs) { idx_s = j; break; }
+            }
+            const double p_s = (idx_s >= 0) ? s_pcur[idx_s] : 0.0;
+            uint32_t ru = 0u;
+            if      (s == 0) ru = r0.z;
+            else if (s == 1) ru = r0.w;
+            else if (s == 2) ru = r1.x;
+            else if (s == 3) ru = r1.y;
+            else if (s == 4) ru = r1.z;
+            else if (s == 5) ru = r1.w;
+            else             ru = r2.x;
+            const double u_s = static_cast<double>(u01_from_u32(ru));
+            if (p_s > 0.0 && u_s < p_s) {
+                out_node_next[v] = sn;
+                out_node_tok[v] = xs;
+                return;
+            }
+            if (idx_s >= 0 && p_s > 0.0) {
+                const double rem = 1.0 - p_s;
+                if (rem > 1e-12) {
+                    const double inv_rem = 1.0 / rem;
+                    s_pcur[idx_s] = 0.0;
+                    for (int j = 0; j < n_keep; ++j) s_pcur[j] *= inv_rem;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Step 3: Sort retained <=64 candidates by ascending token ID and sample from exact final p_cur.
+#pragma unroll 1
+    for (int a = 1; a < n_keep; ++a) {
+        const DraftCand kc = s_wtop[0][a];
+        const double kp = s_pcur[a];
+        int b = a - 1;
+        while (b >= 0 && s_wtop[0][b].id > kc.id) {
+            s_wtop[0][b + 1] = s_wtop[0][b];
+            s_pcur[b + 1] = s_pcur[b];
+            --b;
+        }
+        s_wtop[0][b + 1] = kc;
+        s_pcur[b + 1] = kp;
+    }
+    double z_fin = 0.0;
+    for (int j = 0; j < n_keep; ++j) z_fin += s_pcur[j];
+    const double target = u_res * z_fin;
+    double acc = 0.0;
+    int32_t chosen = -1;
+    for (int j = 0; j < n_keep; ++j) {
+        const double w = s_pcur[j];
+        if (w > 0.0) {
+            chosen = s_wtop[0][j].id;
+            acc += w;
+            if (acc > target) break;
+        }
+    }
+    out_node_next[v] = -1;
+    out_node_tok[v] = (chosen >= 0) ? chosen : 0;
+}
+
+// Walks GPU per-node stochastic verification decisions from root 0 -> DflashTreeVerifyOut (1 CTA, 32 threads, 0 spills).
+__global__ void __launch_bounds__(32) k_walk_tree_verify(
+    const int32_t* __restrict__ node_next,
+    const int32_t* __restrict__ node_tok,
+    DflashTreeVerifyOut* __restrict__ out) {
+    if (threadIdx.x != 0) return;
+    int cur = 0;
+    int acc = 0;
+    int needs_compact = 0;
+    out->path_nodes[0] = 0;
+    for (int step = 0; step < kTreeMaxNodes; ++step) {
+        const int nxt = node_next[cur];
+        const int32_t tok = node_tok[cur];
+        if (nxt > cur && nxt < kTreeMaxNodes && acc + 1 < kTreeMaxNodes) {
+            out->emit_tokens[acc] = tok;
+            ++acc;
+            out->path_nodes[acc] = nxt;
+            if (nxt != acc) needs_compact = 1;
+            cur = nxt;
+        } else {
+            out->emit_tokens[acc] = tok;
+            break;
+        }
+    }
+    out->accepted = acc;
+    out->needs_compact = needs_compact;
+}
+
+// Single-launch in-place KV compaction across all target layers for accepted non-trunk tree paths.
+// Grid: (n_layers, 2) [blockIdx.y: 0=K, 1=V], Block: 256 (0 spills).
+// Safe in-place because topological order guarantees 0 == path[0] < path[1] < ... < path[acc] < 16,
+// hence path[i] >= i and (pos0 + path[j]) != (pos0 + i) mod ring_cap for all j > i.
+__global__ void __launch_bounds__(256) k_compact_tree_kv(
+    const TreeKvLayerDesc* __restrict__ layers,
+    const DflashTreeVerifyOut* __restrict__ vout,
+    const int32_t* __restrict__ d_page_tables, // slot 0 page table when is_paged_global != 0
+    int max_pages_per_slot,
+    int page_size,
+    int pos0) {
+    if (vout->needs_compact == 0) return;
+    const int L = vout->accepted + 1;
+    if (L <= 1) return;
+    const int l = static_cast<int>(blockIdx.x);
+    const int is_v = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const TreeKvLayerDesc desc = layers[l];
+    uint8_t* base = static_cast<uint8_t*>(is_v ? desc.v : desc.k);
+    if (base == nullptr || desc.row_bytes <= 0) return;
+    const int rb = desc.row_bytes;
+    const int rcap = desc.ring_cap;
+    const int rmask = sw_pow2_mask(rcap);
+
+    auto resolve_slot = [&](int abs_p) -> int64_t {
+        if (desc.is_paged_global != 0u) {
+            const int p_idx = (page_size == 64) ? (abs_p >> 6) : (abs_p / page_size);
+            const int p_off = (page_size == 64) ? (abs_p & 63) : (abs_p - p_idx * page_size);
+            if (p_idx < 0 || p_idx >= max_pages_per_slot) return -1;
+            const int phys = d_page_tables[p_idx];
+            if (phys < 0) return -1;
+            return static_cast<int64_t>(phys) * static_cast<int64_t>(page_size) + p_off;
+        }
+        return static_cast<int64_t>(sw_slot_fast(abs_p, rcap, rmask));
+    };
+
+    const bool a4 = ((rb & 3) == 0) && ((reinterpret_cast<uintptr_t>(base) & 3u) == 0u);
+    const int rb4 = rb >> 2;
+    for (int i = 1; i < L && i < kTreeMaxNodes; ++i) {
+        const int src_node = vout->path_nodes[i];
+        if (src_node != i && src_node > i && src_node < kTreeMaxNodes) {
+            const int64_t src_slot = resolve_slot(pos0 + src_node);
+            const int64_t dst_slot = resolve_slot(pos0 + i);
+            if (src_slot >= 0 && dst_slot >= 0 && src_slot != dst_slot) {
+                const uint8_t* sp = base + static_cast<size_t>(src_slot) * static_cast<size_t>(rb);
+                uint8_t* dp       = base + static_cast<size_t>(dst_slot) * static_cast<size_t>(rb);
+                if (a4) {
+                    const uint32_t* s4 = reinterpret_cast<const uint32_t*>(sp);
+                    uint32_t* d4       = reinterpret_cast<uint32_t*>(dp);
+                    for (int k = tid; k < rb4; k += 256) d4[k] = s4[k];
+                } else {
+                    for (int k = tid; k < rb; k += 256) dp[k] = sp[k];
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// In-place float4 compaction of DFlash-2 target taps [0..15, row_floats] along winning tree path.
+// Grid: (((row_floats >> 2) + 255) / 256), Block: 256 (0 spills, disjoint column indices -> zero cross-CTA races).
+__global__ void __launch_bounds__(256) k_compact_tree_taps(
+    float* __restrict__ taps,
+    const DflashTreeVerifyOut* __restrict__ vout,
+    int row_floats) {
+    if (vout->needs_compact == 0) return;
+    const int L = vout->accepted + 1;
+    if (L <= 1) return;
+    const int n4 = row_floats >> 2;
+    const int c4 = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (c4 >= n4) return;
+    float4* t4 = reinterpret_cast<float4*>(taps);
+    for (int i = 1; i < L && i < kTreeMaxNodes; ++i) {
+        const int src_node = vout->path_nodes[i];
+        if (src_node != i && src_node > i && src_node < kTreeMaxNodes) {
+            t4[static_cast<size_t>(i) * static_cast<size_t>(n4) + static_cast<size_t>(c4)] =
+                t4[static_cast<size_t>(src_node) * static_cast<size_t>(n4) + static_cast<size_t>(c4)];
+        }
+    }
 }
 
 } // namespace strata::glimmer::kernels

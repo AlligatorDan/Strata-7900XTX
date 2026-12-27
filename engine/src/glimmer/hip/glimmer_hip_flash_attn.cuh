@@ -456,7 +456,9 @@ __global__ void __launch_bounds__(128) k_hip_flash_split_gqa16_wmma(
     float* __restrict__ part_l,
     const int* __restrict__ d_pos,
     int T, int n_head, int n_kv, int sw_win, int kv_cap, int sw_mask,
-    float scale, int num_splits, int split_stride) {
+    float scale, int num_splits, int split_stride,
+    const uint16_t* __restrict__ d_tree_mask = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr) {
 #if GLIMMER_HIP_HAS_WMMA
     constexpr int D = 128;
     constexpr int GQA = 16;
@@ -479,7 +481,9 @@ __global__ void __launch_bounds__(128) k_hip_flash_split_gqa16_wmma(
     const int sp = static_cast<int>(blockIdx.z);
     const int sp_stride = (split_stride > 0) ? split_stride : num_splits;
 
-    const int min_k_block = (sw_win > 0) ? max(0, (pos0 + row_base) - sw_win + 1) : 0;
+    const int min_k_block = (sw_win > 0)
+        ? max(0, ((d_tree_mask != nullptr) ? pos0 : (pos0 + row_base)) - sw_win + 1)
+        : 0;
     const int max_k_block = pos0 + min(T - 1, row_base + Q_WAVES - 1);
     const int n_pos_tile = max(0, max_k_block - min_k_block + 1);
     const int chunk_sz = (n_pos_tile + num_splits - 1) / num_splits;
@@ -541,7 +545,9 @@ __global__ void __launch_bounds__(128) k_hip_flash_split_gqa16_wmma(
     }
 
     const int my_abs = pos0 + row;
-    const int my_k_start = (sw_win > 0) ? max(0, my_abs - sw_win + 1) : 0;
+    const int my_depth = (row_ok && d_tree_depth != nullptr) ? d_tree_depth[row] : row;
+    const uint16_t my_tmask = (row_ok && d_tree_mask != nullptr) ? d_tree_mask[row] : 0u;
+    const int my_k_start = (sw_win > 0) ? max(0, (pos0 + my_depth) - sw_win + 1) : 0;
 
     for (int k0 = sp_start; k0 < sp_end; k0 += K_TILE) {
         const int d0 = lane << 2;
@@ -569,7 +575,10 @@ __global__ void __launch_bounds__(128) k_hip_flash_split_gqa16_wmma(
             }
 
             const int kp_lane = k0 + l16;
-            const bool k_valid = (kp_lane < sp_end) && (kp_lane >= my_k_start) && (kp_lane <= my_abs);
+            bool k_valid = (kp_lane < sp_end) && (kp_lane >= my_k_start) && (kp_lane <= my_abs);
+            if (k_valid && d_tree_mask != nullptr && kp_lane >= pos0) {
+                k_valid = (((my_tmask >> (kp_lane - pos0)) & 1u) != 0u);
+            }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
@@ -629,6 +638,7 @@ __global__ void __launch_bounds__(128) k_hip_flash_split_gqa16_wmma(
     (void)q; (void)cache_k; (void)cache_v; (void)part_o; (void)part_m; (void)part_l;
     (void)d_pos; (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap;
     (void)sw_mask; (void)scale; (void)num_splits; (void)split_stride;
+    (void)d_tree_mask; (void)d_tree_depth;
 #endif
 }
 
@@ -645,7 +655,9 @@ __global__ void __launch_bounds__(512) k_hip_flash_split_gqa16_wmma_w16(
     float* __restrict__ part_l,
     const int* __restrict__ d_pos,
     int T, int n_head, int n_kv, int sw_win, int kv_cap, int sw_mask,
-    float scale, int num_splits, int split_stride, bool use_eff_splits) {
+    float scale, int num_splits, int split_stride, bool use_eff_splits,
+    const uint16_t* __restrict__ d_tree_mask = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr) {
 #if GLIMMER_HIP_HAS_WMMA
     constexpr int D = 128;
     constexpr int GQA = 16;
@@ -730,7 +742,9 @@ __global__ void __launch_bounds__(512) k_hip_flash_split_gqa16_wmma_w16(
     }
 
     const int my_abs = pos0 + row;
-    const int my_k_start = (sw_win > 0) ? max(0, my_abs - sw_win + 1) : 0;
+    const int my_depth = (row_ok && d_tree_depth != nullptr) ? d_tree_depth[row] : row;
+    const uint16_t my_tmask = (row_ok && d_tree_mask != nullptr) ? d_tree_mask[row] : 0u;
+    const int my_k_start = (sw_win > 0) ? max(0, (pos0 + my_depth) - sw_win + 1) : 0;
     const int d0 = lane << 2;
 
     for (int k0 = sp_start; k0 < sp_end; k0 += K_TILE) {
@@ -754,7 +768,10 @@ __global__ void __launch_bounds__(512) k_hip_flash_split_gqa16_wmma_w16(
             }
 
             const int kp_lane = k0 + l16;
-            const bool k_valid = (kp_lane < sp_end) && (kp_lane >= my_k_start) && (kp_lane <= my_abs);
+            bool k_valid = (kp_lane < sp_end) && (kp_lane >= my_k_start) && (kp_lane <= my_abs);
+            if (k_valid && d_tree_mask != nullptr && kp_lane >= pos0) {
+                k_valid = (((my_tmask >> (kp_lane - pos0)) & 1u) != 0u);
+            }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
@@ -814,6 +831,7 @@ __global__ void __launch_bounds__(512) k_hip_flash_split_gqa16_wmma_w16(
     (void)q; (void)cache_k; (void)cache_v; (void)part_o; (void)part_m; (void)part_l;
     (void)d_pos; (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap;
     (void)sw_mask; (void)scale; (void)num_splits; (void)split_stride; (void)use_eff_splits;
+    (void)d_tree_mask; (void)d_tree_depth;
 #endif
 }
 
@@ -838,7 +856,9 @@ __global__ void __launch_bounds__(128) k_hip_paged_flash_split_gqa16_wmma(
     int max_pages_per_slot,
     int page_size,
     int n_head, int n_kv, int sw_win, int swa_cap, int sw_mask,
-    float scale, int num_splits, int split_stride, bool use_eff_splits = true) {
+    float scale, int num_splits, int split_stride, bool use_eff_splits = true,
+    const uint16_t* __restrict__ d_tree_mask = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr) {
 #if GLIMMER_HIP_HAS_WMMA
     constexpr int D = 128;
     constexpr int GQA = 16;
@@ -881,7 +901,8 @@ __global__ void __launch_bounds__(128) k_hip_paged_flash_split_gqa16_wmma(
         return;
     }
 
-    const int min_k_block = (sw_win > 0) ? max(0, pos0 - sw_win + 1) : 0;
+    const int tree_pos0 = (d_tree_mask != nullptr) ? (pos0 - row0) : pos0;
+    const int min_k_block = (sw_win > 0) ? max(0, tree_pos0 - sw_win + 1) : 0;
     const int max_k_block = pos0 + glen - 1;
     const int n_pos_tile  = max(0, max_k_block - min_k_block + 1);
     const int eff_sp      = use_eff_splits ? max(1, min(num_splits, (n_pos_tile + 127) >> 7)) : num_splits;
@@ -936,7 +957,9 @@ __global__ void __launch_bounds__(128) k_hip_paged_flash_split_gqa16_wmma(
     }
 
     const int my_abs = pos0 + wave;
-    const int my_k_start = (sw_win > 0) ? max(0, my_abs - sw_win + 1) : 0;
+    const int my_abs_depth = (row_ok && d_tree_depth != nullptr) ? (tree_pos0 + d_tree_depth[row]) : my_abs;
+    const uint16_t my_tmask = (row_ok && d_tree_mask != nullptr) ? d_tree_mask[row] : 0u;
+    const int my_k_start = (sw_win > 0) ? max(0, my_abs_depth - sw_win + 1) : 0;
     const int* slot_pt = IS_SWA ? nullptr : (d_page_tables + static_cast<size_t>(slot) * max_pages_per_slot);
 
     for (int k0 = sp_start; k0 < sp_end; k0 += K_TILE) {
@@ -978,7 +1001,10 @@ __global__ void __launch_bounds__(128) k_hip_paged_flash_split_gqa16_wmma(
             }
 
             const int kp_lane = k0 + l16;
-            const bool k_valid = (kp_lane < sp_end) && (kp_lane >= my_k_start) && (kp_lane <= my_abs);
+            bool k_valid = (kp_lane < sp_end) && (kp_lane >= my_k_start) && (kp_lane <= my_abs);
+            if (k_valid && d_tree_mask != nullptr && kp_lane >= tree_pos0) {
+                k_valid = (((my_tmask >> (kp_lane - tree_pos0)) & 1u) != 0u);
+            }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
@@ -1040,6 +1066,7 @@ __global__ void __launch_bounds__(128) k_hip_paged_flash_split_gqa16_wmma(
     (void)d_page_tables; (void)max_pages_per_slot; (void)page_size;
     (void)n_head; (void)n_kv; (void)sw_win; (void)swa_cap; (void)sw_mask;
     (void)scale; (void)num_splits; (void)split_stride; (void)use_eff_splits;
+    (void)d_tree_mask; (void)d_tree_depth;
 #endif
 }
 
@@ -1063,7 +1090,9 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_split_gqa16_wmma_w16(
     int max_pages_per_slot,
     int page_size,
     int n_head, int n_kv, int sw_win, int swa_cap, int sw_mask,
-    float scale, int num_splits, int split_stride, bool use_eff_splits = true) {
+    float scale, int num_splits, int split_stride, bool use_eff_splits = true,
+    const uint16_t* __restrict__ d_tree_mask = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr) {
 #if GLIMMER_HIP_HAS_WMMA
     constexpr int D = 128;
     constexpr int GQA = 16;
@@ -1106,7 +1135,8 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_split_gqa16_wmma_w16(
         return;
     }
 
-    const int min_k_block = (sw_win > 0) ? max(0, pos0 - sw_win + 1) : 0;
+    const int tree_pos0 = (d_tree_mask != nullptr) ? (pos0 - row0) : pos0;
+    const int min_k_block = (sw_win > 0) ? max(0, tree_pos0 - sw_win + 1) : 0;
     const int max_k_block = pos0 + glen - 1;
     const int n_pos_tile  = max(0, max_k_block - min_k_block + 1);
     const int eff_sp      = use_eff_splits ? max(1, min(num_splits, (n_pos_tile + 127) >> 7)) : num_splits;
@@ -1161,7 +1191,9 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_split_gqa16_wmma_w16(
     }
 
     const int my_abs = pos0 + wave;
-    const int my_k_start = (sw_win > 0) ? max(0, my_abs - sw_win + 1) : 0;
+    const int my_abs_depth = (row_ok && d_tree_depth != nullptr) ? (tree_pos0 + d_tree_depth[row]) : my_abs;
+    const uint16_t my_tmask = (row_ok && d_tree_mask != nullptr) ? d_tree_mask[row] : 0u;
+    const int my_k_start = (sw_win > 0) ? max(0, my_abs_depth - sw_win + 1) : 0;
     const int* slot_pt = IS_SWA ? nullptr : (d_page_tables + static_cast<size_t>(slot) * max_pages_per_slot);
 
     for (int k0 = sp_start; k0 < sp_end; k0 += K_TILE) {
@@ -1200,7 +1232,10 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_split_gqa16_wmma_w16(
             }
 
             const int kp_lane = k0 + l16;
-            const bool k_valid = (kp_lane < sp_end) && (kp_lane >= my_k_start) && (kp_lane <= my_abs);
+            bool k_valid = (kp_lane < sp_end) && (kp_lane >= my_k_start) && (kp_lane <= my_abs);
+            if (k_valid && d_tree_mask != nullptr && kp_lane >= tree_pos0) {
+                k_valid = (((my_tmask >> (kp_lane - tree_pos0)) & 1u) != 0u);
+            }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
@@ -1262,6 +1297,7 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_split_gqa16_wmma_w16(
     (void)d_page_tables; (void)max_pages_per_slot; (void)page_size;
     (void)n_head; (void)n_kv; (void)sw_win; (void)swa_cap; (void)sw_mask;
     (void)scale; (void)num_splits; (void)split_stride; (void)use_eff_splits;
+    (void)d_tree_mask; (void)d_tree_depth;
 #endif
 }
 
@@ -2139,7 +2175,8 @@ inline bool dispatch_paged_split_wmma_impl(
     const int* d_page_tables, int max_pages_per_slot, int page_size,
     int n_groups, int n_head, int n_kv, int sw_win, int swa_cap, int sw_mask,
     float scale, int num_splits, int split_stride, hipStream_t stream,
-    int max_group_len = 4) {
+    int max_group_len = 4,
+    const uint16_t* d_tree_mask = nullptr, const int32_t* d_tree_depth = nullptr) {
     static const bool use_eff_splits = []() {
         const char* e = std::getenv("GLIMMER_ATTN_EFF_SPLITS");
         return e && *e && std::atoi(e) != 0;
@@ -2153,42 +2190,48 @@ inline bool dispatch_paged_split_wmma_impl(
                     q, cache_k, cache_v, part_o, part_m, part_l,
                     d_group_slots, d_group_pos0, d_group_row0, d_group_len,
                     d_page_tables, max_pages_per_slot, page_size,
-                    n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits);
+                    n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits,
+                    d_tree_mask, d_tree_depth);
                 return hipGetLastError() == hipSuccess;
             case 1:
                 k_hip_paged_flash_split_gqa16_wmma_w16<1, IS_SWA><<<grid, 512, 0, stream>>>(
                     q, cache_k, cache_v, part_o, part_m, part_l,
                     d_group_slots, d_group_pos0, d_group_row0, d_group_len,
                     d_page_tables, max_pages_per_slot, page_size,
-                    n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits);
+                    n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits,
+                    d_tree_mask, d_tree_depth);
                 return hipGetLastError() == hipSuccess;
             case 2:
                 k_hip_paged_flash_split_gqa16_wmma_w16<2, IS_SWA><<<grid, 512, 0, stream>>>(
                     q, cache_k, cache_v, part_o, part_m, part_l,
                     d_group_slots, d_group_pos0, d_group_row0, d_group_len,
                     d_page_tables, max_pages_per_slot, page_size,
-                    n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits);
+                    n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits,
+                    d_tree_mask, d_tree_depth);
                 return hipGetLastError() == hipSuccess;
             case 3:
                 k_hip_paged_flash_split_gqa16_wmma_w16<3, IS_SWA><<<grid, 512, 0, stream>>>(
                     q, cache_k, cache_v, part_o, part_m, part_l,
                     d_group_slots, d_group_pos0, d_group_row0, d_group_len,
                     d_page_tables, max_pages_per_slot, page_size,
-                    n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits);
+                    n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits,
+                    d_tree_mask, d_tree_depth);
                 return hipGetLastError() == hipSuccess;
             case 4:
                 k_hip_paged_flash_split_gqa16_wmma_w16<4, IS_SWA><<<grid, 512, 0, stream>>>(
                     q, cache_k, cache_v, part_o, part_m, part_l,
                     d_group_slots, d_group_pos0, d_group_row0, d_group_len,
                     d_page_tables, max_pages_per_slot, page_size,
-                    n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits);
+                    n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits,
+                    d_tree_mask, d_tree_depth);
                 return hipGetLastError() == hipSuccess;
             case 5:
                 k_hip_paged_flash_split_gqa16_wmma_w16<5, IS_SWA><<<grid, 512, 0, stream>>>(
                     q, cache_k, cache_v, part_o, part_m, part_l,
                     d_group_slots, d_group_pos0, d_group_row0, d_group_len,
                     d_page_tables, max_pages_per_slot, page_size,
-                    n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits);
+                    n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits,
+                    d_tree_mask, d_tree_depth);
                 return hipGetLastError() == hipSuccess;
             default:
                 return false;
@@ -2200,42 +2243,48 @@ inline bool dispatch_paged_split_wmma_impl(
                 q, cache_k, cache_v, part_o, part_m, part_l,
                 d_group_slots, d_group_pos0, d_group_row0, d_group_len,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits);
+                n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits,
+                d_tree_mask, d_tree_depth);
             return hipGetLastError() == hipSuccess;
         case 1:
             k_hip_paged_flash_split_gqa16_wmma<1, IS_SWA><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, part_o, part_m, part_l,
                 d_group_slots, d_group_pos0, d_group_row0, d_group_len,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits);
+                n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits,
+                d_tree_mask, d_tree_depth);
             return hipGetLastError() == hipSuccess;
         case 2:
             k_hip_paged_flash_split_gqa16_wmma<2, IS_SWA><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, part_o, part_m, part_l,
                 d_group_slots, d_group_pos0, d_group_row0, d_group_len,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits);
+                n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits,
+                d_tree_mask, d_tree_depth);
             return hipGetLastError() == hipSuccess;
         case 3:
             k_hip_paged_flash_split_gqa16_wmma<3, IS_SWA><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, part_o, part_m, part_l,
                 d_group_slots, d_group_pos0, d_group_row0, d_group_len,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits);
+                n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits,
+                d_tree_mask, d_tree_depth);
             return hipGetLastError() == hipSuccess;
         case 4:
             k_hip_paged_flash_split_gqa16_wmma<4, IS_SWA><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, part_o, part_m, part_l,
                 d_group_slots, d_group_pos0, d_group_row0, d_group_len,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits);
+                n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits,
+                d_tree_mask, d_tree_depth);
             return hipGetLastError() == hipSuccess;
         case 5:
             k_hip_paged_flash_split_gqa16_wmma<5, IS_SWA><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, part_o, part_m, part_l,
                 d_group_slots, d_group_pos0, d_group_row0, d_group_len,
                 d_page_tables, max_pages_per_slot, page_size,
-                n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits);
+                n_head, n_kv, sw_win, swa_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits,
+                d_tree_mask, d_tree_depth);
             return hipGetLastError() == hipSuccess;
         default:
             return false;
@@ -2304,7 +2353,8 @@ inline bool launch_paged_flash_split_wmma(
     const int* d_page_tables, int max_pages_per_slot, int page_size,
     int n_groups, int n_head, int n_kv, int head_dim,
     int sw_win, int swa_cap, float scale, int num_splits, hipStream_t stream,
-    int split_stride = 0, int max_group_len = 4) {
+    int split_stride = 0, int max_group_len = 4,
+    const uint16_t* d_tree_mask = nullptr, const int32_t* d_tree_depth = nullptr) {
     if (!strata::glimmer::hip_wmma::device_has_wmma() ||
         head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 ||
         n_groups <= 0 || num_splits <= 0 ||
@@ -2318,14 +2368,14 @@ inline bool launch_paged_flash_split_wmma(
             d_group_slots, d_group_pos0, d_group_row0, d_group_len,
             d_page_tables, max_pages_per_slot, page_size,
             n_groups, n_head, n_kv, sw_win, swa_cap, sw_mask,
-            scale, num_splits, split_stride, stream, max_group_len);
+            scale, num_splits, split_stride, stream, max_group_len, d_tree_mask, d_tree_depth);
     }
     return detail::dispatch_paged_split_wmma_impl<false>(
         kv_fmt, q, cache_k, cache_v, part_o, part_m, part_l,
         d_group_slots, d_group_pos0, d_group_row0, d_group_len,
         d_page_tables, max_pages_per_slot, page_size,
         n_groups, n_head, n_kv, sw_win, swa_cap, sw_mask,
-        scale, num_splits, split_stride, stream, max_group_len);
+        scale, num_splits, split_stride, stream, max_group_len, d_tree_mask, d_tree_depth);
 }
 
 // Dispatch Phase G2 Cross-Slot Shared-Page Q_WAVES=16 Global Paged Split-KV Attention (B_tot <= 16).
@@ -2450,7 +2500,8 @@ inline bool launch_flash_split_wmma(
     float* part_o, float* part_m, float* part_l,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale, int num_splits, hipStream_t stream,
-    int split_stride = 0) {
+    int split_stride = 0,
+    const uint16_t* d_tree_mask = nullptr, const int32_t* d_tree_depth = nullptr) {
     if (!strata::glimmer::hip_wmma::device_has_wmma() ||
         head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 ||
         T < 2 || num_splits <= 0) {
@@ -2468,12 +2519,12 @@ inline bool launch_flash_split_wmma(
     if (split_w16_mode >= 2 && T >= 5 && T <= 16) {
         const dim3 grid16(1u, static_cast<unsigned>(n_kv), static_cast<unsigned>(num_splits));
         switch (kv_fmt) {
-            case 0: detail::k_hip_flash_split_gqa16_wmma_w16<0><<<grid16, 512, 0, stream>>>(q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits); return hipGetLastError() == hipSuccess;
-            case 1: detail::k_hip_flash_split_gqa16_wmma_w16<1><<<grid16, 512, 0, stream>>>(q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits); return hipGetLastError() == hipSuccess;
-            case 2: detail::k_hip_flash_split_gqa16_wmma_w16<2><<<grid16, 512, 0, stream>>>(q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits); return hipGetLastError() == hipSuccess;
-            case 3: detail::k_hip_flash_split_gqa16_wmma_w16<3><<<grid16, 512, 0, stream>>>(q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits); return hipGetLastError() == hipSuccess;
-            case 4: detail::k_hip_flash_split_gqa16_wmma_w16<4><<<grid16, 512, 0, stream>>>(q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits); return hipGetLastError() == hipSuccess;
-            case 5: detail::k_hip_flash_split_gqa16_wmma_w16<5><<<grid16, 512, 0, stream>>>(q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits); return hipGetLastError() == hipSuccess;
+            case 0: detail::k_hip_flash_split_gqa16_wmma_w16<0><<<grid16, 512, 0, stream>>>(q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits, d_tree_mask, d_tree_depth); return hipGetLastError() == hipSuccess;
+            case 1: detail::k_hip_flash_split_gqa16_wmma_w16<1><<<grid16, 512, 0, stream>>>(q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits, d_tree_mask, d_tree_depth); return hipGetLastError() == hipSuccess;
+            case 2: detail::k_hip_flash_split_gqa16_wmma_w16<2><<<grid16, 512, 0, stream>>>(q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits, d_tree_mask, d_tree_depth); return hipGetLastError() == hipSuccess;
+            case 3: detail::k_hip_flash_split_gqa16_wmma_w16<3><<<grid16, 512, 0, stream>>>(q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits, d_tree_mask, d_tree_depth); return hipGetLastError() == hipSuccess;
+            case 4: detail::k_hip_flash_split_gqa16_wmma_w16<4><<<grid16, 512, 0, stream>>>(q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits, d_tree_mask, d_tree_depth); return hipGetLastError() == hipSuccess;
+            case 5: detail::k_hip_flash_split_gqa16_wmma_w16<5><<<grid16, 512, 0, stream>>>(q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, use_eff_splits, d_tree_mask, d_tree_depth); return hipGetLastError() == hipSuccess;
             default: return false;
         }
     }
@@ -2482,32 +2533,32 @@ inline bool launch_flash_split_wmma(
         case 0:
             detail::k_hip_flash_split_gqa16_wmma<0><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, part_o, part_m, part_l, d_pos,
-                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride);
+                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, d_tree_mask, d_tree_depth);
             return hipGetLastError() == hipSuccess;
         case 1:
             detail::k_hip_flash_split_gqa16_wmma<1><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, part_o, part_m, part_l, d_pos,
-                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride);
+                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, d_tree_mask, d_tree_depth);
             return hipGetLastError() == hipSuccess;
         case 2:
             detail::k_hip_flash_split_gqa16_wmma<2><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, part_o, part_m, part_l, d_pos,
-                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride);
+                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, d_tree_mask, d_tree_depth);
             return hipGetLastError() == hipSuccess;
         case 3:
             detail::k_hip_flash_split_gqa16_wmma<3><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, part_o, part_m, part_l, d_pos,
-                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride);
+                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, d_tree_mask, d_tree_depth);
             return hipGetLastError() == hipSuccess;
         case 4:
             detail::k_hip_flash_split_gqa16_wmma<4><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, part_o, part_m, part_l, d_pos,
-                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride);
+                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, d_tree_mask, d_tree_depth);
             return hipGetLastError() == hipSuccess;
         case 5:
             detail::k_hip_flash_split_gqa16_wmma<5><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, part_o, part_m, part_l, d_pos,
-                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride);
+                T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, num_splits, split_stride, d_tree_mask, d_tree_depth);
             return hipGetLastError() == hipSuccess;
         default:
             return false;
