@@ -8116,30 +8116,51 @@ void test_hip_sprint_d_gates() {
             CHECK_TRUE(std::memcmp(o0s.data(), o1s.data(), o0s.size() * sizeof(float)) == 0,
                        "sprint_d 2D-iii SWA multi-chunk (is_first && !has_work) must be 0-ULP bitwise identical!");
 
-            // 2E (M4/M6): Public launcher coverage (launch_flash_prefill_wmma & launch_paged_flash_prefill_wmma):
-            //   - T=64 pretiled with out_fused_gate_done true (gate!=null) & false (gate==null)
+            // 2E (M4/M6/H1): Public launcher coverage (launch_flash_prefill_wmma & launch_paged_flash_prefill_wmma):
+            //   - T=64 non-wrapping SWA (pos0=0, sw_win=96) pretiled with out_fused_gate_done true (gate!=null) & false (gate==null)
+            //   - T=64 wrapped SWA (pos0=160, sw_win=96) under default mode=1 cleanly falls back to legacy (0-ULP parity, gate_done==false)
             //   - T=63 fallback, pos0_hint=-1 HIP-graph bypass using *d_pos, scratch<4MiB fallback, misaligned scratch_buf,
             //   - direct rejection guards on invalid inputs (null ptr, misaligned scratch, n_head!=16*n_kv, bad paged meta).
-            int p_pub = kP0Sw;
-            CHECK_TRUE(hipMemcpy(d_pos.p, &p_pub, sizeof(int), hipMemcpyHostToDevice) == hipSuccess, "sprint_d 2E p_pub");
+            int p_pub_nw = 0;
+            CHECK_TRUE(hipMemcpy(d_pos.p, &p_pub_nw, sizeof(int), hipMemcpyHostToDevice) == hipSuccess, "sprint_d 2E p_pub_nw");
             bool gate_done = false;
             CHECK_TRUE(hip_fa::launch_flash_prefill_wmma(
                 1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<float*>(d_o1.p),
                 static_cast<const int*>(d_pos.p), 64, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream,
-                static_cast<const float*>(d_gate.p), &gate_done, kP0Sw, d_scratch.p, kScratchBytes),
-                "sprint_d 2E public solo T=64 gate");
-            CHECK_TRUE(gate_done, "sprint_d 2E out_fused_gate_done must be true when gate!=nullptr");
+                static_cast<const float*>(d_gate.p), &gate_done, p_pub_nw, d_scratch.p, kScratchBytes),
+                "sprint_d 2E public solo non-wrap SWA T=64 gate");
+            CHECK_TRUE(gate_done, "sprint_d 2E out_fused_gate_done must be true on non-wrap SWA gate!=nullptr");
             CHECK_TRUE(hip_fa::launch_flash_prefill_wmma(
                 1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<float*>(d_o0.p),
                 static_cast<const int*>(d_pos.p), 64, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream,
-                nullptr, &gate_done, kP0Sw, d_scratch.p, kScratchBytes),
-                "sprint_d 2E public solo T=64 nogate");
+                nullptr, &gate_done, p_pub_nw, d_scratch.p, kScratchBytes),
+                "sprint_d 2E public solo non-wrap SWA T=64 nogate");
             CHECK_TRUE(!gate_done, "sprint_d 2E out_fused_gate_done must be false when gate==nullptr");
-            // T=63 fallback, pos0_hint=-1 graph bypass, scratch < 4MiB fallback, and misaligned scratch fallback all succeed cleanly:
+            CHECK_TRUE(hip_fa::launch_paged_flash_prefill_wmma(
+                1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<const float*>(d_gate.p),
+                static_cast<float*>(d_o0.p), 0, p_pub_nw, nullptr, 0, 64,
+                64, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream, d_scratch.p, kScratchBytes),
+                "sprint_d 2E public paged non-wrap SWA T=64");
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "sprint_d 2E sync");
+            // Compare public solo T=64 gate vs public paged slot=0 T=64 gate (identical pow2 SWA ring -> 0-ULP match!)
+            std::vector<float> pub_s(64u * kNH * kD), pub_p(64u * kNH * kD);
+            CHECK_TRUE(hipMemcpy(pub_s.data(), d_o1.p, pub_s.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(pub_p.data(), d_o0.p, pub_p.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_d 2E d2h");
+            CHECK_TRUE(std::memcmp(pub_s.data(), pub_p.data(), pub_s.size() * sizeof(float)) == 0,
+                       "sprint_d 2E public solo vs paged pow2 non-wrap SWA T=64 mismatch!");
+            // Wrapped SWA (pos0=kP0Sw=160, T=64, sw_win=96), T=63, pos0_hint=-1, scratch<4MiB all fall back cleanly:
+            int p_pub = kP0Sw;
+            CHECK_TRUE(hipMemcpy(d_pos.p, &p_pub, sizeof(int), hipMemcpyHostToDevice) == hipSuccess, "sprint_d 2E p_pub");
+            CHECK_TRUE(hip_fa::launch_flash_prefill_wmma(
+                1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<float*>(d_o0.p),
+                static_cast<const int*>(d_pos.p), 64, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream,
+                static_cast<const float*>(d_gate.p), &gate_done, kP0Sw, d_scratch.p, kScratchBytes),
+                "sprint_d 2E wrapped SWA fallback");
+            CHECK_TRUE(!gate_done, "sprint_d 2E H1 wrapped SWA default mode=1 must fall back to legacy (gate_done==false)");
             CHECK_TRUE(hip_fa::launch_flash_prefill_wmma(
                 1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<float*>(d_o0.p),
                 static_cast<const int*>(d_pos.p), 63, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream,
-                static_cast<const float*>(d_gate.p), &gate_done, kP0Sw, d_scratch.p, kScratchBytes),
+                static_cast<const float*>(d_gate.p), &gate_done, p_pub_nw, d_scratch.p, kScratchBytes),
                 "sprint_d 2E T=63 fallback");
             CHECK_TRUE(hip_fa::launch_flash_prefill_wmma(
                 1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<float*>(d_o0.p),
@@ -8149,20 +8170,14 @@ void test_hip_sprint_d_gates() {
             CHECK_TRUE(hip_fa::launch_flash_prefill_wmma(
                 1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<float*>(d_o0.p),
                 static_cast<const int*>(d_pos.p), 64, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream,
-                static_cast<const float*>(d_gate.p), &gate_done, kP0Sw, d_scratch.p, (4ull << 20) - 1u),
+                static_cast<const float*>(d_gate.p), &gate_done, p_pub_nw, d_scratch.p, (4ull << 20) - 1u),
                 "sprint_d 2E small scratch fallback");
             CHECK_TRUE(hip_fa::launch_paged_flash_prefill_wmma(
                 1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<const float*>(d_gate.p),
                 static_cast<float*>(d_o0.p), 0, kP0Sw, nullptr, 0, 64,
                 64, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream, d_scratch.p, kScratchBytes),
-                "sprint_d 2E public paged SWA T=64");
-            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "sprint_d 2E sync");
-            // Compare public solo T=64 gate vs public paged slot=0 T=64 gate (identical pow2 SWA ring -> 0-ULP match!)
-            std::vector<float> pub_s(64u * kNH * kD), pub_p(64u * kNH * kD);
-            CHECK_TRUE(hipMemcpy(pub_s.data(), d_o1.p, pub_s.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess &&
-                       hipMemcpy(pub_p.data(), d_o0.p, pub_p.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_d 2E d2h");
-            CHECK_TRUE(std::memcmp(pub_s.data(), pub_p.data(), pub_s.size() * sizeof(float)) == 0,
-                       "sprint_d 2E public solo vs paged pow2 SWA T=64 mismatch!");
+                "sprint_d 2E public paged wrapped SWA T=64 fallback");
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "sprint_d 2E fallback sync");
             // Direct M4 guard rejections:
             CHECK_TRUE(!(hip_fa::detail::dispatch_flash_prefill_pretiled_impl<false, false>(
                 4, static_cast<const float*>(d_q.p), d_ck.p, d_cv.p, nullptr, static_cast<float*>(d_o0.p),

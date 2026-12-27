@@ -2785,11 +2785,16 @@ struct GlimmerEngine::Impl {
             iq_repack_done = true;
         }
 
-        // 10c. Pre-warm the glimmer_hip_engine.cu HIP code object & stream queue during startup
-        // so the very first prompt's TTFT / pp_s never pays ROCclr lazy fatbin loading (~65 ms).
+        // 10c. Pre-warm BOTH glimmer_hip_engine.cu and glimmer_hip_quant.cu HIP code objects & stream queues
+        // during startup so prompt 1 never pays ROCclr lazy fatbin loading (~65 ms), even on Unbound IQ4_XS / non-IQ models.
         for (int d = 0; d < model.num_gpus; ++d) {
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             kernels::k_set_int<<<1, 1, 0, ws[d].stream>>>(ws[d].d_pos, 0);
+            if (ws[d].x_norm && ws[d].q8_1) {
+                GLIMMER_CUDA_CHECK(cudaMemsetAsync(ws[d].x_norm, 0, 32u * sizeof(float), ws[d].stream));
+                glimmer_quantize_q8_1(ws[d].x_norm, ws[d].q8_1, 32, 1, ws[d].stream);
+                ws[d].q8_1_valid = false;
+            }
             GLIMMER_CUDA_CHECK(cudaGetLastError());
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
         }

@@ -2849,18 +2849,20 @@ inline bool launch_paged_flash_prefill_wmma(
     const int sw_mask = (swa_cap <= 0) ? -1 : (((swa_cap & (swa_cap - 1)) == 0) ? (swa_cap - 1) : 0);
     static const int fa_pretiled_mode = []() {
         const char* e = std::getenv("GLIMMER_PREFILL_FA_PRETILED");
-        return (e && *e) ? std::atoi(e) : 1; // 1=default (proven +2.6%..+17.0% ABBA, 0=rollback to FA2_v2)
+        return (e && *e) ? std::atoi(e) : 1; // 1=0-ULP default (all Global + SWA pos0+T<=sw_win), 2=all SWA incl. wrapped + T<64, 0=rollback to FA2_v2
     }();
     if (fa_pretiled_mode >= 1 && scratch_buf != nullptr && scratch_bytes >= (4ull << 20) &&
         ((reinterpret_cast<uintptr_t>(scratch_buf) & 15u) == 0u) &&
         (T >= 64 || fa_pretiled_mode >= 2)) {
         if (swa_cap > 0) {
-            if (detail::dispatch_flash_prefill_pretiled_impl<true, true>(
-                    kv_fmt, q, cache_k, cache_v, attn_gate, out, slot, pos0,
-                    d_page_tables, max_pages_per_slot, page_size,
-                    T, n_head, n_kv, sw_win, swa_cap, sw_mask, scale,
-                    scratch_buf, scratch_bytes, stream)) {
-                return true;
+            if (fa_pretiled_mode >= 2 || (sw_win > 0 && pos0 >= 0 && pos0 + T <= sw_win)) {
+                if (detail::dispatch_flash_prefill_pretiled_impl<true, true>(
+                        kv_fmt, q, cache_k, cache_v, attn_gate, out, slot, pos0,
+                        d_page_tables, max_pages_per_slot, page_size,
+                        T, n_head, n_kv, sw_win, swa_cap, sw_mask, scale,
+                        scratch_buf, scratch_bytes, stream)) {
+                    return true;
+                }
             }
         } else {
             if (detail::dispatch_flash_prefill_pretiled_impl<true, false>(
@@ -3011,23 +3013,26 @@ inline bool launch_flash_prefill_wmma(
     const int sw_mask = (kv_cap <= 0) ? -1 : (((kv_cap & (kv_cap - 1)) == 0) ? (kv_cap - 1) : 0);
     static const int fa_pretiled_mode = []() {
         const char* e = std::getenv("GLIMMER_PREFILL_FA_PRETILED");
-        return (e && *e) ? std::atoi(e) : 1; // 1=default (proven +2.6%..+17.0% ABBA, 0=rollback to FA2_v2)
+        return (e && *e) ? std::atoi(e) : 1; // 1=0-ULP default (all Global + SWA pos0+T<=sw_win), 2=all SWA incl. wrapped + T<64, 0=rollback to FA2_v2
     }();
     if (fa_pretiled_mode >= 1 && pos0_hint >= 0 && scratch_buf != nullptr && scratch_bytes >= (4ull << 20) &&
         ((reinterpret_cast<uintptr_t>(scratch_buf) & 15u) == 0u) &&
         (T >= 64 || fa_pretiled_mode >= 2)) {
-        const bool ok = (sw_win > 0)
-            ? detail::dispatch_flash_prefill_pretiled_impl<false, true>(
-                  kv_fmt, q, cache_k, cache_v, attn_gate, out, 0, pos0_hint,
-                  nullptr, 0, 0, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale,
-                  scratch_buf, scratch_bytes, stream)
-            : detail::dispatch_flash_prefill_pretiled_impl<false, false>(
-                  kv_fmt, q, cache_k, cache_v, attn_gate, out, 0, pos0_hint,
-                  nullptr, 0, 0, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale,
-                  scratch_buf, scratch_bytes, stream);
-        if (ok) {
-            if (out_fused_gate_done && attn_gate != nullptr) *out_fused_gate_done = true;
-            return true;
+        const bool swa_allowed = (sw_win <= 0) || (fa_pretiled_mode >= 2) || (pos0_hint + T <= sw_win);
+        if (swa_allowed) {
+            const bool ok = (sw_win > 0)
+                ? detail::dispatch_flash_prefill_pretiled_impl<false, true>(
+                      kv_fmt, q, cache_k, cache_v, attn_gate, out, 0, pos0_hint,
+                      nullptr, 0, 0, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale,
+                      scratch_buf, scratch_bytes, stream)
+                : detail::dispatch_flash_prefill_pretiled_impl<false, false>(
+                      kv_fmt, q, cache_k, cache_v, attn_gate, out, 0, pos0_hint,
+                      nullptr, 0, 0, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale,
+                      scratch_buf, scratch_bytes, stream);
+            if (ok) {
+                if (out_fused_gate_done && attn_gate != nullptr) *out_fused_gate_done = true;
+                return true;
+            }
         }
     }
     static const int fa_v2_mode = []() {
