@@ -4721,6 +4721,10 @@ struct GlimmerEngine::Impl {
             if (!prepare_slot_pages(0, pos0, T, err)) {
                 throw std::runtime_error("Paged solo forward_target_from_df_ids page prep failed: " + err);
             }
+            if (batch_swa_cap > 0 && T > 0) {
+                const int64_t evicted = static_cast<int64_t>(pos0) + T - batch_swa_cap;
+                if (evicted > target_swa_oldest) target_swa_oldest = evicted;
+            }
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, pos0);
             const bool use_w16_solo = attn_split_w16 && w.has_wmma &&
@@ -5393,7 +5397,12 @@ struct GlimmerEngine::Impl {
             paged_batch_active ? w.d_page_tables : nullptr,
             max_pages_per_slot, 64, pos0);
         const int row_floats = 5 * cfg.n_embd;
-        kernels::k_compact_tree_taps<<<static_cast<unsigned>(((row_floats >> 2) + 255) / 256), 256, 0, w.stream>>>(
+        const bool taps_a4 = ((row_floats & 3) == 0) &&
+                             ((reinterpret_cast<uintptr_t>(w.taps) & 15u) == 0u);
+        const unsigned tap_blocks = taps_a4
+            ? static_cast<unsigned>(((row_floats >> 2) + 255) / 256)
+            : static_cast<unsigned>((row_floats + 255) / 256);
+        kernels::k_compact_tree_taps<<<tap_blocks, 256, 0, w.stream>>>(
             w.taps, w.d_tree_verify_out, row_floats);
         GLIMMER_CUDA_CHECK(cudaGetLastError());
     }

@@ -6642,11 +6642,98 @@ void test_hip_sprint_c_gates() {
                    hipMemcpy(ids, d_ids.p, sizeof(ids), hipMemcpyDeviceToHost) == hipSuccess &&
                    hipMemcpy(tq, d_tq.p, sizeof(tq), hipMemcpyDeviceToHost) == hipSuccess, "sprint_c tree B stoch d2h");
         check_tree_invariants(tm, ids, tq, /*expect_branch=*/true, /*expect_deep=*/false, true);
+
+        // 2C. Selector edge cases (H2/M4): NaN bilinear score, duplicate token IDs, cand_cnt==0 truncation,
+        //     non-vec4 rank=62, max_sibs=0 (pure chain) and max_sibs=7!
+        {
+            constexpr int kRankOdd = 62; // non-multiple of 4 -> exercises scalar bilinear fallback
+            std::vector<uint16_t> h_podd(kVocab * kRankOdd, 0u);
+            std::vector<uint16_t> h_sodd(kVocab * kRankOdd, 0u);
+            std::vector<float> h_godd(15 * kRankOdd, 0.0f);
+            // Make token 10's bilinear score evaluate to NaN (via Inf * 0 or NaN gate on pred=1 -> succ=10)
+            for (int r = 0; r < kRankOdd; ++r) {
+                h_podd[1 * kRankOdd + r] = 0x3F80u;  // 1.0 bf16
+                h_sodd[10 * kRankOdd + r] = 0x7FC0u; // quiet NaN bf16 -> acc becomes NaN!
+                h_godd[r] = 1.0f;
+            }
+            std::vector<kernels::DraftCand> h_ce(15 * 16, kernels::DraftCand{-INFINITY, -1});
+            std::vector<uint8_t> h_cnte(15, 16u);
+            // Depth 0: lane 0 -> tok 10 (becomes NaN after bilinear!), lane 1 -> tok 20 (score 5.0),
+            // lane 2 -> duplicate tok 20 (score 4.9), lanes 3..10 -> distinct tokens 21..28 (close scores for max_sibs=7)
+            h_ce[0] = {10.0f, 10};
+            h_ce[1] = {5.0f, 20};
+            h_ce[2] = {4.9f, 20};
+            for (int c = 3; c < 11; ++c) h_ce[c] = {4.8f - 0.05f * (c - 3), 20 + (c - 2)};
+            for (int c = 11; c < 16; ++c) h_ce[c] = {-INFINITY, -1};
+            h_cnte[0] = 11u;
+            // Depth 1: 2 valid candidates; Depth 2: cand_cnt == 0 (truncates tree < 16!)
+            h_ce[16 + 0] = {4.0f, 30};
+            h_ce[16 + 1] = {3.9f, 31};
+            h_cnte[1] = 2u;
+            h_cnte[2] = 0u;
+            for (int d = 3; d < 15; ++d) h_cnte[d] = 0u;
+
+            DevBuf dp_e, ds_e, dg_e, dc_e, dcnt_e;
+            dp_e.alloc(h_podd.size() * sizeof(uint16_t));
+            ds_e.alloc(h_sodd.size() * sizeof(uint16_t));
+            dg_e.alloc(h_godd.size() * sizeof(float));
+            dc_e.alloc(h_ce.size() * sizeof(kernels::DraftCand));
+            dcnt_e.alloc(h_cnte.size());
+            int32_t anc_e = 1;
+            CHECK_TRUE(hipMemcpy(dp_e.p, h_podd.data(), h_podd.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(ds_e.p, h_sodd.data(), h_sodd.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dg_e.p, h_godd.data(), h_godd.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dc_e.p, h_ce.data(), h_ce.size() * sizeof(kernels::DraftCand), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dcnt_e.p, h_cnte.data(), h_cnte.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_anc.p, &anc_e, sizeof(anc_e), hipMemcpyHostToDevice) == hipSuccess, "sprint_c edge h2d");
+
+            // Case 2C-i: !stoch (GLIMMER_DFLASH_STOCHASTIC=0) + max_sibs=7: lane 0 NaN must NOT be picked;
+            // primary child MUST be lane 1 (tok 20) matching out_tree_cand_q[0*16 + 1] == 1.0f,
+            // duplicate tok 20 on lane 2 must NOT appear as sibling, and siblings must reach 7!
+            kernels::DraftSampleState st_e0{0ULL, 0u, 0.0f, 1.0f, 0.0f};
+            CHECK_TRUE(hipMemcpy(d_smp.p, &st_e0, sizeof(st_e0), hipMemcpyHostToDevice) == hipSuccess, "sprint_c edge smp0");
+            kernels::k_dflash_selector_tree16<<<1, 512, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(dp_e.p), reinterpret_cast<const __nv_bfloat16*>(ds_e.p),
+                static_cast<const kernels::DraftCand*>(dc_e.p), static_cast<const float*>(dg_e.p),
+                static_cast<int32_t*>(d_ids.p), static_cast<kernels::DflashTreeMeta*>(d_tree.p),
+                static_cast<float*>(d_tq.p), static_cast<const int32_t*>(d_anc.p),
+                kRankOdd, kVocab, static_cast<const uint8_t*>(dcnt_e.p),
+                static_cast<const kernels::DraftSampleState*>(d_smp.p), 7, 1.0f, 0.35f);
+            CHECK_TRUE(hipGetLastError() == hipSuccess && hipStreamSynchronize(stream) == hipSuccess &&
+                       hipMemcpy(&tm, d_tree.p, sizeof(tm), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(ids, d_ids.p, sizeof(ids), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(tq, d_tq.p, sizeof(tq), hipMemcpyDeviceToHost) == hipSuccess, "sprint_c edge 7 d2h");
+            CHECK_TRUE(tm.child_primary[0] == 1 && tm.tokens[1] == 20, "sprint_c H2 NaN lane0 must be skipped for tok 20");
+            CHECK_TRUE(std::fabs(tq[0 * 16 + 1] - 1.0f) < 1e-6f && std::fabs(tq[0 * 16 + 0]) < 1e-6f,
+                       "sprint_c H2 out_tree_cand_q must match primary child lane 1");
+            CHECK_TRUE(tm.child_sib_cnt[0] == 7, "sprint_c max_sibs=7 must fill 7 distinct siblings");
+            for (int s = 0; s < tm.child_sib_cnt[0]; ++s) {
+                const int sn = tm.child_sib_node[0][s];
+                CHECK_TRUE(sn > 0 && sn < tm.n_nodes && tm.tokens[sn] != 20 && tm.tokens[sn] != 10,
+                           "sprint_c edge sibling must exclude NaN tok 10 and duplicate tok 20");
+            }
+
+            // Case 2C-ii: max_sibs=0 + cand_cnt[2]==0 -> pure chain truncated at n_nodes == 3!
+            kernels::k_dflash_selector_tree16<<<1, 512, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(dp_e.p), reinterpret_cast<const __nv_bfloat16*>(ds_e.p),
+                static_cast<const kernels::DraftCand*>(dc_e.p), static_cast<const float*>(dg_e.p),
+                static_cast<int32_t*>(d_ids.p), static_cast<kernels::DflashTreeMeta*>(d_tree.p),
+                static_cast<float*>(d_tq.p), static_cast<const int32_t*>(d_anc.p),
+                kRankOdd, kVocab, static_cast<const uint8_t*>(dcnt_e.p),
+                static_cast<const kernels::DraftSampleState*>(d_smp.p), 0, 1.0f, 0.35f);
+            CHECK_TRUE(hipGetLastError() == hipSuccess && hipStreamSynchronize(stream) == hipSuccess &&
+                       hipMemcpy(&tm, d_tree.p, sizeof(tm), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(ids, d_ids.p, sizeof(ids), hipMemcpyDeviceToHost) == hipSuccess, "sprint_c edge 0 d2h");
+            CHECK_TRUE(tm.n_nodes == 3 && tm.child_sib_cnt[0] == 0 && tm.child_sib_cnt[1] == 0 &&
+                       tm.tokens[0] == 1 && tm.tokens[1] == 20 && tm.tokens[2] == 30 &&
+                       ids[3] == 1 && ids[15] == 1,
+                       "sprint_c max_sibs=0 + cand_cnt[2]==0 truncation check");
+        }
     }
 
     // 3. Tree Attention + Tree RoPE exact parity vs sequential root-to-node linear attention
-    //    on BOTH contiguous solo SWA (Q8_0 across ring wrap & SWA boundary) AND paged solo Global (Q4_1 across page boundary) + SWA (Q8_0)!
-    {
+    //    on contiguous solo SWA (Q8_0), paged solo Global (Q4_1), AND paged solo SWA (Q8_0 w32 + Q5_0 64-thread fallback)!
+    if (hip_wmma::device_has_wmma(0)) {
         constexpr int kNH = 32;
         constexpr int kNKV = 2;
         constexpr int kD = 128;
@@ -6985,7 +7072,202 @@ void test_hip_sprint_c_gates() {
             CHECK_TRUE(max_pg_w16 < 5e-5f && max_pg_4w < 5e-5f,
                        "sprint_c paged Global tree attn parity mismatch: w16=" + std::to_string(max_pg_w16) +
                        " 4w=" + std::to_string(max_pg_4w));
+
+            // 3B-iii: Verify M3/L4 dispatch guards reject T>16, n_groups*max_group_len>16, and tiny sw_win<16 with tree!
+            CHECK_TRUE(!hip_fa::launch_flash_split_wmma(
+                4, static_cast<const float*>(d_q.p), d_gk.p, d_gv.p,
+                static_cast<float*>(d_po.p), static_cast<float*>(d_pm.p), static_cast<float*>(d_pl.p),
+                static_cast<const int*>(d_pos.p), 17, kNH, kNKV, kD, 0, 0, kScale, kSplits, stream, kSplits,
+                static_cast<const uint16_t*>(d_tmask.p), static_cast<const int32_t*>(d_tdepth.p)),
+                "sprint_c M3 contiguous T=17 with tree must be rejected");
+            CHECK_TRUE(!hip_fa::launch_flash_split_wmma(
+                1, static_cast<const float*>(d_q.p), d_gk.p, d_gv.p,
+                static_cast<float*>(d_po.p), static_cast<float*>(d_pm.p), static_cast<float*>(d_pl.p),
+                static_cast<const int*>(d_pos.p), 16, kNH, kNKV, kD, 8, 96, kScale, kSplits, stream, kSplits,
+                static_cast<const uint16_t*>(d_tmask.p), static_cast<const int32_t*>(d_tdepth.p)),
+                "sprint_c L4 contiguous sw_win=8 with tree must be rejected");
+            CHECK_TRUE(!hip_fa::launch_paged_flash_split_wmma(
+                4, static_cast<const float*>(d_q.p), d_gk.p, d_gv.p,
+                static_cast<float*>(d_po.p), static_cast<float*>(d_pm.p), static_cast<float*>(d_pl.p),
+                static_cast<const int*>(d_gs.p), static_cast<const int*>(d_gp0.p),
+                static_cast<const int*>(d_gr0.p), static_cast<const int*>(d_gl.p),
+                static_cast<const int*>(d_pt.p), kMaxPages, 64,
+                5, kNH, kNKV, kD, 0, 0, kScale, kSplits, stream, kSplits, 4,
+                static_cast<const uint16_t*>(d_tmask.p), static_cast<const int32_t*>(d_tdepth.p)),
+                "sprint_c M3 paged 5*4=20>16 with tree must be rejected");
+            CHECK_TRUE(!hip_fa::launch_paged_flash_split_wmma(
+                1, static_cast<const float*>(d_q.p), d_gk.p, d_gv.p,
+                static_cast<float*>(d_po.p), static_cast<float*>(d_pm.p), static_cast<float*>(d_pl.p),
+                static_cast<const int*>(d_gs.p), static_cast<const int*>(d_gp0.p),
+                static_cast<const int*>(d_gr0.p), static_cast<const int*>(d_gl.p),
+                static_cast<const int*>(d_pt.p), kMaxPages, 64,
+                1, kNH, kNKV, kD, 8, 96, kScale, kSplits, stream, kSplits, 16,
+                static_cast<const uint16_t*>(d_tmask.p), static_cast<const int32_t*>(d_tdepth.p)),
+                "sprint_c L4 paged sw_win=8 with tree must be rejected");
         }
+
+        // 3C. Paged Solo SWA (IS_SWA=true, is_local=true, ring wrap + SWA window + paged tree RoPE!)
+        //     Exercises BOTH Q8_0 (w32 QK/RoPE) AND Q5_0 (64-thread fallback QK/RoPE) on paged w16 AND paged 4-wave!
+        for (int fmt_case = 0; fmt_case < 2; ++fmt_case) {
+            const bool use_q5 = (fmt_case == 1);
+            const kernels::KvCacheFmt kv_e = use_q5 ? kernels::KvCacheFmt::Q5_0 : kernels::KvCacheFmt::Q8_0;
+            const int kv_i = use_q5 ? 2 : 1;
+            const size_t rb = static_cast<size_t>(use_q5 ? kernels::kvq_stride(kNKV, kD, true) : kernels::kv8_stride(kNKV, kD));
+            DevBuf d_sk, d_sv, d_sids, d_spos, d_gs, d_gp0, d_gr0, d_gl;
+            d_sk.alloc(static_cast<size_t>(kRingCap) * rb);
+            d_sv.alloc(static_cast<size_t>(kRingCap) * rb);
+            d_sids.alloc(kPos0Swa * sizeof(int32_t));
+            d_spos.alloc(kPos0Swa * sizeof(int32_t));
+            d_gs.alloc(4u * sizeof(int32_t));
+            d_gp0.alloc(4u * sizeof(int32_t));
+            d_gr0.alloc(4u * sizeof(int32_t));
+            d_gl.alloc(4u * sizeof(int32_t));
+
+            std::vector<int32_t> h_sids(kPos0Swa, 0), h_spos(kPos0Swa);
+            for (int i = 0; i < kPos0Swa; ++i) h_spos[static_cast<size_t>(i)] = i;
+
+            auto write_prefix_pswa = [&]() {
+                CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess &&
+                           hipMemcpy(d_sids.p, h_sids.data(), kPos0Swa * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                           hipMemcpy(d_spos.p, h_spos.data(), kPos0Swa * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                           hipMemcpy(d_kv.p, h_pref_kv.data(),
+                                     static_cast<size_t>(kPos0Swa) * 2u * kNKV * kD * sizeof(float),
+                                     hipMemcpyHostToDevice) == hipSuccess, "sprint_c pref pswa h2d");
+                kernels::launch_qk_norm_rope_kv_stacked_paged(
+                    kv_e, nullptr, static_cast<const float*>(d_kv.p),
+                    static_cast<const float*>(d_qn.p), static_cast<const float*>(d_kn.p),
+                    d_sk.p, d_sv.p, static_cast<const int*>(d_sids.p), static_cast<const int*>(d_spos.p),
+                    nullptr, 0, 64,
+                    kPos0Swa, kNH, kNKV, kD, kEps, kRopeBase, /*is_local=*/true, kRingCap, stream);
+                CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "sprint_c pref pswa sync");
+            };
+
+            write_prefix_pswa();
+            int32_t tsids[kT], tspos[kT];
+            for (int i = 0; i < kT; ++i) { tsids[i] = 0; tspos[i] = kPos0Swa + i; }
+            CHECK_TRUE(hipMemcpy(d_sids.p, tsids, sizeof(tsids), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_spos.p, tspos, sizeof(tspos), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_q.p, h_tree_q.data(), h_tree_q.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_kv.p, h_tree_kv.data(), h_tree_kv.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess,
+                       "sprint_c tree pswa h2d");
+            kernels::launch_qk_norm_rope_kv_stacked_paged(
+                kv_e, static_cast<float*>(d_q.p), static_cast<const float*>(d_kv.p),
+                static_cast<const float*>(d_qn.p), static_cast<const float*>(d_kn.p),
+                d_sk.p, d_sv.p, static_cast<const int*>(d_sids.p), static_cast<const int*>(d_spos.p),
+                nullptr, 0, 64,
+                kT, kNH, kNKV, kD, kEps, kRopeBase, /*is_local=*/true, kRingCap, stream,
+                true, static_cast<const int32_t*>(d_tdepth.p));
+
+            // 3C-i: Paged SWA w16
+            int32_t gs1 = 0, gp1 = kPos0Swa, gr1 = 0, gl1 = kT;
+            CHECK_TRUE(hipMemcpy(d_gs.p, &gs1, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_gp0.p, &gp1, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_gr0.p, &gr1, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_gl.p, &gl1, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "sprint_c pswa g1 h2d");
+            CHECK_TRUE(hip_fa::launch_paged_flash_split_wmma(
+                kv_i, static_cast<const float*>(d_q.p), d_sk.p, d_sv.p,
+                static_cast<float*>(d_po.p), static_cast<float*>(d_pm.p), static_cast<float*>(d_pl.p),
+                static_cast<const int*>(d_gs.p), static_cast<const int*>(d_gp0.p),
+                static_cast<const int*>(d_gr0.p), static_cast<const int*>(d_gl.p),
+                nullptr, 0, 64,
+                1, kNH, kNKV, kD, kSwWin, kRingCap, kScale, kSplits, stream, kSplits, 16,
+                static_cast<const uint16_t*>(d_tmask.p), static_cast<const int32_t*>(d_tdepth.p)),
+                "sprint_c pswa w16 launch");
+            kernels::launch_gqa_split_reduce(
+                static_cast<const float*>(d_po.p), static_cast<const float*>(d_pm.p), static_cast<const float*>(d_pl.p),
+                static_cast<float*>(d_out.p), kT, kNH, kD, kSplits, kSplits, stream);
+            CHECK_TRUE(hipGetLastError() == hipSuccess && hipStreamSynchronize(stream) == hipSuccess, "sprint_c pswa w16 sync");
+            std::vector<float> h_ps_w16(static_cast<size_t>(kT) * kNH * kD);
+            CHECK_TRUE(hipMemcpy(h_ps_w16.data(), d_out.p, h_ps_w16.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_c pswa w16 d2h");
+
+            // 3C-ii: Paged SWA 4-wave (4 groups of 4 -> exercises tree_pos0 = pos0 - row0 with IS_SWA=true!)
+            int32_t gs4[4] = {0, 0, 0, 0};
+            int32_t gp4[4] = {kPos0Swa, kPos0Swa + 4, kPos0Swa + 8, kPos0Swa + 12};
+            int32_t gr4[4] = {0, 4, 8, 12};
+            int32_t gl4[4] = {4, 4, 4, 4};
+            CHECK_TRUE(hipMemcpy(d_gs.p, gs4, sizeof(gs4), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_gp0.p, gp4, sizeof(gp4), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_gr0.p, gr4, sizeof(gr4), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_gl.p, gl4, sizeof(gl4), hipMemcpyHostToDevice) == hipSuccess, "sprint_c pswa g4 h2d");
+            CHECK_TRUE(hip_fa::launch_paged_flash_split_wmma(
+                kv_i, static_cast<const float*>(d_q.p), d_sk.p, d_sv.p,
+                static_cast<float*>(d_po.p), static_cast<float*>(d_pm.p), static_cast<float*>(d_pl.p),
+                static_cast<const int*>(d_gs.p), static_cast<const int*>(d_gp0.p),
+                static_cast<const int*>(d_gr0.p), static_cast<const int*>(d_gl.p),
+                nullptr, 0, 64,
+                4, kNH, kNKV, kD, kSwWin, kRingCap, kScale, kSplits, stream, kSplits, 4,
+                static_cast<const uint16_t*>(d_tmask.p), static_cast<const int32_t*>(d_tdepth.p)),
+                "sprint_c pswa 4w launch");
+            kernels::launch_gqa_split_reduce(
+                static_cast<const float*>(d_po.p), static_cast<const float*>(d_pm.p), static_cast<const float*>(d_pl.p),
+                static_cast<float*>(d_out.p), kT, kNH, kD, kSplits, kSplits, stream);
+            CHECK_TRUE(hipGetLastError() == hipSuccess && hipStreamSynchronize(stream) == hipSuccess, "sprint_c pswa 4w sync");
+            std::vector<float> h_ps_4w(static_cast<size_t>(kT) * kNH * kD);
+            CHECK_TRUE(hipMemcpy(h_ps_4w.data(), d_out.p, h_ps_4w.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_c pswa 4w d2h");
+
+            const int test_leaves[3] = {14, 15, 8};
+            float max_ps_w16 = 0.0f, max_ps_4w = 0.0f;
+            for (int leaf : test_leaves) {
+                std::vector<int> path;
+                for (int u = leaf; u >= 0; u = parent[u]) path.push_back(u);
+                std::reverse(path.begin(), path.end());
+                const int L = static_cast<int>(path.size());
+                std::vector<float> lp_q(static_cast<size_t>(L) * kNH * kD);
+                std::vector<float> lp_kv(static_cast<size_t>(L) * 2u * kNKV * kD);
+                for (int i = 0; i < L; ++i) {
+                    const int u = path[static_cast<size_t>(i)];
+                    std::memcpy(lp_q.data() + static_cast<size_t>(i) * kNH * kD,
+                                h_tree_q.data() + static_cast<size_t>(u) * kNH * kD,
+                                static_cast<size_t>(kNH) * kD * sizeof(float));
+                    std::memcpy(lp_kv.data() + static_cast<size_t>(i) * 2u * kNKV * kD,
+                                h_tree_kv.data() + static_cast<size_t>(u) * 2u * kNKV * kD,
+                                static_cast<size_t>(2u * kNKV) * kD * sizeof(float));
+                }
+                write_prefix_pswa();
+                CHECK_TRUE(hipMemcpy(d_sids.p, tsids, static_cast<size_t>(L) * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                           hipMemcpy(d_spos.p, tspos, static_cast<size_t>(L) * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                           hipMemcpy(d_q.p, lp_q.data(), lp_q.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                           hipMemcpy(d_kv.p, lp_kv.data(), lp_kv.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess,
+                           "sprint_c ref pswa h2d");
+                kernels::launch_qk_norm_rope_kv_stacked_paged(
+                    kv_e, static_cast<float*>(d_q.p), static_cast<const float*>(d_kv.p),
+                    static_cast<const float*>(d_qn.p), static_cast<const float*>(d_kn.p),
+                    d_sk.p, d_sv.p, static_cast<const int*>(d_sids.p), static_cast<const int*>(d_spos.p),
+                    nullptr, 0, 64,
+                    L, kNH, kNKV, kD, kEps, kRopeBase, /*is_local=*/true, kRingCap, stream);
+                int32_t gsr = 0, gpr = kPos0Swa, grr = 0, glr = L;
+                CHECK_TRUE(hipMemcpy(d_gs.p, &gsr, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                           hipMemcpy(d_gp0.p, &gpr, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                           hipMemcpy(d_gr0.p, &grr, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                           hipMemcpy(d_gl.p, &glr, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "sprint_c ref pswa g h2d");
+                CHECK_TRUE(hip_fa::launch_paged_flash_split_wmma(
+                    kv_i, static_cast<const float*>(d_q.p), d_sk.p, d_sv.p,
+                    static_cast<float*>(d_po.p), static_cast<float*>(d_pm.p), static_cast<float*>(d_pl.p),
+                    static_cast<const int*>(d_gs.p), static_cast<const int*>(d_gp0.p),
+                    static_cast<const int*>(d_gr0.p), static_cast<const int*>(d_gl.p),
+                    nullptr, 0, 64,
+                    1, kNH, kNKV, kD, kSwWin, kRingCap, kScale, kSplits, stream, kSplits, 16), "sprint_c ref pswa launch");
+                kernels::launch_gqa_split_reduce(
+                    static_cast<const float*>(d_po.p), static_cast<const float*>(d_pm.p), static_cast<const float*>(d_pl.p),
+                    static_cast<float*>(d_out.p), L, kNH, kD, kSplits, kSplits, stream);
+                CHECK_TRUE(hipGetLastError() == hipSuccess && hipStreamSynchronize(stream) == hipSuccess, "sprint_c ref pswa sync");
+                std::vector<float> h_ref(static_cast<size_t>(L) * kNH * kD);
+                CHECK_TRUE(hipMemcpy(h_ref.data(), d_out.p, h_ref.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_c ref pswa d2h");
+                for (int i = 0; i < L; ++i) {
+                    const int u = path[static_cast<size_t>(i)];
+                    for (int j = 0; j < kNH * kD; ++j) {
+                        const float ref_v = h_ref[static_cast<size_t>(i) * kNH * kD + static_cast<size_t>(j)];
+                        max_ps_w16 = std::max(max_ps_w16, std::fabs(h_ps_w16[static_cast<size_t>(u) * kNH * kD + static_cast<size_t>(j)] - ref_v));
+                        max_ps_4w  = std::max(max_ps_4w,  std::fabs(h_ps_4w [static_cast<size_t>(u) * kNH * kD + static_cast<size_t>(j)] - ref_v));
+                    }
+                }
+            }
+            CHECK_TRUE(max_ps_w16 < 5e-5f && max_ps_4w < 5e-5f,
+                       std::string("sprint_c paged SWA tree attn parity mismatch (") + (use_q5 ? "Q5_0" : "Q8_0") +
+                       "): w16=" + std::to_string(max_ps_w16) + " 4w=" + std::to_string(max_ps_4w));
+        }
+    } else {
+        std::printf("[SKIP] sprint_c Section 3 WMMA tree attn (no WMMA)\n");
     }
 
     // 4. k_compact_tree_kv (contiguous global + SWA wrap + paged global page-crossing) & k_compact_tree_taps 0-byte bitwise parity.
@@ -7084,6 +7366,69 @@ void test_hip_sprint_c_gates() {
         CHECK_TRUE(std::memcmp(gk2.data(), exp_k2.data(), gk2.size()) == 0 &&
                    std::memcmp(gv2.data(), exp_v2.data(), gv2.size()) == 0, "sprint_c compact paged odd-RB bitwise");
         CHECK_TRUE(std::memcmp(gtaps.data(), exp_taps.data(), gtaps.size() * sizeof(float)) == 0, "sprint_c compact taps bitwise");
+
+        // 4B. Verify M4/M1: needs_compact==0 & accepted==0 no-op leave memory bitwise untouched,
+        //     AND non-4-aligned row_floats=1027 compacts taps bitwise cleanly via scalar fallback!
+        {
+            kernels::DflashTreeVerifyOut vnoop{};
+            vnoop.accepted = 5;
+            vnoop.needs_compact = 0;
+            for (int i = 0; i < 6; ++i) vnoop.path_nodes[i] = path[i];
+            CHECK_TRUE(hipMemcpy(dk0.p, k0.data(), k0.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dtaps.p, h_taps.data(), h_taps.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dvout.p, &vnoop, sizeof(vnoop), hipMemcpyHostToDevice) == hipSuccess, "sprint_c noop h2d");
+            kernels::k_compact_tree_kv<<<dim3(1u, 1u), 256, 0, stream>>>(
+                static_cast<const kernels::TreeKvLayerDesc*>(ddescs.p),
+                static_cast<const kernels::DflashTreeVerifyOut*>(dvout.p),
+                static_cast<const int32_t*>(dpt.p), kMaxPages, 64, kPos0);
+            kernels::k_compact_tree_taps<<<(((kTapFloats >> 2) + 255) / 256), 256, 0, stream>>>(
+                static_cast<float*>(dtaps.p),
+                static_cast<const kernels::DflashTreeVerifyOut*>(dvout.p), kTapFloats);
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess &&
+                       hipMemcpy(gk0.data(), dk0.p, gk0.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(gtaps.data(), dtaps.p, gtaps.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_c noop d2h");
+            CHECK_TRUE(std::memcmp(gk0.data(), k0.data(), k0.size()) == 0 &&
+                       std::memcmp(gtaps.data(), h_taps.data(), h_taps.size() * sizeof(float)) == 0,
+                       "sprint_c needs_compact==0 must be bitwise no-op");
+
+            vnoop.accepted = 0;
+            vnoop.needs_compact = 1;
+            CHECK_TRUE(hipMemcpy(dvout.p, &vnoop, sizeof(vnoop), hipMemcpyHostToDevice) == hipSuccess, "sprint_c acc0 h2d");
+            kernels::k_compact_tree_kv<<<dim3(1u, 1u), 256, 0, stream>>>(
+                static_cast<const kernels::TreeKvLayerDesc*>(ddescs.p),
+                static_cast<const kernels::DflashTreeVerifyOut*>(dvout.p),
+                static_cast<const int32_t*>(dpt.p), kMaxPages, 64, kPos0);
+            kernels::k_compact_tree_taps<<<(((kTapFloats >> 2) + 255) / 256), 256, 0, stream>>>(
+                static_cast<float*>(dtaps.p),
+                static_cast<const kernels::DflashTreeVerifyOut*>(dvout.p), kTapFloats);
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess &&
+                       hipMemcpy(gk0.data(), dk0.p, gk0.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(gtaps.data(), dtaps.p, gtaps.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_c acc0 d2h");
+            CHECK_TRUE(std::memcmp(gk0.data(), k0.data(), k0.size()) == 0 &&
+                       std::memcmp(gtaps.data(), h_taps.data(), h_taps.size() * sizeof(float)) == 0,
+                       "sprint_c accepted==0 must be bitwise no-op");
+
+            constexpr int kOddTaps = 1027; // non-multiple of 4 -> scalar fallback in k_compact_tree_taps!
+            std::vector<float> h_odd(16u * kOddTaps), exp_odd(16u * kOddTaps), got_odd(16u * kOddTaps);
+            for (size_t i = 0; i < h_odd.size(); ++i) h_odd[i] = static_cast<float>(i) * 0.125f - 50.0f;
+            exp_odd = h_odd;
+            for (int i = 1; i < 6; ++i) {
+                std::memcpy(exp_odd.data() + static_cast<size_t>(i) * kOddTaps,
+                            h_odd.data() + static_cast<size_t>(path[i]) * kOddTaps,
+                            static_cast<size_t>(kOddTaps) * sizeof(float));
+            }
+            DevBuf d_odd;
+            d_odd.alloc(h_odd.size() * sizeof(float));
+            CHECK_TRUE(hipMemcpy(d_odd.p, h_odd.data(), h_odd.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dvout.p, &vout, sizeof(vout), hipMemcpyHostToDevice) == hipSuccess, "sprint_c odd taps h2d");
+            kernels::k_compact_tree_taps<<<((kOddTaps + 255) / 256), 256, 0, stream>>>(
+                static_cast<float*>(d_odd.p),
+                static_cast<const kernels::DflashTreeVerifyOut*>(dvout.p), kOddTaps);
+            CHECK_TRUE(hipGetLastError() == hipSuccess && hipStreamSynchronize(stream) == hipSuccess &&
+                       hipMemcpy(got_odd.data(), d_odd.p, got_odd.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_c odd taps d2h");
+            CHECK_TRUE(std::memcmp(got_odd.data(), exp_odd.data(), got_odd.size() * sizeof(float)) == 0,
+                       "sprint_c odd row_floats=1027 taps compaction bitwise");
+        }
     }
 
     // 5. k_verify_tree_greedy + k_walk_tree_verify + 204,800-draw exact 0-KLD Tree Leviathan GoF (chi2 + G-test)!
@@ -7319,7 +7664,106 @@ void test_hip_sprint_c_gates() {
                    " kl_debias=" + std::to_string(kl_debias) +
                    " chi2/dof=" + std::to_string(chi2 / dof) +
                    " G/dof=" + std::to_string(g_stat / dof));
-        std::printf("[PASS] test_hip_sprint_c_gates (0-spill x13 + tree16 invariants + contiguous/paged tree attn/RoPE parity + bitwise KV/taps compaction + 204.8K Tree Leviathan GoF: chi2/dof=%.3f G/dof=%.3f kl_debias=%.2e prim=%llu sib=%llu res=%llu)\n",
+
+        // 5C. End-to-end pipeline: k_dflash_selector_tree16 -> k_verify_tree_leviathan_s2 -> k_walk_tree_verify!
+        //     Covers max_sibs=7 (exercises r2 Philox draw!), multi-depth stochastic sibling walk (depth >= 2 & needs_compact == 1),
+        //     GLIMMER_DFLASH_STOCHASTIC=0 one-hot primary + deterministic siblings, AND 16,384-round exact root distribution GoF!
+        {
+            constexpr int kRankE = 16;
+            std::vector<uint16_t> h_pe(kVocabG * kRankE, 0u), h_se(kVocabG * kRankE, 0u);
+            std::vector<float> h_ge(15 * kRankE, 0.0f);
+            std::vector<kernels::DraftCand> h_ce(15 * 16, kernels::DraftCand{-INFINITY, -1});
+            std::vector<uint8_t> h_cnte(15, 11u);
+            for (int d = 0; d < 15; ++d) {
+                for (int c = 0; c < 11; ++c) {
+                    // Close scores so selector builds a wide root (up to 7 siblings) + depth >= 2 children on siblings!
+                    h_ce[d * 16 + c] = {2.2f - 0.12f * static_cast<float>(c), q_tok[c]};
+                }
+            }
+            int32_t anc_e = 5;
+            DevBuf d_pe, d_se, d_ge, d_ce, d_cnte, d_ance, d_smpe, d_idse, d_tme, d_tqe, d_voute;
+            d_pe.alloc(h_pe.size() * sizeof(uint16_t));
+            d_se.alloc(h_se.size() * sizeof(uint16_t));
+            d_ge.alloc(h_ge.size() * sizeof(float));
+            d_ce.alloc(h_ce.size() * sizeof(kernels::DraftCand));
+            d_cnte.alloc(h_cnte.size());
+            d_ance.alloc(sizeof(int32_t));
+            d_smpe.alloc(sizeof(kernels::DraftSampleState));
+            d_idse.alloc(16u * sizeof(int32_t));
+            d_tme.alloc(sizeof(kernels::DflashTreeMeta));
+            d_tqe.alloc(16u * 16u * sizeof(float));
+            d_voute.alloc(sizeof(kernels::DflashTreeVerifyOut));
+            CHECK_TRUE(hipMemcpy(d_pe.p, h_pe.data(), h_pe.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_se.p, h_se.data(), h_se.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_ge.p, h_ge.data(), h_ge.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_ce.p, h_ce.data(), h_ce.size() * sizeof(kernels::DraftCand), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_cnte.p, h_cnte.data(), h_cnte.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(d_ance.p, &anc_e, sizeof(anc_e), hipMemcpyHostToDevice) == hipSuccess, "sprint_c 5C h2d");
+
+            // Test BOTH stoch (mode=0) AND one-hot non-stochastic selector (mode=1) end-to-end with max_sibs=7!
+            for (int mode = 0; mode < 2; ++mode) {
+                const bool use_stoch_sel = (mode == 0);
+                constexpr int kE2eRounds = 8192;
+                std::vector<uint64_t> e_cnt(kTopKG, 0ull);
+                uint64_t e_oos = 0ull, e_sib7_seen = 0ull, e_deep_sib_walk = 0ull;
+                kernels::DflashTreeMeta tm_check{};
+                kernels::DflashTreeVerifyOut vo_e{};
+                for (int r = 0; r < kE2eRounds; ++r) {
+                    kernels::DraftSampleState st_e{
+                        0xD1A5E2E0001ULL ^ (static_cast<uint64_t>(mode) << 48),
+                        static_cast<uint32_t>(r),
+                        use_stoch_sel ? 1.0f : 0.0f, 0.95f, 0.01f
+                    };
+                    CHECK_TRUE(hipMemcpyAsync(d_smpe.p, &st_e, sizeof(st_e), hipMemcpyHostToDevice, stream) == hipSuccess, "sprint_c 5C smp");
+                    kernels::k_dflash_selector_tree16<<<1, 512, 0, stream>>>(
+                        reinterpret_cast<const __nv_bfloat16*>(d_pe.p), reinterpret_cast<const __nv_bfloat16*>(d_se.p),
+                        static_cast<const kernels::DraftCand*>(d_ce.p), static_cast<const float*>(d_ge.p),
+                        static_cast<int32_t*>(d_idse.p), static_cast<kernels::DflashTreeMeta*>(d_tme.p),
+                        static_cast<float*>(d_tqe.p), static_cast<const int32_t*>(d_ance.p),
+                        kRankE, kVocabG, static_cast<const uint8_t*>(d_cnte.p),
+                        static_cast<const kernels::DraftSampleState*>(d_smpe.p), 7, 1.0f, 0.35f);
+                    kernels::k_verify_tree_leviathan_s2<<<16, 256, 0, stream>>>(
+                        static_cast<const kernels::DraftCand*>(d_part.p),
+                        static_cast<const kernels::DflashTreeMeta*>(d_tme.p),
+                        static_cast<const kernels::DraftCand*>(d_ce.p),
+                        static_cast<const float*>(d_tqe.p),
+                        static_cast<int32_t*>(d_nnext.p),
+                        static_cast<int32_t*>(d_ntok.p),
+                        kVocabG, 1.0f, kTopKG, kTopPG, kMinPG,
+                        0xE2E5EED99ULL ^ (static_cast<uint64_t>(mode) << 40),
+                        static_cast<uint32_t>(r), kSplitsG);
+                    kernels::k_walk_tree_verify<<<1, 32, 0, stream>>>(
+                        static_cast<const int32_t*>(d_nnext.p), static_cast<const int32_t*>(d_ntok.p),
+                        static_cast<kernels::DflashTreeVerifyOut*>(d_voute.p));
+                    if (r == 0) {
+                        CHECK_TRUE(hipMemcpyAsync(&tm_check, d_tme.p, sizeof(tm_check), hipMemcpyDeviceToHost, stream) == hipSuccess, "sprint_c 5C tm");
+                    }
+                    CHECK_TRUE(hipMemcpyAsync(&vo_e, d_voute.p, sizeof(vo_e), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                               hipStreamSynchronize(stream) == hipSuccess, "sprint_c 5C sync");
+                    if (r == 0 && tm_check.child_sib_cnt[0] == 7) ++e_sib7_seen;
+                    if (vo_e.accepted >= 2 && vo_e.needs_compact == 1) ++e_deep_sib_walk;
+                    const int32_t root_emit = vo_e.emit_tokens[0];
+                    int found = -1;
+                    for (int j = 0; j < n_keep; ++j) {
+                        if (root_emit == tok_ids[j]) { found = j; break; }
+                    }
+                    if (found >= 0) ++e_cnt[static_cast<size_t>(found)];
+                    else ++e_oos;
+                }
+                CHECK_TRUE(e_oos == 0ull, "sprint_c 5C e2e emitted out-of-support token");
+                CHECK_TRUE(e_sib7_seen > 0ull, "sprint_c 5C must exercise sib_cnt==7 (r2 Philox)");
+                CHECK_TRUE(e_deep_sib_walk > 20ull, "sprint_c 5C must exercise depth>=2 sibling walks with needs_compact==1");
+                double c2_e = 0.0;
+                for (int j = 0; j < n_keep; ++j) {
+                    const double ex = static_cast<double>(kE2eRounds) * p_theo[static_cast<size_t>(j)];
+                    const double ob = static_cast<double>(e_cnt[static_cast<size_t>(j)]);
+                    c2_e += ((ob - ex) * (ob - ex)) / ex;
+                }
+                CHECK_TRUE((c2_e / dof) < 2.8,
+                           "sprint_c 5C e2e root GoF failed (mode=" + std::to_string(mode) + "): chi2/dof=" + std::to_string(c2_e / dof));
+            }
+        }
+        std::printf("[PASS] test_hip_sprint_c_gates (0-spill x13 + tree16 invariants/edge + contiguous/paged Global+SWA tree attn/RoPE parity + bitwise KV/taps compaction + 204.8K Tree Leviathan GoF + E2E sib7 GoF: chi2/dof=%.3f G/dof=%.3f kl_debias=%.2e prim=%llu sib=%llu res=%llu)\n",
                     chi2 / dof, g_stat / dof, kl_debias,
                     static_cast<unsigned long long>(prim_accepts),
                     static_cast<unsigned long long>(sib_accepts),

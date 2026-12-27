@@ -10681,6 +10681,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
     __shared__ int8_t   s_expanded[kTreeMaxNodes];
     __shared__ int8_t   s_prim_done[kTreeMaxNodes];
     __shared__ int8_t   s_prim_child[kTreeMaxNodes];
+    __shared__ int8_t   s_argmax_c[kTreeMaxNodes];
     __shared__ int8_t   s_sib_cnt[kTreeMaxNodes];
     __shared__ int8_t   s_sib_node[kTreeMaxNodes][kTreeMaxSibs];
     __shared__ float    s_sc[kTreeMaxNodes][16];
@@ -10716,6 +10717,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
         s_expanded[tid] = 0;
         s_prim_done[tid] = 0;
         s_prim_child[tid] = -1;
+        s_argmax_c[tid] = -1;
         s_sib_cnt[tid] = 0;
         for (int s = 0; s < kTreeMaxSibs; ++s) s_sib_node[tid][s] = -1;
     }
@@ -10785,9 +10787,11 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
             for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
         }
         if (lane == 0) {
-            s_sc[v][warp] = real_cand ? (succ.score + acc) : -INFINITY;
-            s_id[v][warp] = real_cand ? succ.id : 0;
-            s_real[v][warp] = real_cand ? 1u : 0u;
+            const float sc_tot = real_cand ? (succ.score + acc) : -INFINITY;
+            const bool ok = real_cand && !isnan(sc_tot);
+            s_sc[v][warp] = ok ? sc_tot : -INFINITY;
+            s_id[v][warp] = ok ? succ.id : 0;
+            s_real[v][warp] = ok ? 1u : 0u;
         }
         __syncthreads();
 
@@ -10890,6 +10894,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
             for (int off = 8; off > 0; off >>= 1) q_max = fmaxf(q_max, __shfl_xor_sync(0xffffffffu, q_max, off));
             if (lane == 0) {
                 s_h1[v] = has_q ? (stoch ? (a_base + (0.98f - a_base) * q_max) : q_max) : 0.0f;
+                s_argmax_c[v] = has_q ? static_cast<int8_t>(argmax_lane) : static_cast<int8_t>(-1);
                 s_expanded[v] = 1;
             }
         }
@@ -10941,6 +10946,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
                         }
                         if (dup) continue;
                         const float sc_c = s_sc[v][c];
+                        if (isnan(sc_c)) continue;
                         if (cand_c < 0 || qc > cand_q ||
                             (qc == cand_q && (sc_c > cand_sc || (sc_c == cand_sc && tid_c < cand_id)))) {
                             cand_c = c;
@@ -10968,18 +10974,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
                 int chosen_c = best_c;
                 if (best_is_prim) {
                     if (!stoch) {
-                        float bs = -INFINITY;
-                        int32_t bid = 0x7fffffff;
-                        for (int c = 0; c < 16; ++c) {
-                            if (!s_real[best_v][c]) continue;
-                            const float sc_c = s_sc[best_v][c];
-                            const int32_t id_c = s_id[best_v][c];
-                            if (chosen_c < 0 || sc_c > bs || (sc_c == bs && id_c < bid)) {
-                                chosen_c = c;
-                                bs = sc_c;
-                                bid = id_c;
-                            }
-                        }
+                        chosen_c = static_cast<int>(s_argmax_c[best_v]);
                     } else {
                         const uint4 r4 = philox4x32_10(
                             make_uint4(static_cast<uint32_t>(best_v), st.step_idx, 0xDF72EEu, 0u),
@@ -11079,7 +11074,7 @@ __global__ void __launch_bounds__(32) k_verify_tree_greedy(
                 }
             }
         }
-        if (next_node >= 0 && acc + 1 < kTreeMaxNodes) {
+        if (next_node > cur && next_node < kTreeMaxNodes && acc + 1 < kTreeMaxNodes) {
             out->emit_tokens[acc] = target_tok;
             ++acc;
             out->path_nodes[acc] = next_node;
@@ -11255,7 +11250,10 @@ __global__ void __launch_bounds__(256) k_verify_tree_leviathan_s2(
                 return;
             }
             if (idx_s >= 0 && p_s > 0.0) {
-                const double rem = 1.0 - p_s;
+                double rem = 0.0;
+                for (int j = 0; j < n_keep; ++j) {
+                    if (j != idx_s) rem += s_pcur[j];
+                }
                 if (rem > 1e-12) {
                     const double inv_rem = 1.0 / rem;
                     s_pcur[idx_s] = 0.0;
@@ -11352,6 +11350,7 @@ __global__ void __launch_bounds__(256) k_compact_tree_kv(
 
     auto resolve_slot = [&](int abs_p) -> int64_t {
         if (desc.is_paged_global != 0u) {
+            if (abs_p < 0 || d_page_tables == nullptr || page_size <= 0) return -1;
             const int p_idx = (page_size == 64) ? (abs_p >> 6) : (abs_p / page_size);
             const int p_off = (page_size == 64) ? (abs_p & 63) : (abs_p - p_idx * page_size);
             if (p_idx < 0 || p_idx >= max_pages_per_slot) return -1;
@@ -11385,24 +11384,39 @@ __global__ void __launch_bounds__(256) k_compact_tree_kv(
     }
 }
 
-// In-place float4 compaction of DFlash-2 target taps [0..15, row_floats] along winning tree path.
-// Grid: (((row_floats >> 2) + 255) / 256), Block: 256 (0 spills, disjoint column indices -> zero cross-CTA races).
+// In-place compaction of DFlash-2 target taps [0..15, row_floats] along winning tree path.
+// Uses float4 when 16B-aligned & divisible by 4, else safe scalar float grid-stride fallback.
 __global__ void __launch_bounds__(256) k_compact_tree_taps(
     float* __restrict__ taps,
     const DflashTreeVerifyOut* __restrict__ vout,
     int row_floats) {
-    if (vout->needs_compact == 0) return;
+    if (vout->needs_compact == 0 || taps == nullptr || row_floats <= 0) return;
     const int L = vout->accepted + 1;
     if (L <= 1) return;
-    const int n4 = row_floats >> 2;
-    const int c4 = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (c4 >= n4) return;
-    float4* t4 = reinterpret_cast<float4*>(taps);
-    for (int i = 1; i < L && i < kTreeMaxNodes; ++i) {
-        const int src_node = vout->path_nodes[i];
-        if (src_node != i && src_node > i && src_node < kTreeMaxNodes) {
-            t4[static_cast<size_t>(i) * static_cast<size_t>(n4) + static_cast<size_t>(c4)] =
-                t4[static_cast<size_t>(src_node) * static_cast<size_t>(n4) + static_cast<size_t>(c4)];
+    const int gtid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int gstride = static_cast<int>(gridDim.x) * 256;
+    const bool a4 = ((row_floats & 3) == 0) && ((reinterpret_cast<uintptr_t>(taps) & 15u) == 0u);
+    if (a4) {
+        const int n4 = row_floats >> 2;
+        float4* t4 = reinterpret_cast<float4*>(taps);
+        for (int c4 = gtid; c4 < n4; c4 += gstride) {
+            for (int i = 1; i < L && i < kTreeMaxNodes; ++i) {
+                const int src_node = vout->path_nodes[i];
+                if (src_node != i && src_node > i && src_node < kTreeMaxNodes) {
+                    t4[static_cast<size_t>(i) * static_cast<size_t>(n4) + static_cast<size_t>(c4)] =
+                        t4[static_cast<size_t>(src_node) * static_cast<size_t>(n4) + static_cast<size_t>(c4)];
+                }
+            }
+        }
+    } else {
+        for (int c = gtid; c < row_floats; c += gstride) {
+            for (int i = 1; i < L && i < kTreeMaxNodes; ++i) {
+                const int src_node = vout->path_nodes[i];
+                if (src_node != i && src_node > i && src_node < kTreeMaxNodes) {
+                    taps[static_cast<size_t>(i) * static_cast<size_t>(row_floats) + static_cast<size_t>(c)] =
+                        taps[static_cast<size_t>(src_node) * static_cast<size_t>(row_floats) + static_cast<size_t>(c)];
+                }
+            }
         }
     }
 }

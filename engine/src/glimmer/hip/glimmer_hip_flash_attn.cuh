@@ -481,8 +481,9 @@ __global__ void __launch_bounds__(128) k_hip_flash_split_gqa16_wmma(
     const int sp = static_cast<int>(blockIdx.z);
     const int sp_stride = (split_stride > 0) ? split_stride : num_splits;
 
+    const bool has_tree = (d_tree_mask != nullptr || d_tree_depth != nullptr);
     const int min_k_block = (sw_win > 0)
-        ? max(0, ((d_tree_mask != nullptr) ? pos0 : (pos0 + row_base)) - sw_win + 1)
+        ? max(0, (has_tree ? pos0 : (pos0 + row_base)) - sw_win + 1)
         : 0;
     const int max_k_block = pos0 + min(T - 1, row_base + Q_WAVES - 1);
     const int n_pos_tile = max(0, max_k_block - min_k_block + 1);
@@ -901,7 +902,8 @@ __global__ void __launch_bounds__(128) k_hip_paged_flash_split_gqa16_wmma(
         return;
     }
 
-    const int tree_pos0 = (d_tree_mask != nullptr) ? (pos0 - row0) : pos0;
+    const bool has_tree   = (d_tree_mask != nullptr || d_tree_depth != nullptr);
+    const int tree_pos0   = has_tree ? (pos0 - row0) : pos0;
     const int min_k_block = (sw_win > 0) ? max(0, tree_pos0 - sw_win + 1) : 0;
     const int max_k_block = pos0 + glen - 1;
     const int n_pos_tile  = max(0, max_k_block - min_k_block + 1);
@@ -1135,7 +1137,8 @@ __global__ void __launch_bounds__(512) k_hip_paged_flash_split_gqa16_wmma_w16(
         return;
     }
 
-    const int tree_pos0 = (d_tree_mask != nullptr) ? (pos0 - row0) : pos0;
+    const bool has_tree   = (d_tree_mask != nullptr || d_tree_depth != nullptr);
+    const int tree_pos0   = has_tree ? (pos0 - row0) : pos0;
     const int min_k_block = (sw_win > 0) ? max(0, tree_pos0 - sw_win + 1) : 0;
     const int max_k_block = pos0 + glen - 1;
     const int n_pos_tile  = max(0, max_k_block - min_k_block + 1);
@@ -2361,6 +2364,10 @@ inline bool launch_paged_flash_split_wmma(
         (swa_cap <= 0 && (page_size <= 0 || max_pages_per_slot <= 0))) {
         return false;
     }
+    if ((d_tree_mask != nullptr || d_tree_depth != nullptr) &&
+        (max_group_len > 16 || n_groups * max_group_len > 16 || (sw_win > 0 && sw_win < 16))) {
+        return false;
+    }
     const int sw_mask = (swa_cap <= 0) ? -1 : (((swa_cap & (swa_cap - 1)) == 0) ? (swa_cap - 1) : 0);
     if (swa_cap > 0) {
         return detail::dispatch_paged_split_wmma_impl<true>(
@@ -2505,6 +2512,10 @@ inline bool launch_flash_split_wmma(
     if (!strata::glimmer::hip_wmma::device_has_wmma() ||
         head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 ||
         T < 2 || num_splits <= 0) {
+        return false;
+    }
+    if ((d_tree_mask != nullptr || d_tree_depth != nullptr) &&
+        (T > 16 || (sw_win > 0 && sw_win < 16))) {
         return false;
     }
     const int sw_mask = (kv_cap <= 0) ? -1 : (((kv_cap & (kv_cap - 1)) == 0) ? (kv_cap - 1) : 0);
