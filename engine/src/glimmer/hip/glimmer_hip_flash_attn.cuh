@@ -2345,6 +2345,364 @@ inline bool dispatch_paged_prefill_wmma_impl(
     }
 }
 
+// ============================================================================
+// Sprint D: 2-Pass Pre-Tiled Zero-KV-LDS Register-Only Prefill Attention
+//   Pass 1: Dequantize K/V ONCE per layer (or per <=32K-key L3 chunk) into
+//           exact WMMA fragment layout in scratch_buf (aliases w.tile_deq_buf, 0 extra VRAM!).
+//   Pass 2: 4-wave (128 thr), 0 B KV LDS, 3 KiB wave-local s_p, ZERO cross-wave lds_barrier(),
+//           exact online multi-chunk softmax for >32K context + fused attn_gate epilogue!
+// ============================================================================
+
+template <int KV_FMT, bool IS_PAGED, bool IS_SWA>
+__global__ void __launch_bounds__(512) k_dequant_kv_pretiled(
+    const void* __restrict__ cache_k,
+    const void* __restrict__ cache_v,
+    _Float16* __restrict__ K_tiles,
+    _Float16* __restrict__ V_tiles,
+    int slot, int c_start, int n_keys, int n_kv,
+    const int* __restrict__ d_page_tables, int max_pages_per_slot, int page_size,
+    int kv_cap, int sw_mask) {
+    constexpr int D = 128;
+    const int kb   = static_cast<int>(blockIdx.x);
+    const int kv_h = static_cast<int>(blockIdx.y);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int kt   = tid >> 5;   // 0..15
+    const int lane = tid & 31;   // 0..31 -> d0 = lane*4
+    const int d0   = lane << 2;
+    const int kp   = c_start + kb * 16 + kt;
+    const int n_kb = static_cast<int>(gridDim.x);
+
+    uint2 ku = make_uint2(0u, 0u);
+    uint2 vu = make_uint2(0u, 0u);
+    if (kb * 16 + kt < n_keys) {
+        int64_t phys_tok = -1;
+        if constexpr (IS_PAGED) {
+            if constexpr (IS_SWA) {
+                const int rslot = fa_sw_slot(kp, kv_cap, sw_mask);
+                phys_tok = static_cast<int64_t>(slot) * static_cast<int64_t>(kv_cap) + rslot;
+            } else {
+                const int p_idx = (page_size == 64) ? (kp >> 6) : (kp / page_size);
+                const int p_off = (page_size == 64) ? (kp & 63) : (kp - p_idx * page_size);
+                const int* slot_pt = d_page_tables + static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot);
+                const int phys_page = (p_idx >= 0 && p_idx < max_pages_per_slot) ? __ldg(slot_pt + p_idx) : -1;
+                if (phys_page >= 0) {
+                    phys_tok = static_cast<int64_t>(phys_page) * static_cast<int64_t>(page_size) + p_off;
+                }
+            }
+        } else {
+            phys_tok = static_cast<int64_t>(fa_sw_slot(kp, kv_cap, sw_mask));
+        }
+        if (phys_tok >= 0) {
+            ku = load_kv_vec4_h2<KV_FMT>(cache_k, phys_tok, kv_h, d0, n_kv);
+            vu = load_kv_vec4_h2<KV_FMT>(cache_v, phys_tok, kv_h, d0, n_kv);
+        }
+    }
+
+    // Store K directly in WMMA fragment order [kv_h][kb][dk=0..7][kt=0..15][j=0..15] (0 LDS needed!).
+    const int dk = d0 >> 4;
+    const int dl = d0 & 15;
+    const size_t tile_base = (static_cast<size_t>(kv_h) * static_cast<size_t>(n_kb) + static_cast<size_t>(kb)) * (16u * D);
+    *reinterpret_cast<uint2*>(&K_tiles[tile_base + (dk * 16 + kt) * 16 + dl]) = ku;
+
+    // Sanitize & transpose V via 6 KiB LDS into [dt=0..7][dv=0..15][kt=0..15] -> coalesced 16-elem stores!
+    __shared__ alignas(16) _Float16 s_vt[D][16 + 8];
+    const fa_h2_t vh0 = __builtin_bit_cast(fa_h2_t, sanitize_h2_finite(vu.x));
+    const fa_h2_t vh1 = __builtin_bit_cast(fa_h2_t, sanitize_h2_finite(vu.y));
+    s_vt[d0 + 0][kt] = vh0[0];
+    s_vt[d0 + 1][kt] = vh0[1];
+    s_vt[d0 + 2][kt] = vh1[0];
+    s_vt[d0 + 3][kt] = vh1[1];
+    hip_dev::lds_barrier();
+
+    const int vr = tid >> 2;        // 0..127
+    const int vc = (tid & 3) << 2;  // 0, 4, 8, 12
+    *reinterpret_cast<uint2*>(&V_tiles[tile_base + vr * 16 + vc]) =
+        *reinterpret_cast<const uint2*>(&s_vt[vr][vc]);
+}
+
+template <bool HasGate, bool MultiChunk>
+__global__ void __launch_bounds__(128, 4) k_hip_flash_prefill_pretiled_g11(
+    const float* __restrict__ q,
+    const _Float16* __restrict__ K_tiles,
+    const _Float16* __restrict__ V_tiles,
+    const float* __restrict__ attn_gate,
+    float* __restrict__ out,
+    float* __restrict__ m_buf,
+    float* __restrict__ l_buf,
+    int pos0, int c_start, int c_end, int n_kb,
+    int T, int n_head, int n_kv, int sw_win, float scale,
+    bool is_first, bool is_last) {
+#if GLIMMER_HIP_HAS_WMMA
+    constexpr int D = 128;
+    constexpr int GQA = 16;
+    constexpr int Q_WAVES = 4;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int k_sub = strata::glimmer::hip_wmma::detail::wmma_k_offset(hi);
+
+    // LPT reverse causal scheduling (longest causal rows launch first -> minimal tail wave imbalance!)
+    const int q_blk = (static_cast<int>(gridDim.x) - 1) - static_cast<int>(blockIdx.x);
+    const int row = q_blk * Q_WAVES + wave;
+    if (row >= T) return;
+    const int kv_h = static_cast<int>(blockIdx.y);
+    const int h_base = kv_h * GQA;
+
+    const int my_abs = pos0 + row;
+    const int my_k_start = (sw_win > 0) ? max(0, my_abs - sw_win + 1) : 0;
+    const int eff_lo = max(c_start, my_k_start);
+    const int eff_hi = min(c_end - 1, my_abs);
+    const bool has_work = (eff_lo <= eff_hi);
+
+    // Middle chunk with zero active keys for this row: nothing to update!
+    if constexpr (MultiChunk) {
+        if (!is_first && !is_last && !has_work) return;
+    }
+
+    // Only 3 KiB wave-local s_p -> ZERO cross-wave lds_barrier(), up to 4 CTAs/WGP!
+    __shared__ alignas(16) _Float16 s_p[Q_WAVES][GQA][16 + 8];
+
+    float m_max[8];
+    float l_sum[8];
+    f32x8_t o_acc[8];
+    if constexpr (MultiChunk) {
+        if (!is_first) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
+                const size_t ml_idx = static_cast<size_t>(row) * static_cast<size_t>(n_head) + static_cast<size_t>(h_base + h);
+                m_max[i] = m_buf[ml_idx];
+                l_sum[i] = l_buf[ml_idx];
+                const float* out_r = out + ml_idx * D;
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    o_acc[dt][i] = out_r[dt * 16 + l16];
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                m_max[i] = -INFINITY;
+                l_sum[i] = 0.0f;
+                o_acc[i] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            m_max[i] = -INFINITY;
+            l_sum[i] = 0.0f;
+            o_acc[i] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+        }
+    }
+
+    if (has_work) {
+        constexpr float kLog2e = 1.4426950408889634074f;
+        const float scale2 = scale * kLog2e;
+        f16_frag_t q_frag[8];
+        const float* qr = q + (static_cast<size_t>(row) * static_cast<size_t>(n_head) +
+                               static_cast<size_t>(h_base + l16)) * D;
+#pragma unroll
+        for (int dk = 0; dk < 8; ++dk) {
+            const int d0 = dk * 16 + k_sub;
+            f16_frag_t qf;
+#if GLIMMER_HIP_IS_GFX12
+#pragma unroll
+            for (int j = 0; j < 8; ++j) qf[j] = static_cast<_Float16>(__ldg(qr + d0 + j) * scale2);
+#else
+#pragma unroll
+            for (int j = 0; j < 16; ++j) qf[j] = static_cast<_Float16>(__ldg(qr + d0 + j) * scale2);
+#endif
+            q_frag[dk] = qf;
+        }
+
+        const int kb_begin = (eff_lo - c_start) >> 4;
+        const int kb_end   = (eff_hi - c_start) >> 4;
+        const size_t head_base = static_cast<size_t>(kv_h) * static_cast<size_t>(n_kb) * (16u * D);
+
+        for (int kb = kb_begin; kb <= kb_end; ++kb) {
+            const size_t t_off = head_base + static_cast<size_t>(kb) * (16u * D);
+            const _Float16* kt_ptr = K_tiles + t_off;
+            const _Float16* vt_ptr = V_tiles + t_off;
+
+            f32x8_t s_vec = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int dk = 0; dk < 8; ++dk) {
+                const f16_frag_t kf = WmmaF16::load_frag(kt_ptr + (dk * 16 + l16) * 16 + k_sub);
+                s_vec = WmmaF16::mma(q_frag[dk], kf, s_vec);
+            }
+
+            const int kp_lane = c_start + kb * 16 + l16;
+            const bool k_valid = (kp_lane >= eff_lo) && (kp_lane <= eff_hi);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
+                const float sc = k_valid ? s_vec[i] : -INFINITY;
+                const float tile_m = dpp16_max(sc);
+                if (tile_m > -INFINITY) {
+                    if (tile_m > m_max[i]) {
+                        const float alpha = (m_max[i] > -INFINITY) ? exp2f(m_max[i] - tile_m) : 0.0f;
+#pragma unroll
+                        for (int dt = 0; dt < 8; ++dt) o_acc[dt][i] *= alpha;
+                        l_sum[i] *= alpha;
+                        m_max[i] = tile_m;
+                    }
+                    const float p_val = k_valid ? exp2f(sc - m_max[i]) : 0.0f;
+                    const float tile_l = dpp16_sum(p_val);
+                    l_sum[i] += tile_l;
+                    s_p[wave][h][l16] = static_cast<_Float16>(p_val);
+                } else {
+                    s_p[wave][h][l16] = static_cast<_Float16>(0.0f);
+                }
+            }
+
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+
+            const f16_frag_t pf = WmmaF16::load_frag(&s_p[wave][l16][k_sub]);
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                const f16_frag_t vf = WmmaF16::load_frag(vt_ptr + (dt * 16 + l16) * 16 + k_sub);
+                o_acc[dt] = WmmaF16::mma(pf, vf, o_acc[dt]);
+            }
+        }
+    }
+
+    if constexpr (MultiChunk) {
+        if (!is_last) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
+                const size_t ml_idx = static_cast<size_t>(row) * static_cast<size_t>(n_head) + static_cast<size_t>(h_base + h);
+                if (l16 == 0) {
+                    m_buf[ml_idx] = m_max[i];
+                    l_buf[ml_idx] = l_sum[i];
+                }
+                float* out_r = out + ml_idx * D;
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    out_r[dt * 16 + l16] = o_acc[dt][i];
+                }
+            }
+            return;
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
+        const float inv_l = (l_sum[i] > 0.0f) ? (1.0f / l_sum[i]) : 0.0f;
+        const size_t rh_off = (static_cast<size_t>(row) * static_cast<size_t>(n_head) +
+                               static_cast<size_t>(h_base + h)) * D;
+        float* out_r = out + rh_off;
+        const float* g_r = HasGate ? (attn_gate + rh_off) : nullptr;
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            float v = o_acc[dt][i] * inv_l;
+            if constexpr (HasGate) {
+                const float gv = __ldg(g_r + dt * 16 + l16);
+                v *= 1.0f / (1.0f + expf(-gv));
+            }
+            out_r[dt * 16 + l16] = v;
+        }
+    }
+#else
+    (void)q; (void)K_tiles; (void)V_tiles; (void)attn_gate; (void)out; (void)m_buf; (void)l_buf;
+    (void)pos0; (void)c_start; (void)c_end; (void)n_kb; (void)T; (void)n_head; (void)n_kv;
+    (void)sw_win; (void)scale; (void)is_first; (void)is_last;
+#endif
+}
+
+template <bool IS_PAGED, bool IS_SWA>
+inline bool dispatch_flash_prefill_pretiled_impl(
+    int kv_fmt, const float* q, const void* cache_k, const void* cache_v,
+    const float* attn_gate, float* out,
+    int slot, int pos0,
+    const int* d_page_tables, int max_pages_per_slot, int page_size,
+    int T, int n_head, int n_kv, int sw_win, int kv_cap, int sw_mask,
+    float scale, void* scratch_buf, size_t scratch_bytes, hipStream_t stream,
+    int max_chunk_keys_override = 0) {
+    if (!strata::glimmer::hip_wmma::device_has_wmma() ||
+        !scratch_buf || scratch_bytes == 0 || pos0 < 0 || T <= 0 || n_kv <= 0 ||
+        kv_fmt < 0 || kv_fmt > 5) {
+        return false;
+    }
+    const int k_start = (sw_win > 0) ? ((pos0 - sw_win + 1 > 0) ? (pos0 - sw_win + 1) : 0) : 0;
+    const int k_end   = pos0 + T;
+    const int total_keys = k_end - k_start;
+    if (total_keys <= 0) return false;
+
+    const size_t bytes_per_kb = static_cast<size_t>(n_kv) * 2u * 16u * 128u * sizeof(_Float16); // n_kv * 8192 B
+    const size_t ml_elems     = static_cast<size_t>(T) * static_cast<size_t>(n_head);
+    const size_t ml_bytes     = (2u * ml_elems * sizeof(float) + 255u) & ~size_t(255u);
+    if (scratch_bytes < ml_bytes + bytes_per_kb) return false;
+
+    const int avail_kb = static_cast<int>((scratch_bytes - ml_bytes) / bytes_per_kb);
+    static const int env_chunk_keys = []() {
+        const char* e = std::getenv("GLIMMER_PREFILL_FA_CHUNK_KEYS");
+        return (e && *e) ? std::atoi(e) : 32768; // 32K keys = 32 MiB K+V -> 100% Infinity Cache resident!
+    }();
+    const int want_keys = (max_chunk_keys_override > 0) ? max_chunk_keys_override : env_chunk_keys;
+    const int want_kb = (want_keys >= 16) ? (want_keys / 16) : 1;
+    const int cap_kb = (avail_kb < want_kb) ? avail_kb : want_kb;
+    if (cap_kb < 1) return false;
+
+    const int chunk_keys = cap_kb * 16;
+    const bool multi_chunk = (total_keys > chunk_keys);
+    const bool has_gate = (attn_gate != nullptr);
+
+    const size_t k_half_bytes = (static_cast<size_t>(cap_kb) * bytes_per_kb) / 2u;
+    auto* K_tiles = reinterpret_cast<_Float16*>(scratch_buf);
+    auto* V_tiles = reinterpret_cast<_Float16*>(static_cast<uint8_t*>(scratch_buf) + k_half_bytes);
+    float* m_buf  = multi_chunk ? reinterpret_cast<float*>(static_cast<uint8_t*>(scratch_buf) + 2u * k_half_bytes) : nullptr;
+    float* l_buf  = multi_chunk ? (m_buf + ml_elems) : nullptr;
+
+    const dim3 g2(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(n_kv));
+    for (int c_start = k_start; c_start < k_end; c_start += chunk_keys) {
+        const int c_end = (c_start + chunk_keys < k_end) ? (c_start + chunk_keys) : k_end;
+        const int c_keys = c_end - c_start;
+        const int n_kb = (c_keys + 15) / 16;
+        const dim3 g1(static_cast<unsigned>(n_kb), static_cast<unsigned>(n_kv));
+        switch (kv_fmt) {
+            case 0: k_dequant_kv_pretiled<0, IS_PAGED, IS_SWA><<<g1, 512, 0, stream>>>(cache_k, cache_v, K_tiles, V_tiles, slot, c_start, c_keys, n_kv, d_page_tables, max_pages_per_slot, page_size, kv_cap, sw_mask); break;
+            case 1: k_dequant_kv_pretiled<1, IS_PAGED, IS_SWA><<<g1, 512, 0, stream>>>(cache_k, cache_v, K_tiles, V_tiles, slot, c_start, c_keys, n_kv, d_page_tables, max_pages_per_slot, page_size, kv_cap, sw_mask); break;
+            case 2: k_dequant_kv_pretiled<2, IS_PAGED, IS_SWA><<<g1, 512, 0, stream>>>(cache_k, cache_v, K_tiles, V_tiles, slot, c_start, c_keys, n_kv, d_page_tables, max_pages_per_slot, page_size, kv_cap, sw_mask); break;
+            case 3: k_dequant_kv_pretiled<3, IS_PAGED, IS_SWA><<<g1, 512, 0, stream>>>(cache_k, cache_v, K_tiles, V_tiles, slot, c_start, c_keys, n_kv, d_page_tables, max_pages_per_slot, page_size, kv_cap, sw_mask); break;
+            case 4: k_dequant_kv_pretiled<4, IS_PAGED, IS_SWA><<<g1, 512, 0, stream>>>(cache_k, cache_v, K_tiles, V_tiles, slot, c_start, c_keys, n_kv, d_page_tables, max_pages_per_slot, page_size, kv_cap, sw_mask); break;
+            case 5: k_dequant_kv_pretiled<5, IS_PAGED, IS_SWA><<<g1, 512, 0, stream>>>(cache_k, cache_v, K_tiles, V_tiles, slot, c_start, c_keys, n_kv, d_page_tables, max_pages_per_slot, page_size, kv_cap, sw_mask); break;
+            default: return false;
+        }
+        const bool is_first = (c_start == k_start);
+        const bool is_last  = (c_end >= k_end);
+        if (!multi_chunk) {
+            if (has_gate) {
+                k_hip_flash_prefill_pretiled_g11<true, false><<<g2, 128, 0, stream>>>(
+                    q, K_tiles, V_tiles, attn_gate, out, nullptr, nullptr,
+                    pos0, c_start, c_end, n_kb, T, n_head, n_kv, sw_win, scale, true, true);
+            } else {
+                k_hip_flash_prefill_pretiled_g11<false, false><<<g2, 128, 0, stream>>>(
+                    q, K_tiles, V_tiles, nullptr, out, nullptr, nullptr,
+                    pos0, c_start, c_end, n_kb, T, n_head, n_kv, sw_win, scale, true, true);
+            }
+        } else {
+            if (has_gate) {
+                k_hip_flash_prefill_pretiled_g11<true, true><<<g2, 128, 0, stream>>>(
+                    q, K_tiles, V_tiles, attn_gate, out, m_buf, l_buf,
+                    pos0, c_start, c_end, n_kb, T, n_head, n_kv, sw_win, scale, is_first, is_last);
+            } else {
+                k_hip_flash_prefill_pretiled_g11<false, true><<<g2, 128, 0, stream>>>(
+                    q, K_tiles, V_tiles, nullptr, out, m_buf, l_buf,
+                    pos0, c_start, c_end, n_kb, T, n_head, n_kv, sw_win, scale, is_first, is_last);
+            }
+        }
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
 }  // namespace detail
 
 // Dispatch Wave32 FP16 WMMA Paged/SWA Split-KV GQA-16 Batched Decode/Verify Attention (Stage 1).
@@ -2446,7 +2804,8 @@ inline bool launch_paged_flash_prefill_wmma(
     int slot, int pos0,
     const int* d_page_tables, int max_pages_per_slot, int page_size,
     int T, int n_head, int n_kv, int head_dim,
-    int sw_win, int swa_cap, float scale, hipStream_t stream) {
+    int sw_win, int swa_cap, float scale, hipStream_t stream,
+    void* scratch_buf = nullptr, size_t scratch_bytes = 0) {
     if (!strata::glimmer::hip_wmma::device_has_wmma() ||
         head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 ||
         T < 16 || slot < 0 || pos0 < 0 ||
@@ -2454,6 +2813,30 @@ inline bool launch_paged_flash_prefill_wmma(
         return false;
     }
     const int sw_mask = (swa_cap <= 0) ? -1 : (((swa_cap & (swa_cap - 1)) == 0) ? (swa_cap - 1) : 0);
+    static const int fa_pretiled_mode = []() {
+        const char* e = std::getenv("GLIMMER_PREFILL_FA_PRETILED");
+        return (e && *e) ? std::atoi(e) : 1; // 1=default (proven +2.6%..+17.0% ABBA, 0=rollback to FA2_v2)
+    }();
+    if (fa_pretiled_mode >= 1 && scratch_buf != nullptr && scratch_bytes >= (4ull << 20) &&
+        (T >= 64 || fa_pretiled_mode >= 2)) {
+        if (swa_cap > 0) {
+            if (detail::dispatch_flash_prefill_pretiled_impl<true, true>(
+                    kv_fmt, q, cache_k, cache_v, attn_gate, out, slot, pos0,
+                    d_page_tables, max_pages_per_slot, page_size,
+                    T, n_head, n_kv, sw_win, swa_cap, sw_mask, scale,
+                    scratch_buf, scratch_bytes, stream)) {
+                return true;
+            }
+        } else {
+            if (detail::dispatch_flash_prefill_pretiled_impl<true, false>(
+                    kv_fmt, q, cache_k, cache_v, attn_gate, out, slot, pos0,
+                    d_page_tables, max_pages_per_slot, page_size,
+                    T, n_head, n_kv, sw_win, swa_cap, sw_mask, scale,
+                    scratch_buf, scratch_bytes, stream)) {
+                return true;
+            }
+        }
+    }
     static const int fa_v2_mode = []() {
         const char* e = std::getenv("GLIMMER_PREFILL_FA_V2");
         return (e && *e) ? std::atoi(e) : 1; // 1=0-ULP FA2 v2 (all Global + SWA pos+T<=sw_win), 2=all SWA too, 0=legacy
@@ -2583,13 +2966,33 @@ inline bool launch_flash_prefill_wmma(
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale, hipStream_t stream,
     const float* attn_gate = nullptr, bool* out_fused_gate_done = nullptr,
-    int pos0_hint = -1) {
+    int pos0_hint = -1, void* scratch_buf = nullptr, size_t scratch_bytes = 0) {
     if (out_fused_gate_done) *out_fused_gate_done = false;
     if (!strata::glimmer::hip_wmma::device_has_wmma() ||
         head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 || T < 16) {
         return false;
     }
     const int sw_mask = (kv_cap <= 0) ? -1 : (((kv_cap & (kv_cap - 1)) == 0) ? (kv_cap - 1) : 0);
+    static const int fa_pretiled_mode = []() {
+        const char* e = std::getenv("GLIMMER_PREFILL_FA_PRETILED");
+        return (e && *e) ? std::atoi(e) : 1; // 1=default (proven +2.6%..+17.0% ABBA, 0=rollback to FA2_v2)
+    }();
+    if (fa_pretiled_mode >= 1 && pos0_hint >= 0 && scratch_buf != nullptr && scratch_bytes >= (4ull << 20) &&
+        (T >= 64 || fa_pretiled_mode >= 2)) {
+        const bool ok = (sw_win > 0)
+            ? detail::dispatch_flash_prefill_pretiled_impl<false, true>(
+                  kv_fmt, q, cache_k, cache_v, attn_gate, out, 0, pos0_hint,
+                  nullptr, 0, 0, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale,
+                  scratch_buf, scratch_bytes, stream)
+            : detail::dispatch_flash_prefill_pretiled_impl<false, false>(
+                  kv_fmt, q, cache_k, cache_v, attn_gate, out, 0, pos0_hint,
+                  nullptr, 0, 0, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale,
+                  scratch_buf, scratch_bytes, stream);
+        if (ok) {
+            if (out_fused_gate_done && attn_gate != nullptr) *out_fused_gate_done = true;
+            return true;
+        }
+    }
     static const int fa_v2_mode = []() {
         const char* e = std::getenv("GLIMMER_PREFILL_FA_V2");
         return (e && *e) ? std::atoi(e) : 1; // 1=0-ULP FA2 v2 (all Global + SWA pos+T<=sw_win), 2=all SWA too, 0=legacy

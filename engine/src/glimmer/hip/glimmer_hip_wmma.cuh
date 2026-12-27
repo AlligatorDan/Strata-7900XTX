@@ -3631,12 +3631,15 @@ __global__ void __launch_bounds__(256) k_hip_wmma_prefill_kq(
 
 // Upgraded 128x128 BK=32/64 GM=8 software-pipelined Dense BF16/FP16 WMMA GEMM (for dense weights & tiled fallback).
 // BK=32 uses 20 KiB LDS (up to 3 CTAs / 24 waves per 64 KiB RDNA3 CU + half the prefetch VGPRs of BK=64!).
-template <bool IsBF16, int BK_T = 32>
+// Optional FusedSwiGLUBF16 epilogue reads FP32 ffn_g[gm, gn], applies silu(g) * (alpha * acc), and writes BF16 directly!
+template <bool IsBF16, int BK_T = 32, bool FusedSwiGLUBF16 = false>
 __global__ void __launch_bounds__(256) k_hip_wmma_dense_128x128(
     const uint16_t* __restrict__ A,
     const uint16_t* __restrict__ B,
     float* __restrict__ C,
-    int M, int N, int K, int ldc, float alpha) {
+    int M, int N, int K, int ldc, float alpha,
+    const float* __restrict__ G_f32 = nullptr,
+    uint16_t* __restrict__ C_bf16 = nullptr) {
 #if GLIMMER_HIP_HAS_WMMA
     constexpr int BM = 128, BN = 128, BK = BK_T, LDK = BK + 8, GM = 8;
     __shared__ alignas(16) uint16_t sA[BM][LDK];
@@ -3747,14 +3750,22 @@ __global__ void __launch_bounds__(256) k_hip_wmma_dense_128x128(
                 for (int r = 0; r < 8; ++r) {
                     const int gm = m0 + 64 * wm + 16 * i + wmma_d_row(r, hi);
                     if (gm < M) {
-                        C[static_cast<size_t>(gm) * static_cast<size_t>(ldc) + gn] = alpha * acc[i][j][r];
+                        const size_t idx = static_cast<size_t>(gm) * static_cast<size_t>(ldc) + gn;
+                        const float val = alpha * acc[i][j][r];
+                        if constexpr (FusedSwiGLUBF16) {
+                            const float g = __ldg(G_f32 + idx);
+                            const float sw = (g / (1.0f + expf(-g))) * val;
+                            C_bf16[idx] = __bfloat16_as_ushort(__float2bfloat16_rn(sw));
+                        } else {
+                            C[idx] = val;
+                        }
                     }
                 }
             }
         }
     }
 #else
-    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)ldc; (void)alpha;
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)ldc; (void)alpha; (void)G_f32; (void)C_bf16;
 #endif
 }
 
@@ -4813,6 +4824,32 @@ inline bool gemm_bf16(
     } else {
         const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));
         detail::k_hip_dense_tiled_gemm<2><<<grid, 256, 0, stream>>>(A, B, C, M, N, K, ldc, alpha);
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
+inline bool gemm_bf16_fused_swiglu_bf16(
+    const __hip_bfloat16* A, const __hip_bfloat16* B,
+    const float* G_f32, __hip_bfloat16* C_bf16,
+    int M, int N, int K, int ldc, float alpha, hipStream_t stream) {
+    if (!A || !B || !G_f32 || !C_bf16 || M <= 0 || N <= 0 || K <= 0 ||
+        (K & 31) != 0 || !device_has_wmma()) {
+        return false;
+    }
+    const auto* a16 = reinterpret_cast<const uint16_t*>(A);
+    const auto* b16 = reinterpret_cast<const uint16_t*>(B);
+    auto* c16       = reinterpret_cast<uint16_t*>(C_bf16);
+    static const int dense_bk = []() {
+        const char* e = std::getenv("GLIMMER_DENSE_BK");
+        return (e && *e) ? std::atoi(e) : 32;
+    }();
+    const unsigned blocks = static_cast<unsigned>(((M + 127) / 128) * ((N + 127) / 128));
+    if (dense_bk == 64 && (K & 63) == 0) {
+        detail::k_hip_wmma_dense_128x128<true, 64, true><<<blocks, 256, 0, stream>>>(
+            a16, b16, nullptr, M, N, K, ldc, alpha, G_f32, c16);
+    } else {
+        detail::k_hip_wmma_dense_128x128<true, 32, true><<<blocks, 256, 0, stream>>>(
+            a16, b16, nullptr, M, N, K, ldc, alpha, G_f32, c16);
     }
     return hipGetLastError() == hipSuccess;
 }

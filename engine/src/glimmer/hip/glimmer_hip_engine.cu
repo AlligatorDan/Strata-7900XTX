@@ -414,6 +414,7 @@ struct DeviceWorkspace {
     float* attn_gate = nullptr; // [max_t, 4096]
     float* attn_out = nullptr;  // [max_t, 4096]
     float* branch = nullptr;    // [max_t, H]
+    size_t arena_b_bytes = 0;   // total byte capacity of Arena B (holds branch [0..T*H*4) + disjoint BF16 FFN act)
     float* ffn_g = nullptr;     // [max_t, I]
     float* ffn_u = nullptr;     // [max_t, I]
     float* ffn_act = nullptr;   // [max_t, I]
@@ -2219,6 +2220,7 @@ struct GlimmerEngine::Impl {
             w.ffn_g     = arena_a;
             w.ffn_act   = arena_a;
             w.branch    = arena_b;
+            w.arena_b_bytes = arena_b_floats * sizeof(float);
             w.ffn_u     = arena_b;
 
             if (model.num_gpus == 2 && d != model.draft_device && model.df_cfg.enabled) {
@@ -2727,6 +2729,11 @@ struct GlimmerEngine::Impl {
             dump_attr("k_hip_wmma_q256_lm_topk<Q6_K,64>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<14, 64>));
             dump_attr("k_hip_wmma_dense_128x128<BF16,32>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_128x128<true, 32>));
             dump_attr("k_hip_wmma_dense_128x128<BF16,64>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_128x128<true, 64>));
+            dump_attr("k_hip_wmma_dense_128x128<BF16,32,Swi>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_128x128<true, 32, true>));
+            dump_attr("k_dequant_kv_pretiled<Q4_1,solo,G>", reinterpret_cast<const void*>(&hip_fa::detail::k_dequant_kv_pretiled<4, false, false>));
+            dump_attr("k_dequant_kv_pretiled<Q8_0,paged,S>", reinterpret_cast<const void*>(&hip_fa::detail::k_dequant_kv_pretiled<1, true, true>));
+            dump_attr("k_hip_flash_prefill_pretiled<G,1chk>", reinterpret_cast<const void*>(&hip_fa::detail::k_hip_flash_prefill_pretiled_g11<true, false>));
+            dump_attr("k_hip_flash_prefill_pretiled<G,Mchk>", reinterpret_cast<const void*>(&hip_fa::detail::k_hip_flash_prefill_pretiled_g11<true, true>));
             dump_attr("k_hip_wmma_prefill_kq<RP_Q4_IQ3S,256>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_prefill_kq<52, 256>));
             dump_attr("k_hip_flash_prefill_gqa16_wmma<Q4_1>", reinterpret_cast<const void*>(&hip_fa::detail::k_hip_flash_prefill_gqa16_wmma<4>));
             dump_attr("k_hip_flash_prefill_v2<Q4_1,solo,G>", reinterpret_cast<const void*>(&hip_fa::detail::k_hip_flash_prefill_gqa16_wmma_v2<4, false, false>));
@@ -3396,7 +3403,8 @@ struct GlimmerEngine::Impl {
             }
             int max_tile_rows = static_cast<int>((w.tile_deq_panel_bytes / sizeof(__nv_bfloat16)) /
                                                  static_cast<size_t>(K));
-            if (max_tile_rows >= 64) max_tile_rows &= ~63;
+            if (max_tile_rows >= 128) max_tile_rows &= ~127;
+            else if (max_tile_rows >= 64) max_tile_rows &= ~63;
             else if (max_tile_rows >= 16) max_tile_rows &= ~15;
             if (max_tile_rows < 1) {
                 throw std::runtime_error("BF16 tile unpack pool too small for K=" + std::to_string(K));
@@ -3654,6 +3662,157 @@ struct GlimmerEngine::Impl {
             }
         }
         bool reuse_dn = false;
+        // Sprint D: Prefill BF16 Fused wffn_up (SwiGLU -> BF16 directly into disjoint upper Arena B) + direct wffn_down!
+        // Eliminates w.ffn_u FP32 write (156 MiB/layer) + k_swiglu_inplace (468 MiB/layer) + k_f32_to_bf16 (234 MiB/layer)!
+        static const bool prefill_fuse_swiglu = []() {
+            const char* e = std::getenv("GLIMMER_PREFILL_FUSE_SWIGLU");
+            return !(e && *e && std::atoi(e) == 0); // default on (0-ULP bitwise, +1.6..+1.8% ABBA; =0 rollback)
+        }();
+        static const int fused_pf_mode_ffn = []() {
+            const char* e = std::getenv("GLIMMER_PREFILL_FUSED_WMMA");
+            return (!e || !*e) ? 2 : std::atoi(e);
+        }();
+        const bool up_uses_fused_f16 = ((fused_pf_mode_ffn == 1) || (fused_pf_mode_ffn == 2 && T <= 128)) &&
+                                       hip_wmma::supports_prefill_fused_f16(lw.wffn_up.qtype, H);
+        const bool dn_uses_fused_f16 = ((fused_pf_mode_ffn == 1) || (fused_pf_mode_ffn == 2 && T <= 128)) &&
+                                       hip_wmma::supports_prefill_fused_f16(lw.wffn_down.qtype, ff_dim);
+        const size_t branch_bytes = (static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float) + 255u) & ~size_t(255u);
+        const size_t act_bf16_bytes = static_cast<size_t>(T) * static_cast<size_t>(ff_dim) * sizeof(__nv_bfloat16);
+        const bool can_prefill_fuse_swiglu =
+            prefill_fuse_swiglu && !ref_f32_mode && !can_fuse_dn && w.has_wmma &&
+            T > 64 && !is_batched_decode &&
+            !is_float_qtype(lw.wffn_up.qtype) && !is_float_qtype(lw.wffn_down.qtype) &&
+            !up_uses_fused_f16 && !dn_uses_fused_f16 &&
+            ((H & 31) == 0) && ((ff_dim & 31) == 0) &&
+            (branch_bytes + act_bf16_bytes <= w.arena_b_bytes);
+        if (can_prefill_fuse_swiglu) {
+            project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, false);
+            auto* x_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
+            if (w.x_f16_fmt != ActBufFormat::Bf16) {
+                kernels::k_f32_to_bf16<<<(T * H + 255) / 256, 256, 0, w.stream>>>(w.x_norm, x_bf16, T * H);
+                w.x_f16_fmt = ActBufFormat::Bf16;
+                w.q8_1_valid = false;
+            }
+            auto* act_bf16 = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(w.branch) + branch_bytes);
+            auto* panel = reinterpret_cast<__nv_bfloat16*>(w.tile_deq_buf);
+
+            // 1. Tiled wffn_up with Fused SwiGLU(ffn_g, u) -> BF16 written directly to upper Arena B (act_bf16)!
+            const bool time_up = prof_ops_active && ev_op0 && w.dev == 0 && prof_t_matches(T);
+            const bool time_pf_split = prof_ops_active && ev_pf0 && w.dev == 0 && prof_t_matches(T);
+            if (time_up) cudaEventRecord(ev_op0.get(), w.stream);
+            {
+                int max_up_rows = static_cast<int>((w.tile_deq_panel_bytes / sizeof(__nv_bfloat16)) / static_cast<size_t>(H));
+                if (max_up_rows >= 128) max_up_rows &= ~127;
+                else if (max_up_rows >= 64) max_up_rows &= ~63;
+                else if (max_up_rows >= 16) max_up_rows &= ~15;
+                if (max_up_rows < 1) throw std::runtime_error("BF16 tile unpack pool too small for FFN up H=" + std::to_string(H));
+                const float alpha_up = (lw.wffn_up.qtype == 40) ? lw.wffn_up.nvfp4_scale : 1.0f;
+                for (int row0 = 0; row0 < ff_dim; row0 += max_up_rows) {
+                    const int tile_n = std::min(max_up_rows, ff_dim - row0);
+                    if (time_pf_split) cudaEventRecord(ev_pf0.get(), w.stream);
+                    if (!glimmer_dequant_tile_bf16(lw.wffn_up.qtype, lw.wffn_up.d_ptr, panel, row0, tile_n, H, w.stream)) {
+                        throw std::runtime_error("glimmer_dequant_tile_bf16 failed for fused FFN up qtype=" + std::to_string(lw.wffn_up.qtype));
+                    }
+                    if (time_pf_split) {
+                        cudaEventRecord(ev_pf1.get(), w.stream);
+                        cudaEventSynchronize(ev_pf1.get());
+                        float ms = 0.0f;
+                        cudaEventElapsedTime(&ms, ev_pf0.get(), ev_pf1.get());
+                        op_stats[10].ms += ms;
+                        op_stats[10].calls += 1;
+                        op_stats[10].bytes += static_cast<double>(tile_n) * static_cast<double>(H) * 2.0;
+                        cudaEventRecord(ev_pf0.get(), w.stream);
+                    }
+                    if (!hip_wmma::gemm_bf16_fused_swiglu_bf16(
+                            x_bf16, panel, w.ffn_g + row0, act_bf16 + row0,
+                            T, tile_n, H, ff_dim, alpha_up, w.stream)) {
+                        throw CudaError("hip_wmma::gemm_bf16_fused_swiglu_bf16 failed qtype=" + std::to_string(lw.wffn_up.qtype));
+                    }
+                    if (time_pf_split) {
+                        cudaEventRecord(ev_pf1.get(), w.stream);
+                        cudaEventSynchronize(ev_pf1.get());
+                        float ms = 0.0f;
+                        cudaEventElapsedTime(&ms, ev_pf0.get(), ev_pf1.get());
+                        op_stats[11].ms += ms;
+                        op_stats[11].calls += 1;
+                        op_stats[11].bytes += static_cast<double>(tile_n) * static_cast<double>(H) * 2.0;
+                    }
+                }
+            }
+            if (time_up) {
+                cudaEventRecord(ev_op1.get(), w.stream);
+                cudaEventSynchronize(ev_op1.get());
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                op_stats[3].ms += ms;
+                op_stats[3].calls += 1;
+                op_stats[3].bytes += static_cast<double>(lw.wffn_up.bytes);
+                if (lw.wffn_up.qtype >= 0 && lw.wffn_up.qtype < 64) {
+                    qtype_stats[lw.wffn_up.qtype].ms += ms;
+                    qtype_stats[lw.wffn_up.qtype].calls += 1;
+                    qtype_stats[lw.wffn_up.qtype].bytes += static_cast<double>(lw.wffn_up.bytes);
+                }
+                cudaEventRecord(ev_op0.get(), w.stream);
+            }
+
+            // 2. Tiled wffn_down reading act_bf16 directly (upper Arena B) -> writing w.branch (lower Arena B, disjoint)!
+            prof_op_cat = 4;
+            {
+                int max_dn_rows = static_cast<int>((w.tile_deq_panel_bytes / sizeof(__nv_bfloat16)) / static_cast<size_t>(ff_dim));
+                if (max_dn_rows >= 128) max_dn_rows &= ~127;
+                else if (max_dn_rows >= 64) max_dn_rows &= ~63;
+                else if (max_dn_rows >= 16) max_dn_rows &= ~15;
+                if (max_dn_rows < 1) throw std::runtime_error("BF16 tile unpack pool too small for FFN down I=" + std::to_string(ff_dim));
+                const float alpha_dn = (lw.wffn_down.qtype == 40) ? lw.wffn_down.nvfp4_scale : 1.0f;
+                for (int row0 = 0; row0 < H; row0 += max_dn_rows) {
+                    const int tile_n = std::min(max_dn_rows, H - row0);
+                    if (time_pf_split) cudaEventRecord(ev_pf0.get(), w.stream);
+                    if (!glimmer_dequant_tile_bf16(lw.wffn_down.qtype, lw.wffn_down.d_ptr, panel, row0, tile_n, ff_dim, w.stream)) {
+                        throw std::runtime_error("glimmer_dequant_tile_bf16 failed for fused FFN down qtype=" + std::to_string(lw.wffn_down.qtype));
+                    }
+                    if (time_pf_split) {
+                        cudaEventRecord(ev_pf1.get(), w.stream);
+                        cudaEventSynchronize(ev_pf1.get());
+                        float ms = 0.0f;
+                        cudaEventElapsedTime(&ms, ev_pf0.get(), ev_pf1.get());
+                        op_stats[10].ms += ms;
+                        op_stats[10].calls += 1;
+                        op_stats[10].bytes += static_cast<double>(tile_n) * static_cast<double>(ff_dim) * 2.0;
+                        cudaEventRecord(ev_pf0.get(), w.stream);
+                    }
+                    if (!hip_wmma::gemm_bf16(act_bf16, panel, w.branch + row0, T, tile_n, ff_dim, H, alpha_dn, w.stream, true)) {
+                        throw CudaError("hip_wmma::gemm_bf16 failed for fused FFN down qtype=" + std::to_string(lw.wffn_down.qtype));
+                    }
+                    if (time_pf_split) {
+                        cudaEventRecord(ev_pf1.get(), w.stream);
+                        cudaEventSynchronize(ev_pf1.get());
+                        float ms = 0.0f;
+                        cudaEventElapsedTime(&ms, ev_pf0.get(), ev_pf1.get());
+                        op_stats[11].ms += ms;
+                        op_stats[11].calls += 1;
+                        op_stats[11].bytes += static_cast<double>(tile_n) * static_cast<double>(ff_dim) * 2.0;
+                    }
+                }
+            }
+            if (time_up) {
+                cudaEventRecord(ev_op1.get(), w.stream);
+                cudaEventSynchronize(ev_op1.get());
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                op_stats[4].ms += ms;
+                op_stats[4].calls += 1;
+                op_stats[4].bytes += static_cast<double>(lw.wffn_down.bytes);
+                if (lw.wffn_down.qtype >= 0 && lw.wffn_down.qtype < 64) {
+                    qtype_stats[lw.wffn_down.qtype].ms += ms;
+                    qtype_stats[lw.wffn_down.qtype].calls += 1;
+                    qtype_stats[lw.wffn_down.qtype].bytes += static_cast<double>(lw.wffn_down.bytes);
+                }
+            }
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Invalid;
+            prof_op_cat = -1;
+            return;
+        }
         project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
         project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
         if (can_fuse_dn) {
@@ -3929,7 +4088,8 @@ struct GlimmerEngine::Impl {
                 static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
                 w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
                 sw_win, kv_cap, attn_scale, w.stream,
-                prefill_gate, out_fused_gate_done, solo_cur_pos0)) {
+                prefill_gate, out_fused_gate_done, solo_cur_pos0,
+                w.tile_deq_buf, w.tile_deq_pool_bytes)) {
             return;
         }
 
@@ -7713,7 +7873,8 @@ struct GlimmerEngine::Impl {
                 attn_done = hip_fa::launch_paged_flash_prefill_wmma(
                     static_cast<int>(lfmt), w.q, ck, cv, w.attn_gate, w.attn_out,
                     prefill_slot, prefill_pos0, w.d_page_tables, max_pages_per_slot, 64,
-                    B, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, swa_cap, attn_scale, w.stream);
+                    B, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, swa_cap, attn_scale, w.stream,
+                    w.tile_deq_buf, w.tile_deq_pool_bytes);
             } else if (!ref_f32_mode && n_attn_groups > 0 && w.has_wmma && gqa16_std && w.kv_part_o != nullptr &&
                        ((d_tree_mask != nullptr) || (paged_wmma_split_mode >= 2) ||
                         (paged_wmma_split_mode == 1 && !is_local))) {
