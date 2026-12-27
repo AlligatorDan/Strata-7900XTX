@@ -4832,8 +4832,9 @@ inline bool gemm_bf16_fused_swiglu_bf16(
     const __hip_bfloat16* A, const __hip_bfloat16* B,
     const float* G_f32, __hip_bfloat16* C_bf16,
     int M, int N, int K, int ldc, float alpha, hipStream_t stream) {
-    if (!A || !B || !G_f32 || !C_bf16 || M <= 0 || N <= 0 || K <= 0 ||
-        (K & 31) != 0 || !device_has_wmma()) {
+    if (!A || !B || !G_f32 || !C_bf16 || M <= 0 || N <= 0 || K <= 0 || ldc < N ||
+        (K & 31) != 0 || ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(B)) & 15u) != 0u ||
+        !device_has_wmma()) {
         return false;
     }
     const auto* a16 = reinterpret_cast<const uint16_t*>(A);

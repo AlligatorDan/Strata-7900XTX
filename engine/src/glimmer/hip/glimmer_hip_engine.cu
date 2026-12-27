@@ -2730,6 +2730,7 @@ struct GlimmerEngine::Impl {
             dump_attr("k_hip_wmma_dense_128x128<BF16,32>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_128x128<true, 32>));
             dump_attr("k_hip_wmma_dense_128x128<BF16,64>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_128x128<true, 64>));
             dump_attr("k_hip_wmma_dense_128x128<BF16,32,Swi>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_128x128<true, 32, true>));
+            dump_attr("k_hip_wmma_dense_128x128<BF16,64,Swi>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_128x128<true, 64, true>));
             dump_attr("k_dequant_kv_pretiled<Q4_1,solo,G>", reinterpret_cast<const void*>(&hip_fa::detail::k_dequant_kv_pretiled<4, false, false>));
             dump_attr("k_dequant_kv_pretiled<Q8_0,paged,S>", reinterpret_cast<const void*>(&hip_fa::detail::k_dequant_kv_pretiled<1, true, true>));
             dump_attr("k_hip_flash_prefill_pretiled<G,1chk>", reinterpret_cast<const void*>(&hip_fa::detail::k_hip_flash_prefill_pretiled_g11<true, false>));

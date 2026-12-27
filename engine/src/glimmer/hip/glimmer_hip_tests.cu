@@ -7785,6 +7785,11 @@ void test_hip_sprint_d_gates() {
     };
     hipStream_t stream = sg.s;
 
+    if (!hip_wmma::device_has_wmma(0)) {
+        std::printf("[PASS] test_hip_sprint_d_gates (skipped on non-WMMA GPU)\n");
+        return;
+    }
+
     // 1. 0-spill static attribute verification on ALL Sprint D kernels (Pass 1, Pass 2, and Fused SwiGLU->BF16).
     {
         auto check_zero_spill = [](const char* name, const void* fn) {
@@ -7808,11 +7813,6 @@ void test_hip_sprint_d_gates() {
         check_zero_spill("k_hip_flash_prefill_pretiled<T,T>", reinterpret_cast<const void*>(&hip_fa::detail::k_hip_flash_prefill_pretiled_g11<true, true>));
         check_zero_spill("k_hip_wmma_dense_128x128<BF16,32,Swi>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_128x128<true, 32, true>));
         check_zero_spill("k_hip_wmma_dense_128x128<BF16,64,Swi>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_128x128<true, 64, true>));
-    }
-
-    if (!hip_wmma::device_has_wmma(0)) {
-        std::printf("[PASS] test_hip_sprint_d_gates (0-spill x13; WMMA sections skipped on non-WMMA GPU)\n");
-        return;
     }
 
     // 2. 2-Pass Pre-Tiled Zero-KV-LDS Prefill Attention parity across ALL 6 KV formats, contiguous + paged,
@@ -7840,7 +7840,7 @@ void test_hip_sprint_d_gates() {
         };
 
         constexpr int kMaxTok = 1300;
-        constexpr int kMaxT = 160;
+        constexpr int kMaxT = 300;
         std::vector<float> h_qn(kD, 1.0f), h_kn(kD, 1.0f);
         std::vector<float> h_q(static_cast<size_t>(kMaxT) * kNH * kD);
         std::vector<float> h_gate(static_cast<size_t>(kMaxT) * kNH * kD);
@@ -7964,8 +7964,8 @@ void test_hip_sprint_d_gates() {
                 DevBuf d_gk, d_gv;
                 d_gk.alloc(static_cast<size_t>(kPhysPages) * 64u * rb);
                 d_gv.alloc(static_cast<size_t>(kPhysPages) * 64u * rb);
-                CHECK_TRUE(hipMemset(d_gk.p, 0, static_cast<size_t>(kPhysPages) * 64u * rb) == hipSuccess &&
-                           hipMemset(d_gv.p, 0, static_cast<size_t>(kPhysPages) * 64u * rb) == hipSuccess, "sprint_d 2C zero");
+                CHECK_TRUE(hipMemsetAsync(d_gk.p, 0, static_cast<size_t>(kPhysPages) * 64u * rb, stream) == hipSuccess &&
+                           hipMemsetAsync(d_gv.p, 0, static_cast<size_t>(kPhysPages) * 64u * rb, stream) == hipSuccess, "sprint_d 2C zero");
                 kernels::launch_qk_norm_rope_kv_stacked_paged(
                     fmt_enum(fmt), nullptr, static_cast<const float*>(d_kv.p),
                     static_cast<const float*>(d_qn.p), static_cast<const float*>(d_kn.p),
@@ -8066,15 +8066,129 @@ void test_hip_sprint_d_gates() {
                        hipMemcpy(o1.data(), d_o1.p, o1.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_d 2D d2h");
             CHECK_TRUE(std::memcmp(o0.data(), o1.data(), o0.size() * sizeof(float)) == 0,
                        "sprint_d 2D multi-chunk online softmax must be 0-ULP bitwise identical to single-chunk!");
+
+            // 2D-ii (M5): pos0=0, T=300, chunk_keys=64 (5 chunks, attn_gate=nullptr -> rows 0..63 hit middle-chunk early-skip!)
+            constexpr int kT2 = 300;
+            CHECK_TRUE((hip_fa::detail::dispatch_flash_prefill_pretiled_impl<false, false>(
+                4, static_cast<const float*>(d_q.p), d_ck.p, d_cv.p, nullptr,
+                static_cast<float*>(d_o0.p), 0, 0, nullptr, 0, 0,
+                kT2, kNH, kNKV, 0, 0, -1, kScale, d_scratch.p, kScratchBytes, stream, /*max_chunk_keys_override=*/4096)),
+                "sprint_d 2D-ii 1-chunk");
+            CHECK_TRUE((hip_fa::detail::dispatch_flash_prefill_pretiled_impl<false, false>(
+                4, static_cast<const float*>(d_q.p), d_ck.p, d_cv.p, nullptr,
+                static_cast<float*>(d_o1.p), 0, 0, nullptr, 0, 0,
+                kT2, kNH, kNKV, 0, 0, -1, kScale, d_scratch.p, kScratchBytes, stream, /*max_chunk_keys_override=*/64)),
+                "sprint_d 2D-ii 5-chunk");
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "sprint_d 2D-ii sync");
+            std::vector<float> o0b(static_cast<size_t>(kT2) * kNH * kD), o1b(o0b.size());
+            CHECK_TRUE(hipMemcpy(o0b.data(), d_o0.p, o0b.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(o1b.data(), d_o1.p, o1b.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_d 2D-ii d2h");
+            CHECK_TRUE(std::memcmp(o0b.data(), o1b.data(), o0b.size() * sizeof(float)) == 0,
+                       "sprint_d 2D-ii Global middle-chunk early-skip must be 0-ULP bitwise identical!");
+
+            // 2D-iii (M5): Multi-chunk SWA (pow2 kv_cap=256 sw_mask=255, sw_win=128, pos0=145, T=200, chunk_keys=64):
+            //              late rows hit (is_first && !has_work) AND early rows hit middle-chunk skip!
+            constexpr int kP0Sw = 145, kTSw = 200, kSwM = 128, kCapP2 = 256;
+            const size_t q8_rb = kv_rb_for(1);
+            DevBuf d_sck, d_scv;
+            d_sck.alloc(kCapP2 * q8_rb);
+            d_scv.alloc(kCapP2 * q8_rb);
+            CHECK_TRUE(hipMemcpy(d_pos.p, &z, sizeof(int), hipMemcpyHostToDevice) == hipSuccess, "sprint_d 2D-iii z");
+            kernels::launch_qk_norm_rope_kv_stacked(
+                kernels::KvCacheFmt::Q8_0, nullptr, static_cast<const float*>(d_kv.p),
+                static_cast<const float*>(d_qn.p), static_cast<const float*>(d_kn.p),
+                d_sck.p, d_scv.p, static_cast<const int*>(d_pos.p), kP0Sw + kTSw,
+                kNH, kNKV, kD, 1e-5f, 10000.0f, /*is_local=*/true, kCapP2, stream);
+            CHECK_TRUE((hip_fa::detail::dispatch_flash_prefill_pretiled_impl<false, true>(
+                1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<const float*>(d_gate.p),
+                static_cast<float*>(d_o0.p), 0, kP0Sw, nullptr, 0, 0,
+                kTSw, kNH, kNKV, kSwM, kCapP2, kCapP2 - 1, kScale, d_scratch.p, kScratchBytes, stream, 4096)),
+                "sprint_d 2D-iii SWA 1-chunk");
+            CHECK_TRUE((hip_fa::detail::dispatch_flash_prefill_pretiled_impl<false, true>(
+                1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<const float*>(d_gate.p),
+                static_cast<float*>(d_o1.p), 0, kP0Sw, nullptr, 0, 0,
+                kTSw, kNH, kNKV, kSwM, kCapP2, kCapP2 - 1, kScale, d_scratch.p, kScratchBytes, stream, 64)),
+                "sprint_d 2D-iii SWA multi-chunk");
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "sprint_d 2D-iii sync");
+            std::vector<float> o0s(static_cast<size_t>(kTSw) * kNH * kD), o1s(o0s.size());
+            CHECK_TRUE(hipMemcpy(o0s.data(), d_o0.p, o0s.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(o1s.data(), d_o1.p, o1s.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_d 2D-iii d2h");
+            CHECK_TRUE(std::memcmp(o0s.data(), o1s.data(), o0s.size() * sizeof(float)) == 0,
+                       "sprint_d 2D-iii SWA multi-chunk (is_first && !has_work) must be 0-ULP bitwise identical!");
+
+            // 2E (M4/M6): Public launcher coverage (launch_flash_prefill_wmma & launch_paged_flash_prefill_wmma):
+            //   - T=64 pretiled with out_fused_gate_done true (gate!=null) & false (gate==null)
+            //   - T=63 fallback, pos0_hint=-1 HIP-graph bypass using *d_pos, scratch<4MiB fallback, misaligned scratch_buf,
+            //   - direct rejection guards on invalid inputs (null ptr, misaligned scratch, n_head!=16*n_kv, bad paged meta).
+            int p_pub = kP0Sw;
+            CHECK_TRUE(hipMemcpy(d_pos.p, &p_pub, sizeof(int), hipMemcpyHostToDevice) == hipSuccess, "sprint_d 2E p_pub");
+            bool gate_done = false;
+            CHECK_TRUE(hip_fa::launch_flash_prefill_wmma(
+                1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<float*>(d_o1.p),
+                static_cast<const int*>(d_pos.p), 64, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream,
+                static_cast<const float*>(d_gate.p), &gate_done, kP0Sw, d_scratch.p, kScratchBytes),
+                "sprint_d 2E public solo T=64 gate");
+            CHECK_TRUE(gate_done, "sprint_d 2E out_fused_gate_done must be true when gate!=nullptr");
+            CHECK_TRUE(hip_fa::launch_flash_prefill_wmma(
+                1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<float*>(d_o0.p),
+                static_cast<const int*>(d_pos.p), 64, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream,
+                nullptr, &gate_done, kP0Sw, d_scratch.p, kScratchBytes),
+                "sprint_d 2E public solo T=64 nogate");
+            CHECK_TRUE(!gate_done, "sprint_d 2E out_fused_gate_done must be false when gate==nullptr");
+            // T=63 fallback, pos0_hint=-1 graph bypass, scratch < 4MiB fallback, and misaligned scratch fallback all succeed cleanly:
+            CHECK_TRUE(hip_fa::launch_flash_prefill_wmma(
+                1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<float*>(d_o0.p),
+                static_cast<const int*>(d_pos.p), 63, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream,
+                static_cast<const float*>(d_gate.p), &gate_done, kP0Sw, d_scratch.p, kScratchBytes),
+                "sprint_d 2E T=63 fallback");
+            CHECK_TRUE(hip_fa::launch_flash_prefill_wmma(
+                1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<float*>(d_o0.p),
+                static_cast<const int*>(d_pos.p), 64, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream,
+                static_cast<const float*>(d_gate.p), &gate_done, /*pos0_hint=*/-1, d_scratch.p, kScratchBytes),
+                "sprint_d 2E pos0_hint=-1 fallback");
+            CHECK_TRUE(hip_fa::launch_flash_prefill_wmma(
+                1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<float*>(d_o0.p),
+                static_cast<const int*>(d_pos.p), 64, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream,
+                static_cast<const float*>(d_gate.p), &gate_done, kP0Sw, d_scratch.p, (4ull << 20) - 1u),
+                "sprint_d 2E small scratch fallback");
+            CHECK_TRUE(hip_fa::launch_paged_flash_prefill_wmma(
+                1, static_cast<const float*>(d_q.p), d_sck.p, d_scv.p, static_cast<const float*>(d_gate.p),
+                static_cast<float*>(d_o0.p), 0, kP0Sw, nullptr, 0, 64,
+                64, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream, d_scratch.p, kScratchBytes),
+                "sprint_d 2E public paged SWA T=64");
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "sprint_d 2E sync");
+            // Compare public solo T=64 gate vs public paged slot=0 T=64 gate (identical pow2 SWA ring -> 0-ULP match!)
+            std::vector<float> pub_s(64u * kNH * kD), pub_p(64u * kNH * kD);
+            CHECK_TRUE(hipMemcpy(pub_s.data(), d_o1.p, pub_s.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(pub_p.data(), d_o0.p, pub_p.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_d 2E d2h");
+            CHECK_TRUE(std::memcmp(pub_s.data(), pub_p.data(), pub_s.size() * sizeof(float)) == 0,
+                       "sprint_d 2E public solo vs paged pow2 SWA T=64 mismatch!");
+            // Direct M4 guard rejections:
+            CHECK_TRUE(!(hip_fa::detail::dispatch_flash_prefill_pretiled_impl<false, false>(
+                4, static_cast<const float*>(d_q.p), d_ck.p, d_cv.p, nullptr, static_cast<float*>(d_o0.p),
+                0, 0, nullptr, 0, 0, 64, kNH, kNKV, 0, 0, -1, kScale,
+                static_cast<uint8_t*>(d_scratch.p) + 4, kScratchBytes - 4, stream)),
+                "sprint_d 2E M4 misaligned scratch must be rejected");
+            CHECK_TRUE(!(hip_fa::detail::dispatch_flash_prefill_pretiled_impl<true, false>(
+                4, static_cast<const float*>(d_q.p), d_ck.p, d_cv.p, nullptr, static_cast<float*>(d_o0.p),
+                0, 0, nullptr, 0, 0, 64, kNH, kNKV, 0, 0, -1, kScale,
+                d_scratch.p, kScratchBytes, stream)),
+                "sprint_d 2E M4 null paged table must be rejected");
+            CHECK_TRUE(!hip_fa::launch_flash_prefill_wmma(
+                1, nullptr, d_sck.p, d_scv.p, static_cast<float*>(d_o0.p),
+                static_cast<const int*>(d_pos.p), 64, kNH, kNKV, kD, kSwM, kCapP2, kScale, stream,
+                nullptr, nullptr, kP0Sw, d_scratch.p, kScratchBytes),
+                "sprint_d 2E M4 null q must be rejected");
         }
     }
 
-    // 3. Fused SwiGLU -> BF16 Epilogue on k_hip_wmma_dense_128x128: 0-ULP BITWISE parity on aligned + unaligned panels!
+    // 3. Fused SwiGLU -> BF16 Epilogue on k_hip_wmma_dense_128x128: 0-ULP BITWISE parity on aligned + unaligned + M<128 + BK=64 + Arena B e2e!
     {
         struct Case { int M, N, K, ldc, row0; float alpha; };
         const Case cases[] = {
             {256, 384, 256, 384,   0, 1.0f},
             {197,  99, 320, 512, 128, 0.875f}, // non-128 M & N + strided ldc + non-zero panel offset + non-unit alpha!
+            { 97,  64, 288, 128,  64, 1.0f},   // M=65..127 (unfused uses dense_64x64) + K%64!=0!
         };
         std::mt19937 rng_s(20261228u);
         std::normal_distribution<float> nd(0.0f, 1.2f);
@@ -8085,10 +8199,15 @@ void test_hip_sprint_d_gates() {
             for (auto& x : hA) x = kernels::glimmer_f32_to_bf16(nd(rng_s));
             for (auto& x : hB) x = kernels::glimmer_f32_to_bf16(nd(rng_s));
             for (size_t i = 0; i < hG.size(); ++i) hG[i] = nd(rng_s) * 2.5f;
-            // Include extreme gate values (-40, 0, +40) inside the panel slice!
-            hG[static_cast<size_t>(c.row0) + 0] = -40.0f;
-            hG[static_cast<size_t>(c.row0) + 1] =   0.0f;
-            hG[static_cast<size_t>(c.row0) + 2] = +40.0f;
+            // Include extreme/non-finite gate values (-100, -40, 0, +40, +Inf, -Inf, NaN, overflow) inside panel slice!
+            hG[static_cast<size_t>(c.row0) + 0] = -100.0f;
+            hG[static_cast<size_t>(c.row0) + 1] =  -40.0f;
+            hG[static_cast<size_t>(c.row0) + 2] =    0.0f;
+            hG[static_cast<size_t>(c.row0) + 3] =  +40.0f;
+            hG[static_cast<size_t>(c.row0) + 4] =  INFINITY;
+            hG[static_cast<size_t>(c.row0) + 5] = -INFINITY;
+            hG[static_cast<size_t>(c.row0) + 6] =  NAN;
+            hG[static_cast<size_t>(c.row0) + 7] =  1e38f;
 
             DevBuf dA, dB, dG_ref, dG_fus, dU, dC_ref, dC_fus;
             dA.alloc(hA.size() * sizeof(__hip_bfloat16));
@@ -8098,19 +8217,18 @@ void test_hip_sprint_d_gates() {
             dU.alloc(hG.size() * sizeof(float));
             dC_ref.alloc(hG.size() * sizeof(__hip_bfloat16));
             dC_fus.alloc(hG.size() * sizeof(__hip_bfloat16));
-            CHECK_TRUE(hipMemcpy(dA.p, hA.data(), hA.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice) == hipSuccess &&
-                       hipMemcpy(dB.p, hB.data(), hB.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice) == hipSuccess &&
-                       hipMemcpy(dG_ref.p, hG.data(), hG.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
-                       hipMemcpy(dG_fus.p, hG.data(), hG.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
-                       hipMemset(dU.p, 0, hG.size() * sizeof(float)) == hipSuccess &&
-                       hipMemset(dC_ref.p, 0, hG.size() * sizeof(__hip_bfloat16)) == hipSuccess &&
-                       hipMemset(dC_fus.p, 0, hG.size() * sizeof(__hip_bfloat16)) == hipSuccess, "sprint_d 3 h2d");
+            CHECK_TRUE(hipMemcpyAsync(dA.p, hA.data(), hA.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice, stream) == hipSuccess &&
+                       hipMemcpyAsync(dB.p, hB.data(), hB.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice, stream) == hipSuccess &&
+                       hipMemcpyAsync(dG_ref.p, hG.data(), hG.size() * sizeof(float), hipMemcpyHostToDevice, stream) == hipSuccess &&
+                       hipMemcpyAsync(dG_fus.p, hG.data(), hG.size() * sizeof(float), hipMemcpyHostToDevice, stream) == hipSuccess &&
+                       hipMemsetAsync(dU.p, 0, hG.size() * sizeof(float), stream) == hipSuccess &&
+                       hipMemsetAsync(dC_ref.p, 0, hG.size() * sizeof(__hip_bfloat16), stream) == hipSuccess &&
+                       hipMemsetAsync(dC_fus.p, 0, hG.size() * sizeof(__hip_bfloat16), stream) == hipSuccess, "sprint_d 3 h2d");
 
-            // Reference: k_hip_wmma_dense_128x128<true, 32, false> -> k_swiglu_inplace -> k_f32_to_bf16
-            const unsigned blks = static_cast<unsigned>(((c.M + 127) / 128) * ((c.N + 127) / 128));
-            hip_wmma::detail::k_hip_wmma_dense_128x128<true, 32, false><<<blks, 256, 0, stream>>>(
-                reinterpret_cast<const uint16_t*>(dA.p), reinterpret_cast<const uint16_t*>(dB.p),
-                static_cast<float*>(dU.p) + c.row0, c.M, c.N, c.K, c.ldc, c.alpha);
+            // Reference: gemm_bf16 (exercises dense_64x64 for M=97 and dense_128x128 for M>=128!) -> k_swiglu_inplace -> k_f32_to_bf16
+            CHECK_TRUE(hip_wmma::gemm_bf16(
+                static_cast<const __hip_bfloat16*>(dA.p), static_cast<const __hip_bfloat16*>(dB.p),
+                static_cast<float*>(dU.p) + c.row0, c.M, c.N, c.K, c.ldc, c.alpha, stream, true), "sprint_d 3 ref gemm");
             const int tot = c.M * c.ldc;
             kernels::k_swiglu_inplace<<<(((tot + 3) >> 2) + 255) / 256, 256, 0, stream>>>(
                 static_cast<float*>(dG_ref.p), static_cast<const float*>(dU.p), tot);
@@ -8128,11 +8246,14 @@ void test_hip_sprint_d_gates() {
             std::vector<uint16_t> cref(static_cast<size_t>(tot)), cfus(static_cast<size_t>(tot));
             CHECK_TRUE(hipMemcpy(cref.data(), dC_ref.p, cref.size() * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess &&
                        hipMemcpy(cfus.data(), dC_fus.p, cfus.size() * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess, "sprint_d 3 d2h");
+            int nonzero_panel = 0;
             for (int m = 0; m < c.M; ++m) {
                 for (int n = 0; n < c.ldc; ++n) {
                     const size_t idx = static_cast<size_t>(m) * static_cast<size_t>(c.ldc) + static_cast<size_t>(n);
                     if (n >= c.row0 && n < c.row0 + c.N) {
-                        CHECK_TRUE(cref[idx] == cfus[idx],
+                        if ((cfus[idx] & 0x7FFFu) != 0u) ++nonzero_panel;
+                        const bool both_nan = ((cref[idx] & 0x7FFFu) > 0x7F80u) && ((cfus[idx] & 0x7FFFu) > 0x7F80u);
+                        CHECK_TRUE(cref[idx] == cfus[idx] || both_nan,
                                    "sprint_d 3 fused SwiGLU->BF16 0-ULP mismatch at (" + std::to_string(m) + "," + std::to_string(n) + ")");
                     } else {
                         CHECK_TRUE(cfus[idx] == 0u,
@@ -8140,10 +8261,77 @@ void test_hip_sprint_d_gates() {
                     }
                 }
             }
+            CHECK_TRUE(nonzero_panel > (c.M * c.N) / 2, "sprint_d 3 fused SwiGLU->BF16 must be non-trivial non-zero");
+
+            // On K=256 (c.row0==0), also verify explicit BK=64 fused kernel AND disjoint Arena B up->down e2e 0-ULP!
+            if (c.K == 256 && c.row0 == 0) {
+                CHECK_TRUE(hipMemsetAsync(dC_fus.p, 0, hG.size() * sizeof(__hip_bfloat16), stream) == hipSuccess, "sprint_d 3 bk64 zero");
+                const unsigned blks = static_cast<unsigned>(((c.M + 127) / 128) * ((c.N + 127) / 128));
+                hip_wmma::detail::k_hip_wmma_dense_128x128<true, 64, true><<<blks, 256, 0, stream>>>(
+                    reinterpret_cast<const uint16_t*>(dA.p), reinterpret_cast<const uint16_t*>(dB.p),
+                    nullptr, c.M, c.N, c.K, c.ldc, c.alpha,
+                    static_cast<const float*>(dG_fus.p), reinterpret_cast<uint16_t*>(dC_fus.p));
+                CHECK_TRUE(hipGetLastError() == hipSuccess && hipStreamSynchronize(stream) == hipSuccess &&
+                           hipMemcpy(cfus.data(), dC_fus.p, cfus.size() * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess, "sprint_d 3 bk64 d2h");
+                for (int i = 0; i < tot; ++i) {
+                    const bool both_nan = ((cref[static_cast<size_t>(i)] & 0x7FFFu) > 0x7F80u) && ((cfus[static_cast<size_t>(i)] & 0x7FFFu) > 0x7F80u);
+                    CHECK_TRUE(cref[static_cast<size_t>(i)] == cfus[static_cast<size_t>(i)] || both_nan, "sprint_d 3 bk64 0-ULP mismatch");
+                }
+                // Disjoint Arena B up -> down end-to-end 0-ULP check (H=128, I=384, T=256):
+                constexpr int kH = 128;
+                const size_t br_bytes = (static_cast<size_t>(c.M) * kH * sizeof(float) + 255u) & ~size_t(255u);
+                const size_t act_bytes = static_cast<size_t>(c.M) * static_cast<size_t>(c.N) * sizeof(__hip_bfloat16);
+                DevBuf dArenaB, dWdn, dBrRef;
+                dArenaB.alloc(br_bytes + act_bytes);
+                dWdn.alloc(static_cast<size_t>(kH) * static_cast<size_t>(c.N) * sizeof(__hip_bfloat16));
+                dBrRef.alloc(static_cast<size_t>(c.M) * kH * sizeof(float));
+                std::vector<__hip_bfloat16> hWdn(static_cast<size_t>(kH) * static_cast<size_t>(c.N));
+                for (auto& x : hWdn) x = kernels::glimmer_f32_to_bf16(nd(rng_s));
+                CHECK_TRUE(hipMemcpyAsync(dWdn.p, hWdn.data(), hWdn.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice, stream) == hipSuccess, "sprint_d 3 wdn h2d");
+                auto* act_bf16 = reinterpret_cast<__hip_bfloat16*>(static_cast<uint8_t*>(dArenaB.p) + br_bytes);
+                auto* br_fus = static_cast<float*>(dArenaB.p);
+                CHECK_TRUE(hip_wmma::gemm_bf16_fused_swiglu_bf16(
+                    static_cast<const __hip_bfloat16*>(dA.p), static_cast<const __hip_bfloat16*>(dB.p),
+                    static_cast<const float*>(dG_fus.p), act_bf16, c.M, c.N, c.K, c.N, c.alpha, stream), "sprint_d 3 arena up");
+                CHECK_TRUE(hip_wmma::gemm_bf16(
+                    act_bf16, static_cast<const __hip_bfloat16*>(dWdn.p), br_fus, c.M, kH, c.N, kH, 1.0f, stream, true), "sprint_d 3 arena dn");
+                CHECK_TRUE(hip_wmma::gemm_bf16(
+                    static_cast<const __hip_bfloat16*>(dC_ref.p), static_cast<const __hip_bfloat16*>(dWdn.p),
+                    static_cast<float*>(dBrRef.p), c.M, kH, c.N, kH, 1.0f, stream, true), "sprint_d 3 ref dn");
+                CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, "sprint_d 3 arena sync");
+                std::vector<float> br0(static_cast<size_t>(c.M) * kH), br1(br0.size());
+                CHECK_TRUE(hipMemcpy(br0.data(), dBrRef.p, br0.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess &&
+                           hipMemcpy(br1.data(), br_fus, br1.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "sprint_d 3 arena d2h");
+                for (size_t i = 0; i < br0.size(); ++i) {
+                    if (!((std::isnan(br0[i]) && std::isnan(br1[i])) || br0[i] == br1[i])) {
+                        std::vector<uint16_t> h_act_chk(static_cast<size_t>(c.M) * static_cast<size_t>(c.N));
+                        (void)hipMemcpy(h_act_chk.data(), act_bf16, h_act_chk.size() * sizeof(uint16_t), hipMemcpyDeviceToHost);
+                        int act_diff = 0;
+                        for (size_t q = 0; q < h_act_chk.size(); ++q) {
+                            if (h_act_chk[q] != cref[q]) ++act_diff;
+                        }
+                        CHECK_TRUE(false,
+                                   "sprint_d 3 disjoint Arena B up->down mismatch at i=" + std::to_string(i) +
+                                   " (m=" + std::to_string(i / kH) + ",n=" + std::to_string(i % kH) +
+                                   ") br0=" + std::to_string(br0[i]) + " br1=" + std::to_string(br1[i]) +
+                                   " act_diff=" + std::to_string(act_diff));
+                    }
+                }
+                // L2 rejection assertions:
+                CHECK_TRUE(!hip_wmma::gemm_bf16_fused_swiglu_bf16(
+                    static_cast<const __hip_bfloat16*>(dA.p), static_cast<const __hip_bfloat16*>(dB.p),
+                    static_cast<const float*>(dG_fus.p), act_bf16, c.M, c.N, 30, c.N, 1.0f, stream), "sprint_d 3 K%32!=0 reject");
+                CHECK_TRUE(!hip_wmma::gemm_bf16_fused_swiglu_bf16(
+                    static_cast<const __hip_bfloat16*>(dA.p), static_cast<const __hip_bfloat16*>(dB.p),
+                    static_cast<const float*>(dG_fus.p), act_bf16, c.M, c.N, c.K, c.N - 1, 1.0f, stream), "sprint_d 3 ldc<N reject");
+                CHECK_TRUE(!hip_wmma::gemm_bf16_fused_swiglu_bf16(
+                    static_cast<const __hip_bfloat16*>(dA.p) + 1, static_cast<const __hip_bfloat16*>(dB.p),
+                    static_cast<const float*>(dG_fus.p), act_bf16, c.M, c.N, c.K, c.N, 1.0f, stream), "sprint_d 3 misaligned A reject");
+            }
         }
     }
 
-    std::printf("[PASS] test_hip_sprint_d_gates (0-spill x13 + 6-fmt solo/paged/SWA/hole/NaN-V pretiled FA parity worst=%.2e + 10-chunk online softmax 0-ULP bitwise + Fused SwiGLU->BF16 0-ULP bitwise)\n",
+    std::printf("[PASS] test_hip_sprint_d_gates (0-spill x13 + 6-fmt solo/paged/SWA/hole/NaN-V pretiled FA parity worst=%.2e + multi-chunk Global/SWA early-skip 0-ULP + public launchers + Fused SwiGLU->BF16 BK32/BK64/M<128/ArenaB 0-ULP)\n",
                 worst_fa_err);
 }
 
