@@ -1673,6 +1673,8 @@ void test_hip_wddm_guard_and_unshared_attn_parity() {
 
     // Part 2: Verify divergent/unshared 4-slot paged attention parity (split_wmma vs allrows_wmma) on Q4_1!
     // 4 slots with DIFFERENT lengths (128, 320, 512, 768), sharing ONLY page 0 and distinct physical pages 1..11.
+    float max_abs = 0.0f;
+    if (strata::glimmer::hip_wmma::device_has_wmma()) {
     constexpr int n_head = 32, n_kv = 2, D = 128, page_sz = 64, n_slots = 4, max_pages = 16, num_sp = 8;
     constexpr int V_per_slot = 4, B_tot = n_slots * V_per_slot;
     const int slot_lens[n_slots] = {128, 320, 512, 768};
@@ -1779,7 +1781,6 @@ void test_hip_wddm_guard_and_unshared_attn_parity() {
     (void)hipFree(d_gr); (void)hipFree(d_gl); (void)hipFree(d_po); (void)hipFree(d_pm);
     (void)hipFree(d_pl); (void)hipFree(d_o1); (void)hipFree(d_o2);
 
-    float max_abs = 0.0f;
     for (size_t i = 0; i < out_cnt; ++i) {
         if (!std::isfinite(h_o1[i]) || !std::isfinite(h_o2[i])) {
             throw std::runtime_error("non-finite output in unshared attn parity");
@@ -1789,6 +1790,7 @@ void test_hip_wddm_guard_and_unshared_attn_parity() {
     if (max_abs > 1e-3f) {
         throw std::runtime_error("unshared split_wmma vs allrows_wmma max_abs=" + std::to_string(max_abs));
     }
+    } // device_has_wmma()
     std::printf("[PASS] test_hip_wddm_guard_and_unshared_attn_parity (guard_free=%.2f/%.2f GiB, unshared Q4_1 max_abs=%.3e)\n",
                 static_cast<double>(guard_free) / (1024.0 * 1024.0 * 1024.0),
                 static_cast<double>(guard_total) / (1024.0 * 1024.0 * 1024.0),
@@ -2499,6 +2501,11 @@ void test_hip_phase1_gates() {
         for (float& x : h_raw) x = nd(rng);
         // Row 0: normal logits + sub-sat_lim colliding post-tanhf pair (60.0f at id=10 vs 60.00003f at id=20 -> same FP32 tanhf!)
         // Row 1: saturated + extreme logits (> 90, -500, +Inf, NaN -> in-CTA exact fallback!)
+        // Row 2: sub-sat_lim rank-K boundary tie! 64 higher-ID tokens at x=75.0005f (< sat_lim=90.0f) and 1 lower-ID
+        //        token at id=5 with x=75.0f that collapses to the exact same FP32 tanhf bucket -> MUST win tie-break!
+        constexpr int kRows3 = 3;
+        h_raw.resize(static_cast<size_t>(kRows3) * V);
+        for (int i = 2 * V; i < kRows3 * V; ++i) h_raw[static_cast<size_t>(i)] = -5.0f;
         h_raw[10] = 60.0f / scale;
         h_raw[20] = 60.00003f / scale;
         h_raw[V + 17] = 350.0f;
@@ -2506,23 +2513,28 @@ void test_hip_phase1_gates() {
         h_raw[V + 101] = std::numeric_limits<float>::infinity();
         h_raw[V + 102] = std::numeric_limits<float>::quiet_NaN();
         h_raw[V + 200] = -500.0f;
+        // Row 2 (split 0 covers [0..V/8)): place 64 tokens at ids 1000..1063 slightly above id=5, all in same tanhf(75/30) bucket!
+        const float tie_lo = 75.0f;
+        const float tie_hi = std::nextafter(tie_lo, 100.0f);
+        h_raw[2 * V + 5] = tie_lo / scale;
+        for (int j = 0; j < K; ++j) h_raw[2 * V + 1000 + j] = tie_hi / scale;
 
         float *d_raw = nullptr, *d_ref = nullptr;
         strata::glimmer::kernels::DraftCand *d_p_ref = nullptr, *d_p_fus = nullptr;
         TEST_HIP_OK(hipMalloc(&d_raw, h_raw.size() * sizeof(float)));
         TEST_HIP_OK(hipMalloc(&d_ref, h_raw.size() * sizeof(float)));
-        TEST_HIP_OK(hipMalloc(&d_p_ref, kRows * kSplits * 64u * sizeof(strata::glimmer::kernels::DraftCand)));
-        TEST_HIP_OK(hipMalloc(&d_p_fus, kRows * kSplits * 64u * sizeof(strata::glimmer::kernels::DraftCand)));
+        TEST_HIP_OK(hipMalloc(&d_p_ref, kRows3 * kSplits * 64u * sizeof(strata::glimmer::kernels::DraftCand)));
+        TEST_HIP_OK(hipMalloc(&d_p_fus, kRows3 * kSplits * 64u * sizeof(strata::glimmer::kernels::DraftCand)));
         TEST_HIP_OK(hipMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(float), hipMemcpyHostToDevice));
         TEST_HIP_OK(hipMemcpy(d_ref, h_raw.data(), h_raw.size() * sizeof(float), hipMemcpyHostToDevice));
 
-        const int tot = kRows * V;
+        const int tot = kRows3 * V;
         strata::glimmer::kernels::k_softcap_scale<<<(tot + 255) / 256, 256>>>(d_ref, tot, scale, softcap);
-        strata::glimmer::kernels::k_top64_s1<<<dim3(kSplits, kRows), 256>>>(d_ref, d_p_ref, V, K, kSplits);
-        strata::glimmer::kernels::k_top64_s1<<<dim3(kSplits, kRows), 256>>>(d_raw, d_p_fus, V, K, kSplits, scale, softcap);
+        strata::glimmer::kernels::k_top64_s1<<<dim3(kSplits, kRows3), 256>>>(d_ref, d_p_ref, V, K, kSplits);
+        strata::glimmer::kernels::k_top64_s1<<<dim3(kSplits, kRows3), 256>>>(d_raw, d_p_fus, V, K, kSplits, scale, softcap);
         TEST_HIP_OK(hipDeviceSynchronize());
 
-        std::vector<strata::glimmer::kernels::DraftCand> h_ref(kRows * kSplits * 64u), h_fus(kRows * kSplits * 64u);
+        std::vector<strata::glimmer::kernels::DraftCand> h_ref(kRows3 * kSplits * 64u), h_fus(kRows3 * kSplits * 64u);
         TEST_HIP_OK(hipMemcpy(h_ref.data(), d_p_ref, h_ref.size() * sizeof(strata::glimmer::kernels::DraftCand), hipMemcpyDeviceToHost));
         TEST_HIP_OK(hipMemcpy(h_fus.data(), d_p_fus, h_fus.size() * sizeof(strata::glimmer::kernels::DraftCand), hipMemcpyDeviceToHost));
         for (size_t i = 0; i < h_ref.size(); ++i) {
@@ -2534,6 +2546,7 @@ void test_hip_phase1_gates() {
                            " ref=(" + std::to_string(h_ref[i].id) + "," + std::to_string(h_ref[i].score) + ")" +
                            " fus=(" + std::to_string(h_fus[i].id) + "," + std::to_string(h_fus[i].score) + ")");
         }
+        CHECK_TRUE(h_fus[2 * kSplits * 64u + 0].id == 5, "k_top64_s1 rank-K boundary tie must preserve lower-ID id=5");
         (void)hipFree(d_raw); (void)hipFree(d_ref); (void)hipFree(d_p_ref); (void)hipFree(d_p_fus);
     }
 
@@ -3624,7 +3637,7 @@ void test_hip_phase3_gates() {
     using namespace strata::glimmer;
 
     // 1) Q_WAVES=16 Solo Split-KV (k_hip_flash_split_gqa16_wmma_w16) vs Q_WAVES=4 across FP16/Q8_0/Q4_1, global & SWA (cap=3072/4096), T=5/7/16, short & long ctx!
-    {
+    if (strata::glimmer::hip_wmma::device_has_wmma()) {
         constexpr int n_head = 32, n_kv = 2, D = 128, n_sp = 48;
         std::mt19937 rng(20260301u);
         std::uniform_real_distribution<float> dist(-0.6f, 0.6f);

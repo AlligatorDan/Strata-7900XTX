@@ -1116,7 +1116,7 @@ public:
     SuffixPeekResult peek_hint(int32_t anchor_tok, int max_draft = 15, int min_match = 2, int min_cont = 1) const {
         SuffixPeekResult res;
         const int n = static_cast<int>(hist_.size());
-        if (n < min_match + min_cont || max_draft < 1 || hist_.back() != anchor_tok) return res;
+        if (min_match < 1 || min_cont < 1 || n < min_match + min_cont || max_draft < 1 || hist_.back() != anchor_tok) return res;
         const int cap = std::min(max_draft, kMaxDraft);
         const auto m = raw_sam_.match_self(
             static_cast<size_t>(n), min_match, min_cont, cap, static_cast<size_t>(gen_start_));

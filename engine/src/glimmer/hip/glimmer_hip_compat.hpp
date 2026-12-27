@@ -205,6 +205,8 @@ inline bool wddm_budget_enabled() {
 #endif
 }
 
+inline bool gcn_is_rdna35(const char* gcn) noexcept;
+
 inline bool wddm_budget_active(int dev = 0) {
 #if defined(_WIN32)
     if (!wddm_budget_enabled()) return false;
@@ -213,7 +215,7 @@ inline bool wddm_budget_active(int dev = 0) {
         (void)hipGetLastError();
         return false;
     }
-    return prop.integrated == 0;
+    return prop.integrated == 0 && !gcn_is_rdna35(prop.gcnArchName);
 #else
     (void)dev;
     return false;
@@ -231,7 +233,7 @@ inline bool query_wddm_local_vram(size_t total_hint, uint64_t& out_budget, uint6
     int dev = 0;
     hipDeviceProp_t prop{};
     if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess ||
-        prop.integrated != 0) {
+        prop.integrated != 0 || gcn_is_rdna35(prop.gcnArchName)) {
         return false;
     }
     const char* env_off = std::getenv("STRATA_WDDM_BUDGET");

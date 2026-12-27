@@ -182,8 +182,13 @@ def topk_tf_metrics_row(ids_b, lg_b, lse_b, ids_c, lg_c, lse_c) -> Dict[str, flo
     log_pb = lg_b.astype(np.float64) - float(lse_b)
     pb = np.exp(log_pb)
     log_pc = np.array([map_c.get(int(i), floor_c) - float(lse_c) for i in ids_b], dtype=np.float64)
+    pc = np.exp(log_pc)
     kl_bc = float(np.sum(pb * (log_pb - log_pc)))
-    if kl_bc < 0.0 and kl_bc > -1e-12:
+    p_tail_b = max(0.0, 1.0 - float(np.sum(pb)))
+    p_tail_c = max(1e-300, 1.0 - min(1.0, float(np.sum(pc))))
+    if p_tail_b > 0.0:
+        kl_bc += p_tail_b * (math.log(p_tail_b) - math.log(p_tail_c))
+    if kl_bc < 0.0:
         kl_bc = 0.0
     t1_b, t1_c = int(ids_b[0]), int(ids_c[0])
     top1_ok = 1.0 if t1_b == t1_c else 0.0
@@ -561,6 +566,20 @@ def chi2_sf(stat: float, df: int) -> float:
 def pooled_gof_test(counts: np.ndarray, p_target: np.ndarray) -> Dict[str, float]:
     """Pool bins with expected count < 5 and compute Pearson chi2, G-test, p-values, and de-biased KL."""
     N = float(np.sum(counts))
+    oos = int(np.sum(counts[p_target <= 0.0]))
+    if oos > 0:
+        return {
+            "N": N,
+            "k_eff": 0,
+            "df": 1,
+            "oos": oos,
+            "chi2": float("inf"),
+            "p_chi2": 0.0,
+            "g_stat": float("inf"),
+            "p_gtest": 0.0,
+            "kl_raw": float("inf"),
+            "kl_debias": float("inf"),
+        }
     exp = N * p_target
     # Sort descending by expected count, accumulate tiny tail bins into pooled buckets with E >= 5.
     idx = np.argsort(-exp)
@@ -599,6 +618,7 @@ def pooled_gof_test(counts: np.ndarray, p_target: np.ndarray) -> Dict[str, float
         "N": N,
         "k_eff": k_eff,
         "df": df,
+        "oos": 0,
         "chi2": chi2,
         "p_chi2": chi2_sf(chi2, df),
         "g_stat": g_stat,
@@ -666,10 +686,15 @@ def cmd_spec_mc(args: argparse.Namespace) -> int:
     p = np.asarray(data["p"], dtype=np.float64)
     counts = np.asarray(data["counts"], dtype=np.int64)
     res = pooled_gof_test(counts, p)
-    ok = (res["p_chi2"] >= args.min_p and res["p_gtest"] >= args.min_p and res["kl_debias"] <= args.max_kl)
+    ok = (
+        res.get("oos", 0) == 0
+        and res["p_chi2"] >= args.min_p
+        and res["p_gtest"] >= args.min_p
+        and res["kl_debias"] <= args.max_kl
+    )
     print(
-        f"[{'PASS' if ok else 'FAIL'}] spec-mc: N={int(np.sum(counts))} bins={res['bins']} df={res['df']} "
-        f"chi2={res['chi2']:.2f} (p={res['p_chi2']:.4f}) gtest={res['gtest']:.2f} (p={res['p_gtest']:.4f}) "
+        f"[{'PASS' if ok else 'FAIL'}] spec-mc: N={int(np.sum(counts))} bins={res['k_eff']} df={res['df']} oos={res.get('oos', 0)} "
+        f"chi2={res['chi2']:.2f} (p={res['p_chi2']:.4f}) gtest={res['g_stat']:.2f} (p={res['p_gtest']:.4f}) "
         f"kl_debias={res['kl_debias']:.3e}"
     )
     return 0 if ok else 1

@@ -2170,6 +2170,28 @@ int main(int argc, char** argv) {
             print_usage();
             return 2;
         }
+        if (!jobs_path.empty()) {
+#if defined(STRATA_GLIMMER_HIP)
+            if (!eval_mode_str.empty() && eval_mode_str != "decode1" && eval_mode_str != "verify16" &&
+                eval_mode_str != "prefill" && eval_mode_str != "batch4") {
+                std::cerr << "FAIL unknown --eval-mode: " << eval_mode_str
+                          << " (expected decode1, verify16, prefill, or batch4)\n";
+                return 2;
+            }
+            if (!dump_logits_fmt.empty() && dump_logits_fmt != "f32" && dump_logits_fmt != "fp32") {
+                std::cerr << "FAIL unknown --dump-logits format: " << dump_logits_fmt << " (expected f32)\n";
+                return 2;
+            }
+            if (eval_mode_str == "batch4" && opts.parallel_slots < 4) {
+                opts.parallel_slots = 4;
+            }
+#else
+            if ((!eval_mode_str.empty() && eval_mode_str != "decode1") || !dump_logits_fmt.empty()) {
+                std::cerr << "FAIL --eval-mode and --dump-logits are currently HIP-only\n";
+                return 2;
+            }
+#endif
+        }
         if (bench_batch > 0 && opts.parallel_slots < bench_batch) {
             opts.parallel_slots = bench_batch;
         }

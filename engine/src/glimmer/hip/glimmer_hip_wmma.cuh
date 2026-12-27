@@ -480,16 +480,20 @@ template <int SLC_MODE>
 __device__ __forceinline__ constexpr int wave_rawbuf_aux() {
     if constexpr (SLC_MODE <= 0) {
         return strata::kernels::rawbuf::kAuxNone;
-    } else if constexpr (SLC_MODE == 1) {
-        return strata::kernels::rawbuf::kAuxSlc; // aux=2 (SLC / non-temporal on gfx11 & gfx12)
-    } else {
-        // SLC_MODE >= 2: gfx11 full streaming hint (SLC|DLC = aux=6); gfx12 SLC (aux=2)
-#if GLIMMER_HIP_IS_GFX11
-        return strata::kernels::rawbuf::kAuxSlc | strata::kernels::rawbuf::kAuxDlc;
-#else
-        return strata::kernels::rawbuf::kAuxSlc;
-#endif
     }
+#if GLIMMER_HIP_IS_GFX12
+    // RDNA4 (gfx12) TH bits: 4 = TH_LOAD_NT_RT (L0/L1 streaming), 1 = TH_LOAD_NT (all-level non-temporal).
+    // aux=2 on gfx12 is TH_LOAD_HT (high-temporal), which is inverted vs gfx11 SLC.
+    return (SLC_MODE == 1) ? 4 : 1;
+#elif GLIMMER_HIP_IS_GFX11
+    if constexpr (SLC_MODE == 1) {
+        return strata::kernels::rawbuf::kAuxSlc; // aux=2 (SLC streaming hint)
+    } else {
+        return strata::kernels::rawbuf::kAuxSlc | strata::kernels::rawbuf::kAuxDlc; // aux=6 (SLC|DLC bypass)
+    }
+#else
+    return strata::kernels::rawbuf::kAuxSlc;
+#endif
 }
 
 __device__ __forceinline__ WaveRawBuf make_wave_rawbuf(
@@ -1770,8 +1774,15 @@ __global__ void __launch_bounds__(128) k_hip_wmma_q256_gate_up_q81(
     for (int i = 0; i < 8; ++i) {
         const int tk = wmma_d_row(i, hi);
         if (tk < T_cur) {
-            const float g = acc_g[0][i];
-            smem.s_act[tk][col_loc] = col_ok ? ((g / (1.0f + expf(-g))) * acc_u[0][i]) : 0.0f;
+            float act = 0.0f;
+            if (col_ok) {
+                const float g = acc_g[0][i];
+                const float u = acc_u[0][i];
+                const float silu = (isinf(g) && g < 0.0f) ? 0.0f : (g / (1.0f + expf(-g)));
+                const float prod = silu * u;
+                act = isfinite(prod) ? prod : 0.0f;
+            }
+            smem.s_act[tk][col_loc] = act;
         }
     }
     hip_dev::lds_barrier();
@@ -1782,25 +1793,30 @@ __global__ void __launch_bounds__(128) k_hip_wmma_q256_gate_up_q81(
         const int tk = bi >> 1;
         const int hb = bi & 1;
         if (blk_n0 + hb < nb_n) {
-            const float v = smem.s_act[tk][hb * 32 + lane];
+            const float raw_v = smem.s_act[tk][hb * 32 + lane];
+            const float v = isfinite(raw_v) ? raw_v : 0.0f;
             const float amax = hip_dev::wmax32(fabsf(v));
             const float sum  = hip_dev::wsum32(v);
             float d = 0.0f, inv_d = 0.0f;
             if (lane == 0) {
                 const float ad = amax / 127.0f;
-                d = (ad > 65504.0f) ? 65504.0f : ad;
+                d = (!isfinite(ad) || ad > 65504.0f) ? 65504.0f : ad;
                 inv_d = (amax != 0.0f && d != 0.0f) ? (1.0f / d) : 0.0f;
             }
             inv_d = hip_dev::shfl_sync(0xffffffffu, inv_d, 0);
             int8_t q = 0;
-            if (amax != 0.0f) {
+            if (amax != 0.0f && inv_d != 0.0f) {
                 const float qf = roundf(v * inv_d);
-                q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
+                q = isfinite(qf)
+                    ? static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf))
+                    : static_cast<int8_t>(0);
             }
             Q81Block* dst = out_q8_1 + static_cast<size_t>(t_base + tk) * static_cast<size_t>(nb_n) + (blk_n0 + hb);
             dst->qs[lane] = q;
             if (lane == 0) {
-                const float sc = (fabsf(sum) > 65504.0f) ? copysignf(65504.0f, sum) : sum;
+                const float sc = (!isfinite(sum))
+                    ? 0.0f
+                    : ((fabsf(sum) > 65504.0f) ? copysignf(65504.0f, sum) : sum);
                 dst->ds = __halves2half2(__float2half(d), __float2half(sc));
             }
         }
@@ -2777,6 +2793,8 @@ __global__ void __launch_bounds__(128) k_hip_wmma_q256_lm_topk(
 #if GLIMMER_HIP_HAS_WMMA
     static_assert(TOPK == 1 || TOPK == 16 || TOPK == 64, "TOPK must be 1, 16, or 64");
     constexpr int NWAVES = 4, T_TILE = 16, BN = 64;
+    static_assert(!Quant256Traits<QT>::kNeedsXs32 && !Quant256Traits<QT>::kNeedsXs16,
+                  "k_hip_wmma_q256_lm_topk requires zero-offset quant without s_xs32/s_xs16");
     constexpr int BBYTES = Quant256Traits<QT>::kBlockBytes;
     constexpr int W_WORDS = (BBYTES + 3) / 4;
     constexpr int W_STRIDE = W_WORDS | 1;
@@ -4288,6 +4306,7 @@ inline bool dispatch_int8_ex(
                     const dim3 grid(static_cast<unsigned>((N + 63) / 64));
                     detail::k_hip_wmma_q8_0<1, 4, false, FusedSiLUMul><<<grid, 128, 0, stream>>>(w, x, Y_f32, K, N, T, tb, 1);
                 } else if (!FusedSiLUMul && use_nt2_splitk_q8 && use_fused_splitk_q8 && N <= 512 && nb32 >= 32 &&
+                           ((N + 15) / 16) <= detail::kMaxSplitKCounters &&
                            splitk_scratch != nullptr && splitk_counters != nullptr &&
                            static_cast<size_t>((N + 15) / 16) * 4u * 32u * 16u <= splitk_scratch_floats) {
                     const dim3 grid(static_cast<unsigned>((N + 15) / 16), 4u);
@@ -4786,10 +4805,13 @@ inline bool gemm_bf16(
     const __hip_bfloat16* A, const __hip_bfloat16* B, float* C,
     int M, int N, int K, int ldc, float alpha, hipStream_t stream,
     bool has_wmma = true) {
-    if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0) return false;
+    if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0 || ldc < N) return false;
     const auto* a16 = reinterpret_cast<const uint16_t*>(A);
     const auto* b16 = reinterpret_cast<const uint16_t*>(B);
-    if (has_wmma) {
+    const bool wmma_ok = has_wmma &&
+                         (((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(B)) & 15u) == 0u) &&
+                         ((K & 7) == 0);
+    if (wmma_ok) {
         if (M <= 16) {
             const dim3 grid(static_cast<unsigned>((N + 63) / 64));
             detail::k_hip_wmma_dense_smallm<true, 1><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
@@ -4859,10 +4881,13 @@ inline bool gemm_f16(
     const __half* A, const __half* B, float* C,
     int M, int N, int K, int ldc, float alpha, hipStream_t stream,
     bool has_wmma = true) {
-    if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0) return false;
+    if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0 || ldc < N) return false;
     const auto* a16 = reinterpret_cast<const uint16_t*>(A);
     const auto* b16 = reinterpret_cast<const uint16_t*>(B);
-    if (has_wmma) {
+    const bool wmma_ok = has_wmma &&
+                         (((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(B)) & 15u) == 0u) &&
+                         ((K & 7) == 0);
+    if (wmma_ok) {
         if (M <= 16) {
             const dim3 grid(static_cast<unsigned>((N + 63) / 64));
             detail::k_hip_wmma_dense_smallm<false, 1><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);

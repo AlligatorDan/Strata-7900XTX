@@ -5738,8 +5738,9 @@ __device__ __forceinline__ void verify_or_sample_leviathan_top64_finish(
 
     auto lookup_q = [&](int32_t tok) {
         if (!has_draft) return 0.0f;
-        for (int j = 0; j < 16; ++j) if (s_q_id[j] == tok) return s_q_val[j];
-        return 0.0f;
+        float q_sum = 0.0f;
+        for (int j = 0; j < 16; ++j) if (s_q_id[j] == tok) q_sum += s_q_val[j];
+        return q_sum;
     };
 
     const float row_max = s_wtop[0][0].score;
@@ -5901,8 +5902,9 @@ __device__ __forceinline__ void verify_or_sample_leviathan_row(
 
     auto lookup_q = [&](int32_t tok) {
         if (!has_draft) return 0.0f;
-        for (int j = 0; j < 16; ++j) if (s_q_id[j] == tok) return s_q_val[j];
-        return 0.0f;
+        float q_sum = 0.0f;
+        for (int j = 0; j < 16; ++j) if (s_q_id[j] == tok) q_sum += s_q_val[j];
+        return q_sum;
     };
 
     if (top_k > 0 && top_k <= 64 && top_k < vocab) {
@@ -6288,7 +6290,8 @@ __global__ void k_sample_batch_gpu(
 // Stage 1: Grid (splits, count), Block 256 -> 128 CTAs for count=16 (8x higher occupancy than 1-stage!).
 // Produces bit-for-bit identical Top-K ordering (score desc, token_id asc) to block_extract_top64.
 // Optional fused (logit_scale, logit_softcap) eliminates the 26 MiB k_softcap_scale HBM pass + 3.23M tanhf calls
-// on penalty-free runs, with an automatic in-CTA exact fallback whenever any |v * scale| >= 7 * softcap.
+// on penalty-free runs, with an automatic in-CTA exact fallback whenever any |v * scale| >= 3 * softcap OR when the
+// maximum rejected raw score collapses onto the same FP32 tanhf bucket as the rank-K survivor.
 __global__ void __launch_bounds__(256) k_top64_s1(
     const float* __restrict__ logits,       // [count, vocab]
     DraftCand* __restrict__ part,           // [count * splits * 64]
@@ -6305,6 +6308,7 @@ __global__ void __launch_bounds__(256) k_top64_s1(
     const float sat_lim = do_cap ? (3.0f * logit_softcap) : 0.0f;
 
     __shared__ DraftCand s_wtop[8][64];
+    __shared__ float s_rej_warp[8];
     s_wtop[warp][lane] = DraftCand{-INFINITY, 0x7fffffff};
     s_wtop[warp][lane + 32] = DraftCand{-INFINITY, 0x7fffffff};
     __syncwarp();
@@ -6312,15 +6316,23 @@ __global__ void __launch_bounds__(256) k_top64_s1(
     float thresh = -INFINITY;
     int last_id = 0x7fffffff;
     int any_sat = 0;
+    float lane_rej_max = -INFINITY;
     auto feed_val = [&](float v, int idx) {
-        const bool hit = (idx < vocab) && !isnan(v) && ((v > thresh) || (v == thresh && idx < last_id));
+        const bool valid = (idx < vocab) && !isnan(v);
+        const bool hit = valid && ((v > thresh) || (v == thresh && idx < last_id));
+        if (valid && !hit) lane_rej_max = fmaxf(lane_rej_max, v);
         uint32_t mask = __ballot_sync(0xffffffffu, hit);
         while (mask) {
             const int src = __ffs(mask) - 1;
             mask &= (mask - 1u);
             const float cv = __shfl_sync(0xffffffffu, v, src);
             const int cid = __shfl_sync(0xffffffffu, idx, src);
+            const float old_th = thresh;
+            const int old_id = last_id;
             warp_insert_top64(s_wtop[warp], K, cv, cid, thresh, last_id);
+            if (lane == 0 && old_id < vocab && !isnan(old_th)) {
+                lane_rej_max = fmaxf(lane_rej_max, old_th);
+            }
         }
     };
 
@@ -6378,8 +6390,51 @@ __global__ void __launch_bounds__(256) k_top64_s1(
         }
     };
 
+    auto merge_warps_to_0 = [&](bool track_rej) {
+        if (warp == 0) {
+#pragma unroll 1
+            for (int w = 1; w < 8; ++w) {
+#pragma unroll 1
+                for (int j = 0; j < K; ++j) {
+                    const DraftCand c = s_wtop[w][j];
+                    if (c.score < thresh || (c.score == thresh && c.id >= last_id)) {
+                        if (track_rej && lane == 0 && c.id < vocab && !isnan(c.score)) {
+                            lane_rej_max = fmaxf(lane_rej_max, c.score);
+                        }
+                        break;
+                    }
+                    const float old_th = thresh;
+                    const int old_id = last_id;
+                    warp_insert_top64(s_wtop[0], K, c.score, c.id, thresh, last_id);
+                    if (track_rej && lane == 0 && old_id < vocab && !isnan(old_th)) {
+                        lane_rej_max = fmaxf(lane_rej_max, old_th);
+                    }
+                }
+            }
+        }
+    };
+
     run_scan(/*exact_tanh=*/false);
-    const bool need_exact = do_cap && (__syncthreads_or(any_sat) != 0);
+    int need_exact = do_cap ? (__syncthreads_or(any_sat) != 0 ? 1 : 0) : 0;
+    if (!need_exact) {
+        __syncthreads();
+        merge_warps_to_0(/*track_rej=*/do_cap);
+        if (do_cap) {
+            const float w_rej = hip_dev::wmax32(lane_rej_max);
+            if (lane == 0) s_rej_warp[warp] = w_rej;
+            __syncthreads();
+            float cta_rej = -INFINITY;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) cta_rej = fmaxf(cta_rej, s_rej_warp[w]);
+            const DraftCand kth = s_wtop[0][K - 1];
+            if (kth.id < vocab && !isnan(kth.score) && isfinite(cta_rej) && isfinite(kth.score)) {
+                const float cap_rej = logit_softcap * tanhf(cta_rej / logit_softcap);
+                const float cap_kth = logit_softcap * tanhf(kth.score / logit_softcap);
+                if (cap_rej == cap_kth) need_exact = 1;
+            }
+            __syncthreads();
+        }
+    }
     if (need_exact) {
         s_wtop[warp][lane] = DraftCand{-INFINITY, 0x7fffffff};
         s_wtop[warp][lane + 32] = DraftCand{-INFINITY, 0x7fffffff};
@@ -6387,19 +6442,8 @@ __global__ void __launch_bounds__(256) k_top64_s1(
         thresh = -INFINITY;
         last_id = 0x7fffffff;
         run_scan(/*exact_tanh=*/true);
-    }
-    __syncthreads();
-
-    if (warp == 0) {
-#pragma unroll 1
-        for (int w = 1; w < 8; ++w) {
-#pragma unroll 1
-            for (int j = 0; j < K; ++j) {
-                const DraftCand c = s_wtop[w][j];
-                if (c.score < thresh || (c.score == thresh && c.id >= last_id)) break;
-                warp_insert_top64(s_wtop[0], K, c.score, c.id, thresh, last_id);
-            }
-        }
+        __syncthreads();
+        merge_warps_to_0(/*track_rej=*/false);
     }
     __syncthreads();
 
@@ -6812,12 +6856,19 @@ __global__ void __launch_bounds__(32) k_batch_zs_knapsack_scatter(
             const float* sr = df_cand_scores + static_cast<size_t>(t) * 16u;
             const float inv_t = (meta->adapt_conf_inv_t[b] > 0.0f) ? meta->adapt_conf_inv_t[b] : 1.0f;
             float mx = -INFINITY;
+            int n_pos_inf = 0;
 #pragma unroll
             for (int c = 0; c < 16; ++c) {
                 const float sc = sr[c];
-                if (isfinite(sc)) mx = fmaxf(mx, sc);
+                if (isinf(sc) && sc > 0.0f) {
+                    ++n_pos_inf;
+                } else if (isfinite(sc)) {
+                    mx = fmaxf(mx, sc);
+                }
             }
-            if (isfinite(mx)) {
+            if (n_pos_inf > 0) {
+                h_val = 1.0f / static_cast<float>(n_pos_inf);
+            } else if (isfinite(mx)) {
                 float sum_e = 0.0f;
 #pragma unroll
                 for (int c = 0; c < 16; ++c) {

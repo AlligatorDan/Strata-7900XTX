@@ -451,7 +451,8 @@ struct DeviceWorkspace {
     // DFlash-2 tap & scratch buffers (only on draft / tail device when draft enabled)
     float* tap_stage = nullptr; // [max_t, H] staging on GPU0 for stall-free cross-device tap copies
     bool tap_stage_busy = false;
-    float* taps = nullptr;      // [max_t, 5 * H]
+    float* taps = nullptr;      // [taps_rows, 5 * H]
+    int taps_rows = 0;
     float* df_ctx = nullptr;    // aliases Arena B
     float* df_delta = nullptr;  // [16, 1664]
     float* df_prep = nullptr;   // [16, H]
@@ -774,6 +775,7 @@ struct BatchSlotRuntime {
     SuffixDrafter suffix;            // per-slot 128K SAM suffix drafter (0 extra VRAM)
     bool suffix_ready = false;
     int df_pos = 0;                  // per-slot DFlash-2 KV ring position
+    int64_t df_oldest = 0;           // earliest token still intact in this slot's DFlash-2 ring
     bool df_ready = false;
     DflashOnlineCalState online_cal{}; // Phase 4A: per-slot causal temp_scale calibrator
 };
@@ -1286,6 +1288,28 @@ struct GlimmerEngine::Impl {
         h_df_tap_busy = false;
     }
 
+    // Drain active GPU streams and clear async H2D busy flags when unwinding on exception so
+    // pinned staging buffers and host/device state remain consistent for subsequent requests.
+    struct StreamDrainOnUnwind {
+        Impl* self = nullptr;
+        int uncaught0 = 0;
+        explicit StreamDrainOnUnwind(Impl* s) noexcept
+            : self(s), uncaught0(std::uncaught_exceptions()) {}
+        ~StreamDrainOnUnwind() noexcept {
+            if (!self || std::uncaught_exceptions() <= uncaught0) return;
+            for (int d = 0; d < self->model.num_gpus; ++d) {
+                if (self->ws[d].stream) {
+                    (void)cudaSetDevice(d);
+                    (void)cudaStreamSynchronize(self->ws[d].stream);
+                }
+            }
+            self->h_tok_busy = false;
+            self->h_emb_busy = false;
+            self->h_df_tap_busy = false;
+            (void)cudaGetLastError();
+        }
+    };
+
     static uint32_t atomic_load_u32_acq(uint32_t* p) noexcept {
 #if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
         static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
@@ -1298,9 +1322,9 @@ struct GlimmerEngine::Impl {
     static void atomic_store_u32_rel(uint32_t* p, uint32_t v) noexcept {
 #if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
         static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
-        std::atomic_ref<uint32_t>(*p).store(v, std::memory_order_relaxed);
+        std::atomic_ref<uint32_t>(*p).store(v, std::memory_order_release);
 #else
-        __atomic_store_n(p, v, __ATOMIC_RELAXED);
+        __atomic_store_n(p, v, __ATOMIC_RELEASE);
 #endif
     }
 
@@ -2175,7 +2199,7 @@ struct GlimmerEngine::Impl {
             w.has_wmma = hip_compat::gcn_has_wmma(prop.gcnArchName);
             const bool is_uma_w = (prop.integrated != 0) || hip_compat::gcn_is_rdna35(prop.gcnArchName);
             w.arch_class = classify_hip_arch(prop.gcnArchName, is_uma_w);
-            w.is_uma = (prop.integrated != 0);
+            w.is_uma = is_uma_w;
 
             GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.stream, cudaStreamNonBlocking));
             w.ev_emb_h2d.create(d, cudaEventDisableTiming);
@@ -2300,7 +2324,8 @@ struct GlimmerEngine::Impl {
             if (is_draft) {
                 w.topk_part_cnt = w.alloc<uint8_t>(static_cast<size_t>(max_df_k_tot) * 16u);
                 const auto& dc = model.df_cfg;
-                w.taps     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 5u * static_cast<size_t>(H));
+                w.taps_rows = std::max(kMaxChunk, batched_df ? 2 * batch_bucket(parallel_slots) : kMaxChunk);
+                w.taps     = w.alloc<float>(static_cast<size_t>(w.taps_rows) * 5u * static_cast<size_t>(H));
                 w.df_ctx   = w.branch; // aliases Arena B
                 w.df_delta = w.alloc<float>(static_cast<size_t>(max_df_rows) * 1664u);
                 w.df_prep  = w.alloc<float>(static_cast<size_t>(max_df_rows) * static_cast<size_t>(H));
@@ -3142,6 +3167,13 @@ struct GlimmerEngine::Impl {
             // Best-effort eviction; do not mask caller errors.
         }
         if (evicted > 0) {
+            for (int d = 0; d < model.num_gpus; ++d) {
+                if (ws[d].stream) {
+                    (void)cudaSetDevice(d);
+                    (void)cudaStreamSynchronize(ws[d].stream);
+                }
+            }
+            (void)cudaSetDevice(dev);
             destroy_captured_graphs();
             rt_info.vram_bytes[dev] = model.vram_bytes[dev] + ws[dev].alloc_bytes;
             std::fprintf(stderr, "[glimmer] iq_repack: evicted %d mats on dev %d (freed %.1fMiB for KV)\n",
@@ -4379,6 +4411,9 @@ struct GlimmerEngine::Impl {
                     }
                 }
                 return;
+            }
+            if (want_fused_top64) {
+                throw std::runtime_error("emit_target_logits: dispatch_lm_head_top64 failed");
             }
         }
 
@@ -6337,7 +6372,9 @@ struct GlimmerEngine::Impl {
         // Snapshot full intact DFlash-2 tail ring (up to draft_kv_ring_cap) so sub-prefix restores stay intact!
         if (batch_draft_mode >= 2 && model.df_cfg.enabled && df_kv_slots_alloc > 1 && st.df_ready &&
             st.df_pos >= snap_pos) {
-            const int64_t src_df_oldest = std::max<int64_t>(0, static_cast<int64_t>(st.df_pos) - draft_kv_ring_cap);
+            const int64_t src_df_oldest = std::max<int64_t>(
+                st.df_oldest,
+                std::max<int64_t>(0, static_cast<int64_t>(st.df_pos) - draft_kv_ring_cap));
             const int df_count = static_cast<int>(std::min<int64_t>(
                 draft_kv_ring_cap, std::max<int64_t>(0, static_cast<int64_t>(snap_pos) - src_df_oldest)));
             const int min_df_need = (draft_sw_win > 0) ? std::min(snap_pos, draft_sw_win) : 0;
@@ -6553,6 +6590,7 @@ struct GlimmerEngine::Impl {
         st.suffix_ready = false;
         st.df_ready = false;
         st.df_pos = 0;
+        st.df_oldest = 0;
         st.pen_hist.clear();
         if (paged_batch_active) {
             kv_pool.release_from(slot, 0, batch_fence);
@@ -7057,6 +7095,9 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
                 project(w, model.df_fc, w.taps, w.df_ctx, T_tap, /*reuse_q8_1=*/true, /*is_batched_decode=*/true);
             } else {
+                if (T_exec + T_tap > w.taps_rows) {
+                    throw std::runtime_error("ingest_draft_taps_batched: taps scratch overflow");
+                }
                 float* compact_taps = w.taps + static_cast<size_t>(T_exec) * static_cast<size_t>(row_floats);
                 kernels::k_compact_f32_rows<<<
                     dim3(static_cast<unsigned>(((row_floats >> 2) + 255) / 256), static_cast<unsigned>(T_tap)),
@@ -7353,6 +7394,11 @@ struct GlimmerEngine::Impl {
             h_df_anchors.get()[b] = anchors[static_cast<size_t>(b)];
             h_df_batch_slots.get()[b] = s;
             h_df_batch_kv_len.get()[b] = df_pos[static_cast<size_t>(b)] + M;
+            if (draft_kv_ring_cap > 0 && s >= 0 && s < parallel_slots) {
+                auto& sst = batch_slots_state[static_cast<size_t>(s)];
+                const int64_t ev_df = static_cast<int64_t>(df_pos[static_cast<size_t>(b)] + M) - draft_kv_ring_cap;
+                if (ev_df > sst.df_oldest) sst.df_oldest = ev_df;
+            }
             if (gpu_sel_in_graph && w.df_sample_state && s >= 0 && s < parallel_slots) {
                 auto& sst = batch_slots_state[static_cast<size_t>(s)];
                 const float ts = dflash_online_cal ? sst.online_cal.current_scale(dflash_temp_scale) : dflash_temp_scale;
@@ -8020,6 +8066,10 @@ struct GlimmerEngine::Impl {
                                    LogitMode logit_mode, bool capture_taps, std::string& err) {
         if (T <= 0) return true;
         if (!prepare_slot_pages(slot, pos0, T, err)) return false;
+        if (slot == 0 && batch_swa_cap > 0) {
+            const int64_t evicted = static_cast<int64_t>(pos0) + T - batch_swa_cap;
+            if (evicted > target_swa_oldest) target_swa_oldest = evicted;
+        }
         auto& w = ws[0];
         const int H = model.cfg.n_embd;
         const bool fast_solo_decode = (slot == 0 && T >= 1 && T <= kMaxDraft &&
@@ -8139,6 +8189,10 @@ struct GlimmerEngine::Impl {
                                        LogitMode logit_mode, bool capture_taps, std::string& err) {
         if (T <= 0) return true;
         if (!prepare_slot_pages(slot, pos0, T, err)) return false;
+        if (slot == 0 && batch_swa_cap > 0) {
+            const int64_t evicted = static_cast<int64_t>(pos0) + T - batch_swa_cap;
+            if (evicted > target_swa_oldest) target_swa_oldest = evicted;
+        }
         auto& w = ws[0];
         const int H = model.cfg.n_embd;
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
@@ -8195,7 +8249,8 @@ struct GlimmerEngine::Impl {
             int64_t cand_df_oldest = 0;
             if (use_dflash && cand.df_ready && cand.df_pos >= m) {
                 const int64_t src_df_oldest = std::max<int64_t>(
-                    0, static_cast<int64_t>(cand.df_pos) - draft_kv_ring_cap);
+                    cand.df_oldest,
+                    std::max<int64_t>(0, static_cast<int64_t>(cand.df_pos) - draft_kv_ring_cap));
                 const int64_t need_df_from = (draft_sw_win > 0)
                     ? std::max<int64_t>(0, static_cast<int64_t>(m) - draft_sw_win)
                     : 0;
@@ -8337,6 +8392,9 @@ struct GlimmerEngine::Impl {
                 : static_cast<int64_t>(ring_hwm));
         st.pos = valid_kv_len;
         st.df_pos = static_cast<int>(df_hwm);
+        st.df_oldest = use_dflash
+            ? std::max<int64_t>(draft_kv_oldest, std::max<int64_t>(0, df_hwm - draft_kv_ring_cap))
+            : 0;
         st.df_ready = use_dflash;
         st.swa_oldest = std::max<int64_t>(
             target_swa_oldest,
@@ -8397,6 +8455,7 @@ struct GlimmerEngine::Impl {
             st.suffix_ready = false;
             st.df_ready = false;
             st.df_pos = 0;
+            st.df_oldest = 0;
             st.pen_hist.clear();
             invalidate_cache();
             st.all_tokens.clear();
@@ -8411,6 +8470,7 @@ struct GlimmerEngine::Impl {
                           bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
                           std::string& out_err,
                           const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill_slice = nullptr) {
+        StreamDrainOnUnwind drain_on_err(this);
         out_first_token = 0;
         out_done = false;
         out_prompt_ms = 0.0;
@@ -8561,7 +8621,8 @@ struct GlimmerEngine::Impl {
             if (batch_draft_mode >= 2 && model.df_cfg.enabled && df_kv_slots_alloc > 1 &&
                 cand.df_ready && cand.df_pos >= m) {
                 const int64_t src_df_oldest = std::max<int64_t>(
-                    0, static_cast<int64_t>(cand.df_pos) - draft_kv_ring_cap);
+                    cand.df_oldest,
+                    std::max<int64_t>(0, static_cast<int64_t>(cand.df_pos) - draft_kv_ring_cap));
                 const int64_t need_df_from = (draft_sw_win > 0)
                     ? std::max<int64_t>(0, static_cast<int64_t>(m) - draft_sw_win)
                     : 0;
@@ -8628,15 +8689,18 @@ struct GlimmerEngine::Impl {
                     if (best_src_has_df) {
                         copy_slot_dflash_ring(best_src_slot, slot);
                         copied_df_ring = true;
+                        const auto& src_st = batch_slots_state[static_cast<size_t>(best_src_slot)];
                         copied_df_oldest = std::max<int64_t>(
-                            0, static_cast<int64_t>(batch_slots_state[static_cast<size_t>(best_src_slot)].df_pos) - draft_kv_ring_cap);
+                            src_st.df_oldest,
+                            std::max<int64_t>(0, static_cast<int64_t>(src_st.df_pos) - draft_kv_ring_cap));
                     }
                 } else {
                     // Self-slot Turn-2 hit: SWA & DFlash rings are already in place with zero copy!
                     if (best_src_has_df) {
                         copied_df_ring = true;
                         copied_df_oldest = std::max<int64_t>(
-                            0, static_cast<int64_t>(st.df_pos) - draft_kv_ring_cap);
+                            st.df_oldest,
+                            std::max<int64_t>(0, static_cast<int64_t>(st.df_pos) - draft_kv_ring_cap));
                     }
                 }
                 out_reused_tokens = reused;
@@ -8698,6 +8762,7 @@ struct GlimmerEngine::Impl {
                     st.swa_oldest = copied_swa_oldest;
                     st.df_ready = copied_df_ring;
                     st.df_pos = copied_df_ring ? reused : 0;
+                    st.df_oldest = copied_df_ring ? copied_df_oldest : 0;
                     snapshot_slot_tail_to_host(slot);
                 }
                 drop_slot_completely(slot, /*sync_release=*/true);
@@ -8726,6 +8791,7 @@ struct GlimmerEngine::Impl {
                                                  : 0;
                 st.df_ready = df_taps_complete && (df_valid_pos == done_toks) && (df_valid_from <= need_df_from);
                 st.df_pos = st.df_ready ? done_toks : 0;
+                st.df_oldest = st.df_ready ? df_valid_from : 0;
                 kv_pool.publish_radix_prefix(slot, st.all_tokens.data(), done_toks);
                 if (radix_reuse_enabled && done_toks >= 256) {
                     snapshot_slot_tail_to_host(slot);
@@ -8789,6 +8855,11 @@ struct GlimmerEngine::Impl {
             }
             if (df_taps_complete) {
                 ingest_draft_taps_slot(slot, 1, n_prompt - 1);
+                if (n_prompt - 1 > df_valid_pos) df_valid_from = n_prompt - 1;
+                df_valid_pos = n_prompt;
+                if (draft_kv_ring_cap > 0) {
+                    df_valid_from = std::max<int64_t>(df_valid_from, static_cast<int64_t>(df_valid_pos) - draft_kv_ring_cap);
+                }
             }
         }
 
@@ -8826,6 +8897,7 @@ struct GlimmerEngine::Impl {
         out_done = hit_eos || (max_tokens <= 1) || (n_prompt >= max_ctx);
         st.pos = n_prompt;
         st.df_pos = n_prompt;
+        st.df_oldest = df_taps_complete ? df_valid_from : 0;
         st.df_ready = df_taps_complete;
         if (radix_reuse_enabled && n_prompt >= 512 && (n_prompt / 64) > (reused / 64)) {
             snapshot_slot_tail_to_host(slot);
@@ -8852,6 +8924,7 @@ struct GlimmerEngine::Impl {
 
 
     bool batch_step_impl(std::vector<BatchSlotStep>& out_steps) {
+        StreamDrainOnUnwind drain_on_err(this);
         out_steps.clear();
         std::vector<int> active;
         active.reserve(static_cast<size_t>(parallel_slots));
@@ -9075,7 +9148,11 @@ struct GlimmerEngine::Impl {
                 apply_penalties_batch_step_gpu(step_slots, B_run);
             }
             if (B_run > sample_param_cap) {
-                if (d_sample_params) { cudaFree(d_sample_params); d_sample_params = nullptr; }
+                if (d_sample_params) {
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+                    cudaFree(d_sample_params);
+                    d_sample_params = nullptr;
+                }
                 const int cap = std::max(B_run, std::max(parallel_slots, 16));
                 GLIMMER_CUDA_CHECK(cudaMalloc(&d_sample_params, static_cast<size_t>(cap) * sizeof(kernels::BatchSampleParam)));
                 h_sample_params.alloc(static_cast<size_t>(cap));
@@ -9218,6 +9295,10 @@ struct GlimmerEngine::Impl {
                 v1_tap_pos[v1_tap_count] = st.df_pos;
                 ++v1_tap_count;
                 st.df_pos += 1;
+                if (draft_kv_ring_cap > 0) {
+                    const int64_t ev_df = static_cast<int64_t>(st.df_pos) - draft_kv_ring_cap;
+                    if (ev_df > st.df_oldest) st.df_oldest = ev_df;
+                }
             } else if (!want_v1_taps && batch_draft_mode >= 2) {
                 st.df_ready = false;
             }
@@ -9233,6 +9314,7 @@ struct GlimmerEngine::Impl {
     // Batched speculative verify with per-slot 128K SAM Suffix drafting (T_tot <= batch_spec_max_t).
     // Returns true if speculative step executed (at least 1 slot had drafts), false to fall back to V=1 batch step.
     bool try_batch_step_spec_suffix(const std::vector<int>& active, std::vector<BatchSlotStep>& out_steps) {
+        StreamDrainOnUnwind drain_on_err(this);
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
         const int B_actual = static_cast<int>(active.size());
@@ -9669,6 +9751,7 @@ struct GlimmerEngine::Impl {
     //   B=3..4 -> offer_k=3 (V=4, T=16) [or offer_k=7 -> T=32 if GLIMMER_BATCH_SPEC_MAX_T=32]
     //   B=5..8 -> offer_k=1 (V=2, T=16) [or offer_k=3 -> T=32 if GLIMMER_BATCH_SPEC_MAX_T=32]
     bool try_batch_step_spec_dflash(const std::vector<int>& active, std::vector<BatchSlotStep>& out_steps) {
+        StreamDrainOnUnwind drain_on_err(this);
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
         const int B_actual = static_cast<int>(active.size());
@@ -9888,6 +9971,10 @@ struct GlimmerEngine::Impl {
                     meta->df_anchors[b] = df_anchors[static_cast<size_t>(b)];
                     meta->df_batch_slots[b] = s;
                     meta->df_batch_kv_len[b] = df_pos_vec[static_cast<size_t>(b)] + M;
+                    if (draft_kv_ring_cap > 0) {
+                        const int64_t ev_df = static_cast<int64_t>(df_pos_vec[static_cast<size_t>(b)] + M) - draft_kv_ring_cap;
+                        if (ev_df > sst.df_oldest) sst.df_oldest = ev_df;
+                    }
                     const float ts = dflash_online_cal ? sst.online_cal.current_scale(dflash_temp_scale) : dflash_temp_scale;
                     auto ds = make_draft_sample_state(&sst.opts, &sst.rng, static_cast<uint32_t>(sst.pos), ts);
                     if (ds.inv_temp > 0.0f) zs_any_stoch = true;
@@ -10718,6 +10805,10 @@ struct GlimmerEngine::Impl {
                     ++tap_count;
                 }
                 st.df_pos += emitted_n;
+                if (draft_kv_ring_cap > 0) {
+                    const int64_t ev_df = static_cast<int64_t>(st.df_pos) - draft_kv_ring_cap;
+                    if (ev_df > st.df_oldest) st.df_oldest = ev_df;
+                }
             }
             if (!finished_slot && use_suffix && st.suffix_ready && !slot_emitted.empty()) {
                 const int next_cur = (pl.from_suffix && accepted >= 1 && pl.tentative_cursor >= 0)
@@ -12201,6 +12292,10 @@ std::vector<int32_t> GlimmerEngine::generate(
             st0.all_tokens = cache_prompt_ref;
             st0.pos = cache_prompt_len;
             st0.df_pos = cache_prompt_len;
+            st0.df_oldest = use_dflash
+                ? std::max<int64_t>(impl_->draft_kv_oldest,
+                                    std::max<int64_t>(0, static_cast<int64_t>(cache_prompt_len) - impl_->draft_kv_ring_cap))
+                : 0;
             st0.df_ready = use_dflash;
             st0.swa_oldest = std::max<int64_t>(
                 impl_->target_swa_oldest,
@@ -12581,7 +12676,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                 std::vector<uint8_t> h_dfcnt(15u, 16u);
                 std::vector<float> h_dfq(15u * 16u, 0.0f);
                 std::vector<float> h_dfg(15u * static_cast<size_t>(rank), 0.0f);
-                if (!from_suffix) {
+                if (!from_suffix && !impl_->model.selector_on_host) {
                     GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_dfc.data(), tw.df_cands, h_dfc.size() * sizeof(kernels::DraftCand), cudaMemcpyDeviceToHost, tw.stream));
                     GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_dfcnt.data(), tw.df_cand_cnt, h_dfcnt.size() * sizeof(uint8_t), cudaMemcpyDeviceToHost, tw.stream));
                     GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_dfq.data(), tw.df_cand_q, h_dfq.size() * sizeof(float), cudaMemcpyDeviceToHost, tw.stream));
