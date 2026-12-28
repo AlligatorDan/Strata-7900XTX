@@ -1234,11 +1234,11 @@ __global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
         #pragma unroll
         for (int u = 0; u < 3; ++u) {
             const float4 kv = ld_bf16x4(s_k + u * 128 + lane * 4);
-            const float kinv = fm_rsqrtf(wsum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + 1e-6f);
+            const float kinv = fm_rsqrtf(wsum32(fmaf(kv.w, kv.w, fmaf(kv.z, kv.z, fmaf(kv.y, kv.y, kv.x * kv.x)))) + 1e-6f);
             const float kx = kv.x * kinv, ky = kv.y * kinv, kz = kv.z * kinv, kw_ = kv.w * kinv;
 
-            const float kv0 = wsum32(s0.x * kx + s0.y * ky + s0.z * kz + s0.w * kw_);
-            const float kv1 = wsum32(s1.x * kx + s1.y * ky + s1.z * kz + s1.w * kw_);
+            const float kv0 = wsum32(fmaf(s0.w, kw_, fmaf(s0.z, kz, fmaf(s0.y, ky, s0.x * kx))));
+            const float kv1 = wsum32(fmaf(s1.w, kw_, fmaf(s1.z, kz, fmaf(s1.y, ky, s1.x * kx))));
             const float beta_f = fm_sigmoid(bf2f_u(row[B_OFF + h * 3 + u]));
             const float v0 = bf2f_u(s_v[u * 64 + dv0]);
             const float v1 = bf2f_u(s_v[u * 64 + dv0 + 1]);
@@ -1250,10 +1250,10 @@ __global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
         }
 
         const float4 qv = ld_bf16x4(s_q + lane * 4);
-        const float qinv = fm_rsqrtf(wsum32(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w) + 1e-6f) * q_scale;
+        const float qinv = fm_rsqrtf(wsum32(fmaf(qv.w, qv.w, fmaf(qv.z, qv.z, fmaf(qv.y, qv.y, qv.x * qv.x)))) + 1e-6f) * q_scale;
         const float qx_ = qv.x * qinv, qy_ = qv.y * qinv, qz_ = qv.z * qinv, qw_ = qv.w * qinv;
-        const float o0 = wsum32(s0.x * qx_ + s0.y * qy_ + s0.z * qz_ + s0.w * qw_);
-        const float o1 = wsum32(s1.x * qx_ + s1.y * qy_ + s1.z * qz_ + s1.w * qw_);
+        const float o0 = wsum32(fmaf(s0.w, qw_, fmaf(s0.z, qz_, fmaf(s0.y, qy_, s0.x * qx_))));
+        const float o1 = wsum32(fmaf(s1.w, qw_, fmaf(s1.z, qz_, fmaf(s1.y, qy_, s1.x * qx_))));
         if (lane == 0) {
             __nv_bfloat16* op = out + ((size_t)t * H + h) * 64 + dv0;
             op[0] = f2bf_u(o0);
@@ -1351,12 +1351,12 @@ __global__ void __launch_bounds__(256, 2) k_gdp_commit(
         #pragma unroll
         for (int u = 0; u < 3; ++u) {
             const float4 kv = ld_bf16x4(s_k + u * 128 + lane * 4);
-            const float kinv = fm_rsqrtf(wsum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + 1e-6f);
+            const float kinv = fm_rsqrtf(wsum32(fmaf(kv.w, kv.w, fmaf(kv.z, kv.z, fmaf(kv.y, kv.y, kv.x * kv.x)))) + 1e-6f);
             const float kx = kv.x * kinv, ky = kv.y * kinv, kz = kv.z * kinv, kw_ = kv.w * kinv;
             const float beta_f = fm_sigmoid(bf2f_u(row[B_OFF + h * 3 + u]));
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                const float kv_r = wsum32(s[r].x * kx + s[r].y * ky + s[r].z * kz + s[r].w * kw_);
+                const float kv_r = wsum32(fmaf(s[r].w, kw_, fmaf(s[r].z, kz, fmaf(s[r].y, ky, s[r].x * kx))));
                 const float v_r = bf2f_u(s_v[u * 64 + dv0 + r]);
                 const float d_r = (v_r - kv_r) * beta_f;
                 s[r].x = fmaf(d_r, kx, s[r].x);
@@ -1398,7 +1398,8 @@ __global__ void __launch_bounds__(64, 8) k_gdp_onorm_gated_strided_exact(
     const __nv_bfloat16* __restrict__ fused,
     const __nv_bfloat16* __restrict__ w,
     __nv_bfloat16* __restrict__ out,
-    int H, float eps) {
+    int H, float eps,
+    int8_t* __restrict__ xq_out, float* __restrict__ xsc_out) {
     const int th = blockIdx.x;
     const int t = th / H;
     const int h = th - t * H;
@@ -1411,16 +1412,29 @@ __global__ void __launch_bounds__(64, 8) k_gdp_onorm_gated_strided_exact(
     const float sq = wsum32(g * g);
     if ((tid & 31) == 0) s_w[tid >> 5] = sq;
     __syncthreads();
-    const float inv_rms = fm_rsqrtf(fm_divf(s_w[0] + s_w[1], 64.0f) + eps);
+    const float inv_rms = fm_rsqrtf(fmaf(s_w[0] + s_w[1], 1.0f / 64.0f, eps));
     const float wv = bf2f_u(w[(size_t)h * 64 + tid]);
-    out[x_off] = f2bf_u(g * inv_rms * wv);
+    const __nv_bfloat16 bf = f2bf_u(g * inv_rms * wv);
+    out[x_off] = bf;
+    if (xq_out && xsc_out) {
+        const float fv = bf2f_u(bf);
+        float m = fabsf(fv);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float sc = (m > 0.0f) ? (m * (1.0f / 127.0f)) : 0.0f;
+        const float inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
+        const int q = max(-127, min(127, __float2int_rn(fv * inv)));
+        xq_out[x_off] = static_cast<int8_t>(q);
+        if ((tid & 31) == 0) xsc_out[(size_t)th * 2 + (tid >> 5)] = sc;
+    }
 }
 
 static void launch_gdp_verify_ro_impl(const ncx::GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w,
                                       __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
-                                      int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+                                      int T, int H, float decay_lower_bound, float eps, cudaStream_t st,
+                                      int8_t* xq_out = nullptr, float* xsc_out = nullptr) {
     k_gdp_verify_ro<<<dim3(H, 8), 128, 0, st>>>(desc, d_o, T, H, decay_lower_bound);
-    k_gdp_onorm_gated_strided_exact<<<T * H, 64, 0, st>>>(d_o, desc.ver_fused, o_norm_w, d_onorm, H, eps);
+    k_gdp_onorm_gated_strided_exact<<<T * H, 64, 0, st>>>(d_o, desc.ver_fused, o_norm_w, d_onorm, H, eps, xq_out, xsc_out);
 }
 
 static void launch_gdp_commit_impl(const ncx::GdpCommitDesc* d_descs, int n_layers, int n_commit,

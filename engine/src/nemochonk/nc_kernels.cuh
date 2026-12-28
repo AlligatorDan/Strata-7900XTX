@@ -63,7 +63,8 @@ void nc_embed_to_wide_streams(const __nv_bfloat16* emb_rows, float* streams,
 void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                           int T, int H, int R, float eps, cudaStream_t stream,
-                          bool prebaked = false, uint8_t* out_act_q8 = nullptr);
+                          bool prebaked = false, uint8_t* out_act_q8 = nullptr,
+                          int8_t* out_xq = nullptr, float* out_xsc = nullptr);
 
 void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const __nv_bfloat16* extra_update,
@@ -161,6 +162,17 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                         const __nv_bfloat16* A, const __nv_bfloat16* W,
                         float* C, int M, int N, int K, cudaStream_t stream,
                         __nv_bfloat16* sm75_scratch = nullptr);
+
+void nc_bf16_linear_dual_f32_bf16(const __nv_bfloat16* A,
+                                  const __nv_bfloat16* W0, float* C0, int N0,
+                                  const __nv_bfloat16* W1, __nv_bfloat16* C1, int N1,
+                                  int M, int K, cudaStream_t stream);
+
+void nc_bf16_linear_tri_bf16(const __nv_bfloat16* A,
+                             const __nv_bfloat16* W0, __nv_bfloat16* C0, int N0,
+                             const __nv_bfloat16* W1, __nv_bfloat16* C1, int N1,
+                             const __nv_bfloat16* W2, __nv_bfloat16* C2, int N2,
+                             int M, int K, cudaStream_t stream);
 
 // Unified dense linear weight: supports BF16, FP8-E4M3 block-32, F16, F32, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K
 struct NcLinearWeight {
@@ -787,5 +799,27 @@ struct NcCopyRows8 {
 };
 void nc_copy_rows_bf16(const __nv_bfloat16* src_base, __nv_bfloat16* dst_base,
                        NcCopyRows8 map, int count, int H, cudaStream_t stream);
+
+// sp-mega: conv1d+SiLU + recurrence + gated o-norm of one decode token (T = 1) in one launch (CUDA only; stub on HIP)
+void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
+                     const __nv_bfloat16* k_in, __nv_bfloat16* k_st, const __nv_bfloat16* k_w,
+                     const __nv_bfloat16* v_in, __nv_bfloat16* v_st, const __nv_bfloat16* v_w,
+                     const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw, const float* A_log, const float* dt_bias,
+                     float* ssm_state, const __nv_bfloat16* gate, const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
+                     int n_heads, float decay_lower_bound, float eps, cudaStream_t stream);
+
+// MTP verify rollback: every descriptor copies `bytes` from `hist + accepted * bytes` to `dst`
+struct NcRollbackDesc {
+    void* dst;
+    const void* hist;
+    unsigned long long bytes;
+};
+void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, size_t max_bytes, cudaStream_t stream);
+
+// sp-trunk: fused T == 1 and T == 1..8 kernels of the MoE routed branch (nc_trunk_fused.inc)
+void nc_route_down_fused(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* Wg, const __nv_bfloat16* Wd,
+                         float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream);
+void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream);
+void nc_rmsnorm_up_fused_m(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int M, int N, float eps, cudaStream_t stream);
 
 }  // namespace strata::nemochonk

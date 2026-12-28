@@ -31,6 +31,7 @@ public:
     size_t mapped_bytes() const { return 0; }
     size_t reserved_bytes() const { return 0; }
     size_t trim_to(size_t) { return 0; }
+    size_t trimmable(size_t) const { return 0; }
     size_t grow_to(size_t) { return 0; }
     void release_all() {}
 };
@@ -182,6 +183,14 @@ public:
     size_t mapped_bytes() const { return mapped_; }
     size_t reserved_bytes() const { return reserved_; }
     size_t granule() const { return gran_; }
+
+    // what trim_to(keep_bytes) would free: only whole chunks past keep_bytes
+    size_t trimmable(size_t keep_bytes) const {
+        const size_t keep = round_up(keep_bytes);
+        size_t n = 0;
+        for (const Chunk& c : chunks_) if (c.off >= keep) n += c.size;
+        return n;
+    }
 
     size_t trim_to(size_t keep_bytes) {
         if (!va_) return 0;
