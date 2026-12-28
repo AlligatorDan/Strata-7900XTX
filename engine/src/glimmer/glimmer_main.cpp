@@ -36,27 +36,17 @@ using namespace strata::glimmer;
 #endif
 static constexpr const char* kStrataGlimmerVersion = GLIMMER_VERSION;
 
-static std::string percent_decode(const std::string& in) {
-    std::string out;
-    out.reserve(in.size());
-    auto hex_val = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-        return -1;
-    };
-    for (size_t i = 0; i < in.size(); ++i) {
-        if (in[i] == '%' && i + 2 < in.size()) {
-            const int hi = hex_val(in[i + 1]);
-            const int lo = hex_val(in[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                out.push_back(static_cast<char>((hi << 4) | lo));
-                i += 2;
-                continue;
-            }
-        }
-        out.push_back(in[i]);
-    }
+static SampleOptions to_sample_options(const WireSampleOptions& w) noexcept {
+    SampleOptions out;
+    out.temperature = w.temperature;
+    out.top_k = w.top_k;
+    out.top_p = w.top_p;
+    out.min_p = w.min_p;
+    out.seed = w.seed;
+    out.penalty_repeat = w.penalty_repeat;
+    out.penalty_freq = w.penalty_freq;
+    out.penalty_present = w.penalty_present;
+    out.penalty_last_n = w.penalty_last_n;
     return out;
 }
 
@@ -94,7 +84,8 @@ public:
     }
     bool poll_control(std::string& out) {
         std::lock_guard<std::mutex> lk(m_);
-        while (!q_.empty() && (q_.front() == "BYIELD" || q_.front().rfind("BYIELD ", 0) == 0)) {
+        while (!q_.empty() && is_byield_command(q_.front())) {
+            // Silently consume BYIELD so it never blocks a subsequent STOP or emits ERR (#11186).
             q_.pop_front();
         }
         if (q_.empty()) return false;
@@ -329,18 +320,6 @@ int export_tokenizer(const std::string& path, const std::string& dir) {
 
 // ---- Parsing helpers ----
 
-struct ServeRequest {
-    int slot = -1;
-    int max_new = 1;
-    int pos0_override = -1;
-    SampleOptions smp;
-    bool ignore_eos = false;
-    bool cache_prompt = true;
-    bool ephemeral = false;
-    std::vector<std::string> images;
-    std::vector<int32_t> ids;
-};
-
 bool is_strict_json_number(const std::string& s) {
     if (s.empty()) return false;
     size_t i = 0;
@@ -369,150 +348,9 @@ bool is_strict_json_number(const std::string& s) {
     return i == s.size();
 }
 
-bool parse_strict_float(const std::string& s, float& out) {
-    if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) return false;
-    size_t idx = (s[0] == '+' || s[0] == '-') ? 1 : 0;
-    if (idx + 1 < s.size() && s[idx] == '0' && (s[idx + 1] == 'x' || s[idx + 1] == 'X')) return false;
-    errno = 0;
-    char* end = nullptr;
-    const double d = std::strtod(s.c_str(), &end);
-    if (errno != 0 || end != s.c_str() + s.size() || !std::isfinite(d)) return false;
-    if (std::fabs(d) > static_cast<double>(std::numeric_limits<float>::max())) return false;
-    const float f = static_cast<float>(d);
-    if (!std::isfinite(f)) return false;
-    out = f;
-    return true;
-}
-
-bool parse_strict_int(const std::string& s, int& out) {
-    if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) return false;
-    errno = 0;
-    char* end = nullptr;
-    const long long v = std::strtoll(s.c_str(), &end, 10);
-    if (errno != 0 || end != s.c_str() + s.size()) return false;
-    if (v < static_cast<long long>(INT_MIN) || v > static_cast<long long>(INT_MAX)) return false;
-    out = static_cast<int>(v);
-    return true;
-}
-
-bool parse_csv_ids(const std::string& csv, std::vector<int32_t>& out, std::string& err) {
-    out.clear();
-    for (std::size_t i = 0; i < csv.size();) {
-        const std::size_t c = csv.find(',', i);
-        const std::string t = csv.substr(i, c == std::string::npos ? std::string::npos : c - i);
-        if (!t.empty()) {
-            errno = 0;
-            char* end = nullptr;
-            const long long v = std::strtoll(t.c_str(), &end, 10);
-            if (errno != 0 || end != t.c_str() + t.size() || v < 0 || v > 0x7fffffffLL) {
-                err = "token id outside valid int32 range: " + t;
-                return false;
-            }
-            out.push_back(static_cast<int32_t>(v));
-        }
-        if (c == std::string::npos) break;
-        i = c + 1;
-    }
-    return !out.empty();
-}
-
-std::vector<std::string> split_ws(const std::string& line) {
-    std::vector<std::string> f;
-    for (std::size_t i = 0; i < line.size();) {
-        while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
-        const std::size_t s = i;
-        while (i < line.size() && !std::isspace(static_cast<unsigned char>(line[i]))) ++i;
-        if (i > s) f.emplace_back(line.substr(s, i - s));
-    }
-    return f;
-}
-
-bool parse_kv_params(const std::vector<std::string>& f, std::size_t begin_idx, std::size_t end_idx,
-                     ServeRequest& r, std::string& err) {
-    for (std::size_t i = begin_idx; i < end_idx; ++i) {
-        const std::size_t eq = f[i].find('=');
-        if (eq == std::string::npos) continue;
-        const std::string k = f[i].substr(0, eq), v = f[i].substr(eq + 1);
-        if (k == "temperature") r.smp.temperature = static_cast<float>(std::atof(v.c_str()));
-        else if (k == "top_p") r.smp.top_p = static_cast<float>(std::atof(v.c_str()));
-        else if (k == "top_k") r.smp.top_k = std::atoi(v.c_str());
-        else if (k == "min_p") r.smp.min_p = static_cast<float>(std::atof(v.c_str()));
-        else if (k == "penalty_repeat") {
-            float fv = 0.0f;
-            if (!parse_strict_float(v, fv) || fv <= 0.0f) {
-                err = "invalid penalty_repeat (must be finite and > 0)";
-                return false;
-            }
-            r.smp.penalty_repeat = fv;
-        } else if (k == "penalty_freq") {
-            float fv = 0.0f;
-            if (!parse_strict_float(v, fv)) {
-                err = "invalid penalty_freq (must be finite)";
-                return false;
-            }
-            r.smp.penalty_freq = fv;
-        } else if (k == "penalty_present") {
-            float fv = 0.0f;
-            if (!parse_strict_float(v, fv)) {
-                err = "invalid penalty_present (must be finite)";
-                return false;
-            }
-            r.smp.penalty_present = fv;
-        } else if (k == "penalty_last_n") {
-            int iv = 0;
-            if (!parse_strict_int(v, iv)) {
-                err = "invalid penalty_last_n (must be an int32 integer)";
-                return false;
-            }
-            r.smp.penalty_last_n = iv;
-        } else if (k == "ignore_eos") r.ignore_eos = (v == "1");
-        else if (k == "cache_prompt") r.cache_prompt = (v != "0");
-        else if (k == "ephemeral") r.ephemeral = (v == "1");
-        else if (k == "pos0") r.pos0_override = std::atoi(v.c_str());
-        else if (k == "image" && !v.empty()) r.images.push_back(percent_decode(v));
-        else if (k == "seed") r.smp.seed = std::strtoull(v.c_str(), nullptr, 10);
-    }
-    if (r.smp.top_p <= 0.0f) r.smp.top_p = 1.0f;
-    return true;
-}
-
-bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
-    const auto f = split_ws(line);
-    if (f.size() < 3) { err = "GEN needs a token count and ids"; return false; }
-    if (!parse_strict_int(f[1], r.max_new) || r.max_new < 1) {
-        err = "GEN max_new must be at least 1";
-        return false;
-    }
-    if (!parse_kv_params(f, 2, f.size() - 1, r, err)) return false;
-    if (!parse_csv_ids(f.back(), r.ids, err)) {
-        if (err.empty()) err = "GEN had no ids";
-        return false;
-    }
-    return true;
-}
-
-bool parse_bgen(const std::string& line, ServeRequest& r, std::string& err) {
-    const auto f = split_ws(line);
-    if (f.size() < 4) { err = "BGEN needs <slot> <max_new> [params] <ids>"; return false; }
-    if (!parse_strict_int(f[1], r.slot) || r.slot < 0) {
-        err = "BGEN slot must be a non-negative integer";
-        return false;
-    }
-    if (!parse_strict_int(f[2], r.max_new) || r.max_new < 1) {
-        err = "BGEN max_new must be at least 1";
-        return false;
-    }
-    if (!parse_kv_params(f, 3, f.size() - 1, r, err)) return false;
-    if (!parse_csv_ids(f.back(), r.ids, err)) {
-        if (err.empty()) err = "BGEN had no ids";
-        return false;
-    }
-    return true;
-}
-
 // ---- C1..C64 line protocol (--serve) ----
 
-struct BatchSlotState {
+struct ServeBatchSlot {
     bool active = false;
     bool ignore_eos = false;
     int max_new = 0;
@@ -524,7 +362,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     const auto& cfg = engine.config();
     const auto& ri = engine.runtime_info();
     const int n_slots = std::max(1, engine.batch_slots());
-    std::vector<BatchSlotState> slots(static_cast<size_t>(n_slots));
+    std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 #if defined(STRATA_GLIMMER_HIP)
     const bool bco_enabled = []() {
         const char* e = std::getenv("GLIMMER_BCO");
@@ -571,7 +409,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         engine.batch_cancel(slot);
         std::printf("BDONE %d %d %s %.1f\n", slot, st.generated, reason, elapsed_ms_since(st.start_tp));
         std::fflush(stdout);
-        st = BatchSlotState{};
+        st = ServeBatchSlot{};
     };
 
     auto emit_batch_steps = [&](const std::vector<BatchSlotStep>& steps) {
@@ -590,7 +428,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 }
                 const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(st.start_tp);
                 std::printf("BDONE %d %d %s %.1f\n", step.slot, st.generated, reason, dms);
-                st = BatchSlotState{};
+                st = ServeBatchSlot{};
             }
         }
         if (!steps.empty()) std::fflush(stdout);
@@ -647,15 +485,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             }
             continue;
         }
-        if (line == "BYIELD" || line.rfind("BYIELD ", 0) == 0) {
-            // Silently ignore BYIELD (#656): interleaved prefill already yields decode steps every chunk;
-            // never emit an unsolicited ERR on stdout (which desynchronizes server.py's control queue).
+        if (is_byield_command(line)) {
+            // Silently consume BYIELD without emitting ERR (matching strata-engine / inkling2 when not yielding, #11186).
             continue;
         }
         if (line.rfind("BSTOP ", 0) == 0) {
             int slot = -1;
-            const auto f = split_ws(line);
-            if (f.size() != 2 || !parse_strict_int(f[1], slot) || slot < 0 || slot >= n_slots) {
+            std::string berr;
+            if (!parse_bstop_command(line, slot, berr) || slot >= n_slots) {
                 std::printf("ERR BSTOP requires valid <slot>\n");
                 std::fflush(stdout);
                 continue;
@@ -691,7 +528,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 std::fprintf(stderr, "[glimmer] BCO ignored: slot %d active\n", bco_slot);
                 continue;
             }
-            if (!parse_csv_ids(f[2], bco_ids, bco_err) || bco_ids.size() < 2) {
+            if (!parse_strict_csv_ids(f[2], bco_ids, bco_err) || bco_ids.size() < 2) {
                 std::fprintf(stderr, "[glimmer] BCO ignored: %s\n", bco_err.empty() ? "prompt < 2 tokens" : bco_err.c_str());
                 continue;
             }
@@ -724,21 +561,22 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             std::vector<GlimmerEngine::CoalescePrompt> bco_batch = std::move(pending_bco);
             pending_bco.clear();
 #endif
-            ServeRequest r;
+            BgenCommand bg;
             std::string err;
-            if (!parse_bgen(line, r, err)) {
+            if (!parse_bgen_command(line, bg, err)) {
                 std::printf("ERR BGEN: %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
             }
-            if (r.slot < 0 || r.slot >= n_slots) {
-                std::fprintf(stderr, "[glimmer] BGEN slot %d out of range [0, %d)\n", r.slot, n_slots);
-                std::printf("ERR BGEN: slot %d out of range [0, %d)\n", r.slot, n_slots);
+            const GenCommand& r = bg.req;
+            if (bg.slot < 0 || bg.slot >= n_slots) {
+                std::fprintf(stderr, "[glimmer] BGEN slot %d out of range [0, %d)\n", bg.slot, n_slots);
+                std::printf("ERR BGEN: slot %d out of range [0, %d)\n", bg.slot, n_slots);
                 std::fflush(stdout);
                 continue;
             }
-            if (slots[static_cast<size_t>(r.slot)].active) {
-                std::printf("ERR BGEN: slot %d busy\n", r.slot);
+            if (slots[static_cast<size_t>(bg.slot)].active) {
+                std::printf("ERR BGEN: slot %d busy\n", bg.slot);
                 std::fflush(stdout);
                 continue;
             }
@@ -750,7 +588,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 continue;
             }
 #if defined(STRATA_GLIMMER_HIP)
-            engine.set_next_ephemeral(r.slot, r.ephemeral);
+            engine.set_next_ephemeral(bg.slot, r.ephemeral);
 #endif
             try {
                 int32_t first_tok = 0;
@@ -763,7 +601,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 double bco_ms = 0.0;
                 int bco_true_reused = -1;
                 {
-                    auto& fa = bco_follower_acct[static_cast<size_t>(r.slot)];
+                    auto& fa = bco_follower_acct[static_cast<size_t>(bg.slot)];
                     if (fa.valid && fa.prompt_ids == r.ids) {
                         bco_true_reused = fa.true_reused;
                         bco_ms = fa.attributed_ms;
@@ -783,14 +621,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                            [s](const GlimmerEngine::CoalescePrompt& p) { return p.slot == s; }),
                             bco_batch.end());
                         if (s >= 0 && s < n_slots) bco_follower_acct[static_cast<size_t>(s)] = BcoFollowerAccounting{};
-                        if (s == r.slot) admit_cancelled = true;
+                        if (s == bg.slot) admit_cancelled = true;
                         else cancel_slot(s, "cancel");
                     }
                     if (pre_stop_seen) admit_cancelled = true;
                 }
                 if (admit_cancelled) {
                     std::printf("DONE 0 %d 0.0 0.0 cancel 0 0 0\n", static_cast<int>(r.ids.size()));
-                    std::printf("BADM %d 0\n", r.slot);
+                    std::printf("BADM %d 0\n", bg.slot);
                     std::fflush(stdout);
                     continue;
                 }
@@ -800,7 +638,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     in->drain_async_batch_ctl(stops, &stop_seen);
                     for (int s : stops) {
                         if (s >= 0 && s < n_slots) bco_follower_acct[static_cast<size_t>(s)] = BcoFollowerAccounting{};
-                        if (s == r.slot) admit_cancelled = true;
+                        if (s == bg.slot) admit_cancelled = true;
                         else cancel_slot(s, "cancel");
                     }
                     if (stop_seen) admit_cancelled = true;
@@ -824,17 +662,17 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     in->drain_async_batch_ctl(stops, &stop_seen);
                     for (int s : stops) {
                         if (s >= 0 && s < n_slots) bco_follower_acct[static_cast<size_t>(s)] = BcoFollowerAccounting{};
-                        if (s == r.slot) admit_cancelled = true;
+                        if (s == bg.slot) admit_cancelled = true;
                         else cancel_slot(s, "cancel");
                     }
                     if (stop_seen) admit_cancelled = true;
                     return !admit_cancelled;
                 };
                 if (bco_enabled && !bco_batch.empty()) {
-                    // Consume all queued BCO followers excluding any stale entry matching r.slot.
+                    // Consume all queued BCO followers excluding any stale entry matching bg.slot.
                     std::vector<GlimmerEngine::CoalescePrompt> followers;
                     for (auto& p : bco_batch) {
-                        if (p.slot != r.slot) followers.push_back(std::move(p));
+                        if (p.slot != bg.slot) followers.push_back(std::move(p));
                     }
                     if (!followers.empty()) {
                         double co_ms = 0.0;
@@ -842,7 +680,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                         std::vector<GlimmerEngine::CoalesceResult> co_fres;
                         std::string cerr;
                         const bool co_ok = engine.batch_prefill_coalesced(
-                            r.slot, r.ids, followers, co_ms, co_lead_reused, co_fres, cerr, on_slice);
+                            bg.slot, r.ids, followers, co_ms, co_lead_reused, co_fres, cerr, on_slice);
                         if (co_ms > 0.0) bco_ms += co_ms;
                         if (co_lead_reused >= 0) bco_true_reused = co_lead_reused;
                         for (const auto& fr : co_fres) {
@@ -865,7 +703,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                 if (cancel_reused > 0) std::printf("RESUME %d\n", cancel_reused);
                                 std::printf("DONE 0 %d %.1f 0.0 cancel 0 0 %d\n",
                                             static_cast<int>(r.ids.size()), bco_ms, cancel_reused);
-                                std::printf("BADM %d 0\n", r.slot);
+                                std::printf("BADM %d 0\n", bg.slot);
                                 std::fflush(stdout);
                                 continue;
                             }
@@ -874,7 +712,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     }
                 }
                 const bool admitted = engine.batch_admit(
-                    r.slot, r.ids, r.max_new, r.smp, first_tok, done, prompt_ms, reused, berr, on_slice);
+                    bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
+                    first_tok, done, prompt_ms, reused, berr, on_slice);
                 if (bco_ms > 0.0) prompt_ms += bco_ms;
                 if (bco_true_reused >= 0) reused = bco_true_reused;
                 if (!admitted && admit_cancelled) {
@@ -883,17 +722,18 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     }
                     std::printf("DONE 0 %d %.1f 0.0 cancel 0 0 %d\n",
                                 static_cast<int>(r.ids.size()), prompt_ms, reused);
-                    std::printf("BADM %d 0\n", r.slot);
+                    std::printf("BADM %d 0\n", bg.slot);
                     std::fflush(stdout);
                     continue;
                 }
 #else
                 const bool admitted = engine.batch_admit(
-                    r.slot, r.ids, r.max_new, r.smp, first_tok, done, prompt_ms, reused, berr);
+                    bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
+                    first_tok, done, prompt_ms, reused, berr);
 #endif
                 if (!admitted) {
                     const std::string msg = berr.empty() ? "slot rejected" : berr;
-                    std::fprintf(stderr, "[glimmer] BGEN slot %d rejected: %s\n", r.slot, msg.c_str());
+                    std::fprintf(stderr, "[glimmer] BGEN slot %d rejected: %s\n", bg.slot, msg.c_str());
                     std::printf("ERR BGEN: %s\n", msg.c_str());
                     std::fflush(stdout);
                     continue;
@@ -901,32 +741,31 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 const bool is_eos = !r.ignore_eos && (first_tok == cfg.eos_id || first_tok == cfg.eot_id);
                 const bool finished_now = (done || is_eos || r.max_new <= 1);
                 if (finished_now && !done) {
-                    engine.batch_cancel(r.slot);
+                    engine.batch_cancel(bg.slot);
                 }
                 const char* finish_str = is_eos ? "stop" : (finished_now ? "length" : "continue");
                 if (reused > 0) {
                     std::printf("RESUME %d\n", reused);
                 }
                 std::printf("T %d\n", static_cast<int>(first_tok));
-                std::printf("DONE 1 %d %.1f 0.0 %s 0 0 %d\n",
-                            static_cast<int>(r.ids.size()), prompt_ms, finish_str, reused);
+                emit_done8(1, r.ids.size(), prompt_ms, 0.0, finish_str, 0, 0, reused);
                 if (finished_now) {
-                    std::printf("BADM %d 0\n", r.slot);
-                    slots[static_cast<size_t>(r.slot)] = BatchSlotState{};
+                    std::printf("BADM %d 0\n", bg.slot);
+                    slots[static_cast<size_t>(bg.slot)] = ServeBatchSlot{};
                 } else {
-                    auto& st = slots[static_cast<size_t>(r.slot)];
+                    auto& st = slots[static_cast<size_t>(bg.slot)];
                     st.active = true;
                     st.ignore_eos = r.ignore_eos;
                     st.max_new = r.max_new;
                     st.generated = 1;
                     st.start_tp = std::chrono::steady_clock::now();
-                    std::printf("BADM %d 1\n", r.slot);
+                    std::printf("BADM %d 1\n", bg.slot);
                 }
                 std::fflush(stdout);
             } catch (const CudaError&) {
                 throw;
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[glimmer] BGEN slot %d error: %s\n", r.slot, e.what());
+                std::fprintf(stderr, "[glimmer] BGEN slot %d error: %s\n", bg.slot, e.what());
                 std::printf("ERR BGEN: %s\n", e.what());
                 std::fflush(stdout);
             }
@@ -938,24 +777,16 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 std::fflush(stdout);
                 continue;
             }
-            std::istringstream iss(line.substr(8));
-            int pos0 = 0;
-            std::string csv;
-            if (!(iss >> pos0 >> csv) || pos0 < 0 || csv.empty()) {
-                std::printf("ERR PREFILL requires <pos0> <id,id,...>\n");
-                std::fflush(stdout);
-                continue;
-            }
-            std::vector<int32_t> pids;
+            PrefillCommand pf;
             std::string perr;
-            if (!parse_csv_ids(csv, pids, perr)) {
-                std::printf("ERR %s\n", perr.empty() ? "PREFILL had no ids" : perr.c_str());
+            if (!parse_prefill_command(line, pf, perr)) {
+                std::printf("ERR %s\n", perr.c_str());
                 std::fflush(stdout);
                 continue;
             }
             try {
-                engine.prefill_tokens(pids.data(), static_cast<int>(pids.size()), pos0);
-                std::printf("PREFILL_OK %d\n", pos0 + static_cast<int>(pids.size()));
+                engine.prefill_tokens(pf.ids.data(), static_cast<int>(pf.ids.size()), pf.pos0);
+                std::printf("PREFILL_OK %d\n", pf.pos0 + static_cast<int>(pf.ids.size()));
             } catch (const CudaError&) {
                 throw;
             } catch (const std::exception& e) {
@@ -970,19 +801,17 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 std::fflush(stdout);
                 continue;
             }
-            std::istringstream iss(line.substr(8));
-            int pos0 = 0;
-            std::string ipath;
-            if (!(iss >> pos0 >> ipath) || pos0 < 0 || ipath.empty()) {
-                std::printf("ERR ENC_IMG requires <pos0> <image_path>\n");
+            EncImgCommand ec;
+            std::string eerr;
+            if (!parse_enc_img_command(line, ec, eerr)) {
+                std::printf("ERR %s\n", eerr.c_str());
                 std::fflush(stdout);
                 continue;
             }
-            ipath = percent_decode(ipath);
             try {
                 int n_tok = 0;
                 std::string verr;
-                if (!engine.encode_and_ingest_image(ipath, pos0, n_tok, verr)) {
+                if (!engine.encode_and_ingest_image(ec.path, ec.pos0, n_tok, verr)) {
                     std::printf("ERR %s\n", verr.c_str());
                 } else {
                     std::printf("IMG_OK %d\n", n_tok);
@@ -1006,17 +835,22 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 std::fflush(stdout);
                 continue;
             }
-            std::istringstream iss(line.substr(4));
-            int pos0 = 0, n_tok = 0;
-            std::string fpath;
-            if (!(iss >> pos0 >> n_tok >> fpath) || pos0 < 0 || n_tok <= 0) {
-                std::printf("ERR IMG requires <pos0> <n_tokens> <f32_path>\n");
+            ImgCommand ic;
+            std::string ierr;
+            if (!parse_img_command(line, ic, ierr)) {
+                std::printf("ERR %s\n", ierr.c_str());
                 std::fflush(stdout);
                 continue;
             }
-            fpath = percent_decode(fpath);
-            const size_t n_floats = static_cast<size_t>(n_tok) * cfg.n_embd;
-            FILE* f = std::fopen(fpath.c_str(), "rb");
+            if (cfg.n_embd <= 0 ||
+                static_cast<size_t>(ic.n_tokens) > std::numeric_limits<size_t>::max() / static_cast<size_t>(cfg.n_embd) ||
+                static_cast<size_t>(ic.n_tokens) * static_cast<size_t>(cfg.n_embd) > std::numeric_limits<size_t>::max() / sizeof(float)) {
+                std::printf("ERR image embedding size overflow\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const size_t n_floats = static_cast<size_t>(ic.n_tokens) * static_cast<size_t>(cfg.n_embd);
+            FILE* f = std::fopen(ic.path.c_str(), "rb");
             if (!f) {
                 std::printf("ERR cannot open image embedding file\n");
                 std::fflush(stdout);
@@ -1031,8 +865,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 continue;
             }
             try {
-                engine.ingest_embeddings(buf.data(), n_tok, pos0);
-                std::printf("IMG_OK %d\n", n_tok);
+                engine.ingest_embeddings(buf.data(), ic.n_tokens, ic.pos0);
+                std::printf("IMG_OK %d\n", ic.n_tokens);
             } catch (const CudaError&) {
                 throw;
             } catch (const std::exception& e) {
@@ -1056,9 +890,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             continue;
         }
 
-        ServeRequest r;
+        GenCommand r;
         std::string err;
-        if (!parse_gen(line, r, err)) {
+        if (!parse_gen_command(line, r, err)) {
             std::printf("ERR %s\n", err.c_str());
             std::fflush(stdout);
             continue;
@@ -1100,17 +934,16 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         auto req_elapsed_ms = [&]() -> double {
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
         };
-        auto emit_pp = [&](int done, int total, int cached_n) {
+        auto emit_pp_line = [&](int done, int total, int cached_n) {
             const double elapsed_ms = req_elapsed_ms();
             const int worked = std::max(0, done - cached_n);
             const double tok_s = (elapsed_ms > 0.0) ? (worked * 1000.0 / elapsed_ms) : 0.0;
-            std::printf("PP %d %d %.1f %.1f\n", done, total, elapsed_ms, tok_s);
+            emit_pp(done, total, elapsed_ms, tok_s);
             std::fflush(stdout);
         };
         auto finish_img_cancel = [&]() {
             engine.invalidate_cache();
-            std::printf("DONE 0 %d %.1f 0.0 cancel 0 0 0\n",
-                        static_cast<int>(r.ids.size()), req_elapsed_ms());
+            emit_done8(0, r.ids.size(), req_elapsed_ms(), 0.0, "cancel", 0, 0, 0);
             std::fflush(stdout);
         };
 
@@ -1122,11 +955,19 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         int prior_pp_done = 0;
         int done_prompt_tokens = static_cast<int>(r.ids.size());
         double prep_ms = 0.0;
+        size_t reported_prompt_tokens = r.ids.size();
+        int reported_cached_tokens = 0;
 #if defined(STRATA_GLIMMER_HIP)
         bool use_mm_cache_gen = false;
         std::vector<int32_t> mm_full_cache_ids;
         int mm_reused_tokens = 0;
         bool mm_use_dflash = true;
+#endif
+#if !defined(STRATA_GLIMMER_SYCL)
+        std::vector<int32_t> mm_expanded_ids;
+        const std::vector<int32_t>* cache_prefix_ptr = nullptr;
+        int mm_total_tokens = 0;
+        int mm_cached = 0;
 #endif
         struct ReqInvalidateGuard {
             GlimmerEngine& eng;
@@ -1142,23 +983,15 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     std::fflush(stdout);
                     continue;
                 }
-                constexpr int32_t kImgId = 200090;
-                constexpr int32_t kPatchId = 200092;
-                constexpr int32_t kImgStartId = 200080;
-                constexpr int32_t kImgEndId = 200081;
-                const size_t placeholders = static_cast<size_t>(
-                    std::count_if(r.ids.begin(), r.ids.end(),
-                                  [](int32_t id) { return id == kPatchId || id == kImgId; }));
-                if (const char* image_error = image_placeholder_error(placeholders, r.images.size())) {
-                    std::printf("ERR %s (%zu placeholders, %zu images)\n", image_error,
-                                placeholders, r.images.size());
+                PatchPlan plan;
+                std::string plan_err;
+                if (!plan_patch_segments(r.ids, r.images, plan, plan_err)) {
+                    std::printf("ERR %s (%zu placeholders, %zu images)\n", plan_err.c_str(),
+                                plan.placeholder_count, r.images.size());
                     std::fflush(stdout);
                     continue;
                 }
-                text_hist.reserve(r.ids.size());
-                for (int32_t id : r.ids) {
-                    if (id != kPatchId && id != kImgId) text_hist.push_back(id);
-                }
+                text_hist = std::move(plan.text_history);
                 pen_prompt_ptr = &text_hist;
 #if defined(STRATA_GLIMMER_HIP)
                 if (r.pos0_override < 0) {
@@ -1209,17 +1042,17 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     };
 
                     for (size_t i = 0; i < r.ids.size(); ++i) {
-                        if ((r.ids[i] == kPatchId || r.ids[i] == kImgId) && img_idx < r.images.size()) {
-                            if (cur_text.empty() || cur_text.back() != kImgStartId) {
-                                cur_text.push_back(kImgStartId);
+                        if ((r.ids[i] == kPatchTokenId || r.ids[i] == kImageTokenId) && img_idx < r.images.size()) {
+                            if (cur_text.empty() || cur_text.back() != kImageStartTokenId) {
+                                cur_text.push_back(kImageStartTokenId);
                             }
                             flush_text();
                             if (!push_image(r.images[img_idx++])) {
                                 inspect_err = true;
                                 break;
                             }
-                            if (i + 1 >= r.ids.size() || r.ids[i + 1] != kImgEndId) {
-                                cur_text.push_back(kImgEndId);
+                            if (i + 1 >= r.ids.size() || r.ids[i + 1] != kImageEndTokenId) {
+                                cur_text.push_back(kImageEndTokenId);
                             }
                         } else {
                             cur_text.push_back(r.ids[i]);
@@ -1229,12 +1062,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                         // Fallback: no placeholder token present; prepend image 0 before prompt text.
                         std::vector<int32_t> raw_text = std::move(cur_text);
                         cur_text.clear();
-                        cur_text.push_back(kImgStartId);
+                        cur_text.push_back(kImageStartTokenId);
                         flush_text();
                         if (!push_image(r.images[0])) {
                             inspect_err = true;
                         } else {
-                            cur_text.push_back(kImgEndId);
+                            cur_text.push_back(kImageEndTokenId);
                             cur_text.insert(cur_text.end(), raw_text.begin(), raw_text.end());
                         }
                     }
@@ -1244,7 +1077,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                         continue;
                     }
                     if (cur_text.empty()) {
-                        cur_text.push_back(kImgEndId);
+                        cur_text.push_back(kImageEndTokenId);
                     }
                     flush_text();
 
@@ -1261,10 +1094,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     // or solo cached_prompt) BEFORE encoding or prefilling any image!
                     mm_reused_tokens = engine.prepare_multimodal_prefix(
                         mm_full_cache_ids, r.max_new, r.cache_prompt, mm_use_dflash);
+                    reported_prompt_tokens = static_cast<size_t>(total_mm_tokens);
+                    reported_cached_tokens = mm_reused_tokens;
                     if (mm_reused_tokens > 0) {
                         std::printf("RESUME %d\n", mm_reused_tokens);
                         std::fflush(stdout);
-                        emit_pp(mm_reused_tokens, total_mm_tokens, mm_reused_tokens);
+                        emit_pp_line(mm_reused_tokens, total_mm_tokens, mm_reused_tokens);
                     }
 
                     bool img_err = false;
@@ -1287,7 +1122,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                 [&](int cdone, int /*ctotal*/) -> bool {
                                     cur_pos = run_pos0 + cdone;
                                     if (control()) return false;
-                                    emit_pp(cur_pos, total_mm_tokens, mm_reused_tokens);
+                                    emit_pp_line(cur_pos, total_mm_tokens, mm_reused_tokens);
                                     return !control();
                                 });
                             if (cancelled) { img_cancelled = true; break; }
@@ -1299,7 +1134,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                     [&](int cdone, int /*ctotal*/) -> bool {
                                         cur_pos = run_pos0 + cdone;
                                         if (control()) return false;
-                                        emit_pp(cur_pos, total_mm_tokens, mm_reused_tokens);
+                                        emit_pp_line(cur_pos, total_mm_tokens, mm_reused_tokens);
                                         return !control();
                                     },
                                     control, total_mm_tokens, mm_use_dflash)) {
@@ -1326,8 +1161,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     if (img_cancelled) {
                         engine.preserve_multimodal_partial(mm_full_cache_ids, cur_pos);
                         img_inv_guard.disarm();
-                        std::printf("DONE 0 %d %.1f 0.0 cancel 0 0 %d\n",
-                                    total_mm_tokens, req_elapsed_ms(), mm_reused_tokens);
+                        emit_done8(0, reported_prompt_tokens, req_elapsed_ms(), 0.0, "cancel", 0, 0, mm_reused_tokens);
                         std::fflush(stdout);
                         continue;
                     }
@@ -1344,43 +1178,200 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 } else
 #endif
                 {
-                int cur_pos = (r.pos0_override >= 0) ? r.pos0_override : 0;
-                size_t img_idx = 0;
-                std::vector<int32_t> seg;
-                bool img_err = false;
+#if !defined(STRATA_GLIMMER_SYCL)
+                // Deduplicate and prepare all images (single-snapshot hash + canonical BF16) BEFORE mutating KV state.
+                const size_t n_imgs = r.images.size();
+                std::vector<PreparedImageMeta> img_meta(n_imgs);
+                std::vector<std::vector<uint16_t>> img_bf16(n_imgs);
+                std::vector<int> img_owner(n_imgs, -1);
+                std::map<std::string, int> path_to_owner;
+                bool prep_err = false;
+                bool prep_cancelled = false;
+                for (size_t i = 0; i < n_imgs; ++i) {
+                    if (control()) { prep_cancelled = true; break; }
+                    auto it = path_to_owner.find(r.images[i]);
+                    if (it != path_to_owner.end()) {
+                        const int own = it->second;
+                        img_owner[i] = own;
+                        img_meta[i] = img_meta[static_cast<size_t>(own)];
+                        continue;
+                    }
+                    uint64_t ihash = 0;
+                    int itok = 0;
+                    std::string verr;
+                    if (!engine.prepare_image(r.images[i], ihash, itok, &img_bf16[i], verr, control)) {
+                        if (cancelled) { prep_cancelled = true; break; }
+                        std::printf("ERR %s\n", verr.c_str());
+                        std::fflush(stdout);
+                        prep_err = true;
+                        break;
+                    }
+                    if (cancelled) { prep_cancelled = true; break; }
+                    img_owner[i] = static_cast<int>(i);
+                    img_meta[i] = PreparedImageMeta{ihash, itok};
+                    path_to_owner[r.images[i]] = static_cast<int>(i);
+                }
+                if (prep_cancelled) {
+                    // Cancelled during image prep before any KV write: preserve prior cached KV!
+                    emit_done8(0, r.ids.size(), req_elapsed_ms(), 0.0, "cancel", 0, 0, 0);
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (prep_err) continue;
+
+                const int base_pos0 = (r.pos0_override >= 0) ? r.pos0_override : 0;
+                MultimodalPlan mm_plan;
+                std::string mm_err;
+                const int max_mm_tokens = capacity - base_pos0 - r.max_new;
+                if (max_mm_tokens <= 0 ||
+                    !build_multimodal_plan(plan, img_meta, cfg.vocab_size, max_mm_tokens, mm_plan, mm_err)) {
+                    std::printf("ERR the prompt with image tokens and its %d new tokens exceed %d context positions\n",
+                                r.max_new, capacity);
+                    std::fflush(stdout);
+                    continue;
+                }
+                mm_total_tokens = mm_plan.total_tokens;
+                reported_prompt_tokens = static_cast<size_t>(mm_total_tokens);
+                const bool can_mm_cache = (r.pos0_override < 0 && r.cache_prompt && mm_plan.tail_is_text);
+                if (can_mm_cache) {
+                    mm_cached = engine.match_cached_prefix(
+                        mm_plan.expanded_ids, true,
+                        [&](int m) { return clamp_multimodal_prefix_reuse(mm_plan, m); });
+                }
+                reported_cached_tokens = mm_cached;
+
+                // Count remaining uses of each unique image buffer among uncached spans so buffers free promptly.
+                std::vector<int> img_uses(n_imgs, 0);
+                const size_t n_spans = mm_plan.spans.size();
+                const size_t prefill_end = mm_plan.tail_is_text ? (n_spans - 1) : n_spans;
+                for (size_t s = 0; s < prefill_end; ++s) {
+                    const MultimodalSpan& sp = mm_plan.spans[s];
+                    if (sp.kind == PatchSegmentKind::Image && sp.start_pos + sp.len > mm_cached) {
+                        const int own = img_owner[sp.image_index];
+                        if (own >= 0) ++img_uses[static_cast<size_t>(own)];
+                    }
+                }
+                for (size_t i = 0; i < n_imgs; ++i) {
+                    if (img_uses[i] == 0) { std::vector<uint16_t>().swap(img_bf16[i]); }
+                }
+
+                bool emitted_mm_resume = false;
+                if (mm_cached > 0) {
+                    std::printf("RESUME %d\n", mm_cached);
+                    std::fflush(stdout);
+                    emitted_mm_resume = true;
+                }
+
+                int cur_pos = base_pos0 + mm_cached;
+                prior_pp_done = mm_cached;
                 bool img_cancelled = false;
-                for (size_t i = 0; i < r.ids.size(); ++i) {
-                    if ((r.ids[i] == kPatchId || r.ids[i] == kImgId) && img_idx < r.images.size()) {
-                        if (seg.empty() || seg.back() != kImgStartId) {
-                            seg.push_back(kImgStartId);
-                        }
-                        if (control()) { img_cancelled = true; break; }
-                        const int seg_n = static_cast<int>(seg.size());
-                        const int rem_after_seg = std::max(1, static_cast<int>(r.ids.size() - i));
+                for (size_t s = 0; s < prefill_end; ++s) {
+                    const MultimodalSpan& sp = mm_plan.spans[s];
+                    const int sp_end = sp.start_pos + sp.len;
+                    if (sp_end <= mm_cached) continue;
+                    if (control()) { img_cancelled = true; break; }
+                    if (sp.kind == PatchSegmentKind::TextTokens) {
+                        const PatchSegment& seg = plan.segments[sp.segment_index];
+                        const int skip = std::max(0, mm_cached - sp.start_pos);
+                        const int seg_n = sp.len - skip;
+                        if (seg_n <= 0) continue;
                         img_inv_guard.arm();
-                        engine.prefill_tokens(seg.data(), seg_n, cur_pos, [&](int cdone, int /*ctotal*/) -> bool {
-                            if (control()) return false;
-                            const int cur_done = prior_pp_done + cdone;
-                            const int cur_total = prior_pp_done + seg_n + rem_after_seg;
-                            emit_pp(cur_done, cur_total, 0);
-                            return !control();
-                        });
+                        engine.prefill_tokens(seg.tokens.data() + skip, seg_n, cur_pos,
+                            [&](int cdone, int /*ctotal*/) -> bool {
+                                if (control()) return false;
+                                emit_pp_line(prior_pp_done + cdone, mm_total_tokens, mm_cached);
+                                return !control();
+                            });
                         if (cancelled) { img_cancelled = true; break; }
                         cur_pos += seg_n;
                         prior_pp_done += seg_n;
-                        seg.clear();
-
-                        if (control()) { img_cancelled = true; break; }
+                    } else {
+                        const int own = img_owner[sp.image_index];
+                        std::vector<float> emb = unpack_bf16_to_f32(img_bf16[static_cast<size_t>(own)]);
+                        if (own >= 0 && --img_uses[static_cast<size_t>(own)] <= 0) {
+                            std::vector<uint16_t>().swap(img_bf16[static_cast<size_t>(own)]);
+                        }
+                        img_inv_guard.arm();
+                        engine.ingest_embeddings(emb.data(), sp.len, cur_pos,
+                            [&](int cdone, int /*ctotal*/) -> bool {
+                                if (control()) return false;
+                                emit_pp_line(prior_pp_done + cdone, mm_total_tokens, mm_cached);
+                                return !control();
+                            });
+                        if (cancelled) { img_cancelled = true; break; }
+                        cur_pos += sp.len;
+                        prior_pp_done += sp.len;
+                    }
+                }
+                if (img_cancelled) {
+                    engine.invalidate_cache();
+                    emit_done8(0, reported_prompt_tokens, req_elapsed_ms(), 0.0, "cancel", 0, 0, mm_cached);
+                    std::fflush(stdout);
+                    img_inv_guard.disarm();
+                    continue;
+                }
+                if (mm_plan.tail_is_text) {
+                    const MultimodalSpan& tail_sp = mm_plan.spans.back();
+                    const PatchSegment& tail_seg = plan.segments[tail_sp.segment_index];
+                    const int tail_skip = std::max(0, mm_cached - tail_sp.start_pos);
+                    gen_ids.assign(tail_seg.tokens.begin() + tail_skip, tail_seg.tokens.end());
+                    gen_pos0 = cur_pos;
+                } else {
+                    gen_ids.clear();
+                    gen_pos0 = cur_pos;
+                }
+                if (r.pos0_override < 0 && mm_plan.tail_is_text) {
+                    mm_expanded_ids = std::move(mm_plan.expanded_ids);
+                    cache_prefix_ptr = &mm_expanded_ids;
+                }
+                prep_ms = req_elapsed_ms();
+                (void)emitted_mm_resume;
+#else
+                int cur_pos = (r.pos0_override >= 0) ? r.pos0_override : 0;
+                bool img_err = false;
+                bool img_cancelled = false;
+                const size_t n_segs = plan.segments.size();
+                std::vector<int> rem_after_seg(n_segs, 1);
+                int running_rem = 0;
+                for (size_t s = n_segs; s > 0; --s) {
+                    rem_after_seg[s - 1] = std::max(1, running_rem);
+                    if (plan.segments[s - 1].kind == PatchSegmentKind::TextTokens) {
+                        running_rem += static_cast<int>(plan.segments[s - 1].tokens.size());
+                    }
+                }
+                const bool tail_is_text = (n_segs > 0 && plan.segments.back().kind == PatchSegmentKind::TextTokens);
+                const size_t prefill_end = tail_is_text ? (n_segs - 1) : n_segs;
+                for (size_t s = 0; s < prefill_end; ++s) {
+                    const PatchSegment& seg = plan.segments[s];
+                    if (control()) { img_cancelled = true; break; }
+                    if (seg.kind == PatchSegmentKind::TextTokens) {
+                        const int seg_n = static_cast<int>(seg.tokens.size());
+                        if (seg_n <= 0) continue;
+                        const int rem_after = rem_after_seg[s];
+                        img_inv_guard.arm();
+                        engine.prefill_tokens(seg.tokens.data(), seg_n, cur_pos,
+                            [&](int cdone, int /*ctotal*/) -> bool {
+                                if (control()) return false;
+                                const int cur_done = prior_pp_done + cdone;
+                                const int cur_total = prior_pp_done + seg_n + rem_after;
+                                emit_pp_line(cur_done, cur_total, 0);
+                                return !control();
+                            });
+                        if (cancelled) { img_cancelled = true; break; }
+                        cur_pos += seg_n;
+                        prior_pp_done += seg_n;
+                    } else {
                         int n_img = 0;
                         std::string verr;
-                        const int rem_after_img = std::max(1, static_cast<int>(r.ids.size() - i));
+                        const int rem_after = rem_after_seg[s];
+                        img_inv_guard.arm();
                         if (!engine.encode_and_ingest_image(
-                                r.images[img_idx++], cur_pos, n_img, verr,
+                                r.images[seg.image_index], cur_pos, n_img, verr,
                                 [&](int cdone, int ctotal) -> bool {
                                     if (control()) return false;
                                     const int cur_done = prior_pp_done + cdone;
-                                    const int cur_total = prior_pp_done + ctotal + rem_after_img;
-                                    emit_pp(cur_done, cur_total, 0);
+                                    const int cur_total = prior_pp_done + ctotal + rem_after;
+                                    emit_pp_line(cur_done, cur_total, 0);
                                     return !control();
                                 },
                                 control)) {
@@ -1396,11 +1387,6 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                         if (cancelled) { img_cancelled = true; break; }
                         cur_pos += n_img;
                         prior_pp_done += n_img;
-                        if (i + 1 >= r.ids.size() || r.ids[i + 1] != kImgEndId) {
-                            seg.push_back(kImgEndId);
-                        }
-                    } else {
-                        seg.push_back(r.ids[i]);
                     }
                 }
                 if (img_cancelled) {
@@ -1409,54 +1395,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     continue;
                 }
                 if (img_err) continue;
-                if (img_idx == 0) {
-                    if (control()) {
-                        finish_img_cancel();
-                        img_inv_guard.disarm();
-                        continue;
-                    }
-                    const int rem_fallback = std::max(1, static_cast<int>(r.ids.size()) + 1);
-                    const int32_t is_tok = kImgStartId;
-                    img_inv_guard.arm();
-                    engine.prefill_tokens(&is_tok, 1, cur_pos++);
-                    prior_pp_done += 1;
-                    if (control()) {
-                        finish_img_cancel();
-                        img_inv_guard.disarm();
-                        continue;
-                    }
-                    emit_pp(prior_pp_done, prior_pp_done + rem_fallback, 0);
-                    int n_img = 0;
-                    std::string verr;
-                    if (!engine.encode_and_ingest_image(
-                            r.images[0], cur_pos, n_img, verr,
-                            [&](int cdone, int ctotal) -> bool {
-                                if (control()) return false;
-                                const int cur_done = prior_pp_done + cdone;
-                                const int cur_total = prior_pp_done + ctotal + rem_fallback;
-                                emit_pp(cur_done, cur_total, 0);
-                                return !control();
-                            },
-                            control)) {
-                        if (cancelled) {
-                            finish_img_cancel();
-                            img_inv_guard.disarm();
-                            continue;
-                        }
-                        std::printf("ERR %s\n", verr.c_str());
-                        std::fflush(stdout);
-                        continue;
-                    }
-                    if (cancelled) {
-                        finish_img_cancel();
-                        img_inv_guard.disarm();
-                        continue;
-                    }
-                    cur_pos += n_img;
-                    prior_pp_done += n_img;
-                    seg.insert(seg.begin(), kImgEndId);
-                }
-                gen_ids = std::move(seg);
+                gen_ids = tail_is_text ? std::move(plan.segments.back().tokens) : std::vector<int32_t>{};
                 gen_pos0 = cur_pos;
                 if (static_cast<int64_t>(gen_pos0) + static_cast<int64_t>(gen_ids.size()) + r.max_new > capacity) {
                     std::printf("ERR the prompt with image tokens and its %d new tokens need %lld of %d context positions\n",
@@ -1467,17 +1406,15 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     continue;
                 }
                 prep_ms = req_elapsed_ms();
+#endif
                 }
             }
-            bool emitted_resume = false;
-#if defined(STRATA_GLIMMER_HIP)
-            if (use_mm_cache_gen && mm_reused_tokens > 0) {
-                emitted_resume = true;
-            }
+            bool emitted_resume = (reported_cached_tokens > 0);
             auto on_delta_cb = [&](const std::vector<int32_t>& delta) -> bool {
                 if (control()) return false;
-                if (!emitted_resume && stats.cached_tokens > 0) {
-                    std::printf("RESUME %d\n", stats.cached_tokens);
+                const int eff_cached = (reported_cached_tokens > 0) ? reported_cached_tokens : stats.cached_tokens;
+                if (!emitted_resume && eff_cached > 0) {
+                    std::printf("RESUME %d\n", eff_cached);
                     emitted_resume = true;
                 }
                 for (int32_t id : delta) {
@@ -1492,56 +1429,59 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             };
             auto on_prefill_cb = [&](int done, int total, double /*elapsed_ms*/) -> bool {
                 if (control()) return false;
-                if (!emitted_resume && stats.cached_tokens > 0) {
-                    std::printf("RESUME %d\n", stats.cached_tokens);
+                const int eff_cached = (reported_cached_tokens > 0) ? reported_cached_tokens : stats.cached_tokens;
+                if (!emitted_resume && eff_cached > 0) {
+                    std::printf("RESUME %d\n", eff_cached);
                     emitted_resume = true;
                 }
-                emit_pp(prior_pp_done + done, prior_pp_done + total, stats.cached_tokens);
+                const int pp_total = (!r.images.empty() && reported_prompt_tokens > 0)
+                                         ? static_cast<int>(reported_prompt_tokens)
+                                         : (prior_pp_done + total);
+                emit_pp_line(prior_pp_done + done, pp_total, eff_cached);
                 return !control();
             };
+#if defined(STRATA_GLIMMER_HIP)
             if (use_mm_cache_gen) {
                 // generate_multimodal has its own CacheInvalidateGuard and preserves partial prefill / decode retention.
                 img_inv_guard.disarm();
                 engine.generate_multimodal(
                     gen_ids, mm_full_cache_ids, gen_pos0, mm_reused_tokens, mm_use_dflash,
-                    r.max_new, r.smp, stats, on_delta_cb, on_prefill_cb, pen_prompt_ptr);
+                    r.max_new, to_sample_options(r.smp), stats, on_delta_cb, on_prefill_cb, pen_prompt_ptr);
+            } else if (cache_prefix_ptr != nullptr) {
+                engine.generate_with_prefix_cache(
+                    gen_ids, r.max_new, to_sample_options(r.smp),
+                    false, stats, on_delta_cb, gen_pos0, on_prefill_cb,
+                    pen_prompt_ptr, cache_prefix_ptr);
             } else {
-                engine.generate(gen_ids, r.max_new, r.smp, r.images.empty() && r.cache_prompt, stats,
-                                on_delta_cb, gen_pos0, on_prefill_cb, pen_prompt_ptr);
+                engine.generate(
+                    gen_ids, r.max_new, to_sample_options(r.smp),
+                    r.images.empty() && r.cache_prompt, stats, on_delta_cb, gen_pos0,
+                    on_prefill_cb, pen_prompt_ptr);
+            }
+#elif !defined(STRATA_GLIMMER_SYCL)
+            if (cache_prefix_ptr != nullptr) {
+                engine.generate_with_prefix_cache(
+                    gen_ids, r.max_new, to_sample_options(r.smp),
+                    false, stats, on_delta_cb, gen_pos0, on_prefill_cb,
+                    pen_prompt_ptr, cache_prefix_ptr);
+            } else {
+                engine.generate(
+                    gen_ids, r.max_new, to_sample_options(r.smp),
+                    r.images.empty() && r.cache_prompt, stats, on_delta_cb, gen_pos0,
+                    on_prefill_cb, pen_prompt_ptr);
             }
 #else
-            engine.generate(gen_ids, r.max_new, r.smp, r.images.empty() && r.cache_prompt, stats,
-                [&](const std::vector<int32_t>& delta) -> bool {
-                    if (control()) return false;
-                    if (!emitted_resume && stats.cached_tokens > 0) {
-                        std::printf("RESUME %d\n", stats.cached_tokens);
-                        emitted_resume = true;
-                    }
-                    for (int32_t id : delta) {
-                        std::printf("T %d\n", static_cast<int>(id));
-                        ++produced;
-                        if (!r.ignore_eos && (id == cfg.eos_id || id == cfg.eot_id)) {
-                            hit_eos = true;
-                        }
-                    }
-                    std::fflush(stdout);
-                    return !control();
-                }, gen_pos0,
-                [&](int done, int total, double /*elapsed_ms*/) -> bool {
-                    if (control()) return false;
-                    if (!emitted_resume && stats.cached_tokens > 0) {
-                        std::printf("RESUME %d\n", stats.cached_tokens);
-                        emitted_resume = true;
-                    }
-                    emit_pp(prior_pp_done + done, prior_pp_done + total, stats.cached_tokens);
-                    return !control();
-                }, pen_prompt_ptr);
+            engine.generate(
+                gen_ids, r.max_new, to_sample_options(r.smp),
+                r.images.empty() && r.cache_prompt, stats, on_delta_cb, gen_pos0,
+                on_prefill_cb, pen_prompt_ptr);
 #endif
 
             if (!cancelled) img_inv_guard.disarm();
 
-            if (!emitted_resume && stats.cached_tokens > 0) {
-                std::printf("RESUME %d\n", stats.cached_tokens);
+            const int final_cached = (reported_cached_tokens > 0) ? reported_cached_tokens : stats.cached_tokens;
+            if (!emitted_resume && final_cached > 0) {
+                std::printf("RESUME %d\n", final_cached);
                 emitted_resume = true;
             }
             const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
@@ -1549,9 +1489,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                          ? (prep_ms + stats.pp_s * 1000.0)
                                          : (stats.pp_s * 1000.0);
             const double decode_ms = stats.decode_s * 1000.0;
-            std::printf("DONE %lld %d %.1f %.1f %s %d %d %d\n",
-                        produced, done_prompt_tokens, prompt_ms, decode_ms, finish,
-                        stats.drafts_accepted, stats.drafts_offered, stats.cached_tokens);
+            emit_done8(produced, reported_prompt_tokens, prompt_ms, decode_ms, finish,
+                       stats.drafts_accepted, stats.drafts_offered, final_cached);
         } catch (const CudaError&) {
             throw;
         } catch (const std::exception& e) {
@@ -2006,7 +1945,7 @@ bool load_ids_arg(const std::string& arg, std::vector<std::vector<int32_t>>& out
         return true;
     }
     std::vector<int32_t> single;
-    if (!parse_csv_ids(arg, single, err)) {
+    if (!parse_strict_csv_ids(arg, single, err)) {
         if (err.empty()) err = "--ids contained no token ids";
         return false;
     }
@@ -2100,7 +2039,7 @@ void print_usage() {
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
-              << "                 [--draft-k 4|8|15] [--prefill-fp8 auto|0|1]\n"
+              << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
               << "                 [--profile-ops] [--profile]\n"
@@ -2237,8 +2176,8 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--draft-k" && i + 1 < argc) {
                 const int dk = std::stoi(argv[++i]);
-                if (dk != 4 && dk != 8 && dk != 15) {
-                    std::cerr << "Invalid --draft-k value: " << dk << " (expected 4, 8, or 15)\n";
+                if (dk != 4 && dk != 7 && dk != 8 && dk != 15) {
+                    std::cerr << "Invalid --draft-k value: " << dk << " (expected 4, 7, 8, or 15)\n";
                     return 2;
                 }
                 opts.draft_offer_k = dk;

@@ -6,6 +6,7 @@
 #include "nc_kernels.cuh"
 #include "nc_safetensors.hpp"
 #include "nc_sampling.hpp"
+#include "strata/core/serve_stop_bound.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -339,6 +340,72 @@ struct NcPrefixKvTracker {
     }
 };
 
+// Host <-> GPU link of one CUDA device: a pinned 64 MiB H2D copy (median of 3) and a 4 KiB D2H round trip (median
+// of 21, host clock, what a per-layer routing read pays). Used by --peer-auto (nc_main.cpp). Leaves `dev` current.
+struct NcHostLink {
+    bool ok = false;
+    double h2d_gbs = 0.0;
+    double d2h_small_us = 0.0;
+    size_t total_mem = 0;
+    int sm_version = 0;
+};
+NcHostLink nc_probe_host_link(int dev);
+
+// --peer-auto: the peer's link is clearly better when its H2D bandwidth is >= 1.4x the primary's and its small-copy
+// latency is at most 10% higher. Two links of a pair rarely differ by less than a PCIe generation or width.
+inline bool nc_peer_link_better(const NcHostLink& primary, const NcHostLink& peer) {
+    if (!primary.ok || !peer.ok) return false;
+    if (!(primary.h2d_gbs > 0.0) || !(peer.h2d_gbs > 0.0) ||
+        !(primary.d2h_small_us > 0.0) || !(peer.d2h_small_us > 0.0)) return false;   // also rejects NaN
+    return peer.h2d_gbs >= 1.4 * primary.h2d_gbs && peer.d2h_small_us <= 1.1 * primary.d2h_small_us;
+}
+
+// --peer-auto swaps the two cards only when either could hold the primary's share: same SM and total VRAM within 5%.
+inline bool nc_peer_swap_safe(const NcHostLink& primary, const NcHostLink& peer) {
+    if (primary.sm_version != peer.sm_version || primary.total_mem == 0 || peer.total_mem == 0) return false;
+    const double a = (double)primary.total_mem, b = (double)peer.total_mem;
+    return std::fabs(a - b) <= 0.05 * std::max(a, b);
+}
+
+// Longest draft (MTP depth or --lookup proposal) one verify pass can check: the verify runs [last, drafts...] as ONE
+// forward of `drafts + 1` tokens, and must stay one chunk, since each chunk would restart the GDP history at slot 0
+// and the lm_head reads the verify rows from a max_chunk-row buffer. 0 means plain decode.
+inline int nc_max_verify_drafts(int requested, int max_chunk) {
+    return std::max(0, std::min(requested, max_chunk - 1));
+}
+
+// Parse `--serve` GEN `hold=N:ID` (N > 0, ID >= 0). Invalid values leave outputs untouched and return false.
+inline bool nc_parse_serve_hold(const std::string& v, int& hold_n, int& hold_id) {
+    const size_t colon = v.find(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= v.size()) return false;
+    auto parse_nonneg = [](const std::string& s, int& out) -> bool {
+        if (s.empty()) return false;
+        long long val = 0;
+        for (char c : s) {
+            if (c < '0' || c > '9') return false;
+            val = val * 10 + (c - '0');
+            if (val > 2147483647LL) return false;
+        }
+        out = (int)val;
+        return true;
+    };
+    int hn = -1, hid = -1;
+    if (!parse_nonneg(v.substr(0, colon), hn) || !parse_nonneg(v.substr(colon + 1), hid)) return false;
+    if (hn <= 0 || hid < 0) return false;
+    hold_n = hn;
+    hold_id = hid;
+    return true;
+}
+
+// Maximum speculative drafts (for both MTP and suffix lookup) one verify step may propose without overshooting `cap`
+// (`slot_cap(max_new, hold)`). `gen_cnt` tokens have already been emitted, with the last one not yet forwarded; if `k`
+// drafts are accepted, the step commits `1 + k` tokens and emits `k` drafts plus 1 bonus token (`gen_cnt + k + 1` total).
+// Bounding `k <= cap - gen_cnt - 1` guarantees the engine stops at `gen_cnt == cap` with `cur_pos == prompt + cap - 1`.
+inline int nc_serve_max_drafts(int gen_cnt, int64_t cap, int max_drafts_cap = 5) {
+    const int64_t rem = cap - (int64_t)gen_cnt;
+    if (rem <= 1) return 0;
+    return (int)std::min<int64_t>((int64_t)std::max(0, max_drafts_cap), rem - 1);
+}
 class NcEngine {
 public:
     NcEngine();
@@ -478,16 +545,18 @@ public:
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
     // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,
     // and appends all accepted tokens (plus bonus token) to `out_tokens`.
-    bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
-    bool step_mtp_greedy_slot(int slot, int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
+    bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
+                         int max_drafts = -1);
+    bool step_mtp_greedy_slot(int slot, int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
+                              int max_drafts = -1);
 
     // Same draft + verify step for temperature > 0: each draft is accepted with its probability under the target
     // distribution `sp` and the first rejected one is resampled (nc_sampling.hpp), so out_tokens is distributed exactly
     // as plain sampling with the same parameters. Draws from `rng`.
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
-                         std::vector<int>& out_tokens, std::string& err);
+                         std::vector<int>& out_tokens, std::string& err, int max_drafts = -1);
     bool step_mtp_sample_slot(int slot, int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
-                              std::vector<int>& out_tokens, std::string& err);
+                              std::vector<int>& out_tokens, std::string& err, int max_drafts = -1);
 
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }
@@ -502,7 +571,7 @@ public:
 
 private:
     bool step_mtp_impl(int slot, int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
-                       std::vector<int>& out_tokens, std::string& err);
+                       std::vector<int>& out_tokens, std::string& err, int max_drafts = -1);
     bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
@@ -531,6 +600,18 @@ private:
     std::vector<std::vector<int>> slot_active_tokens_;
 };
 
+
+// Find the deepest turn boundary (EOS or [/INST]) strictly between `reused` and `prompt_len - 1`
+// so multi-turn chats reuse the KV+GDP prefix when trailing tokens follow [/INST] (e.g. [THINK][/THINK]
+// for reasoning_effort=none) or when history omits previous [THINK]...[/THINK] blocks.
+inline int nc_prefix_split_pos(const int* ids, int prompt_len, int reused, int id_eos, int id_inst_end) {
+    if (!ids || prompt_len < 3) return 0;
+    for (int i = prompt_len - 2; i > reused; --i) {
+        const int tok = ids[i];
+        if (tok == id_inst_end || tok == id_eos) return i + 1;
+    }
+    return 0;
+}
 
 // Assign top VRAM + Peer VRAM expert slots from a priority-ordered expert list `ordered`.
 // When `interleave_peer` is true (expert-profile hot-sorted order on 2-GPU Peer-Direct),
@@ -583,6 +664,28 @@ inline void nc_assign_vram_peer_slots(const std::vector<int>& ordered,
             peer_slot_to_expert[(size_t)s] = e;
         }
     }
+}
+
+// Decode a `--serve` `image=` path value (`%20` -> space, `%25` -> `%`, single-pass inverse of encode_path).
+inline std::string nc_decode_serve_path(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            if (in[i + 1] == '2' && in[i + 2] == '0') {
+                out.push_back(' ');
+                i += 2;
+                continue;
+            }
+            if (in[i + 1] == '2' && in[i + 2] == '5') {
+                out.push_back('%');
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
 }
 
 }  // namespace strata::nemochonk

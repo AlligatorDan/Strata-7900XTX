@@ -4,6 +4,7 @@
 
 #include "nc_engine.hpp"
 #include "nc_tekken.hpp"
+#include "nc_sampling.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -69,6 +70,7 @@ struct NcHttpServerConfig {
     float default_min_p = 0.005f;
     int default_top_k = 0;
     uint64_t default_seed = 42;
+    bool has_default_seed = false;
     int default_max_tokens = 2048;
 };
 
@@ -2126,6 +2128,17 @@ static BOOL WINAPI nc_win_ctrl_handler(DWORD ctrl_type) {
 
 } // namespace http_detail
 
+inline bool nc_http_should_reuse_prefix(bool has_images) {
+    // Pictures are not represented in prompt_ids, so reusing a cached text prefix would skip them (#11017).
+    return !has_images;
+}
+
+inline bool nc_http_should_split_prefix(bool has_images, int split_pos, int cache_n, int prompt_len) {
+    // Requests with images must enter the image encoding branch rather than the text-only prefix-checkpoint branch,
+    // even when reasoning_effort=none appends [THINK][/THINK] after [/INST] (#11017).
+    return !has_images && split_pos > cache_n && split_pos < prompt_len;
+}
+
 inline int run_openai_http_server(NcEngine& eng,
                                   const TekkenTokenizer& tok,
                                   const NcEngineOpts& opts,
@@ -2405,7 +2418,10 @@ inline int run_openai_http_server(NcEngine& eng,
         job->sp.top_p = jreq.get("top_p") ? (float)jreq.get("top_p")->as_num(scfg.default_top_p) : scfg.default_top_p;
         job->sp.min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
         job->sp.top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
-        job->seed     = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
+        const auto* jseed = jreq.get("seed");
+        job->seed = (jseed && jseed->type == JVal::Num)
+            ? (uint64_t)std::llround(jseed->as_num(0.0))
+            : (scfg.has_default_seed ? scfg.default_seed : nc_random_seed());
 
         if (const auto* js = jreq.get("stop")) {
             if (js->type == JVal::Str && !js->s.empty()) job->stop_seqs.push_back(js->s);

@@ -554,7 +554,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         for (int cand : kCandidates) {
             if (cand > wddm_chunk_cap) continue;
             const uint64_t min_headroom =
-                (cand == 4096) ? (10ull * kGiB) :
+                (cand == 4096) ? ((plan.arch == GlimmerArchClass::Ampere) ? (6ull * kGiB) : (10ull * kGiB)) :
                 (cand == 2048) ? (6ull * kGiB)  :
                 (cand == 1024) ? (2560ull * kMiB) :
                 (cand == 512)  ? (1024ull * kMiB) : 0ull;

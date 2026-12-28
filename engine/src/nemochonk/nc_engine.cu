@@ -11145,28 +11145,30 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     return true;
 }
 
-bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
-    return step_mtp_impl(0, last_token, depth, nullptr, nullptr, out_tokens, err);
+bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
+                               int max_drafts) {
+    return step_mtp_impl(0, last_token, depth, nullptr, nullptr, out_tokens, err, max_drafts);
 }
 
-bool NcEngine::step_mtp_greedy_slot(int slot, int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
-    return step_mtp_impl(slot, last_token, depth, nullptr, nullptr, out_tokens, err);
+bool NcEngine::step_mtp_greedy_slot(int slot, int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
+                                    int max_drafts) {
+    return step_mtp_impl(slot, last_token, depth, nullptr, nullptr, out_tokens, err, max_drafts);
 }
 
 bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
-                               std::vector<int>& out_tokens, std::string& err) {
-    return step_mtp_impl(0, last_token, depth, &sp, &rng, out_tokens, err);
+                               std::vector<int>& out_tokens, std::string& err, int max_drafts) {
+    return step_mtp_impl(0, last_token, depth, &sp, &rng, out_tokens, err, max_drafts);
 }
 
 bool NcEngine::step_mtp_sample_slot(int slot, int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
-                                    std::vector<int>& out_tokens, std::string& err) {
-    return step_mtp_impl(slot, last_token, depth, &sp, &rng, out_tokens, err);
+                                    std::vector<int>& out_tokens, std::string& err, int max_drafts) {
+    return step_mtp_impl(slot, last_token, depth, &sp, &rng, out_tokens, err, max_drafts);
 }
 
 // sp == nullptr: greedy verification (accept drafts while they equal the target argmax).
 // sp != nullptr: speculative sampling against the target distribution sp (nc_spec_verify_drafts).
 bool NcEngine::step_mtp_impl(int slot, int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
-                             std::vector<int>& out_tokens, std::string& err) {
+                             std::vector<int>& out_tokens, std::string& err, int max_drafts) {
     out_tokens.clear();
     if (slot < 0 || slot >= opts_.parallel_slots) {
         err = "step_mtp_impl: invalid slot " + std::to_string(slot);
@@ -11193,9 +11195,10 @@ bool NcEngine::step_mtp_impl(int slot, int last_token, int depth, const NcSampli
     // Enforce 1 <= Vlen <= min(gdp_hist_slots, 8, max_chunk, remaining_context) across both MTP and suffix lookup
     // so verify_in never splits across chunks and always fits GDP histories + d_act_q8/d_logits.
     const int hist_cap = (impl_->gdp_hist_slots > 1) ? (impl_->gdp_hist_slots - 1) : 0;
-    const int max_spec_drafts = std::min(std::min(7, hist_cap),
-                                         std::min(std::max(0, opts_.max_chunk - 1),
-                                                  std::max(0, opts_.max_ctx - pos_ref - 1)));
+    int max_spec_drafts = std::min(std::min(7, hist_cap),
+                                   std::min(std::max(0, opts_.max_chunk - 1),
+                                            std::max(0, opts_.max_ctx - pos_ref - 1)));
+    if (max_drafts >= 0) max_spec_drafts = std::min(max_spec_drafts, max_drafts);
     depth = std::min(std::max(0, depth), max_spec_drafts);
     const bool have_lookup = (impl_->suffix_of(slot) != nullptr && opts_.lookup_min_match > 0 && max_spec_drafts > 0);
     const bool mtp_owned_ready = (impl_->mtp.loaded && impl_->mtp.pos_of(slot) >= 0);

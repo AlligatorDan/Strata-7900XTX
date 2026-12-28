@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <float.h>
+#include "ncx/ncx_hip_dpp.cuh"  // RDNA2: register-file lane exchanges (bit-identical)
 
 namespace strata::nemochonk {
 
@@ -10402,6 +10403,11 @@ __device__ __forceinline__ void nc_st_release_sys_u32(uint32_t* ptr, uint32_t va
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
 #elif defined(__HIP_DEVICE_COMPILE__)
     __hip_atomic_store(ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+    // Pascal: Windows drivers refuse to load a sm_6x module that contains system-scope atomics (CUDA_ERROR_NOT_SUPPORTED)
+    __threadfence_system();
+    *reinterpret_cast<volatile uint32_t*>(ptr) = val;
+    __threadfence_system();
 #else
     __threadfence_system();
     atomicExch_system(ptr, val);
@@ -10461,7 +10467,11 @@ __global__ void __launch_bounds__(256, 4) k_peer_copy_and_signal(
     __shared__ bool is_last_block;
     if (threadIdx.x == 0) {
         __threadfence_system();
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+        int ticket = atomicAdd(d_blocks_finished, 1);  // device memory, one GPU: device scope is enough
+#else
         int ticket = atomicAdd_system(d_blocks_finished, 1);
+#endif
         is_last_block = (ticket == (int)gridDim.x - 1);
     }
     __syncthreads();
