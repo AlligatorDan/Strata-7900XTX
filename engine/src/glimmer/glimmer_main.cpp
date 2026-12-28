@@ -336,6 +336,7 @@ struct ServeRequest {
     SampleOptions smp;
     bool ignore_eos = false;
     bool cache_prompt = true;
+    bool ephemeral = false;
     std::vector<std::string> images;
     std::vector<int32_t> ids;
 };
@@ -466,6 +467,7 @@ bool parse_kv_params(const std::vector<std::string>& f, std::size_t begin_idx, s
             r.smp.penalty_last_n = iv;
         } else if (k == "ignore_eos") r.ignore_eos = (v == "1");
         else if (k == "cache_prompt") r.cache_prompt = (v != "0");
+        else if (k == "ephemeral") r.ephemeral = (v == "1");
         else if (k == "pos0") r.pos0_override = std::atoi(v.c_str());
         else if (k == "image" && !v.empty()) r.images.push_back(percent_decode(v));
         else if (k == "seed") r.smp.seed = std::strtoull(v.c_str(), nullptr, 10);
@@ -709,6 +711,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                [bco_slot](const GlimmerEngine::CoalescePrompt& p) { return p.slot == bco_slot; }),
                 pending_bco.end());
             bco_follower_acct[static_cast<size_t>(bco_slot)] = BcoFollowerAccounting{};
+            engine.set_next_ephemeral(bco_slot, false);
             pending_bco.push_back(GlimmerEngine::CoalescePrompt{bco_slot, std::move(bco_ids)});
             std::printf("BCOK %d %d\n", bco_slot, static_cast<int>(pending_bco.back().prompt_ids.size()));
             std::fflush(stdout);
@@ -746,6 +749,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 std::fflush(stdout);
                 continue;
             }
+#if defined(STRATA_GLIMMER_HIP)
+            engine.set_next_ephemeral(r.slot, r.ephemeral);
+#endif
             try {
                 int32_t first_tok = 0;
                 bool done = false;
@@ -1057,6 +1063,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             std::fflush(stdout);
             continue;
         }
+#if defined(STRATA_GLIMMER_HIP)
+        engine.set_next_ephemeral(0, r.ephemeral);
+#endif
         bool bad = false;
         for (int32_t id : r.ids) bad = bad || id < 0 || id >= cfg.vocab_size;
         if (bad) {

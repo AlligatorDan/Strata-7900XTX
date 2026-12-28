@@ -25,6 +25,7 @@
 #include "../glimmer_suffix.hpp"
 #include "../glimmer_vision.hpp"
 #include "../nc_image_ids.hpp"
+#include "../snapshot_thinning.hpp"
 
 #include <algorithm>
 #include <array>
@@ -767,6 +768,8 @@ inline bool env_batch_df_adapt() noexcept {
 struct BatchSlotRuntime {
     bool active = false;
     bool retained = false;           // idle yet retains intact Global KV + SWA + optional DFlash ring for Turn 2+
+    bool ephemeral = false;          // what the slot holds now must not be kept
+    bool next_ephemeral = false;     // set by the next request before it is admitted
     bool prefilling = false;         // mid-admission (protected from eviction during interleaved batch_step)
     uint64_t retained_seq = 0;       // LRU clock for evicting oldest retained idle slot under page pressure
     int pos = 0;
@@ -942,6 +945,8 @@ struct GlimmerEngine::Impl {
     int batch_df_m_override = 0;     // GLIMMER_BATCH_DF_M: optional DFlash block size M (even in 2..16)
     bool radix_reuse_enabled = true; // GLIMMER_RADIX_REUSE: retain completed slots + Radix/SWA snapshots (default ON)
     int max_swa_snapshots = 16;      // GLIMMER_SWA_SNAPSHOTS: host RAM LRU snapshots for prompt-end & post-eviction Radix hits
+    int snapshot_stride = 0;         // GLIMMER_SWA_SNAPSHOT_STRIDE: thin a conversation's snapshots (0 = off)
+    uint64_t snapshots_thinned = 0;
     uint64_t evict_hysteresis = 0;   // GLIMMER_EVICT_HYSTERESIS: idle-slot eviction hysteresis window (LRU ticks)
     bool snapshot_protect_hot = false; // GLIMMER_SNAPSHOT_PROTECT_HOT: protect hot/boundary SWA snapshots from LRU eviction
     bool swa_checkpoint_enabled = false; // GLIMMER_SWA_CHECKPOINT: auto mid-prefill 16K/LCP host-RAM SWA checkpoints
@@ -1718,6 +1723,9 @@ struct GlimmerEngine::Impl {
         }
         if (const char* e = std::getenv("GLIMMER_EVICT_HYSTERESIS"); e && *e) {
             evict_hysteresis = static_cast<uint64_t>(std::max(0, std::atoi(e)));
+        }
+        if (const char* e = std::getenv("GLIMMER_SWA_SNAPSHOT_STRIDE"); e && *e) {
+            snapshot_stride = std::max(0, std::atoi(e));
         }
         if (const char* e = std::getenv("GLIMMER_SNAPSHOT_PROTECT_HOT"); e && *e) {
             snapshot_protect_hot = (std::atoi(e) != 0);
@@ -6389,6 +6397,7 @@ struct GlimmerEngine::Impl {
         if (slot < 0 || slot >= parallel_slots) return;
         const auto& st = batch_slots_state[static_cast<size_t>(slot)];
         const std::vector<int32_t>& tok_src = tokens_override ? *tokens_override : st.all_tokens;
+        if (st.ephemeral) return;
         const int kv_len = (snap_at_override > 0)
                                ? std::min(snap_at_override, static_cast<int>(tok_src.size()))
                                : std::min(st.pos, static_cast<int>(tok_src.size()));
@@ -6571,6 +6580,11 @@ struct GlimmerEngine::Impl {
                 snap.df_count = df_count;
                 snap.has_df_ring = true;
             }
+        }
+
+        for (const size_t i : glimmer_thin::thinnable(swa_snapshots, snap, snapshot_stride)) {
+            swa_snapshots.erase(swa_snapshots.begin() + static_cast<std::ptrdiff_t>(i));
+            ++snapshots_thinned;
         }
 
         if (static_cast<int>(swa_snapshots.size()) >= max_swa_snapshots) {
@@ -6772,6 +6786,10 @@ struct GlimmerEngine::Impl {
         auto& st = batch_slots_state[static_cast<size_t>(slot)];
         st.active = false;
         st.pen_hist.clear();
+        if (st.ephemeral) {
+            drop_slot_completely(slot, sync_if_dropped);
+            return;
+        }
         const int kv_len = std::min(st.pos, static_cast<int>(st.all_tokens.size()));
         if (radix_reuse_enabled && paged_batch_active && kv_len > 0) {
             if (kv_len >= 64) {
@@ -7014,6 +7032,26 @@ struct GlimmerEngine::Impl {
         return freed;
     }
 
+    void log_poor_reuse(const char* path, int slot, const std::vector<int32_t>& prompt_ids,
+                        int reused, int chosen_snap) const {
+        const int n = static_cast<int>(prompt_ids.size());
+        if (n < 20000 || reused >= n / 2) return;
+        int longest = 0, longest_swa = 0, boundaries = 0;
+        for (const auto& snap : swa_snapshots) {
+            if (snap.is_boundary) ++boundaries;
+            const int lim = std::min(snap.snap_pos, n);
+            int m = 0;
+            while (m < lim && snap.tokens[static_cast<size_t>(m)] == prompt_ids[static_cast<size_t>(m)]) ++m;
+            if (m > longest) { longest = m; longest_swa = snap.swa_count; }
+        }
+        std::fprintf(stderr,
+                     "[glimmer] poor reuse: path=%s slot=%d prompt=%d slot_match=%d chosen_snap=%d "
+                     "longest_snap_match=%d (swa_count=%d) snapshots=%zu/%d boundary=%d thinned=%llu\n",
+                     path, slot, n, reused, chosen_snap, longest, longest_swa,
+                     swa_snapshots.size(), max_swa_snapshots, boundaries,
+                     static_cast<unsigned long long>(snapshots_thinned));
+    }
+
     bool try_restore_snapshot_radix_or_ram(int slot, const std::vector<int32_t>& prompt_ids,
                                            int best_snap_idx, int match_toks, int min_reused,
                                            int& out_reused, int64_t& out_swa_oldest,
@@ -7031,6 +7069,12 @@ struct GlimmerEngine::Impl {
         kv_pool.compute_prefix_keys(prompt_ids.data(), match_toks, keys, nullptr);
         const int64_t need_pages = static_cast<int64_t>(keys.size());
         if (need_pages <= 0) return false;
+        const auto reject = [&](const char* why) {
+            std::fprintf(stderr,
+                         "[glimmer] snapshot restore rejected: %s slot=%d snap_pos=%d need_pages=%lld min_reused=%d\n",
+                         why, slot, snap_pos, static_cast<long long>(need_pages), min_reused);
+            return false;
+        };
 
         int64_t vram_contig = 0;
         int64_t avail_pages = 0;
@@ -7064,7 +7108,7 @@ struct GlimmerEngine::Impl {
                     }
                 }
             }
-            return false;
+            return reject("pages_missing_or_swa_gap");
         }
 
         if (ram_missing == 0) {
@@ -7073,7 +7117,7 @@ struct GlimmerEngine::Impl {
                 slot, prompt_ids.data(), avail_toks, nullptr, batch_fence);
             if (matched_pages != avail_pages) {
                 if (matched_pages > 0) kv_pool.release_from(slot, 0, batch_fence);
-                return false;
+                return reject("vram_bind_short");
             }
             upload_slot_page_table_range(slot, 0, matched_pages - 1);
         } else {
@@ -7087,7 +7131,7 @@ struct GlimmerEngine::Impl {
             std::vector<KvPageHashKey> restore_keys(keys.begin(), keys.begin() + static_cast<size_t>(avail_pages));
             const int64_t pinned_union = kv_pool.count_pinned_pages(other_active, &restore_keys);
             if (pinned_union + ram_missing > kv_pool.total_pages) {
-                return false; // Active slots currently pin too many pages; keep snapshot intact and retry later.
+                return reject("pinned_by_active_slots"); // Active slots currently pin too many pages; keep snapshot intact and retry later.
             }
 
             // Protect every RAM page we are about to restore before spilling any idle VRAM pages into RAM.
@@ -7140,7 +7184,7 @@ struct GlimmerEngine::Impl {
                     GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                     GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
                     kv_pool.complete_release(batch_fence);
-                    return false;
+                    return reject("no_free_vram_page");
                 }
                 if (!was_cached) {
                     auto it = ram_kv_map.find(restore_keys[static_cast<size_t>(p)]);
@@ -7149,7 +7193,7 @@ struct GlimmerEngine::Impl {
                         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
                         kv_pool.complete_release(batch_fence);
-                        return false;
+                        return reject("ram_page_missing");
                     }
                     h2d_jobs.push_back(H2dRestoreJob{phys, it->second.bytes.data()});
                     if (remaining_ram > 0) --remaining_ram;
@@ -7243,7 +7287,7 @@ struct GlimmerEngine::Impl {
         }
         if (!snap_ptr) {
             kv_pool.release_from(slot, 0, batch_fence);
-            return false;
+            return reject("snapshot_evicted_during_restore");
         }
         bool snap_df_copied = false;
         restore_slot_tail_from_host(slot, *snap_ptr, snap_df_copied);
@@ -8838,9 +8882,10 @@ struct GlimmerEngine::Impl {
                 }
                 reused = m; best_src = s; best_df = has_df; copied_swa = cand.swa_oldest;
             }
-            if (st.retained && (best_src != j.slot || reused + 256 < st.pos)) {
+            if (st.retained && (st.next_ephemeral || best_src != j.slot || reused + 256 < st.pos)) {
                 snapshot_slot_tail_to_host(j.slot);
             }
+            st.ephemeral = st.next_ephemeral;
             int best_snap_idx = -1, best_snap_pos = reused;
             if (radix_reuse_enabled && !swa_snapshots.empty()) {
                 for (int si = 0; si < static_cast<int>(swa_snapshots.size()); ++si) {
@@ -8864,6 +8909,7 @@ struct GlimmerEngine::Impl {
                     j.slot, *j.ids, best_snap_idx, best_snap_pos, reused,
                     reused, copied_swa, copied_df, &copied_df_old);
             }
+            if (!restored) log_poor_reuse("batch", j.slot, *j.ids, reused, best_snap_idx);
             if (!restored && reused > 0 && best_src >= 0) {
                 int64_t shared_pages = 0;
                 std::string serr;
@@ -9176,9 +9222,10 @@ struct GlimmerEngine::Impl {
             copied_df_oldest = cand_df_oldest;
         }
 
-        if (st.retained && (best_src_slot != slot || reused + 256 < st.pos)) {
+        if (st.retained && (st.next_ephemeral || best_src_slot != slot || reused + 256 < st.pos)) {
             snapshot_slot_tail_to_host(slot);
         }
+        st.ephemeral = st.next_ephemeral;
 
         int best_snap_idx = -1;
         int best_snap_pos = reused;
@@ -9208,6 +9255,7 @@ struct GlimmerEngine::Impl {
                 slot, prompt_ids, best_snap_idx, best_snap_pos, reused,
                 reused, copied_swa_oldest, copied_df_ring, &copied_df_oldest);
         }
+        if (!restored_from_snapshot) log_poor_reuse("solo", slot, prompt_ids, reused, best_snap_idx);
 
         if (!restored_from_snapshot && reused > 0 && best_src_slot >= 0) {
             int64_t shared_pages = 0;
@@ -9320,6 +9368,7 @@ struct GlimmerEngine::Impl {
         if (batch_slots_state[0].retained) {
             snapshot_slot_tail_to_host(0);
         }
+        batch_slots_state[0].ephemeral = batch_slots_state[0].next_ephemeral;
         drop_slot_completely(0, /*sync_release=*/true);
     }
 
@@ -9563,9 +9612,10 @@ struct GlimmerEngine::Impl {
         }
 
         // Before overwriting/truncating a retained slot's conversation, snapshot its SWA+DFlash tail to host RAM.
-        if (st.retained && (best_src_slot != slot || reused + 256 < st.pos)) {
+        if (st.retained && (st.next_ephemeral || best_src_slot != slot || reused + 256 < st.pos)) {
             snapshot_slot_tail_to_host(slot);
         }
+        st.ephemeral = st.next_ephemeral;
 
         // Case B: Check host SWA/DFlash snapshots backed by kv_pool.match_and_bind_radix_prefix() for a longer exact match.
         // Supports both exact snap_pos matches AND page-aligned sub-prefix matches within the saved SWA headroom!
@@ -9715,7 +9765,7 @@ struct GlimmerEngine::Impl {
                 st.df_ready = df_taps_complete && (df_valid_pos == done_toks) && (df_valid_from <= need_df_from);
                 st.df_pos = st.df_ready ? done_toks : 0;
                 st.df_oldest = st.df_ready ? df_valid_from : 0;
-                kv_pool.publish_radix_prefix(slot, st.all_tokens.data(), done_toks);
+                if (!st.ephemeral) kv_pool.publish_radix_prefix(slot, st.all_tokens.data(), done_toks);
                 if (radix_reuse_enabled && done_toks >= 256) {
                     snapshot_slot_tail_to_host(slot);
                 }
@@ -9813,7 +9863,7 @@ struct GlimmerEngine::Impl {
         // Publish immutable full prompt pages into Radix prefix cache and capture a prompt-end SWA+DFlash
         // host snapshot BEFORE decode advances and overwrites the SWA ring! This guarantees ~99.8% Radix+SWA
         // reuse on Turn 2 even after >1,024-token reasoning turns where reasoning is stripped or reformatted.
-        if (n_prompt >= 64) {
+        if (n_prompt >= 64 && !st.ephemeral) {
             kv_pool.publish_radix_prefix(slot, prompt_ids.data(), n_prompt);
         }
 
@@ -13091,6 +13141,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     }
     if (cached == 0 && start_pos == 0) {
         if (impl_->paged_batch_active) {
+            impl_->batch_slots_state[0].ephemeral = impl_->batch_slots_state[0].next_ephemeral;
             impl_->drop_slot_completely(0, /*sync_release=*/true);
         }
         impl_->target_swa_oldest = 0;
@@ -13220,7 +13271,8 @@ std::vector<int32_t> GlimmerEngine::generate(
 
     // On a paged server, publish prompt pages and snapshot slot 0's prompt-end SWA+DFlash tail
     // BEFORE decode starts advancing pos and overwriting slot 0's SWA ring!
-    if (impl_->paged_batch_active && retain_this && cache_prompt_len >= 64 && pos == cache_prompt_len) {
+    if (impl_->paged_batch_active && retain_this && !impl_->batch_slots_state[0].ephemeral &&
+        cache_prompt_len >= 64 && pos == cache_prompt_len) {
         impl_->kv_pool.publish_radix_prefix(0, cache_prompt_ref.data(), cache_prompt_len);
         if (impl_->radix_reuse_enabled && cache_prompt_len >= 512 &&
             (cache_prompt_len / 64) > (stats.cached_tokens / 64)) {
@@ -13999,6 +14051,12 @@ bool GlimmerEngine::batch_prefill_coalesced(int lead_slot, const std::vector<int
 
 bool GlimmerEngine::batch_step(std::vector<BatchSlotStep>& out_steps) {
     return impl_->batch_step_impl(out_steps);
+}
+
+void GlimmerEngine::set_next_ephemeral(int slot, bool on) {
+    if (slot >= 0 && slot < static_cast<int>(impl_->batch_slots_state.size())) {
+        impl_->batch_slots_state[static_cast<size_t>(slot)].next_ephemeral = on;
+    }
 }
 
 void GlimmerEngine::batch_cancel(int slot) {

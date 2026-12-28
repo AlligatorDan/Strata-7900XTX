@@ -247,6 +247,9 @@ public:
                      std::string& out_err);
 
 #if defined(STRATA_GLIMMER_HIP)
+    // The next request admitted to `slot` leaves nothing behind in the prefix cache.
+    void set_next_ephemeral(int slot, bool on);
+
     // HIP-only overload supporting interleaved prefill slices (yields to active decoding slots between chunks).
     // Returning false from `on_prefill_slice` aborts prefill cleanly while preserving already-prefilled pages.
     bool batch_admit(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,

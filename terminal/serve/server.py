@@ -1752,6 +1752,8 @@ class StrataEngine:
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
         if muse:
             keys = ""
+            if sampling.get("strata_ephemeral") is True:
+                keys += " ephemeral=1"
             t = sampling.get("temperature")
             if isinstance(t, (int, float)) and float(t) > 0.0:
                 keys += f" temperature={float(t)!r}"
@@ -2692,7 +2694,8 @@ class StrataEngine:
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
         arrival = time.monotonic() if (ADMIT_PREFIX_FIRST or ADMIT_SHORT_FIRST > 0) else None
-        can_bco = (COALESCE_PREFILL > 1 and not embeddings and not has_muse_images and self._can_coalesce_engine())
+        can_bco = (COALESCE_PREFILL > 1 and not embeddings and not has_muse_images and self._can_coalesce_engine()
+                   and (sampling or {}).get("strata_ephemeral") is not True)
         want_prompt_wait = ADMIT_PREFIX_FIRST or can_bco
         try:
             ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
@@ -2986,7 +2989,7 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    if COALESCE_PREFILL > 1 and not embeddings and self._can_coalesce_engine() and not getattr(cancel, "_strata_co", False):
+                    if COALESCE_PREFILL > 1 and not embeddings and self._can_coalesce_engine() and not getattr(cancel, "_strata_co", False) and " ephemeral=1" not in keys0:
                         self._coalesce(cancel, prompt, lead_slot=slot)
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
@@ -3115,6 +3118,8 @@ class StrataEngine:
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        if " ephemeral=1" in keys0:
+                            self.slot_held[slot] = []          # the engine kept nothing
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
