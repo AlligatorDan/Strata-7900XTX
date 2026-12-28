@@ -2957,10 +2957,12 @@ class StrataEngine:
                         solo_leg = (list(prompt), len(out), self.gen)
                     elif getattr(self, "muse_engine", False) and self.batch:
                         # Paged Glimmer solo GEN writes slot 0 and retains it (and snapshots prior slot 0 to Radix+SWA).
+                        # With ephemeral=1 the engine keeps nothing in slot 0 after DONE, so skip solo_leg.
+                        is_ephemeral = " ephemeral=1" in keys0
                         self.slot_held[0] = []
                         self.slot_used[0] = time.time()
-                        self.slot_prompt[0] = [] if has_muse_images else list(prompt)
-                        if not has_muse_images:
+                        self.slot_prompt[0] = [] if (has_muse_images or is_ephemeral) else list(prompt)
+                        if not has_muse_images and not is_ephemeral:
                             solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"

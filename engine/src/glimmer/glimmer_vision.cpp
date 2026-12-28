@@ -1379,6 +1379,80 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
     return true;
 }
 
+namespace {
+
+void compute_vision_grid(int img_w, int img_h, int image_size, int P, int M,
+                         int& out_w, int& out_h) {
+    const int align = P * M;
+    const int max_side_tok = std::max(1, image_size / align);
+    const int max_tok = max_side_tok * max_side_tok;
+    const int min_side_tok = std::min(max_side_tok, 8);
+    const int min_tok = min_side_tok * min_side_tok;
+    if (img_w == img_h) {
+        const int S = std::max(std::min(image_size, align * 8),
+                               std::min(image_size, ((img_w + align - 1) / align) * align));
+        out_w = S;
+        out_h = S;
+        return;
+    }
+    double fw = static_cast<double>(img_w) / static_cast<double>(align);
+    double fh = static_cast<double>(img_h) / static_cast<double>(align);
+    const double area = fw * fh;
+    if (area > static_cast<double>(max_tok)) {
+        const double sc = std::sqrt(static_cast<double>(max_tok) / area);
+        fw *= sc;
+        fh *= sc;
+    } else if (area < static_cast<double>(min_tok)) {
+        const double sc = std::sqrt(static_cast<double>(min_tok) / area);
+        fw *= sc;
+        fh *= sc;
+    }
+    const double target_ar = static_cast<double>(img_w) / static_cast<double>(img_h);
+    const int w_cands[2] = {
+        std::max(1, static_cast<int>(std::floor(fw))),
+        std::max(1, static_cast<int>(std::ceil(fw)))
+    };
+    const int h_cands[2] = {
+        std::max(1, static_cast<int>(std::floor(fh))),
+        std::max(1, static_cast<int>(std::ceil(fh)))
+    };
+    int best_nx = 0;
+    int best_ny = 0;
+    double best_err = std::numeric_limits<double>::infinity();
+    for (int cx : w_cands) {
+        for (int cy : h_cands) {
+            if (cx * cy > max_tok) continue;
+            const double ar = static_cast<double>(cx) / static_cast<double>(cy);
+            const double ar_err = std::abs(std::log(ar / target_ar));
+            const bool better = (ar_err < best_err - 1e-12) ||
+                                (std::abs(ar_err - best_err) <= 1e-12 &&
+                                 cx * cy > best_nx * best_ny);
+            if (better) {
+                best_err = ar_err;
+                best_nx = cx;
+                best_ny = cy;
+            }
+        }
+    }
+    if (best_nx == 0 || best_ny == 0) {
+        best_nx = std::max(1, static_cast<int>(std::floor(fw)));
+        best_ny = std::max(1, static_cast<int>(std::floor(fh)));
+        while (best_nx * best_ny > max_tok) {
+            if (best_nx >= best_ny && best_nx > 1) {
+                --best_nx;
+            } else if (best_ny > 1) {
+                --best_ny;
+            } else {
+                break;
+            }
+        }
+    }
+    out_w = best_nx * align;
+    out_h = best_ny * align;
+}
+
+} // namespace
+
 bool GlimmerVision::predict_image_tokens(const std::string& image_path, int& out_tokens, std::string& err) const {
     if (!loaded_) { err = "vision encoder not loaded"; return false; }
     int img_w = 0, img_h = 0, img_c = 0;
@@ -1386,14 +1460,12 @@ bool GlimmerVision::predict_image_tokens(const std::string& image_path, int& out
         err = "failed to inspect image header: " + image_path;
         return false;
     }
-    const int P = impl_->patch_size;
-    const int M = impl_->merge_size;
-    const int align = P * M;
-    const int req = std::max(img_w, img_h);
-    const int S = std::max(align * 8, std::min(impl_->image_size, ((req + align - 1) / align) * align));
-    const int grid = S / P;
-    const int nx = grid / M;
-    const int ny = grid / M;
+    int out_w = 0, out_h = 0;
+    compute_vision_grid(img_w, img_h, impl_->image_size, impl_->patch_size, impl_->merge_size, out_w, out_h);
+    const int grid_w = out_w / impl_->patch_size;
+    const int grid_h = out_h / impl_->patch_size;
+    const int nx = grid_w / impl_->merge_size;
+    const int ny = grid_h / impl_->merge_size;
     out_tokens = nx * ny;
     return out_tokens > 0;
 }
@@ -1490,73 +1562,7 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
     // Square inputs produce the exact same S x S dimensions as before.
     int out_w = 0;
     int out_h = 0;
-    {
-        const int max_side_tok = std::max(1, impl_->image_size / align);
-        const int max_tok = max_side_tok * max_side_tok;
-        const int min_side_tok = std::min(max_side_tok, 8);
-        const int min_tok = min_side_tok * min_side_tok;
-        if (img_w == img_h) {
-            const int S = std::max(std::min(impl_->image_size, align * 8),
-                                   std::min(impl_->image_size, ((img_w + align - 1) / align) * align));
-            out_w = S;
-            out_h = S;
-        } else {
-            double fw = static_cast<double>(img_w) / static_cast<double>(align);
-            double fh = static_cast<double>(img_h) / static_cast<double>(align);
-            const double area = fw * fh;
-            if (area > static_cast<double>(max_tok)) {
-                const double sc = std::sqrt(static_cast<double>(max_tok) / area);
-                fw *= sc;
-                fh *= sc;
-            } else if (area < static_cast<double>(min_tok)) {
-                const double sc = std::sqrt(static_cast<double>(min_tok) / area);
-                fw *= sc;
-                fh *= sc;
-            }
-            const double target_ar = static_cast<double>(img_w) / static_cast<double>(img_h);
-            const int w_cands[2] = {
-                std::max(1, static_cast<int>(std::floor(fw))),
-                std::max(1, static_cast<int>(std::ceil(fw)))
-            };
-            const int h_cands[2] = {
-                std::max(1, static_cast<int>(std::floor(fh))),
-                std::max(1, static_cast<int>(std::ceil(fh)))
-            };
-            int best_nx = 0;
-            int best_ny = 0;
-            double best_err = std::numeric_limits<double>::infinity();
-            for (int cx : w_cands) {
-                for (int cy : h_cands) {
-                    if (cx * cy > max_tok) continue;
-                    const double ar = static_cast<double>(cx) / static_cast<double>(cy);
-                    const double ar_err = std::abs(std::log(ar / target_ar));
-                    const bool better = (ar_err < best_err - 1e-12) ||
-                                        (std::abs(ar_err - best_err) <= 1e-12 &&
-                                         cx * cy > best_nx * best_ny);
-                    if (better) {
-                        best_err = ar_err;
-                        best_nx = cx;
-                        best_ny = cy;
-                    }
-                }
-            }
-            if (best_nx == 0 || best_ny == 0) {
-                best_nx = std::max(1, static_cast<int>(std::floor(fw)));
-                best_ny = std::max(1, static_cast<int>(std::floor(fh)));
-                while (best_nx * best_ny > max_tok) {
-                    if (best_nx >= best_ny && best_nx > 1) {
-                        --best_nx;
-                    } else if (best_ny > 1) {
-                        --best_ny;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            out_w = best_nx * align;
-            out_h = best_ny * align;
-        }
-    }
+    compute_vision_grid(img_w, img_h, impl_->image_size, P, M, out_w, out_h);
     const int grid_w = out_w / P;
     const int grid_h = out_h / P;
     const int max_grid = std::max(grid_w, grid_h);
