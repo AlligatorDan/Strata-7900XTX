@@ -869,8 +869,10 @@ struct GlimmerEngine::Impl {
     bool use_dflash_tree = false;       // GLIMMER_DFLASH_TREE: opt-in 16-node best-first tree speculation (0-KLD greedy & T>0)
     bool use_dflash_graft = false;      // GLIMMER_DFLASH_GRAFT: opt-in root-only SAM -> Tree-16 sibling grafting (0-KLD)
     int dflash_tree_max_sib = 4;        // GLIMMER_DFLASH_TREE_MAX_SIB: max deterministic siblings per node (0..7)
-    float dflash_tree_temp_inv = 1.0f;  // GLIMMER_DFLASH_TREE_TEMP: inverse temp for greedy tree reach softmax
+    float dflash_tree_temp_inv = 1.0f;  // GLIMMER_DFLASH_TREE_TEMP / GLIMMER_DFLASH_TREE_TAU: inverse temp for greedy tree reach softmax
     float dflash_tree_alpha = 0.55f;    // GLIMMER_DFLASH_TREE_ALPHA: stochastic primary acceptance floor calibration
+    float dflash_tree_beta0 = 1.0f;     // GLIMMER_DFLASH_TREE_BETA0: #12041 depth-0 bilinear weight (opt-in, default 1.0)
+    float dflash_tree_beta_deep = 1.0f; // GLIMMER_DFLASH_TREE_BETA_DEEP: #12041 depth>=1 bilinear weight (opt-in, default 1.0)
     bool all_swa_kv_stacked = false;    // true when every SWA layer uses stacked wkv (for contiguous solo tree RoPE)
     DflashOnlineCalState solo_online_cal{};
     bool verify_split_top64 = true;     // GLIMMER_VERIFY_SPLIT: 1=2-stage split-vocab Top-64 Leviathan (default), 0=1-stage
@@ -1619,7 +1621,7 @@ struct GlimmerEngine::Impl {
                              std::atoi(std::getenv("GLIMMER_SUFFIX_MIN_DFLASH")) > 0)
                                 ? std::atoi(std::getenv("GLIMMER_SUFFIX_MIN_DFLASH"))
                                 : 4),
-          draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
+          draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 7 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
                             ? opts.draft_offer_k
                             : 15),
           prof_ops(opts.profile_ops ||
@@ -1668,6 +1670,18 @@ struct GlimmerEngine::Impl {
         if (const char* e = std::getenv("GLIMMER_DFLASH_TREE_TEMP"); e && *e) {
             const float tv = static_cast<float>(std::atof(e));
             if (std::isfinite(tv) && tv >= 0.05f && tv <= 10.0f) dflash_tree_temp_inv = 1.0f / tv;
+        }
+        if (const char* e = std::getenv("GLIMMER_DFLASH_TREE_TAU"); e && *e) {
+            const float tv = static_cast<float>(std::atof(e));
+            if (std::isfinite(tv) && tv >= 0.05f && tv <= 10.0f) dflash_tree_temp_inv = 1.0f / tv;
+        }
+        if (const char* e = std::getenv("GLIMMER_DFLASH_TREE_BETA0"); e && *e) {
+            const float bv = static_cast<float>(std::atof(e));
+            if (std::isfinite(bv) && bv >= 0.0f && bv <= 4.0f) dflash_tree_beta0 = bv;
+        }
+        if (const char* e = std::getenv("GLIMMER_DFLASH_TREE_BETA_DEEP"); e && *e) {
+            const float bv = static_cast<float>(std::atof(e));
+            if (std::isfinite(bv) && bv >= 0.0f && bv <= 4.0f) dflash_tree_beta_deep = bv;
         }
         if (const char* e = std::getenv("GLIMMER_DFLASH_TREE_ALPHA"); e && *e) {
             const float av = static_cast<float>(std::atof(e));
@@ -6106,7 +6120,8 @@ struct GlimmerEngine::Impl {
                     w.df_cands, w.df_gate, w.df_ids, w.d_tree_meta, w.d_tree_cand_q, w.df_anchor,
                     dc.selector_rank, cfg.vocab_size, w.df_cand_cnt, w.df_sample_state,
                     dflash_tree_max_sib, dflash_tree_temp_inv, dflash_tree_alpha,
-                    (use_dflash_graft && !dflash_online_cal) ? w.d_df_graft : nullptr);
+                    (use_dflash_graft && !dflash_online_cal) ? w.d_df_graft : nullptr,
+                    dflash_tree_beta0, dflash_tree_beta_deep);
             } else {
                 float* solo_cand_sc = dflash_online_cal ? w.df_cand_scores : nullptr;
                 if (df_k == 15) {
@@ -9523,7 +9538,8 @@ struct GlimmerEngine::Impl {
             target_swa_oldest = 0;
             draft_kv_oldest = 0;
             draft_kv_valid_from = 0;
-            ensure_kv_mapped(std::min(max_ctx, n_prompt + max_tokens));
+            // Grow elastic KV as decoding advances, not for the requested output budget (#11629).
+            ensure_kv_mapped(std::min(max_ctx, n_prompt + 64));
 
             const bool pen_on = opts.penalties_active();
             const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
@@ -13173,7 +13189,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     bool use_dflash = impl_->model.df_cfg.enabled && mm_ctx.allow_dflash;
     const bool pen_on = opts.penalties_active();
     const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
-    impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
+    // Reserve the prompt and the first decode block; later rounds map their own span (#11629).
+    impl_->ensure_kv_mapped(std::min(impl_->max_ctx, start_pos + n_prompt + (use_dflash ? impl_->model.df_cfg.block_size : 1) + 64));
 
     int cached = 0;
     if (impl_->paged_batch_active && pos0_override < 0 && reuse_prefix) {
@@ -13546,9 +13563,12 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             if (suffix_active && max_allowed_width >= 2) {
                 sp = impl_->suffix.peek_result(tok, std::min(64, max_allowed_width));
             }
-            const bool allow_wide_suf = (impl_->suffix_min_dflash <= 4) ||
-                                        (sp.matched_ctx_len >= impl_->suffix_min_dflash);
-            if (allow_wide_suf && sp.can_wide64() && rem_gen >= 32 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
+            // #11758: Short 4-token context hits on novel code waste wide verify passes vs DFlash-2's 15-token neural drafts.
+            const bool suf_df_wide64 =
+                sp.can_wide64() && (sp.from_cursor || sp.matched_ctx_len >= std::max(10, impl_->suffix_min_dflash));
+            const bool suf_df_wide32 =
+                sp.can_wide32() && (sp.from_cursor || sp.matched_ctx_len >= std::max(8, impl_->suffix_min_dflash));
+            if (suf_df_wide64 && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
                 // Wide-64 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
                 draft_ids.resize(64u);
                 draft_ids[0] = tok;
@@ -13560,7 +13580,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 for (int i = copy_n; i < 63; ++i) draft_ids[static_cast<size_t>(1 + i)] = pad_tok;
                 from_suffix = true;
                 ++stats.suffix_rounds;
-            } else if (allow_wide_suf && sp.can_wide32() && rem_gen >= 16 && pos + 32 <= impl_->max_ctx && max_allowed_width >= 32) {
+            } else if (suf_df_wide32 && rem_gen >= 12 && pos + 32 <= impl_->max_ctx && max_allowed_width >= 32) {
                 // Wide-32 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
                 draft_ids.resize(32u);
                 draft_ids[0] = tok;
@@ -13572,7 +13592,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 for (int i = copy_n; i < 31; ++i) draft_ids[static_cast<size_t>(1 + i)] = pad_tok;
                 from_suffix = true;
                 ++stats.suffix_rounds;
-            } else if (sp.has_draft()) {
+            } else if (sp.has_draft() && sp.from_cursor) {
+                // Keep locked-cursor tails when verify width fits DFlash-2's block; leave short non-cursor hits to DFlash-2.
                 const int w_suf = SuffixDrafter::adaptive_width(
                     1 + sp.draft_len, std::min(rem_ctx, impl_->model.df_cfg.block_size));
                 if (w_suf >= impl_->suffix_min_dflash) {

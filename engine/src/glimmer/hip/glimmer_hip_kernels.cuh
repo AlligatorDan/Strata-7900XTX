@@ -10790,7 +10790,9 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
     int max_sibs = 4,
     float greedy_temp_inv = 1.0f,
     float alpha_base = 0.55f,
-    const int32_t* __restrict__ d_graft = nullptr) {
+    const int32_t* __restrict__ d_graft = nullptr,
+    float beta0 = 1.0f,
+    float beta_deep = 1.0f) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -10926,7 +10928,8 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
             for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
         }
         if (lane == 0) {
-            const float sc_tot = real_cand ? (succ.score + acc) : -INFINITY;
+            const float beta = (d == 0) ? beta0 : beta_deep;
+            const float sc_tot = real_cand ? (succ.score + beta * acc) : -INFINITY;
             const bool ok = real_cand && !isnan(sc_tot);
             s_sc[v][warp] = ok ? sc_tot : -INFINITY;
             s_id[v][warp] = ok ? succ.id : 0;
