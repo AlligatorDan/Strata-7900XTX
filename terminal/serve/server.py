@@ -1383,6 +1383,7 @@ class StrataEngine:
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
             self.ctl_epoch = 0                          # how often the control lines were taken
+            self._encode_pending = 0                    # prompts currently being rendered/tokenized for this engine
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
@@ -1810,7 +1811,8 @@ class StrataEngine:
     @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
         if muse:
-            keys = ""
+            no_cache = (sampling.get("cache_prompt") is False) or (os.environ.get("STRATA_PROMPT_CACHE") == "0")
+            keys = " cache_prompt=0" if no_cache else ""      # false: read the prompt again (the engine's default is to reuse)
             if sampling.get("strata_ephemeral") is True:
                 keys += " ephemeral=1"
             t = sampling.get("temperature")
@@ -1831,6 +1833,8 @@ class StrataEngine:
                 keys += f" seed={seed}"
             for p in sampling.get("strata_hy4_images") or []:
                 keys += " image=" + muse_kind.encode_path(p)
+            if sampling.get("ignore_eos") is True:
+                keys += " ignore_eos=1"
             return keys
         if nemochonk:
             # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): the GEN keys it takes are temperature, top_p, top_k, min_p and seed (+ image=<path> per picture); the model's own sampling
@@ -2855,8 +2859,10 @@ class StrataEngine:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                    waited_solo_grace = False
                     if (solo and COALESCE_PREFILL > 1 and COALESCE_SOLO_WAIT_MS > 0 and not embeddings
                             and self._can_coalesce_engine() and len(prompt) >= 512 and not out):
+                        waited_solo_grace = True
                         probe_end = time.monotonic() + COALESCE_SOLO_WAIT_MS / 1000.0
                         with self.slot_cv:
                             while not any(self.slot_busy) and self.waiting == 0 and not cancel.is_set():
@@ -2868,6 +2874,28 @@ class StrataEngine:
                                 solo = False
                         if cancel.is_set():
                             return
+                    if solo and not has_muse_images and getattr(self, "muse_engine", False) and self.batch > 1:
+                        # #11650 Muse burst grace: concurrent requests encode prompts a few ms apart.
+                        # If another encode is in flight, skip solo immediately; otherwise briefly yield
+                        # (unless COALESCE_SOLO_WAIT_MS already waited) so a burst can register as waiting.
+                        if getattr(self, "_encode_pending", 0) > 0:
+                            solo = False
+                        elif not waited_solo_grace:
+                            grace_ms = float(os.environ.get("STRATA_MUSE_BURST_GRACE_MS", "50") or "50")
+                            if grace_ms > 0.0:
+                                probe_end = time.monotonic() + grace_ms / 1000.0
+                                with self.slot_cv:
+                                    while (not any(self.slot_busy) and self.waiting == 0
+                                           and getattr(self, "_encode_pending", 0) <= 0 and not cancel.is_set()):
+                                        rem = probe_end - time.monotonic()
+                                        if rem <= 0:
+                                            break
+                                        self.slot_cv.wait(timeout=rem)
+                                    alone = not any(self.slot_busy) and self.waiting == 0
+                                if cancel.is_set():
+                                    return
+                                solo = (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                                        and getattr(self, "_encode_pending", 0) <= 0)
                 if solo:
                     arrival = None   # a promotion from solo is a continuation
                     if getattr(self, "inkling_engine", False) and self.batch:
@@ -6053,6 +6081,9 @@ class Service:
         self.config_output_cap = None                 # the config's "max_tokens": the cap a request that asks for none gets, and /v1/models' limit.output
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = threading.Lock()
+        # Tokenizers/templates are not thread-safe under concurrent HTTP requests; encode one prompt at a
+        # time and publish pending encodes on the engine so the batched admission path can detect a burst.
+        self._encode_lock = threading.Lock()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -7509,6 +7540,12 @@ class Service:
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
+        if getattr(self, "muse", False):
+            rendered = self.template.render(messages, tools=tools, **kwargs)
+            # Muse's pack template has no off switch; open the user channel directly when no tools are offered.
+            if not tools and kwargs.get("enable_thinking") is False and rendered.endswith("<|start|>assistant"):
+                rendered += muse_dialect.LEAD + "user" + muse_dialect.MSG
+            return rendered
         if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
         if getattr(self, "nemochonk", False):         # NemoChonk: the template (frontend.ChatTemplate.render) always passes reasoning_effort (low / high / max, or none), serve/nemochonk_dialect.py
@@ -7576,6 +7613,19 @@ class Service:
         return self._encode_prompt(messages, tools, kwargs, store)[0]
 
     def _encode_prompt(self, messages, tools, kwargs, store=True) -> tuple[list[int], bool]:
+        """Serialize rendering/tokenization across concurrent requests and track pending encodes."""
+        engine = getattr(self, "engine", None)
+        counter_owner = engine if engine is not None and hasattr(engine, "_encode_pending") else self
+        if not hasattr(counter_owner, "_encode_pending"):
+            counter_owner._encode_pending = 0
+        counter_owner._encode_pending += 1
+        try:
+            with self._encode_lock:
+                return self._encode_prompt_locked(messages, tools, kwargs, store)
+        finally:
+            counter_owner._encode_pending = max(0, counter_owner._encode_pending - 1)
+
+    def _encode_prompt_locked(self, messages, tools, kwargs, store=True) -> tuple[list[int], bool]:
         """Return prompt IDs and whether the template already closed reasoning."""
         if self.shell_loop_feedback:
             messages, loop_event = with_shell_loop_feedback(messages)
@@ -7786,6 +7836,10 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
+        if getattr(self, "muse", False) and tools and kwargs.get("enable_thinking") is False:
+            # With tools, render_prompt cannot prefill to=user so Muse still thinks at low;
+            # keep thinking enabled for budget/wrap-up and reasoning restore.
+            kwargs = {k: v for k, v in kwargs.items() if k != "enable_thinking"}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
         self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
         ids, closed = self._encode_prompt(messages, tools, kwargs)
@@ -8736,6 +8790,26 @@ class Service:
                     ban_ids = self._think_ban_ids()
                     think_eos_retries = 0           # #5839/#9245: reactive 1-token banned steps used in this request
                     ban_next_one = False            # next pass runs 1 token with stop_ids banned, then resumes unbiased
+                    # A request that continues the thinking block (continue_final_message: the last assistant message
+                    # carries reasoning_content and the prompt ends inside the thinking) can close the block with the
+                    # think-end token as its very first token.  Banning it for the whole budget would make every such
+                    # step think the full budget, so the ban covers only the first min(budget, CONTINUE_MIN_THINK)
+                    # thinking tokens: the hold (HOLD_KEY) stops that pass there, and the next pass runs unbanned so
+                    # the model ends its thinking by itself (or the budget's wrap-up does).  Requests without a
+                    # thinking budget never meet this condition.
+                    CONTINUE_MIN_THINK = 256
+                    think_ban_id = None
+                    think_ban_tokens = 0
+                    if (thinking and budget is not None and not raw and not self.inkling
+                            and isinstance(sampling, dict) and sampling.get("continue_final_message") is True
+                            and (getattr(self.engine, "info", None) or {}).get("logit_bias") == 1
+                            and hold_end is not None):
+                        _te = self.tok.encode(self.think_end, parse_special=True)
+                        if len(_te) == 1:
+                            think_ban_id = _te[0]
+                            think_ban_tokens = min(int(budget), CONTINUE_MIN_THINK)
+                            print(f"[strata] continue_final_message: think-end token {think_ban_id} banned for the first "
+                                  f"{think_ban_tokens} thinking tokens, budget {budget}", flush=True)
                     for ev in opening:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
@@ -8744,10 +8818,18 @@ class Service:
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                         was_banned_step = ban_next_one
                         ban_next_one = False
+                        # the ban holds only while the parser is still inside the thinking: the model may end its turn
+                        # with the stop token instead of the think end while the ban is on, then the close retry
+                        # injects it and the parser is in content — the next pass must not be treated as thinking
+                        # still (its short hold + ban would cut the answer every think_ban_tokens tokens).
+                        think_banned = (think_ban_id is not None and budget is not None and thought < think_ban_tokens
+                                        and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)))
                         held = hold_end is not None and budget is not None and not was_banned_step
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
-                            pass_sampling[HOLD_KEY] = (max(1, int(budget) + (landing[1] if landing else 0) - thought),
+                            # while the think-end ban is on, the hold stops the pass at think_ban_tokens; the pass
+                            # after it continues unbanned (the engine reuses the prefix it already read).
+                            pass_sampling[HOLD_KEY] = (max(1, (think_ban_tokens if think_banned else int(budget) + (landing[1] if landing else 0)) - thought),
                                                        int(hold_end))   # (soft landing: the grace's end)
                         elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
@@ -8762,6 +8844,12 @@ class Service:
                             merged_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"))
                             for tid in ban_ids:
                                 merged_bias[tid] = -100.0
+                            pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
+                        # only the first think_ban_tokens thinking tokens are protected: after the hold pass the model
+                        # samples the think-end token freely again (and the budget wraps it up).
+                        if think_banned:
+                            merged_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"))
+                            merged_bias[think_ban_id] = -100.0
                             pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
                         pass_n += 1
                         pass_max = 1 if was_banned_step else (max_new - n)
@@ -10657,6 +10745,21 @@ def make_handler(svc: Service):
             reserved = False
             try:
                 if path in ("/completion", "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
+                    if sys.platform == "win32":
+                        guard_err = oomd_pacer.windows_pressure_reason()
+                        if guard_err:
+                            try:
+                                svc._vision_idle_down(force=True)
+                            except Exception:
+                                pass
+                            guard_err = oomd_pacer.windows_pressure_reason()
+                        if guard_err:
+                            error = {"type": "server_error", "code": "memory_pressure_guard",
+                                     "message": f"blocked by Windows memory protection guard to prevent paging freeze: {guard_err}"}
+                            body = responses_error_body(error["message"], "server_error", code=error["code"]) \
+                                if path == "/v1/responses" else {"error": error}
+                            self._json(503, body, retry_after=5)
+                            return
                     reserved = svc.reserve_inference()
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
@@ -11718,10 +11821,10 @@ def make_handler(svc: Service):
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
 
         def _anthropic(self, req):
-            svc.load()
             req = svc.with_shared(req, "anthropic")
             req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored on this route
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            require_messages([m for m in messages if m.get("role") != "system"])   # an empty conversation is a 400 before loading or generating
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
@@ -11731,6 +11834,7 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            svc.load()
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
@@ -12845,6 +12949,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
             try:
+                gone = vision_reader.missing_file(vcfg)
+                if gone:
+                    raise FileNotFoundError(f"{gone} is not there")
                 reader_class = MuseVision if muse_kind.uses_muse_reader(cfg.get("exe")) else Vision
                 vision = reader_class(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
                                 env=vision_env(cfg, env), lazy=lazy)
@@ -13259,6 +13366,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
     svc.start_vision_idle()
+    oomd_pacer.start_windows_watchdog(svc)
     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
     print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
           f"context {engine.max_context} tokens{', images on' if svc.has_vision() else ''}"
