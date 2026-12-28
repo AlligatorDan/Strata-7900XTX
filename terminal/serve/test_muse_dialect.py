@@ -84,6 +84,10 @@ class DialectTest(unittest.TestCase):
         got = chunks(" to=a" + MSG + body + "<|eot|>")
         self.assertEqual([t for k, t in got], [whole("a", '{"x": "1"}'), whole("b", '{"y": "2"}')])
 
+    def test_a_doubled_tool_name_keeps_the_declared_types(self):
+        types = D.tool_types([{"name": "run", "parameters": {"properties": {"command": {"type": "string"}, "n": {"type": "integer"}}}}])
+        self.assertEqual(types["run.run"], types["run"])
+
     def test_a_plain_reply_without_a_header_is_content(self):
         self.assertEqual(chunks("Hello there."), [("content", "Hello there.")])
 
@@ -246,6 +250,22 @@ class MuseArgumentTest(unittest.TestCase):
                 '<atem:parameter name="extra">[1]</atem:parameter></atem:invoke>')
         props = {"flag": {"type": "boolean"}, "data": {"type": "object"}}
         self.assertEqual(self.parse(body, props, ["data"]), [{"flag": True, "data": {"a": 1}, "extra": [1]}])
+
+    def test_a_declared_number_keeps_its_value(self):
+        """#11144: float() rounded a long ID, turned 5 into 5.0 and nan into NaN, which is not JSON."""
+        for text, want in (("1234567890123456789", "1234567890123456789"), ("5", "5"), ("-0.5", "-0.5"), ("1e3", "1000.0"),
+                           ("nan", '"nan"'), ("NaN", '"NaN"'), ("1e999", '"1e999"')):
+            for key in ("id", "ID"):        # as declared, and an alias only the dialect resolves
+                with self.subTest(text=text, key=key):
+                    body = self.opener + f'<atem:parameter name="{key}">{text}</atem:parameter></atem:invoke>'
+                    self.assertEqual(json.dumps(self.parse(body, {"id": {"type": "number"}}, [])[0][key]), want)
+
+    def test_a_list_or_object_with_a_number_that_is_not_json_stays_text(self):
+        props = {"list": {"type": "array"}, "data": {"type": "object"}}
+        for key, text in (("list", "[NaN]"), ("data", '{"x": 1e999}'), ("data", '{"x": [-Infinity]}'), ("undeclared", "[NaN]")):
+            with self.subTest(key=key, text=text):
+                body = self.opener + f'<atem:parameter name="{key}">{text}</atem:parameter></atem:invoke>'
+                self.assertEqual(self.parse(body, props, []), [{key: text}])
 
 
 class ParserTest(unittest.TestCase):
@@ -955,6 +975,374 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         p = MuseOutputParser(declared_only=True, tools=zero_arg_tool)
         ev = p.feed(' to=get_time' + MSG + '<function name="get_time"></function><|eot|>') + p.finish("stop")
         self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], [("get_time", {})])
+
+
+class CallEndedAfterItsJsonTest(unittest.TestCase):
+    """#11397: Muse Glimmer 1.5 often ends a call right after the last value's `]` and leaves the closing tags out."""
+
+    HEAD = " to=edit" + MSG + D.CALLS_OPEN + "\n"
+    NEXT = "<|eom|><|start|>assistant"
+    CLOSE = "</atem:parameter>\n</atem:invoke>\n" + D.CALLS_CLOSE
+    EDITS_A = '[{"oldText": "a1", "newText": "a2"}]'
+    EDITS_B = '[{"oldText": "b1", "newText": "b2"}]'
+    EDITS_WITH_EOT = '[{"oldText": "x<|eot|>y"}]'
+    TOOLS = [{"name": "edit", "parameters": {"type": "object", "properties": {
+        "path": {"type": "string"}, "edits": {"type": "array"}, "tags": {"type": ["array", "null"]},
+        "options": {"type": "object"}, "note": {"type": "string"}, "line": {"type": "integer"}}}}]
+
+    def unclosed_call(self, path, value, key="edits"):
+        return self.HEAD + (f'<atem:invoke name="edit">\n<atem:parameter name="path">{path}</atem:parameter>\n'
+                            f'<atem:parameter name="{key}">{value}')
+
+    def check_every_split(self, text, want, reason="stop"):
+        """The same calls by character, whole and at every split; a call that is not read stays in the answer."""
+        cuts = [list(text)] * 2 + [[text]] * 2 + [[text[:i], text[i:]] for i in range(1, len(text))]
+        for n, pieces in enumerate(cuts):
+            p = MuseOutputParser(tools=self.TOOLS, stream_tools=bool(n % 2))
+            ev = [e for piece in pieces for e in p.feed(piece)] + p.finish(reason)
+            self.assertEqual([e.call.arguments for e in ev if e.kind == "tool_call"], want, pieces[0])
+            if not (bool(n % 2) and any(e.kind == "tool_start" for e in ev) and not want):
+                self.assertEqual("<atem:" in "".join(e.text for e in ev if e.kind == "content"), not want, pieces[0])
+
+    def test_a_call_that_ends_after_its_json_is_read(self):
+        unclosed_a, unclosed_b = self.unclosed_call("a.py", self.EDITS_A), self.unclosed_call("b.py", self.EDITS_B)
+        with_eot = self.unclosed_call("a.py", self.EDITS_WITH_EOT)
+        expected_a = {"path": "a.py", "edits": json.loads(self.EDITS_A)}
+        expected_b = {"path": "b.py", "edits": json.loads(self.EDITS_B)}
+        expected_with_eot = {"path": "a.py", "edits": json.loads(self.EDITS_WITH_EOT)}
+        cases = (
+            ("an array", unclosed_a, [expected_a]),
+            ("an array that may be null", self.unclosed_call("a.py", "[1]", "tags"), [{"path": "a.py", "tags": [1]}]),
+            ("an object", self.unclosed_call("a.py", '{"k": 1}', "options"), [{"path": "a.py", "options": {"k": 1}}]),
+            ("another spelling of the call", unclosed_a.replace('<atem:invoke name="edit">', "<function=edit>"), [expected_a]),
+            ("two calls", unclosed_a + self.NEXT + unclosed_b, [expected_a, expected_b]),
+            ("two calls, the second closed", unclosed_a + self.NEXT + unclosed_b + self.CLOSE, [expected_a, expected_b]),
+            ("a backtick before the calls", unclosed_a.replace(MSG, MSG + "Use `x: ") + self.NEXT + unclosed_b + self.CLOSE,
+             [expected_a, expected_b]),
+            ("nothing after the end of the turn", unclosed_a + "<|eot|><|start|>assistant" + unclosed_b, [expected_a]),
+            ("an end tag in the value", with_eot + "<|eot|>", [expected_with_eot]),
+            ("an end tag in the value, two calls", with_eot + self.NEXT + unclosed_b + self.CLOSE,
+             [expected_with_eot, expected_b]),
+            ("a closed call keeps both tags", self.unclosed_call("a.py", '["x<|eot|>y<|eom|>z"]') + self.CLOSE,
+             [{"path": "a.py", "edits": ["x<|eot|>y<|eom|>z"]}]),
+        )
+        for label, text, want in cases:
+            with self.subTest(label=label):
+                self.check_every_split(text, want)
+        self.check_every_split(unclosed_a, [expected_a], reason=None)   # a caller that gives no reason
+
+    def test_a_call_that_may_not_be_whole_stays_text(self):
+        unclosed_a = self.unclosed_call("a.py", self.EDITS_A)
+        cases = (
+            ("the value is cut", unclosed_a[:-2]),
+            ("a number may be cut", self.unclosed_call("a.py", "12", "line")),
+            ("a string may be cut", self.unclosed_call("a.py", "[1, 2]", "note")),
+            ("an object is no array", self.unclosed_call("a.py", "{}")),
+            ("NaN is not JSON", self.unclosed_call("a.py", '[{"x": NaN}]')),
+            ("Infinity is not JSON", self.unclosed_call("a.py", '{"x": [Infinity]}', "options")),
+            ("1e999 is read as Infinity", self.unclosed_call("a.py", "[[1e999]]")),
+            ("the tool declares no such argument", self.unclosed_call("a.py", "[1]", "other")),
+            ("a tag written in an earlier value cut it",
+             self.unclosed_call("a</atem:parameter></atem:invoke>b", self.EDITS_A)),
+            ("the value is closed, the call is not", unclosed_a + "</atem:parameter>"),
+            ("the arguments as JSON", self.HEAD + '<function=edit><arguments>{"path": "a.py", "edits": []}'),
+            ("two calls in one block", unclosed_a + unclosed_a[len(self.HEAD):]),
+            ("the only opener is text in the value", self.HEAD + '<atem:parameter name="edits">["<function=edit>"]'),
+            ("no wrapper around the call", unclosed_a.replace(D.CALLS_OPEN, "")),
+            ("a call in the answer", unclosed_a.replace("to=edit", "to=user")),
+        )
+        for label, text in cases:
+            with self.subTest(label=label):
+                self.check_every_split(text, [])
+        for reason in ("length", "cancel"):   # cut short: a later parameter may be missing
+            with self.subTest(reason=reason):
+                self.check_every_split(unclosed_a, [], reason)
+
+    def test_json_nested_too_deep_to_parse_stays_text(self):
+        p = MuseOutputParser(tools=self.TOOLS)
+        ev = p.feed(self.unclosed_call("a.py", "[" * 100_000)) + p.finish("stop")
+        self.assertEqual({e.kind for e in ev}, {"content"})
+
+
+class TestMuseFeedToken(unittest.TestCase):
+    """Token-aware MuseDialect.feed_token: literal channel tags from ordinary BPE tokens never end the turn."""
+
+    def _make_parser(self):
+        tools = [{"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}]
+        return MuseOutputParser(declared_only=True, tools=tools)
+
+    def test_literal_eot_in_reasoning_and_tool_call(self):
+        p = self._make_parser()
+        tokens = [
+            (" to=self", False), ("<|message|>", True),
+            ("Inspecting file containing ", False), ("<|eot|>", False), (" literal marker.", False),
+            ("<|eom|>", True),
+            (" to=read_file", False), ("<|message|>", True),
+            ('<function name="read_file"><parameter name="path">/tmp/a.txt</parameter></function>', False),
+            ("<|eom|>", True),
+        ]
+        evs = []
+        for piece, is_sp in tokens:
+            evs.extend(p.feed_token(piece, is_special=is_sp))
+        evs.extend(p.finish("stop"))
+        reasoning = "".join(e.text for e in evs if e.kind == "reasoning")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertIn("<|eot|>", reasoning)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "read_file")
+        self.assertEqual(calls[0].arguments, {"path": "/tmp/a.txt"})
+
+    def test_literal_eot_in_reasoning_and_answer(self):
+        p = self._make_parser()
+        tokens = [
+            (" to=self", False), ("<|message|>", True),
+            ("Parse error likely due to ", False), ("<|eot|>", False), (" in prompt line 20.", False),
+            ("<|eom|>", True),
+            (" to=user", False), ("<|message|>", True),
+            ("The string ", False), ("<|eot|>", False), (" appeared in your prompt.", False),
+        ]
+        evs = []
+        for piece, is_sp in tokens:
+            evs.extend(p.feed_token(piece, is_special=is_sp))
+        self.assertNotEqual(p._dialect.state, "end")
+        evs.extend(p.finish("stop"))
+        self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "Parse error likely due to <|eot|> in prompt line 20.")
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "The string <|eot|> appeared in your prompt.")
+
+    def test_split_literal_eot_in_reasoning_not_swallowed(self):
+        p = self._make_parser()
+        tokens = [
+            (" to=self", False), ("<|message|>", True),
+            ("Check ", False), ("<|", False), ("eot", False), ("|>", False), (" after.", False),
+            ("<|eom|>", True),
+            (" to=user", False), ("<|message|>", True),
+            ("OK", False),
+        ]
+        evs = []
+        for piece, is_sp in tokens:
+            evs.extend(p.feed_token(piece, is_special=is_sp))
+        evs.extend(p.finish("stop"))
+        self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "Check <|eot|> after.")
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "OK")
+
+    def test_literal_channel_tags_in_content(self):
+        p = self._make_parser()
+        literal_tags = ["<|eot|>", "<|eom|>", "<|message|>", "<|start|>"]
+        tokens = [(" to=user", False), ("<|message|>", True), ("Tags: ", False)]
+        for tag in literal_tags:
+            tokens.append((tag, False))
+            tokens.append((" ", False))
+        evs = []
+        for piece, is_sp in tokens:
+            evs.extend(p.feed_token(piece, is_special=is_sp))
+        evs.extend(p.finish("stop"))
+        content = "".join(e.text for e in evs if e.kind == "content")
+        for tag in literal_tags:
+            self.assertIn(tag, content)
+
+    def test_real_special_eot_in_reasoning_ends_turn(self):
+        p = self._make_parser()
+        evs = []
+        evs.extend(p.feed_token(" to=self", is_special=False))
+        evs.extend(p.feed_token("<|message|>", is_special=True))
+        evs.extend(p.feed_token("Thinking before real stop.", is_special=False))
+        evs.extend(p.feed_token("<|eot|>", is_special=True))
+        self.assertEqual(p._dialect.state, "end")
+        evs.extend(p.feed_token("should be ignored", is_special=False))
+        evs.extend(p.finish("stop"))
+        self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "Thinking before real stop.")
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "")
+
+    def test_trailing_literal_eot_preserved_on_flush(self):
+        p = self._make_parser()
+        evs = []
+        evs.extend(p.feed_token(" to=self", is_special=False))
+        evs.extend(p.feed_token("<|message|>", is_special=True))
+        evs.extend(p.feed_token("Maybe <|eot|>", is_special=False))
+        evs.extend(p.finish("stop"))
+        self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "Maybe <|eot|>")
+
+    def test_legacy_string_feed_backward_compat(self):
+        p = self._make_parser()
+        evs = p.feed(" to=self<|message|>abc<|eom|> to=user<|message|>hi<|eot|>")
+        evs.extend(p.finish("stop"))
+        self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "abc")
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "hi")
+
+
+def _tool(name: str, props: dict, required: tuple = ()) -> dict:
+    params = {"type": "object", "properties": {k: {"type": v} for k, v in props.items()}}
+    if required:
+        params["required"] = list(required)
+    return {"name": name, "parameters": params}
+
+
+class _FakeService:
+    engine = None
+
+    def __init__(self, events, finish="stop"):
+        self._events = events
+        self.done_meta = {"finish": finish, "completion_tokens": 5, "prompt_tokens": 3}
+
+    def model_for(self, req):
+        return "muse"
+
+    def run(self, *args, **kwargs):
+        yield from (("event", ev) for ev in self._events)
+        yield ("done", self.done_meta)
+
+
+class StreamToolArgsTest(unittest.TestCase):
+    WRITE_TOOL = _tool("write", {"path": "string", "content": "string", "overwrite": "boolean",
+                                 "line": "integer", "note": ["string", "null"]}, ("path", "content"))
+    F_TOOL = _tool("f", {"n": "integer", "flag": "boolean", "x": "string",
+                         "title": "string", "path": "string", "opt": ["string", "null"]}, ("n",))
+
+    def _run(self, text, tools, step, *, finish_reason="stop", display_filter=None):
+        p = MuseOutputParser(tools=tools, declared_only=True, stream_tools=True)
+        p.display_filter = display_filter
+        events, early = [], []
+        for i in range(0, len(text), step):
+            evs = p.feed(text[i:i + step])
+            events.extend(evs)
+            if i + step < len(text) - 30:
+                early.extend(evs)
+        return events + p.finish(finish_reason), early, p
+
+    def _endpoints(self, evs, tools, finish="stop"):
+        from serve.server import anthropic_events, openai_chunks
+        svc = _FakeService(evs, finish=finish)
+        oai = [c for c in openai_chunks(svc, {}, [1, 2, 3], False, tools, 64, None) if c is not None]
+        anth = [it for it in anthropic_events(svc, {}, [1, 2, 3], False, tools, 64, None) if it is not None]
+        return svc, oai, anth
+
+    def test_streamed_atem_emits_live_tool_args_across_endpoints(self):
+        from serve.responses import Assembler
+        from serve.server_parts.openai_api import openai_collect
+
+        html = ("<!DOCTYPE html>\n"
+                + "".join(f'<p>bird {i}: "q" \\ </atem:invoke> </tool_call> \U0001f426</p>\n' for i in range(8))
+                + "<p>end </atem:parameter> ok</p>")
+        invoke = (f'<atem:invoke name="write"><atem:parameter name="path">birds.html</atem:parameter>'
+                  f'<atem:parameter name="content">{html}</atem:parameter>'
+                  '<atem:parameter name="overwrite">true</atem:parameter><atem:parameter name="line">42</atem:parameter>'
+                  '<atem:parameter name="note">null</atem:parameter></atem:invoke>')
+        want = {"path": "birds.html", "content": html, "overwrite": True, "line": 42, "note": None}
+        wrapped = f" to=write{MSG}<atem:function_calls>\n{invoke}\n</atem:function_calls><|eot|>"
+        for label, stream in (("wrapped", wrapped), ("bare", f" to=write{MSG}{invoke}<|eot|>")):
+            for step in (1, 7, 19, len(stream)):
+                with self.subTest(label=label, step=step):
+                    evs, early, _ = self._run(stream, [self.WRITE_TOOL], step)
+                    if step < len(stream):
+                        self.assertTrue(any(e.kind == "tool_start" for e in early))
+                        self.assertGreater(sum(1 for e in early if e.kind == "tool_args"), 5)
+                    starts = [e for e in evs if e.kind == "tool_start"]
+                    calls = [e.call for e in evs if e.kind == "tool_call"]
+                    self.assertEqual((len(starts), len(calls), calls[0].id), (1, 1, starts[0].call.id))
+                    self.assertEqual((calls[0].name, calls[0].arguments), ("write", want))
+                    self.assertEqual(json.loads("".join(e.text for e in evs if e.kind == "tool_args")), want)
+
+        evs, _, _ = self._run(wrapped, [self.WRITE_TOOL], 17)
+        svc, oai, anth = self._endpoints(evs, [self.WRITE_TOOL])
+        oai_deltas = [tc["function"]["arguments"] for c in oai
+                      for tc in c["choices"][0]["delta"].get("tool_calls", ()) if tc.get("function", {}).get("arguments")]
+        self.assertGreater(len(oai_deltas), 5)
+        self.assertEqual((json.loads("".join(oai_deltas)), oai[-1]["choices"][0]["finish_reason"]), (want, "tool_calls"))
+        self.assertEqual(json.loads(openai_collect(iter(oai))["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]), want)
+        anth_json = "".join(e["delta"]["partial_json"] for n, e in anth
+                            if n == "content_block_delta" and e["delta"]["type"] == "input_json_delta")
+        self.assertEqual((json.loads(anth_json), anth[-2][1]["delta"]["stop_reason"]), (want, "tool_use"))
+        asm = Assembler({}, "muse", 3, {}, False)
+        resp_deltas = [e["delta"] for e in asm.start() + [r for ev in evs for r in asm.feed(ev)] + asm.finish(svc.done_meta)
+                       if e["type"] == "response.function_call_arguments.delta"]
+        self.assertGreater(len(resp_deltas), 5)
+        self.assertEqual(json.loads("".join(resp_deltas)), want)
+
+    def test_cut_calls_and_incomplete_wrappers_never_complete(self):
+        from serve.server_parts.anthropic_api import anthropic_collect
+        from serve.server_parts.openai_api import openai_collect
+
+        cases = (
+            (f' to=write{MSG}<atem:function_calls><atem:invoke name="write"><atem:parameter name="path">a.html</atem:parameter>'
+             '<atem:parameter name="content"><html>cut', [self.WRITE_TOOL], "length"),
+            ("<tool_call><function=f><parameter=x>a</parameter></function><function=f><|eom|>", [self.F_TOOL], "stop"),
+        )
+        for cut, tools, fin in cases:
+            for step in (1, 5, len(cut)):
+                with self.subTest(cut=cut[:36], step=step):
+                    evs, _, _ = self._run(cut, tools, step, finish_reason=fin)
+                    if step < len(cut):
+                        self.assertTrue(any(e.kind == "tool_start" for e in evs))
+                    self.assertEqual([e for e in evs if e.kind == "tool_call"], [])
+        evs, _, _ = self._run(cases[0][0], [self.WRITE_TOOL], 5, finish_reason="length")
+        _, oai, anth = self._endpoints(evs, [self.WRITE_TOOL], finish="length")
+        self.assertFalse([b for b in anthropic_collect(iter(anth))["content"] if b.get("type") == "tool_use"])
+        self.assertNotIn("tool_calls", openai_collect(iter(oai))["choices"][0]["message"])
+
+    def test_coercion_overrides_duplicates_and_aliases(self):
+        exec_tool = _tool("exec_command", {"cmd": "string", "timeout": "integer"})
+        g_tool = _tool("g", {"n": "integer", "y": "string"})
+        cases = (
+            ("\n<function=f><parameter=x>a</parameter><parameter=n>null</parameter></function>", [self.F_TOOL], {"x": "a"}, ["n"]),
+            ("<function=f><parameter=x>one</parameter>,<parameter=x>two</parameter><parameter=opt>null    text</parameter>"
+             "<parameter=flag>True</parameter><parameter=n>4</parameter></function>",
+             [self.F_TOOL], {"x": "two", "opt": "null    text", "flag": True, "n": 4}, []),
+            ('<atem:function_calls><atem:invoke name="f"><atem:parameter name="x">a</atem:parameter>'
+             '<arguments>{"x":"over","n":2}</arguments></atem:invoke></atem:function_calls>',
+             [self.F_TOOL], {"x": "over", "n": 2}, []),
+            ("<function=exec><parameter=cmd>true</parameter><parameter=timeout>30</parameter></function>",
+             [exec_tool], {"cmd": "true", "timeout": 30}, []),
+        )
+        for raw, tools, want, expect_missing in cases:
+            for step in (1, 5, len(raw)):
+                with self.subTest(raw=raw[:40], step=step):
+                    evs, _, p = self._run(raw, tools, step)
+                    self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"], [want])
+                    self.assertEqual([m["missing"] for m in p.missing_required], [expect_missing] if expect_missing else [])
+                    self.assertEqual(json.loads("".join(e.text for e in evs if e.kind == "tool_args")), want)
+                    if raw.startswith("\n"):
+                        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "")
+        parallel = ("<tool_call><function=f><parameter=x>a</parameter></function>"
+                    "<function=g><parameter=n>2</parameter><parameter=y>data</parameter></function></tool_call>")
+        for step in (1, 5, len(parallel)):
+            evs, _, _ = self._run(parallel, [self.F_TOOL, g_tool], step)
+            calls = [e.call for e in evs if e.kind == "tool_call"]
+            self.assertEqual([(c.name, c.arguments) for c in calls], [("f", {"x": "a"}), ("g", {"n": 2, "y": "data"})])
+            self.assertEqual(json.loads("".join(e.text for e in evs if e.kind == "tool_args" and e.call.id == calls[0].id)), {"x": "a"})
+
+    def test_markdown_fences_display_filter_and_parser_guards(self):
+        from serve.server_parts.opencc_filter import ToolArgDisplayFilter
+
+        class _OpenCC:
+            def convert(self, text):
+                return text.replace("\u6c49", "\u6f22")
+            def close(self):
+                return None
+
+        for md in (f" to=user{MSG}~~~xml\n<tool_call><function=f><parameter=x>b</parameter>\n</function></tool_call>\n~~~<|eot|>",
+                   f" to=user{MSG}Intro:\n\n    <tool_call><function=f><parameter=x>b</parameter></function></tool_call>\n<|eot|>"):
+            want_md = md.split(MSG, 1)[-1].replace("<|eot|>", "")
+            for step in (1, 5, len(md)):
+                evs, _, _ = self._run(md, [self.F_TOOL], step)
+                self.assertEqual([e for e in evs if e.kind.startswith("tool_")], [])
+                self.assertEqual("".join(e.text for e in evs if e.kind == "content"), want_md)
+        bad_open = '<tool_call><function=f><atem:parameter name="x"<|eom|> to=self<|message|>SECRET'
+        for step in (1, 5, len(bad_open)):
+            evs, _, _ = self._run(bad_open, [self.F_TOOL], step)
+            self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "SECRET")
+            self.assertEqual([e for e in evs if e.kind.startswith("tool_")], [])
+        filt = ToolArgDisplayFilter(_OpenCC())
+        cc_call = "<function=f><parameter=title>\u6c49</parameter><parameter=path>\u6c49</parameter></function>"
+        for step in (1, 7, len(cc_call)):
+            evs, _, _ = self._run(cc_call, [self.F_TOOL], step, display_filter=filt)
+            want_cc = {"title": "\u6f22", "path": "\u6c49"}
+            self.assertEqual(([e.call.arguments for e in evs if e.kind == "tool_call"],
+                              json.loads("".join(e.text for e in evs if e.kind == "tool_args"))), ([want_cc], want_cc))
+        p = MuseOutputParser(tools=[self.WRITE_TOOL], declared_only=True, stream_tools=True)
+        p.feed(f" to=user{MSG}<tool_call><function=write><parameter=content>hi")
+        self.assertFalse(p.force_open or p.clean)
+        p.feed("</parameter></function></tool_call>")
+        self.assertTrue(p.force_open)
 
 
 if __name__ == "__main__":
