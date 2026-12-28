@@ -49,7 +49,9 @@ size_t g_vcap = 0;
 size_t g_ocap = 0;
 
 #ifdef _WIN32
-constexpr size_t kStreamReserveBytes  = 384ull << 20;
+// Allow transient streaming/tower allocations via hipMalloc even when WDDM reports 0 free VRAM (#11447);
+// hipMalloc still returns OOM cleanly for fallback without starving persistent model caches.
+constexpr size_t kStreamReserveBytes  = 0;
 constexpr size_t kPersistReserveBytes = 1536ull << 20;
 #else
 constexpr size_t kStreamReserveBytes  = 192ull << 20;
@@ -338,8 +340,10 @@ bool grow_f32_buf(float*& p, size_t& cap, size_t need, size_t reserve_bytes) {
     if (need <= cap) return true;
     const size_t bytes = need * sizeof(float);
     const size_t old_bytes = cap * sizeof(float);
-    const size_t free_b = query_free_vram();
-    if (free_b + old_bytes < bytes + reserve_bytes) return false;
+    if (reserve_bytes > 0) {
+        const size_t free_b = query_free_vram();
+        if (free_b + old_bytes < bytes + reserve_bytes) return false;
+    }
     if (p) {
         (void)hipFree(p);
         p = nullptr;
@@ -359,8 +363,10 @@ bool grow_u16_buf(uint16_t*& p, size_t& cap, size_t need, size_t reserve_bytes) 
     if (need <= cap) return true;
     const size_t bytes = need * sizeof(uint16_t);
     const size_t old_bytes = cap * sizeof(uint16_t);
-    const size_t free_b = query_free_vram();
-    if (free_b + old_bytes < bytes + reserve_bytes) return false;
+    if (reserve_bytes > 0) {
+        const size_t free_b = query_free_vram();
+        if (free_b + old_bytes < bytes + reserve_bytes) return false;
+    }
     if (p) {
         (void)hipFree(p);
         p = nullptr;
@@ -398,27 +404,16 @@ void free_scratch_locked() {
     free_attn_scratch_locked();
 }
 
-} // namespace
-
-bool has_cached_weight(const void* cache_key) {
-    if (!cache_key) return false;
-    std::lock_guard<std::mutex> lock(g_vis_mu);
-    return g_wcache.find(cache_key) != g_wcache.end();
-}
-
-bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
-                 int n_in, int n_out, const float* x_host, float* y_host,
-                 int T, bool x_staged) {
-    if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
-    std::lock_guard<std::mutex> lock(g_vis_mu);
-    (void)hipSetDevice(0);
-
+// The matrix on the card: kept there while memory allows, else sent into the one reused buffer. nullptr on failure.
+template <class HostRows>
+const uint16_t* card_weight_locked(const void* key, int n_in, int n_out, HostRows&& host_rows) {
     const uint16_t* d_w = nullptr;
-    auto wit = g_wcache.find(cache_key);
+    auto wit = g_wcache.find(key);
     if (wit != g_wcache.end()) {
         d_w = wit->second;
     } else {
-        if (!w_bf16_host) return false;
+        const uint16_t* w_bf16_host = host_rows();
+        if (!w_bf16_host) return nullptr;
         const size_t wn = static_cast<size_t>(n_in) * static_cast<size_t>(n_out);
         const size_t wbytes = wn * sizeof(uint16_t);
         const size_t free_b = query_free_vram();
@@ -429,7 +424,7 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             uint16_t* d = nullptr;
             if (hipMalloc(&d, wbytes) == hipSuccess) {
                 if (hipMemcpy(d, w_bf16_host, wbytes, hipMemcpyHostToDevice) == hipSuccess) {
-                    wit = g_wcache.emplace(cache_key, d).first;
+                    wit = g_wcache.emplace(key, d).first;
                     d_w = wit->second;
                 } else {
                     (void)hipFree(d);
@@ -445,16 +440,36 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
                 free_attn_scratch_locked();
                 if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
-                    return false;
+                    return nullptr;
                 }
             }
             if (hipMemcpy(g_w_stream, w_bf16_host, wbytes, hipMemcpyHostToDevice) != hipSuccess) {
                 (void)hipGetLastError();
-                return false;
+                return nullptr;
             }
             d_w = g_w_stream;
         }
     }
+    return d_w;
+}
+
+} // namespace
+
+bool has_cached_weight(const void* cache_key) {
+    if (!cache_key) return false;
+    std::lock_guard<std::mutex> lock(g_vis_mu);
+    return g_wcache.find(cache_key) != g_wcache.end();
+}
+
+bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
+                 int n_in, int n_out, const float* x_host, float* y_host,
+                 int T, bool x_staged) {
+    if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
+    std::lock_guard<std::mutex> lock(g_vis_mu);
+    (void)hipSetDevice(0);
+
+    const uint16_t* d_w = card_weight_locked(cache_key, n_in, n_out, [&] { return w_bf16_host; });
+    if (!d_w) return false;
 
     // Choose T_chunk so X + Y staging fits safely within available VRAM/WDDM headroom.
     int t_chunk = T;
@@ -464,13 +479,14 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
     const size_t avail_for_xy = (free_b + cur_xy_bytes > kStreamReserveBytes)
                                     ? (free_b + cur_xy_bytes - kStreamReserveBytes)
                                     : 0u;
-    if (full_xy_bytes > avail_for_xy || (g_used_streaming && full_xy_bytes > (96ull << 20))) {
-        const size_t target_bytes = std::min(avail_for_xy, static_cast<size_t>(64ull << 20));
+    if ((free_b > 0 && full_xy_bytes > avail_for_xy) || (g_used_streaming && full_xy_bytes > (96ull << 20))) {
+        const size_t cap_bytes = (free_b > 0) ? std::min(avail_for_xy, static_cast<size_t>(64ull << 20))
+                                              : static_cast<size_t>(64ull << 20);
         const size_t row_bytes = static_cast<size_t>(n_in + n_out) * sizeof(float);
-        if (target_bytes < row_bytes * 64u) {
-            t_chunk = static_cast<int>(target_bytes / row_bytes);
+        if (cap_bytes < row_bytes * 64u) {
+            t_chunk = static_cast<int>(cap_bytes / row_bytes);
         } else {
-            t_chunk = static_cast<int>((target_bytes / row_bytes) & ~63u);
+            t_chunk = static_cast<int>((cap_bytes / row_bytes) & ~63u);
         }
         t_chunk = std::clamp(t_chunk, 1, T);
     }
@@ -560,7 +576,7 @@ bool attention_heads(const float* q_host, const float* k_host,
                              : 0u;
 
     int heads_chunk = n_head;
-    if (full_bytes > avail) {
+    if (free_b > 0 && full_bytes > avail) {
         const size_t per_head_bytes = 4u * static_cast<size_t>(P) * static_cast<size_t>(D) * sizeof(float);
         size_t avail_retry = avail;
         if (avail_retry < per_head_bytes) {
@@ -653,6 +669,43 @@ bool attention_heads(const float* q_host, const float* k_host,
     }
     return true;
 }
+
+namespace {
+
+bool tower_multiply(const uint16_t* w, float*, const float* x, float* y, int K, int N, int T) {
+    if (vision_wmma_enabled()) {
+        static const bool dev_wmma = strata::glimmer::hip_wmma::device_has_wmma(0);
+        const size_t xn = static_cast<size_t>(T) * static_cast<size_t>(K);
+        if (dev_wmma && grow_u16_buf(g_x_bf16, g_x_bf16_cap, xn, kStreamReserveBytes)) {
+            const unsigned blocks = static_cast<unsigned>((xn + 255u) / 256u);
+            hipLaunchKernelGGL(k_f32_to_bf16_vis, dim3(blocks), dim3(256), 0, 0, x, g_x_bf16, xn);
+            if (hipGetLastError() == hipSuccess &&
+                strata::glimmer::hip_wmma::gemm_bf16(
+                    reinterpret_cast<const __hip_bfloat16*>(g_x_bf16),
+                    reinterpret_cast<const __hip_bfloat16*>(w),
+                    y, T, N, K, N, 1.0f, nullptr, true)) {
+                return true;
+            }
+        }
+    }
+    bf16_gemm_tiled<<<dim3(static_cast<unsigned>((T + 63) / 64), static_cast<unsigned>((N + 63) / 64)), 256>>>(w, x, y, K, N, T);
+    return true;
+}
+constexpr bool kTowerExpands = false;   // the kernel reads BF16 weights itself
+
+bool tower_attention(const float* q, const float* k, const float* v, float* o, float*, size_t, int P, int H, int D, int heads, float scale) {
+    const dim3 grid(static_cast<unsigned>((P + 31) / 32), static_cast<unsigned>(heads));
+    if (vision_attn_v2_enabled()) {
+        attn_heads_tiled_online_kernel<<<grid, 256>>>(q, k, v, o, P, H, D, scale);
+    } else {
+        attn_heads_kernel<<<grid, 256>>>(q, k, v, o, P, H, D, scale);
+    }
+    return true;
+}
+
+} // namespace
+
+#include "../glimmer_vision_tower.cuh"
 
 void end_image_encode() {
     std::lock_guard<std::mutex> lock(g_vis_mu);
