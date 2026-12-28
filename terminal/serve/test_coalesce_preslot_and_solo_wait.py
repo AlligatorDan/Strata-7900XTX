@@ -277,6 +277,90 @@ class CoalesceDeltaBudgetTest(unittest.TestCase):
         self.assertTrue(sent[0].startswith("BCO 1 "), sent[0][:40])
         self.assertEqual(getattr(foll_cancel, "_strata_preslot", None), 1)
 
+    def test_max_skew_blocks_tiny_warm_paired_with_giant_prefill(self):
+        # 1) Tiny warm lead (100 unread) + giant cold follower (8000 unread) -> blocked when COALESCE_MAX_SKEW=4096
+        eng = _make_stub_engine(batch=4)
+        sent = []
+        eng._send = lambda line: sent.append(line)
+        eng.slot_busy = [True, False, False, False]
+        lead_prefix = list(range(1, 5001))
+        eng.slot_held[0] = lead_prefix
+        lead_prompt = lead_prefix + list(range(50001, 50101))  # 100 unread
+        giant_prompt = list(range(80001, 88001))               # 8000 unread
+        foll_cancel = threading.Event()
+        eng.wait_lens = [[len(giant_prompt), time.monotonic(), True, giant_prompt, foll_cancel]]
+        with mock.patch.object(server, "COALESCE_PREFILL", 4), \
+                mock.patch.object(server, "COALESCE_TOKENS", 96000), \
+                mock.patch.object(server, "COALESCE_MIN_REQS", 2), \
+                mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                mock.patch.object(server, "COALESCE_DELTA_BUDGET", True), \
+                mock.patch.object(server, "COALESCE_MAX_SKEW", 4096):
+            eng._coalesce(threading.Event(), lead_prompt, lead_slot=0)
+        self.assertEqual(sent, [])
+        self.assertIsNone(getattr(foll_cancel, "_strata_preslot", None))
+
+        # 2) Giant cold lead (8000 unread) + tiny warm follower (100 unread) -> also blocked
+        eng = _make_stub_engine(batch=4)
+        sent = []
+        eng._send = lambda line: sent.append(line)
+        eng.slot_busy = [True, False, False, False]
+        foll_prefix = list(range(1, 5001))
+        eng.slot_held[1] = foll_prefix
+        warm_foll = foll_prefix + list(range(50001, 50101))    # 100 unread
+        foll_cancel = threading.Event()
+        eng.wait_lens = [[len(warm_foll), time.monotonic(), True, warm_foll, foll_cancel]]
+        with mock.patch.object(server, "COALESCE_PREFILL", 4), \
+                mock.patch.object(server, "COALESCE_TOKENS", 96000), \
+                mock.patch.object(server, "COALESCE_MIN_REQS", 2), \
+                mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                mock.patch.object(server, "COALESCE_DELTA_BUDGET", True), \
+                mock.patch.object(server, "COALESCE_MAX_SKEW", 4096):
+            eng._coalesce(threading.Event(), giant_prompt, lead_slot=0)
+        self.assertEqual(sent, [])
+        self.assertIsNone(getattr(foll_cancel, "_strata_preslot", None))
+
+        # 3) Cold burst (8000 + 8000) and warm burst (100 + 600) are BOTH still coalesced
+        for p1, p2 in [
+            (list(range(1, 8001)), list(range(20001, 28001))),
+            (list(range(1, 101)), list(range(20001, 20601))),
+        ]:
+            eng = _make_stub_engine(batch=4)
+            sent = []
+            eng._send = lambda line: sent.append(line)
+            eng.slot_busy = [True, False, False, False]
+            fc = threading.Event()
+            eng.wait_lens = [[len(p2), time.monotonic(), True, p2, fc]]
+            with mock.patch.object(server, "COALESCE_PREFILL", 4), \
+                    mock.patch.object(server, "COALESCE_TOKENS", 96000), \
+                    mock.patch.object(server, "COALESCE_MIN_REQS", 2), \
+                    mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                    mock.patch.object(server, "COALESCE_DELTA_BUDGET", True), \
+                    mock.patch.object(server, "COALESCE_MAX_SKEW", 4096):
+                eng._coalesce(threading.Event(), p1, lead_slot=0)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(getattr(fc, "_strata_preslot", None), 1)
+
+    def test_apply_cfg_server_env_and_phase_transition(self):
+        import os
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_COALESCE_MAX_SKEW", None)
+            old_val = server.COALESCE_MAX_SKEW
+            try:
+                server.apply_cfg_server_env({"STRATA_COALESCE_MAX_SKEW": "4096"})
+                self.assertEqual(server.COALESCE_MAX_SKEW, 4096)
+            finally:
+                server.COALESCE_MAX_SKEW = old_val
+
+        # Service._note transitions phase from "reading the prompt" -> "generating" even when evs is empty
+        svc = server.Service.__new__(server.Service)
+        svc.status_lock = threading.Lock()
+        svc.status = {"state": "generating", "phase": "reading the prompt", "generated": 0, "first_token": None}
+        svc.rate = server.collections.deque()
+        svc._note(1, [])
+        self.assertEqual(svc.status["phase"], "generating")
+        self.assertEqual(svc.status["generated"], 1)
+        self.assertIsNotNone(svc.status["first_token"])
+
 
 if __name__ == "__main__":
     unittest.main()

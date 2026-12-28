@@ -144,13 +144,17 @@ if COALESCE_PREFILL == 0 and sys.platform == "darwin" and not os.environ.get("ST
     if not os.environ.get("STRATA_COALESCE_WAIT_MS"):
         COALESCE_WAIT_MS = 20
 _KQP_METAL_SAID: set = set()
+try:
+    COALESCE_MAX_SKEW = max(0, int(os.environ.get("STRATA_COALESCE_MAX_SKEW", "0").strip() or "0"))
+except ValueError:
+    COALESCE_MAX_SKEW = 0
 
 
 def apply_cfg_server_env(cfg_env: dict) -> None:
     """Honor explicit server-side STRATA_COALESCE_* and STRATA_ADMIT_PREFIX_FIRST keys from config['env']
     when the parent process environment did not already set them (process os.environ always wins)."""
     global COALESCE_PREFILL, COALESCE_TOKENS, COALESCE_WAIT_MS, COALESCE_MIN_REQS
-    global COALESCE_SOLO_WAIT_MS, COALESCE_DELTA_BUDGET, ADMIT_PREFIX_FIRST
+    global COALESCE_SOLO_WAIT_MS, COALESCE_DELTA_BUDGET, COALESCE_MAX_SKEW, ADMIT_PREFIX_FIRST
     if not cfg_env:
         return
     def _get(k: str):
@@ -185,6 +189,11 @@ def apply_cfg_server_env(cfg_env: dict) -> None:
             pass
     if (v := _get("STRATA_COALESCE_DELTA_BUDGET")) is not None:
         COALESCE_DELTA_BUDGET = v.lower() in ("1", "on", "true", "yes")
+    if (v := _get("STRATA_COALESCE_MAX_SKEW")) is not None:
+        try:
+            COALESCE_MAX_SKEW = max(0, int(v))
+        except ValueError:
+            pass
     if (v := _get("STRATA_ADMIT_PREFIX_FIRST")) is not None:
         ADMIT_PREFIX_FIRST = v.lower() in ("1", "on", "true", "yes")
 
@@ -2450,6 +2459,11 @@ class StrataEngine:
                 cost = max(0, len(prompt) - self._slot_prefix(slot, prompt, {})) if COALESCE_DELTA_BUDGET else len(prompt)
                 if COALESCE_DELTA_BUDGET and total + cost > COALESCE_TOKENS:
                     continue
+                if COALESCE_DELTA_BUDGET and COALESCE_MAX_SKEW > 0:
+                    lo_cost, hi_cost = (lead_cost, cost) if lead_cost <= cost else (cost, lead_cost)
+                    # Do not trap a tiny warm turn (<512 unread) behind a giant (>=COALESCE_MAX_SKEW) prefill.
+                    if lo_cost < 512 and hi_cost >= COALESCE_MAX_SKEW:
+                        continue
                 self.slot_busy[slot] = True
                 self.slot_claims.add(slot)
                 self.slot_held[slot] = []
@@ -5390,6 +5404,8 @@ class Service:
         # the thinking of the latest replies, by their answer's text, each beside the end of the prompt it answered
         # (_restore_reasoning)
         self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
+        # answers this server legitimately emitted without a thinking block (suppresses false "not restored" warnings)
+        self.recent_no_thinking: collections.OrderedDict[str, None] = collections.OrderedDict()
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -7451,6 +7467,8 @@ class Service:
             s["generated"] = n
             if s.get("first_token") is None:
                 s["first_token"] = time.time()
+            if s.get("phase") == "reading the prompt":
+                s["phase"] = "generating"
             (self.rate if rate is None else rate).append((time.time(), n))   # the live rate's window (RATE_WINDOW_S)
             for ev in evs:
                 if ev.kind == "reasoning":
@@ -7552,12 +7570,18 @@ class Service:
     def _remember_reasoning(self, ids, thinking, content, calls, reasoning):
         """A finished reply's thinking, kept by its answer for _restore_reasoning, with the decoded end of its prompt."""
         key = self._answer_key(content, calls)
-        if key and not reasoning and thinking:
-            print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
-        if not key or not reasoning:
+        if not key:
             return
+        if not reasoning:
+            if thinking:
+                self.recent_no_thinking[key] = None
+                self.recent_no_thinking.move_to_end(key)
+                while len(self.recent_no_thinking) > 4096:
+                    self.recent_no_thinking.popitem(last=False)
+            return
+        self.recent_no_thinking.pop(key, None)
         written = self.recent_reasoning.setdefault(key, [])
-        written.append((self.tok.decode(ids[-512:]), reasoning))
+        written.append((self.tok.decode(ids[-1024:]), reasoning))
         del written[:-32]
         self.recent_reasoning.move_to_end(key)
         # every turn of a long agent thread keeps its thinking: a turn whose thinking was forgotten renders without it,
@@ -7576,11 +7600,27 @@ class Service:
             if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
                 continue
             key = self._answer_key(m.get("content"), m.get("tool_calls"))
-            r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
+            before = messages[i - 1] if i else None
+            prev_assistant = None
+            if before is not None and before.get("role") == "tool":
+                for j in range(i - 2, -1, -1):
+                    if messages[j].get("role") == "assistant" and messages[j].get("tool_calls"):
+                        prev_assistant = messages[j]
+                        break
+                    if messages[j].get("role") != "tool":
+                        break
+            written = self.recent_reasoning.get(key)
+            r = self._reasoning_for(written, before, prev_assistant=prev_assistant)
             if r:
                 m["reasoning_content"] = r
                 self.recent_reasoning.move_to_end(key)   # a conversation in use keeps its turns' thinking
             elif log and key and m is messages[-2 if len(messages) > 1 else -1]:
+                if key in self.recent_no_thinking:
+                    continue   # this reply was genuinely written without thinking; nothing to restore
+                if written:
+                    print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) matched a stored key "
+                          f"({len(written)} candidate(s)), but its predecessor context did not match", flush=True)
+                    continue
                 # only the turn before the new message is reported; a request with thinking off is quiet (its replies
                 # have no thinking to restore)
                 best = max(self.recent_reasoning, key=lambda k: len(os.path.commonprefix([k, key])))
@@ -7590,7 +7630,7 @@ class Service:
                       f"sent {key[n:n + 40]!r}, written {best[n:n + 40]!r}", flush=True)
 
     @staticmethod
-    def _reasoning_for(written, before):
+    def _reasoning_for(written, before, prev_assistant=None):
         """The thinking of the reply that wrote this turn: among the replies with this answer, the one whose prompt
         ended with the message this turn follows.  No such reply, none: another turn's thinking would change this
         turn's text from one request to the next, and every request would leave the conversation cache there."""
@@ -7603,22 +7643,27 @@ class Service:
         prev_calls = before.get("tool_calls")
         has_calls = isinstance(prev_calls, (list, tuple)) and len(prev_calls) > 0
         if tail:
-            # Allow <=160 trailing chars for longer tool responses (<tool_response> + turn-marker wrappers),
+            # Allow <=320 trailing chars for tool responses (<tool_output> + turn-marker wrappers),
             # keeping short tails tight (<=96) to avoid accidental boilerplate matches.
             if before.get("role") == "tool":
-                max_trail = 96 if len(tail) < 8 else 160
+                max_trail = 96 if len(tail) < 8 else 320
             else:
                 max_trail = 120
+            # Muse templates escape control sequences (<| -> < |, <image> -> < image>, <video> -> < video>).
+            tail_esc = tail.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+            tails = (tail, tail_esc) if tail_esc != tail else (tail,)
             for ctx, r in reversed(written):
-                at = ctx.rfind(tail)
-                if at >= 0 and len(ctx) - at - len(tail) <= max_trail:
-                    return r
-            if not has_calls:
+                for td in tails:
+                    at = ctx.rfind(td)
+                    if at >= 0 and len(ctx) - at - len(td) <= max_trail:
+                        return r
+            if not has_calls and prev_assistant is None:
                 return None
-        # Tool-only (or mixed content + tool_calls) assistant predecessor: match last call's opener AND
-        # (when arguments are non-empty) a concrete argument value tail to prevent cross-conversation leakage.
-        if has_calls:
-            last_c = prev_calls[-1]
+        # Tool-only (or mixed content + tool_calls) assistant predecessor — or fallback to the assistant turn
+        # that invoked a tool whose output was image-only / empty / truncated past the tail check.
+        call_src = prev_calls if has_calls else (prev_assistant.get("tool_calls") if isinstance(prev_assistant, dict) else None)
+        if isinstance(call_src, (list, tuple)) and len(call_src) > 0:
+            last_c = call_src[-1]
             fn = last_c.get("function") if isinstance(last_c, dict) and isinstance(last_c.get("function"), dict) else last_c
             cname = fn.get("name") if isinstance(fn, dict) else getattr(fn, "name", None)
             if isinstance(cname, str) and cname:
@@ -7647,19 +7692,22 @@ class Service:
                     f'"name": "{cname}"',
                     f'"name":"{cname}"',
                 )
+                # Direct assistant predecessor sits right at the end of ctx; a tool-output fallback sits behind the tool result.
+                max_arg_trail = 220 if has_calls else 2048
+                max_empty_trail = 160 if has_calls else 1024
                 for ctx, r in reversed(written):
                     if val_needles:
                         # Require a tool-call marker AND at least one concrete argument tail near the end of ctx.
                         if any(mk in ctx for mk in markers):
                             for vn in reversed(val_needles):
                                 vat = ctx.rfind(vn)
-                                if vat >= 0 and len(ctx) - vat - len(vn) <= 220:
+                                if vat >= 0 and len(ctx) - vat - len(vn) <= max_arg_trail:
                                     return r
                     else:
-                        # Empty-argument call: opener must appear right at the turn boundary.
+                        # Empty-argument call: opener must appear within the trailing window.
                         for mk in markers:
                             at = ctx.rfind(mk)
-                            if at >= 0 and len(ctx) - at - len(mk) <= 160:
+                            if at >= 0 and len(ctx) - at - len(mk) <= max_empty_trail:
                                 return r
         return None
 

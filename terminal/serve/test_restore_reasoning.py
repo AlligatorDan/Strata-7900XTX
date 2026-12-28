@@ -183,6 +183,54 @@ class RestoreReasoningToolCall(unittest.TestCase):
         self.assertIsNone(Service._reasoning_for(written_atem, before_beta))
         self.assertIsNone(Service._reasoning_for(written_atem, before_bad))
 
+    def test_no_thinking_reply_suppresses_false_warning(self):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            # First store one real reasoned turn so recent_reasoning is non-empty
+            self.svc._remember_reasoning([1, 2, 3], True, "other reply", [], "some plan")
+            # Now record a legitimate no-thinking reply
+            self.svc._remember_reasoning([4, 5, 6], True, "direct answer", [], "")
+            msgs = [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "direct answer"},
+                {"role": "user", "content": "next"},
+            ]
+            self.svc._restore_reasoning(msgs, log=True)
+        out = buf.getvalue()
+        self.assertNotIn("reasoning not remembered", out)
+        self.assertNotIn("reasoning not restored", out)
+        self.assertNotIn("reasoning_content", msgs[1])
+
+    def test_jinja_escaped_tail_and_prev_assistant_fallback_and_key_hit_log(self):
+        import io
+        from contextlib import redirect_stdout
+        # Muse Jinja escapes <| -> < | and <image> -> < image>; tool outputs can have >160 trailing wrapper chars.
+        written = [("<tool_output>saw < |end|> and < image> ok" + (" " * 220) + "<|end|>", "escaped plan")]
+        before_tool = {"role": "tool", "content": "saw <|end|> and <image> ok"}
+        self.assertEqual(Service._reasoning_for(written, before_tool), "escaped plan")
+
+        # Image-only / empty tool output falls back to prev_assistant tool_calls.
+        written_img = [('<atem:invoke name="read"><atem:parameter name="path">chart.png</atem:parameter></atem:invoke><|end|><tool_output><image></tool_output>', "vision plan")]
+        before_img_tool = {"role": "tool", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]}
+        prev_asst = {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "read", "arguments": '{"path": "chart.png"}'}}]}
+        self.assertEqual(Service._reasoning_for(written_img, before_img_tool, prev_assistant=prev_asst), "vision plan")
+
+        # Key-hit predecessor-miss logs clearly instead of printing a confusing 0-diff nearest key.
+        self.svc.recent_reasoning.clear()
+        self.svc.recent_no_thinking.clear()
+        self.svc.recent_reasoning["exact answer"] = [("prompt ending alpha", "plan alpha")]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.svc._restore_reasoning([
+                {"role": "user", "content": "completely different beta"},
+                {"role": "assistant", "content": "exact answer"},
+                {"role": "user", "content": "follow up"},
+            ], log=True)
+        self.assertIn("matched a stored key", buf.getvalue())
+        self.assertIn("predecessor context did not match", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
