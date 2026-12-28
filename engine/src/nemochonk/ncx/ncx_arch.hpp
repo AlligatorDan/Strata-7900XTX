@@ -22,6 +22,9 @@
 #include <string>
 
 #include <cuda_runtime.h>
+#ifdef PASCAL
+#undef PASCAL
+#endif
 
 namespace ncx {
 

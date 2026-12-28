@@ -534,6 +534,21 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       NcKvType kv_type = NcKvType::BF16,
                       NcDsaPageLayout page_layout = {});
 
+inline void nc_mqa_attention(const __nv_bfloat16* q,
+                             const void* k_cache, const void* v_cache,
+                             const int32_t* sparse_idx, int topk,
+                             __nv_bfloat16* out,
+                             float* split_out_scratch, float* split_ml_scratch,
+                             int pos_start, int T, int n_heads, int head_dim,
+                             cudaStream_t stream,
+                             uint8_t* out_act_q8,
+                             NcKvType kv_type,
+                             bool /*use_tc_prefill*/) {
+    nc_mqa_attention(q, k_cache, v_cache, sparse_idx, topk, out,
+                     split_out_scratch, split_ml_scratch, pos_start, T,
+                     n_heads, head_dim, stream, out_act_q8, kv_type, NcDsaPageLayout{});
+}
+
 void nc_mqa_attention_batch(const __nv_bfloat16* q,
                             const NcDsaBatchArgs& args, int B,
                             const int32_t* sparse_idx, int topk,
