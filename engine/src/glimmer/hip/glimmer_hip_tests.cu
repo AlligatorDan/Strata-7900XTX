@@ -10127,8 +10127,9 @@ void test_hip_lossless_p3_gates() {
         constexpr float kTopP = 0.92f;
         constexpr float kMinP = 0.02f;
 
-        // Build target logits for 16 active tokens with non-trivial probabilities under top_k=16, top_p=0.92, min_p=0.02.
-        const int32_t t_ids[16] = {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63};
+        // Build target logits with SCRAMBLED non-ascending token IDs so Step-3 ascending-ID insertion sort
+        // performs a genuine multi-element permutation (actively testing s_prob sort-alignment for out_cal_acc!).
+        const int32_t t_ids[16] = {63, 7, 51, 3, 47, 15, 39, 11, 59, 19, 43, 27, 55, 23, 35, 31};
         const float t_logits[16] = {4.10f, 3.65f, 3.30f, 2.95f, 2.60f, 2.35f, 2.05f, 1.80f,
                                     1.55f, 1.30f, 1.00f, 0.70f, 0.40f, 0.05f, -0.40f, -0.90f};
         // Exact FP64 target distribution p_theo.
@@ -10167,8 +10168,8 @@ void test_hip_lossless_p3_gates() {
             }
         }
 
-        // Draft candidates deliberately include an out-of-support token (99) and misaligned peaks vs target p_theo!
-        const int32_t d_ids[12] = {7, 3, 99, 11, 15, 19, 23, 27, 31, 35, 39, 43};
+        // Draft candidates deliberately include an out-of-support token (99) and misaligned peaks vs scrambled target t_ids!
+        const int32_t d_ids[12] = {7, 63, 99, 51, 3, 47, 15, 39, 11, 59, 19, 43};
         const float d_scores[12] = {3.20f, 3.05f, 2.75f, 2.55f, 2.25f, 1.95f, 1.70f, 1.45f, 1.20f, 0.95f, 0.70f, 0.45f};
 
         std::vector<uint16_t> h_pe(kVocab * kRank, 0u), h_se(kVocab * kRank, 0u);
@@ -10186,7 +10187,7 @@ void test_hip_lossless_p3_gates() {
         for (int d = 0; d < 15; ++d) {
             for (int c = 0; c < 12; ++c) h_ce[d * 16 + c] = {d_scores[c], d_ids[c]};
         }
-        const int32_t anc = 3;
+        const int32_t anc = 63;
 
         DevBuf d_part, d_pe, d_se, d_ge, d_ce, d_cnte, d_anc, d_smp, d_ids_out, d_tm, d_tq, d_tsc, d_nnext, d_ntok, d_cal, d_vout;
         d_part.alloc(h_part.size() * sizeof(kernels::DraftCand));

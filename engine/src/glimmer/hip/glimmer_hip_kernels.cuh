@@ -11247,8 +11247,13 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
         const int next_exp = s_expand_target;
         if (next_exp >= 0) {
             expand_node(next_exp);
-        } else if (s_n_nodes == step) {
-            break; // no legal frontier actions remain
+        } else {
+            if (s_n_nodes == step) {
+                break; // no legal frontier actions remain
+            }
+            // Graft-only or depth-capped leaf skipped expand_node (and its barriers):
+            // wait for all waves to finish reading s_expand_target/s_n_nodes before thread 0 updates them.
+            __syncthreads();
         }
     }
 
