@@ -1095,6 +1095,7 @@ struct GlimmerEngine::Impl {
     };
     std::vector<RepackEntry> repacked_entries;
     int test_evict_repack_mib = 0;
+    int test_evict_repack_count = 0;
     bool test_evict_repack_done = false;
     int64_t target_swa_oldest = 0;
     int64_t draft_kv_oldest = 0;
@@ -1774,6 +1775,9 @@ struct GlimmerEngine::Impl {
         }
         if (const char* e = std::getenv("GLIMMER_TEST_EVICT_REPACK_MIB"); e && *e) {
             test_evict_repack_mib = std::max(0, std::atoi(e));
+        }
+        if (const char* e = std::getenv("GLIMMER_TEST_EVICT_REPACK_COUNT"); e && *e) {
+            test_evict_repack_count = std::max(0, std::atoi(e));
         }
         spec_trace_path = opts.spec_trace_path;
         if (spec_trace_path.empty()) {
@@ -3689,7 +3693,7 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    size_t evict_repacked_for_vram(int dev, size_t need_bytes) {
+    size_t evict_repacked_for_vram(int dev, size_t need_bytes, int max_count = -1) {
         if (repacked_entries.empty() || target_gguf_path.empty()) return 0u;
         size_t freed = 0u;
         int evicted = 0;
@@ -3699,7 +3703,9 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[dev].stream));
             std::vector<uint8_t> raw;
             // Evict lowest-priority entries first (from back of priority-sorted vector).
-            for (auto it = repacked_entries.end(); it != repacked_entries.begin() && freed < need_bytes; ) {
+            for (auto it = repacked_entries.end();
+                 it != repacked_entries.begin() &&
+                 ((max_count > 0) ? (evicted < max_count) : (freed < need_bytes)); ) {
                 --it;
                 if (it->device != dev) continue;
                 size_t shard_idx = 0;
@@ -14710,13 +14716,14 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         impl_->draft_kv_valid_from = 0;
         impl_->kv_valid_end = 0;
     }
-    if (impl_->test_evict_repack_mib > 0 && !impl_->test_evict_repack_done) {
+    if ((impl_->test_evict_repack_mib > 0 || impl_->test_evict_repack_count > 0) && !impl_->test_evict_repack_done) {
         const size_t req_b = static_cast<size_t>(impl_->test_evict_repack_mib) << 20;
-        const size_t freed_b = impl_->evict_repacked_for_vram(0, req_b);
+        const size_t freed_b = impl_->evict_repacked_for_vram(
+            0, req_b, impl_->test_evict_repack_count > 0 ? impl_->test_evict_repack_count : -1);
         impl_->test_evict_repack_done = true;
         std::fprintf(stderr,
-                     "[glimmer] test_evict_repack: requested=%dMiB freed=%.1fMiB remaining_entries=%zu\n",
-                     impl_->test_evict_repack_mib,
+                     "[glimmer] test_evict_repack: requested=%dMiB count=%d freed=%.1fMiB remaining_entries=%zu\n",
+                     impl_->test_evict_repack_mib, impl_->test_evict_repack_count,
                      static_cast<double>(freed_b) / (1024.0 * 1024.0),
                      impl_->repacked_entries.size());
     }
