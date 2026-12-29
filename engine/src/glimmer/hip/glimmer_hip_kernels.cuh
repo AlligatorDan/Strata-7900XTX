@@ -676,18 +676,20 @@ __global__ void k_fill_solo_paged_meta(
     int32_t* __restrict__ d_group_pos0,
     int32_t* __restrict__ d_group_row0,
     int32_t* __restrict__ d_group_len,
-    int slot, int T, int group_sz = 4) {
+    int slot, int T, int group_sz = 4,
+    const int32_t* __restrict__ d_slot_override = nullptr) {
     const int tid = static_cast<int>(threadIdx.x);
     const int pos0 = *d_pos;
+    const int s = (d_slot_override != nullptr) ? *d_slot_override : slot;
     if (tid < T) {
-        d_slot_ids[tid] = slot;
+        d_slot_ids[tid] = s;
         d_slot_pos[tid] = pos0 + tid;
     }
     const int gsz = (group_sz > 0) ? group_sz : 4;
     const int n_groups = (T + gsz - 1) / gsz;
     if (tid < n_groups) {
         const int v0 = tid * gsz;
-        d_group_slots[tid] = slot;
+        d_group_slots[tid] = s;
         d_group_pos0[tid]  = pos0 + v0;
         d_group_row0[tid]  = v0;
         d_group_len[tid]   = min(gsz, T - v0);
@@ -10792,7 +10794,10 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
     float alpha_base = 0.55f,
     const int32_t* __restrict__ d_graft = nullptr,
     float beta0 = 1.0f,
-    float beta_deep = 1.0f) {
+    float beta_deep = 1.0f,
+    float* __restrict__ out_tree_cand_scores = nullptr,
+    int adapt_mode = 0,
+    float prop_sharp = 1.0f) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -10803,6 +10808,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
     __shared__ uint16_t s_mask[kTreeMaxNodes];
     __shared__ float    s_reach[kTreeMaxNodes];
     __shared__ float    s_h1[kTreeMaxNodes];
+    __shared__ float    s_h1_base[kTreeMaxNodes];
     __shared__ float    s_q_prim[kTreeMaxNodes];
     __shared__ uint16_t s_used[kTreeMaxNodes];
     __shared__ int8_t   s_expanded[kTreeMaxNodes];
@@ -10813,6 +10819,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
     __shared__ int8_t   s_sib_node[kTreeMaxNodes][kTreeMaxSibs];
     __shared__ float    s_sc[kTreeMaxNodes][16];
     __shared__ float    s_q[kTreeMaxNodes][16];
+    __shared__ float    s_q_cal[kTreeMaxNodes][16];
     __shared__ int32_t  s_id[kTreeMaxNodes][16];
     __shared__ uint8_t  s_real[kTreeMaxNodes][16];
     __shared__ int32_t  s_n_nodes;
@@ -10829,6 +10836,8 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
     const int sib_cap = (max_sibs < 0) ? 0 : ((max_sibs > kTreeMaxSibs) ? kTreeMaxSibs : max_sibs);
     const float g_inv_t = (greedy_temp_inv > 1e-4f) ? greedy_temp_inv : 1.0f;
     const float a_base  = fminf(0.95f, fmaxf(0.05f, alpha_base));
+    const float p_sharp = (isfinite(prop_sharp) && prop_sharp >= 0.15f && prop_sharp <= 2.0f) ? prop_sharp : 1.0f;
+    const bool use_adapt = (adapt_mode != 0);
     const bool vec4_ok = ((rank & 3) == 0) &&
                          ((reinterpret_cast<uintptr_t>(pred_cb) & 7u) == 0u) &&
                          ((reinterpret_cast<uintptr_t>(succ_cb) & 7u) == 0u) &&
@@ -10842,6 +10851,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
         s_mask[tid] = 0u;
         s_reach[tid] = 0.0f;
         s_h1[tid] = 0.0f;
+        s_h1_base[tid] = 0.0f;
         s_q_prim[tid] = 0.0f;
         s_used[tid] = 0u;
         s_expanded[tid] = 0;
@@ -10856,9 +10866,11 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
         const int c = tid & 15;
         s_sc[v][c] = -INFINITY;
         s_q[v][c] = 0.0f;
+        s_q_cal[v][c] = 0.0f;
         s_id[v][c] = 0;
         s_real[v][c] = 0u;
         if (out_tree_cand_q != nullptr) out_tree_cand_q[tid] = 0.0f;
+        if (out_tree_cand_scores != nullptr) out_tree_cand_scores[tid] = -INFINITY;
     }
     if (tid == 0) {
         int32_t anc = pdl::ld_act(d_anchor);
@@ -10937,11 +10949,15 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
         }
         __syncthreads();
 
-        // Warp 0 computes exact proposal distribution q_v[0..15] (stochastic min_p/top_p or greedy softmax reach).
+        // Warp 0 computes exact proposal distribution q_v[0..15] (stochastic min_p/top_p or greedy softmax reach)
+        // plus optional post-bilinear scores for online_cal and calibrated q_cal for residual-aware adaptive branching.
         if (warp == 0) {
             const bool l_real = (lane < 16) && (s_real[v][lane] != 0u);
             const float l_score = (lane < 16) ? s_sc[v][lane] : -INFINITY;
             const int l_id = (lane < 16) ? s_id[v][lane] : 0;
+            if (out_tree_cand_scores != nullptr && lane < 16) {
+                out_tree_cand_scores[v * 16 + lane] = l_real ? l_score : -INFINITY;
+            }
             int bval = (l_real && !isnan(l_score)) ? 1 : 0;
             float bv = bval ? l_score : -INFINITY;
             int bi = bval ? lane : 0;
@@ -10971,71 +10987,82 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
                 }
             }
 
-            float q = 0.0f;
-            if (has_q) {
-                const float eff_inv_t = stoch ? st.inv_temp : g_inv_t;
+            auto eval_q_dist = [&](float eff_inv_t) -> float {
+                if (!has_q) return 0.0f;
                 if (!win_valid || !isfinite(max_s)) {
-                    q = (lane == argmax_lane) ? 1.0f : 0.0f;
-                } else {
-                    const float min_cut = (stoch && st.min_p > 0.0f)
-                        ? (max_s + logf(st.min_p) / st.inv_temp)
-                        : -INFINITY;
-                    float w = (l_real && !isnan(l_score) && (l_score >= min_cut || lane == argmax_lane))
-                        ? safe_logit_weight_f(l_score, max_s, eff_inv_t)
-                        : 0.0f;
-                    if (stoch && st.top_p > 0.0f && st.top_p < 1.0f) {
-                        float sw = (lane < 16) ? w : -1.0f;
-                        int oi = lane & 15;
-#pragma unroll
-                        for (int k = 2; k <= 16; k <<= 1) {
-#pragma unroll
-                            for (int j = k >> 1; j > 0; j >>= 1) {
-                                const int other = lane ^ j;
-                                const float osw = __shfl_xor_sync(0xffffffffu, sw, j);
-                                const int o_oi = __shfl_xor_sync(0xffffffffu, oi, j);
-                                const bool want_desc = ((lane & k) == 0);
-                                const bool a_better = (sw > osw) || (sw == osw && oi < o_oi);
-                                const bool take_other = ((lane < other) == want_desc) ? (!a_better) : a_better;
-                                if (lane < 16 && take_other) { sw = osw; oi = o_oi; }
-                            }
-                        }
-                        float sw_pos = (lane < 16 && sw > 0.0f) ? sw : 0.0f;
-                        float tot_w = sw_pos;
-#pragma unroll
-                        for (int off = 8; off > 0; off >>= 1) tot_w += __shfl_xor_sync(0xffffffffu, tot_w, off);
-                        tot_w = __shfl_sync(0xffffffffu, tot_w, 0);
-                        float cum = sw_pos;
-#pragma unroll
-                        for (int off = 1; off < 16; off <<= 1) {
-                            const float prev = __shfl_up_sync(0xffffffffu, cum, off);
-                            if ((lane & 15) >= off) cum += prev;
-                        }
-                        const float prev_cum = cum - sw_pos;
-                        const bool kept = (lane < 16) && ((lane == 0) || (sw_pos > 0.0f && prev_cum < st.top_p * tot_w));
-                        uint32_t keep_mask = kept ? (1u << oi) : 0u;
-#pragma unroll
-                        for (int off = 8; off > 0; off >>= 1) keep_mask |= __shfl_xor_sync(0xffffffffu, keep_mask, off);
-                        keep_mask = __shfl_sync(0xffffffffu, keep_mask, 0);
-                        if (lane < 16 && ((keep_mask >> lane) & 1u) == 0u) w = 0.0f;
-                    }
-                    float z = (lane < 16) ? w : 0.0f;
-#pragma unroll
-                    for (int off = 8; off > 0; off >>= 1) z += __shfl_xor_sync(0xffffffffu, z, off);
-                    z = __shfl_sync(0xffffffffu, z, 0);
-                    q = (lane < 16) ? ((z > 0.0f) ? (w / z) : ((lane == argmax_lane) ? 1.0f : 0.0f)) : 0.0f;
+                    return (lane == argmax_lane) ? 1.0f : 0.0f;
                 }
-            }
+                const float min_cut = (stoch && st.min_p > 0.0f)
+                    ? (max_s + logf(st.min_p) / eff_inv_t)
+                    : -INFINITY;
+                float w = (l_real && !isnan(l_score) && (l_score >= min_cut || lane == argmax_lane))
+                    ? safe_logit_weight_f(l_score, max_s, eff_inv_t)
+                    : 0.0f;
+                if (stoch && st.top_p > 0.0f && st.top_p < 1.0f) {
+                    float sw = (lane < 16) ? w : -1.0f;
+                    int oi = lane & 15;
+#pragma unroll
+                    for (int k = 2; k <= 16; k <<= 1) {
+#pragma unroll
+                        for (int j = k >> 1; j > 0; j >>= 1) {
+                            const int other = lane ^ j;
+                            const float osw = __shfl_xor_sync(0xffffffffu, sw, j);
+                            const int o_oi = __shfl_xor_sync(0xffffffffu, oi, j);
+                            const bool want_desc = ((lane & k) == 0);
+                            const bool a_better = (sw > osw) || (sw == osw && oi < o_oi);
+                            const bool take_other = ((lane < other) == want_desc) ? (!a_better) : a_better;
+                            if (lane < 16 && take_other) { sw = osw; oi = o_oi; }
+                        }
+                    }
+                    float sw_pos = (lane < 16 && sw > 0.0f) ? sw : 0.0f;
+                    float tot_w = sw_pos;
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) tot_w += __shfl_xor_sync(0xffffffffu, tot_w, off);
+                    tot_w = __shfl_sync(0xffffffffu, tot_w, 0);
+                    float cum = sw_pos;
+#pragma unroll
+                    for (int off = 1; off < 16; off <<= 1) {
+                        const float prev = __shfl_up_sync(0xffffffffu, cum, off);
+                        if ((lane & 15) >= off) cum += prev;
+                    }
+                    const float prev_cum = cum - sw_pos;
+                    const bool kept = (lane < 16) && ((lane == 0) || (sw_pos > 0.0f && prev_cum < st.top_p * tot_w));
+                    uint32_t keep_mask = kept ? (1u << oi) : 0u;
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) keep_mask |= __shfl_xor_sync(0xffffffffu, keep_mask, off);
+                    keep_mask = __shfl_sync(0xffffffffu, keep_mask, 0);
+                    if (lane < 16 && ((keep_mask >> lane) & 1u) == 0u) w = 0.0f;
+                }
+                float z = (lane < 16) ? w : 0.0f;
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) z += __shfl_xor_sync(0xffffffffu, z, off);
+                z = __shfl_sync(0xffffffffu, z, 0);
+                return (lane < 16) ? ((z > 0.0f) ? (w / z) : ((lane == argmax_lane) ? 1.0f : 0.0f)) : 0.0f;
+            };
+
+            const float base_inv_t = stoch ? st.inv_temp : g_inv_t;
+            const float q_cal = eval_q_dist(base_inv_t);
+            const bool do_sharp = stoch && (fabsf(p_sharp - 1.0f) > 1e-4f);
+            const float q = do_sharp ? eval_q_dist(base_inv_t / p_sharp) : q_cal;
+
             if (lane < 16) {
                 s_q[v][lane] = q;
+                s_q_cal[v][lane] = q_cal;
                 if (out_tree_cand_q != nullptr) {
                     out_tree_cand_q[v * 16 + lane] = stoch ? q : ((has_q && lane == argmax_lane) ? 1.0f : 0.0f);
                 }
             }
-            float q_max = (lane < 16) ? q : 0.0f;
+            float q_max = (lane < 16) ? q_cal : 0.0f;
+            float ovl   = (lane < 16) ? fminf(q_cal, q) : 0.0f;
 #pragma unroll
-            for (int off = 8; off > 0; off >>= 1) q_max = fmaxf(q_max, __shfl_xor_sync(0xffffffffu, q_max, off));
+            for (int off = 8; off > 0; off >>= 1) {
+                q_max = fmaxf(q_max, __shfl_xor_sync(0xffffffffu, q_max, off));
+                ovl  += __shfl_xor_sync(0xffffffffu, ovl, off);
+            }
             if (lane == 0) {
-                s_h1[v] = has_q ? (stoch ? (a_base + (0.98f - a_base) * q_max) : q_max) : 0.0f;
+                const float h1_b = has_q ? (stoch ? (a_base + (0.98f - a_base) * q_max) : q_max) : 0.0f;
+                s_h1_base[v] = h1_b;
+                s_h1[v] = (use_adapt && stoch) ? (h1_b * fminf(1.0f, ovl)) : h1_b;
                 s_argmax_c[v] = has_q ? static_cast<int8_t>(argmax_lane) : static_cast<int8_t>(-1);
                 s_expanded[v] = 1;
             }
@@ -11097,14 +11124,17 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
                     }
                 } else if (s_sib_cnt[v] < sib_cap) {
                     // Option B: next best unused deterministic sibling of v with distinct token ID.
+                    // In adapt_mode (GLIMMER_DFLASH_TREE_ADAPT=1), candidates with q_v==0 remain eligible because
+                    // Leviathan residual verification tests siblings against p_cur=norm(max(0,p-q_v)), where
+                    // q_v(c)==0 preserves 100% of p(c) mass!
                     int cand_c = -1;
-                    float cand_q = -1.0f;
+                    float cand_rank = -1.0f;
                     float cand_sc = -INFINITY;
                     int32_t cand_id = 0x7fffffff;
                     for (int c = 0; c < 16; ++c) {
                         if (!s_real[v][c] || ((s_used[v] >> c) & 1u) != 0u) continue;
                         const float qc = s_q[v][c];
-                        if (stoch && qc <= 0.0f) continue;
+                        if (!use_adapt && stoch && qc <= 0.0f) continue;
                         const int32_t tid_c = s_id[v][c];
                         // Ensure distinct token ID from primary child & existing siblings.
                         bool dup = false;
@@ -11117,18 +11147,28 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
                         if (dup) continue;
                         const float sc_c = s_sc[v][c];
                         if (isnan(sc_c)) continue;
-                        if (cand_c < 0 || qc > cand_q ||
-                            (qc == cand_q && (sc_c > cand_sc || (sc_c == cand_sc && tid_c < cand_id)))) {
+                        float rk = qc;
+                        if (use_adapt && stoch) {
+                            const float q_cal_c = s_q_cal[v][c];
+                            const float res_sharp = fmaxf(0.0f, q_cal_c - qc);
+                            const float res_cal   = (1.0f - s_h1_base[v]) *
+                                                    fminf(1.0f, q_cal_c / fmaxf(1e-4f, 1.0f - s_q_prim[v]));
+                            rk = fminf(1.0f - s_h1[v], res_sharp + res_cal);
+                        }
+                        if (cand_c < 0 || rk > cand_rank ||
+                            (rk == cand_rank && (sc_c > cand_sc || (sc_c == cand_sc && tid_c < cand_id)))) {
                             cand_c = c;
-                            cand_q = qc;
+                            cand_rank = rk;
                             cand_sc = sc_c;
                             cand_id = tid_c;
                         }
                     }
                     if (cand_c >= 0) {
-                        const float prio = stoch
-                            ? (s_reach[v] * (1.0f - s_h1[v]) * fminf(1.0f, cand_q / fmaxf(1e-4f, 1.0f - s_q_prim[v])))
-                            : (s_reach[v] * cand_q);
+                        const float prio = use_adapt
+                            ? (s_reach[v] * cand_rank)
+                            : (stoch
+                                   ? (s_reach[v] * (1.0f - s_h1[v]) * fminf(1.0f, cand_rank / fmaxf(1e-4f, 1.0f - s_q_prim[v])))
+                                   : (s_reach[v] * cand_rank));
                         if (prio > best_prio) {
                             best_prio = prio;
                             best_v = v;
@@ -11190,7 +11230,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree16(
                     if (best_is_prim) {
                         s_prim_done[best_v] = 1;
                         s_prim_child[best_v] = static_cast<int8_t>(u);
-                        s_q_prim[best_v] = s_q[best_v][chosen_c];
+                        s_q_prim[best_v] = use_adapt ? s_q_cal[best_v][chosen_c] : s_q[best_v][chosen_c];
                     } else {
                         const int si = static_cast<int>(s_sib_cnt[best_v]);
                         s_sib_node[best_v][si] = static_cast<int8_t>(u);
@@ -11288,11 +11328,17 @@ __global__ void __launch_bounds__(256) k_verify_tree_leviathan_s2(
     int32_t* __restrict__ out_node_next,           // [16] accepted child node or -1
     int32_t* __restrict__ out_node_tok,            // [16] accepted or resampled token
     int vocab, float inv_temp, int top_k, float top_p, float min_p,
-    uint64_t seed, uint32_t step_idx, int splits) {
+    uint64_t seed, uint32_t step_idx, int splits,
+    const float* __restrict__ tree_cand_scores = nullptr, // [16, 16] optional post-bilinear scores for online_cal
+    float* __restrict__ out_cal_acc = nullptr) {          // [16 * kOnlineCalN] optional Rao-Blackwellized E[accept]
     __shared__ LeviathanSmem sm;
     __shared__ double  s_pcur[64];
     __shared__ int32_t s_qid[16];
     __shared__ double  s_qval[16];
+    __shared__ int     s_cal_nkeep;
+    __shared__ float   s_cal_invz;
+    __shared__ float   s_cal_tp[16];
+    __shared__ float   s_cal_sc[16];
 
     const int v = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -11302,182 +11348,207 @@ __global__ void __launch_bounds__(256) k_verify_tree_leviathan_s2(
                            cand_ids != nullptr && tree_cand_q != nullptr);
     if (tid < 16) {
         if (has_prim) {
-            s_qid[tid] = cand_ids[dep * 16 + tid].id;
+            const int32_t cid = cand_ids[dep * 16 + tid].id;
+            s_qid[tid] = cid;
+            sm.s_q_id[tid] = cid;
             s_qval[tid] = static_cast<double>(tree_cand_q[v * 16 + tid]);
         } else {
             s_qid[tid] = -1;
+            sm.s_q_id[tid] = -1;
             s_qval[tid] = 0.0;
         }
     }
     merge_split_top64(part, v, top_k, splits, sm.s_wtop);
 
-    if (tid != 0) return;
-
-    auto& s_wtop = sm.s_wtop;
-    auto& s_prob = sm.s_prob;
-    const float row_max = s_wtop[0][0].score;
-    if (isnan(row_max) || row_max <= -INFINITY) {
-        out_node_next[v] = -1;
-        out_node_tok[v] = 0;
-        return;
-    }
-
-    const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -INFINITY;
-    int n_keep = 0;
-    ExactWeightSum z = exact_weight_zero();
-#pragma unroll 1
-    for (int j = 0; j < top_k; ++j) {
-        const DraftCand c = s_wtop[0][j];
-        if (c.id < 0 || c.id >= vocab || isnan(c.score)) break;
-        if (j > 0 && c.score < min_cut) break;
-        const float pw = safe_logit_weight_f(c.score, row_max, inv_temp);
-        s_prob[j] = pw;
-        exact_weight_add_f(z, pw);
-        ++n_keep;
-    }
-    if (top_p < 1.0f && exact_weight_nonzero(z) && n_keep > 1) {
-        ExactWeightSum cum = exact_weight_zero();
-        int keep_p = 0;
-#pragma unroll 1
-        for (int j = 0; j < n_keep; ++j) {
-            exact_weight_add_f(cum, s_prob[j]);
-            keep_p = j + 1;
-            if (exact_weight_ge_top_p(cum, z, top_p)) break;
-        }
-        n_keep = keep_p;
-        z = exact_weight_zero();
-#pragma unroll 1
-        for (int j = 0; j < n_keep; ++j) exact_weight_add_f(z, s_prob[j]);
-    }
-    const double z_d = exact_weight_to_double(z);
-    const double inv_z = (z_d > 0.0) ? (1.0 / z_d) : 0.0;
-    if (n_keep <= 0 || inv_z <= 0.0) {
-        out_node_next[v] = -1;
-        out_node_tok[v] = 0;
-        return;
-    }
-    for (int j = 0; j < n_keep; ++j) {
-        s_pcur[j] = static_cast<double>(s_prob[j]) * inv_z;
-    }
-
-    auto lookup_q = [&](int32_t tok) -> double {
-        if (!has_prim) return 0.0;
-        double qsum = 0.0;
-        for (int c = 0; c < 16; ++c) {
-            if (s_qid[c] == tok) qsum += s_qval[c];
-        }
-        return qsum;
-    };
-
-    const uint2 key = make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
-    const uint4 r0 = philox4x32_10(make_uint4(static_cast<uint32_t>(v), step_idx, 0x54524530u, 0u), key);
-    const double u_prim = static_cast<double>(u01_from_u32(r0.x));
-    const double u_res  = static_cast<double>(u01_from_u32(r0.y));
-
-    // Step 1: Primary stochastic child verification.
-    if (has_prim) {
-        const int32_t x1 = tree->tokens[pc];
-        const double q_x1 = lookup_q(x1);
-        double p_x1 = 0.0;
-        for (int j = 0; j < n_keep; ++j) {
-            if (s_wtop[0][j].id == x1) { p_x1 = s_pcur[j]; break; }
-        }
-        if (q_x1 > 0.0 && p_x1 > 0.0 && u_prim * q_x1 < p_x1) {
-            out_node_next[v] = pc;
-            out_node_tok[v] = x1;
-            return;
-        }
-        // Rejected: form exact residual distribution p_1 = norm(max(0, p - q_v)).
-        double z_res = 0.0;
-        for (int j = 0; j < n_keep; ++j) {
-            const double r = fmax(0.0, s_pcur[j] - lookup_q(s_wtop[0][j].id));
-            z_res += r;
-        }
-        if (z_res > 1e-12) {
-            const double inv_r = 1.0 / z_res;
-            for (int j = 0; j < n_keep; ++j) {
-                s_pcur[j] = fmax(0.0, s_pcur[j] - lookup_q(s_wtop[0][j].id)) * inv_r;
+    if (tid == 0) {
+        s_cal_nkeep = 0;
+        s_cal_invz = 0.0f;
+        do {
+            auto& s_wtop = sm.s_wtop;
+            auto& s_prob = sm.s_prob;
+            const float row_max = s_wtop[0][0].score;
+            if (isnan(row_max) || row_max <= -INFINITY) {
+                out_node_next[v] = -1;
+                out_node_tok[v] = 0;
+                break;
             }
-        }
-    }
 
-    // Step 2: Extra deterministic siblings verified sequentially against exact updated residual p_cur.
-    const int sib_cnt = static_cast<int>(tree->child_sib_cnt[v]);
-    if (sib_cnt > 0) {
-        const uint4 r1 = (sib_cnt > 2)
-            ? philox4x32_10(make_uint4(static_cast<uint32_t>(v), step_idx, 0x54524531u, 1u), key)
-            : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 r2 = (sib_cnt > 6)
-            ? philox4x32_10(make_uint4(static_cast<uint32_t>(v), step_idx, 0x54524532u, 2u), key)
-            : make_uint4(0u, 0u, 0u, 0u);
-        for (int s = 0; s < sib_cnt && s < kTreeMaxSibs; ++s) {
-            const int sn = static_cast<int>(tree->child_sib_node[v][s]);
-            if (sn < 0 || sn >= kTreeMaxNodes) continue;
-            const int32_t xs = tree->tokens[sn];
-            int idx_s = -1;
-            for (int j = 0; j < n_keep; ++j) {
-                if (s_wtop[0][j].id == xs) { idx_s = j; break; }
+            const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -INFINITY;
+            int n_keep = 0;
+            ExactWeightSum z = exact_weight_zero();
+#pragma unroll 1
+            for (int j = 0; j < top_k; ++j) {
+                const DraftCand c = s_wtop[0][j];
+                if (c.id < 0 || c.id >= vocab || isnan(c.score)) break;
+                if (j > 0 && c.score < min_cut) break;
+                const float pw = safe_logit_weight_f(c.score, row_max, inv_temp);
+                s_prob[j] = pw;
+                exact_weight_add_f(z, pw);
+                ++n_keep;
             }
-            const double p_s = (idx_s >= 0) ? s_pcur[idx_s] : 0.0;
-            uint32_t ru = 0u;
-            if      (s == 0) ru = r0.z;
-            else if (s == 1) ru = r0.w;
-            else if (s == 2) ru = r1.x;
-            else if (s == 3) ru = r1.y;
-            else if (s == 4) ru = r1.z;
-            else if (s == 5) ru = r1.w;
-            else             ru = r2.x;
-            const double u_s = static_cast<double>(u01_from_u32(ru));
-            if (p_s > 0.0 && u_s < p_s) {
-                out_node_next[v] = sn;
-                out_node_tok[v] = xs;
-                return;
-            }
-            if (idx_s >= 0 && p_s > 0.0) {
-                double rem = 0.0;
+            if (top_p < 1.0f && exact_weight_nonzero(z) && n_keep > 1) {
+                ExactWeightSum cum = exact_weight_zero();
+                int keep_p = 0;
+#pragma unroll 1
                 for (int j = 0; j < n_keep; ++j) {
-                    if (j != idx_s) rem += s_pcur[j];
+                    exact_weight_add_f(cum, s_prob[j]);
+                    keep_p = j + 1;
+                    if (exact_weight_ge_top_p(cum, z, top_p)) break;
                 }
-                if (rem > 1e-12) {
-                    const double inv_rem = 1.0 / rem;
-                    s_pcur[idx_s] = 0.0;
-                    for (int j = 0; j < n_keep; ++j) s_pcur[j] *= inv_rem;
-                } else {
+                n_keep = keep_p;
+                z = exact_weight_zero();
+#pragma unroll 1
+                for (int j = 0; j < n_keep; ++j) exact_weight_add_f(z, s_prob[j]);
+            }
+            const double z_d = exact_weight_to_double(z);
+            const double inv_z = (z_d > 0.0) ? (1.0 / z_d) : 0.0;
+            if (n_keep <= 0 || inv_z <= 0.0) {
+                out_node_next[v] = -1;
+                out_node_tok[v] = 0;
+                break;
+            }
+            s_cal_nkeep = n_keep;
+            s_cal_invz = static_cast<float>(inv_z);
+            for (int j = 0; j < n_keep; ++j) {
+                s_pcur[j] = static_cast<double>(s_prob[j]) * inv_z;
+            }
+
+            auto lookup_q = [&](int32_t tok) -> double {
+                if (!has_prim) return 0.0;
+                double qsum = 0.0;
+                for (int c = 0; c < 16; ++c) {
+                    if (s_qid[c] == tok) qsum += s_qval[c];
+                }
+                return qsum;
+            };
+
+            const uint2 key = make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
+            const uint4 r0 = philox4x32_10(make_uint4(static_cast<uint32_t>(v), step_idx, 0x54524530u, 0u), key);
+            const double u_prim = static_cast<double>(u01_from_u32(r0.x));
+            const double u_res  = static_cast<double>(u01_from_u32(r0.y));
+
+            // Step 1: Primary stochastic child verification.
+            if (has_prim) {
+                const int32_t x1 = tree->tokens[pc];
+                const double q_x1 = lookup_q(x1);
+                double p_x1 = 0.0;
+                for (int j = 0; j < n_keep; ++j) {
+                    if (s_wtop[0][j].id == x1) { p_x1 = s_pcur[j]; break; }
+                }
+                if (q_x1 > 0.0 && p_x1 > 0.0 && u_prim * q_x1 < p_x1) {
+                    out_node_next[v] = pc;
+                    out_node_tok[v] = x1;
                     break;
                 }
+                // Rejected: form exact residual distribution p_1 = norm(max(0, p - q_v)).
+                double z_res = 0.0;
+                for (int j = 0; j < n_keep; ++j) {
+                    const double r = fmax(0.0, s_pcur[j] - lookup_q(s_wtop[0][j].id));
+                    z_res += r;
+                }
+                if (z_res > 1e-12) {
+                    const double inv_r = 1.0 / z_res;
+                    for (int j = 0; j < n_keep; ++j) {
+                        s_pcur[j] = fmax(0.0, s_pcur[j] - lookup_q(s_wtop[0][j].id)) * inv_r;
+                    }
+                }
             }
-        }
+
+            // Step 2: Extra deterministic siblings verified sequentially against exact updated residual p_cur.
+            const int sib_cnt = static_cast<int>(tree->child_sib_cnt[v]);
+            bool sib_accepted = false;
+            if (sib_cnt > 0) {
+                const uint4 r1 = (sib_cnt > 2)
+                    ? philox4x32_10(make_uint4(static_cast<uint32_t>(v), step_idx, 0x54524531u, 1u), key)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 r2 = (sib_cnt > 6)
+                    ? philox4x32_10(make_uint4(static_cast<uint32_t>(v), step_idx, 0x54524532u, 2u), key)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                for (int s = 0; s < sib_cnt && s < kTreeMaxSibs; ++s) {
+                    const int sn = static_cast<int>(tree->child_sib_node[v][s]);
+                    if (sn < 0 || sn >= kTreeMaxNodes) continue;
+                    const int32_t xs = tree->tokens[sn];
+                    int idx_s = -1;
+                    for (int j = 0; j < n_keep; ++j) {
+                        if (s_wtop[0][j].id == xs) { idx_s = j; break; }
+                    }
+                    const double p_s = (idx_s >= 0) ? s_pcur[idx_s] : 0.0;
+                    uint32_t ru = 0u;
+                    if      (s == 0) ru = r0.z;
+                    else if (s == 1) ru = r0.w;
+                    else if (s == 2) ru = r1.x;
+                    else if (s == 3) ru = r1.y;
+                    else if (s == 4) ru = r1.z;
+                    else if (s == 5) ru = r1.w;
+                    else             ru = r2.x;
+                    const double u_s = static_cast<double>(u01_from_u32(ru));
+                    if (p_s > 0.0 && u_s < p_s) {
+                        out_node_next[v] = sn;
+                        out_node_tok[v] = xs;
+                        sib_accepted = true;
+                        break;
+                    }
+                    if (idx_s >= 0 && p_s > 0.0) {
+                        double rem = 0.0;
+                        for (int j = 0; j < n_keep; ++j) {
+                            if (j != idx_s) rem += s_pcur[j];
+                        }
+                        if (rem > 1e-12) {
+                            const double inv_rem = 1.0 / rem;
+                            s_pcur[idx_s] = 0.0;
+                            for (int j = 0; j < n_keep; ++j) s_pcur[j] *= inv_rem;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            if (sib_accepted) break;
+
+            // Step 3: Sort retained <=64 candidates by ascending token ID and sample from exact final p_cur.
+            // Keep s_prob paired with s_wtop[0] so post-verification eval_online_cal_top64 reads exact p_j!
+#pragma unroll 1
+            for (int a = 1; a < n_keep; ++a) {
+                const DraftCand kc = s_wtop[0][a];
+                const double kp = s_pcur[a];
+                const float kpr = s_prob[a];
+                int b = a - 1;
+                while (b >= 0 && s_wtop[0][b].id > kc.id) {
+                    s_wtop[0][b + 1] = s_wtop[0][b];
+                    s_pcur[b + 1] = s_pcur[b];
+                    s_prob[b + 1] = s_prob[b];
+                    --b;
+                }
+                s_wtop[0][b + 1] = kc;
+                s_pcur[b + 1] = kp;
+                s_prob[b + 1] = kpr;
+            }
+            double z_fin = 0.0;
+            for (int j = 0; j < n_keep; ++j) z_fin += s_pcur[j];
+            const double target = u_res * z_fin;
+            double acc = 0.0;
+            int32_t chosen = -1;
+            for (int j = 0; j < n_keep; ++j) {
+                const double w = s_pcur[j];
+                if (w > 0.0) {
+                    chosen = s_wtop[0][j].id;
+                    acc += w;
+                    if (acc > target) break;
+                }
+            }
+            out_node_next[v] = -1;
+            out_node_tok[v] = (chosen >= 0) ? chosen : 0;
+        } while (false);
     }
 
-    // Step 3: Sort retained <=64 candidates by ascending token ID and sample from exact final p_cur.
-#pragma unroll 1
-    for (int a = 1; a < n_keep; ++a) {
-        const DraftCand kc = s_wtop[0][a];
-        const double kp = s_pcur[a];
-        int b = a - 1;
-        while (b >= 0 && s_wtop[0][b].id > kc.id) {
-            s_wtop[0][b + 1] = s_wtop[0][b];
-            s_pcur[b + 1] = s_pcur[b];
-            --b;
-        }
-        s_wtop[0][b + 1] = kc;
-        s_pcur[b + 1] = kp;
+    if (out_cal_acc != nullptr) {
+        __syncthreads();
+        eval_online_cal_top64(
+            sm, s_cal_nkeep, s_cal_invz, s_cal_tp, s_cal_sc,
+            has_prim, inv_temp, top_p, min_p,
+            tree_cand_scores, has_prim ? v : -1,
+            vocab, out_cal_acc + static_cast<size_t>(v) * kOnlineCalN);
     }
-    double z_fin = 0.0;
-    for (int j = 0; j < n_keep; ++j) z_fin += s_pcur[j];
-    const double target = u_res * z_fin;
-    double acc = 0.0;
-    int32_t chosen = -1;
-    for (int j = 0; j < n_keep; ++j) {
-        const double w = s_pcur[j];
-        if (w > 0.0) {
-            chosen = s_wtop[0][j].id;
-            acc += w;
-            if (acc > target) break;
-        }
-    }
-    out_node_next[v] = -1;
-    out_node_tok[v] = (chosen >= 0) ? chosen : 0;
 }
 
 // Walks GPU per-node stochastic verification decisions from root 0 -> DflashTreeVerifyOut (1 CTA, 32 threads, 0 spills).
@@ -11515,11 +11586,12 @@ __global__ void __launch_bounds__(32) k_walk_tree_verify(
 __global__ void __launch_bounds__(256) k_compact_tree_kv(
     const TreeKvLayerDesc* __restrict__ layers,
     const DflashTreeVerifyOut* __restrict__ vout,
-    const int32_t* __restrict__ d_page_tables, // slot 0 page table when is_paged_global != 0
+    const int32_t* __restrict__ d_page_tables, // [n_slots, max_pages_per_slot] when is_paged_global != 0
     int max_pages_per_slot,
     int page_size,
-    int pos0) {
-    if (vout->needs_compact == 0) return;
+    int pos0,
+    int slot = 0) {
+    if (vout->needs_compact == 0 || slot < 0) return;
     const int L = vout->accepted + 1;
     if (L <= 1) return;
     const int l = static_cast<int>(blockIdx.x);
@@ -11538,11 +11610,13 @@ __global__ void __launch_bounds__(256) k_compact_tree_kv(
             const int p_idx = (page_size == 64) ? (abs_p >> 6) : (abs_p / page_size);
             const int p_off = (page_size == 64) ? (abs_p & 63) : (abs_p - p_idx * page_size);
             if (p_idx < 0 || p_idx >= max_pages_per_slot) return -1;
-            const int phys = d_page_tables[p_idx];
+            const int phys = d_page_tables[static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot) +
+                                           static_cast<size_t>(p_idx)];
             if (phys < 0) return -1;
             return static_cast<int64_t>(phys) * static_cast<int64_t>(page_size) + p_off;
         }
-        return static_cast<int64_t>(sw_slot_fast(abs_p, rcap, rmask));
+        return static_cast<int64_t>(slot) * static_cast<int64_t>(rcap) +
+               static_cast<int64_t>(sw_slot_fast(abs_p, rcap, rmask));
     };
 
     const bool a4 = ((rb & 3) == 0) && ((reinterpret_cast<uintptr_t>(base) & 3u) == 0u);

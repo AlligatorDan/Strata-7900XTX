@@ -9958,6 +9958,474 @@ void test_hip_lossless_p2_gates() {
     std::printf("[PASS] test_hip_lossless_p2_gates (0-spill x%d + 7x 1-pass IQ repack + all 8 RP_T16_* WMMA[T=4..48]/SiLU/GateUp/PairGrid/TripleGrid/DP4A-coalesced/B1-mixed/2D-dequant+scale/fused-f16-pf/guards)\n", n_spill_checks);
 }
 
+void test_hip_lossless_p3_gates() {
+    struct DevBuf {
+        void* p = nullptr;
+        void alloc(size_t b) { CHECK_TRUE(hipMalloc(&p, b) == hipSuccess, "p3 hipMalloc"); }
+        ~DevBuf() { if (p) (void)hipFree(p); }
+    };
+    hipStream_t stream = nullptr;
+    CHECK_TRUE(hipStreamCreate(&stream) == hipSuccess, "p3 stream create");
+    struct StreamCleanup {
+        hipStream_t s;
+        ~StreamCleanup() { if (s) (void)hipStreamDestroy(s); }
+    } sc{stream};
+
+    // 1. Zero-spill runtime check on all Phase 3 touched kernels.
+    auto check_nospill = [&](const char* name, const void* fn) {
+        hipFuncAttributes attr{};
+        CHECK_TRUE(hipFuncGetAttributes(&attr, fn) == hipSuccess, std::string("p3 func attr ") + name);
+        CHECK_TRUE(attr.localSizeBytes == 0,
+                   std::string("p3 kernel spilled local bytes: ") + name + " = " + std::to_string(attr.localSizeBytes));
+    };
+    check_nospill("k_dflash_selector_tree16", reinterpret_cast<const void*>(&kernels::k_dflash_selector_tree16));
+    check_nospill("k_verify_tree_leviathan_s2", reinterpret_cast<const void*>(&kernels::k_verify_tree_leviathan_s2));
+    check_nospill("k_compact_tree_kv", reinterpret_cast<const void*>(&kernels::k_compact_tree_kv));
+    check_nospill("k_fill_solo_paged_meta", reinterpret_cast<const void*>(&kernels::k_fill_solo_paged_meta));
+
+    // 2. Non-zero-slot (slot=5) paged KV (page-boundary crossing 60..75) + SWA ring-wrap compaction
+    //    AND k_fill_solo_paged_meta d_slot_override verification.
+    //    Proves slot=5 compacts bit-for-bit accurately while slot=0..7 (all other slots) remain 100% untouched!
+    {
+        constexpr int kSlots = 8;
+        constexpr int kMaxPages = 4;
+        constexpr int kPhysPages = kSlots * kMaxPages;
+        constexpr int kRing = 64;
+        constexpr int kPos0 = 60; // crosses page 0->1 AND ring wrap 63->0!
+        constexpr int kRbGlob = 160;
+        constexpr int kRbSwa = 272;
+        const int path[6] = {0, 2, 5, 7, 11, 14};
+
+        std::vector<int32_t> h_pt(kSlots * kMaxPages, -1);
+        for (int s = 0; s < kSlots; ++s) {
+            for (int p = 0; p < kMaxPages; ++p) {
+                // Scrambled disjoint physical page assignment per slot.
+                h_pt[s * kMaxPages + p] = ((s * 5 + p * 3 + 7) % kPhysPages);
+            }
+        }
+        // Guarantee uniqueness across all (s, p): use bijection (s*kMaxPages + p) ^ 0x15.
+        for (int s = 0; s < kSlots; ++s) {
+            for (int p = 0; p < kMaxPages; ++p) {
+                h_pt[s * kMaxPages + p] = (s * kMaxPages + p) ^ 0x15;
+            }
+        }
+
+        std::vector<uint8_t> k_swa(static_cast<size_t>(kSlots) * kRing * kRbSwa);
+        std::vector<uint8_t> v_swa(k_swa.size());
+        std::vector<uint8_t> k_glob(static_cast<size_t>(kPhysPages) * 64u * kRbGlob);
+        std::vector<uint8_t> v_glob(k_glob.size());
+        for (size_t i = 0; i < k_swa.size(); ++i) {
+            k_swa[i] = static_cast<uint8_t>((i * 41u + 13u) & 0xFFu);
+            v_swa[i] = static_cast<uint8_t>((i * 67u + 29u) & 0xFFu);
+        }
+        for (size_t i = 0; i < k_glob.size(); ++i) {
+            k_glob[i] = static_cast<uint8_t>((i * 59u + 7u) & 0xFFu);
+            v_glob[i] = static_cast<uint8_t>((i * 83u + 19u) & 0xFFu);
+        }
+
+        constexpr int kTargetSlot = 5;
+        std::vector<uint8_t> exp_ks = k_swa, exp_vs = v_swa, exp_kg = k_glob, exp_vg = v_glob;
+        for (int i = 1; i < 6; ++i) {
+            const int src = path[i];
+            const size_t ss = static_cast<size_t>(kTargetSlot) * kRing + static_cast<size_t>((kPos0 + src) % kRing);
+            const size_t ds = static_cast<size_t>(kTargetSlot) * kRing + static_cast<size_t>((kPos0 + i) % kRing);
+            std::memcpy(exp_ks.data() + ds * kRbSwa, k_swa.data() + ss * kRbSwa, kRbSwa);
+            std::memcpy(exp_vs.data() + ds * kRbSwa, v_swa.data() + ss * kRbSwa, kRbSwa);
+
+            const int sp_idx = (kPos0 + src) / 64, sp_off = (kPos0 + src) % 64;
+            const int dp_idx = (kPos0 + i) / 64,   dp_off = (kPos0 + i) % 64;
+            const size_t sg = static_cast<size_t>(h_pt[kTargetSlot * kMaxPages + sp_idx]) * 64u + sp_off;
+            const size_t dg = static_cast<size_t>(h_pt[kTargetSlot * kMaxPages + dp_idx]) * 64u + dp_off;
+            std::memcpy(exp_kg.data() + dg * kRbGlob, k_glob.data() + sg * kRbGlob, kRbGlob);
+            std::memcpy(exp_vg.data() + dg * kRbGlob, v_glob.data() + sg * kRbGlob, kRbGlob);
+        }
+
+        DevBuf dks, dvs, dkg, dvg, dpt, ddescs, dvout;
+        dks.alloc(k_swa.size()); dvs.alloc(v_swa.size());
+        dkg.alloc(k_glob.size()); dvg.alloc(v_glob.size());
+        dpt.alloc(h_pt.size() * sizeof(int32_t));
+        ddescs.alloc(2u * sizeof(kernels::TreeKvLayerDesc));
+        dvout.alloc(sizeof(kernels::DflashTreeVerifyOut));
+
+        kernels::TreeKvLayerDesc descs[2] = {
+            {dks.p, dvs.p, kRbSwa, kRing, 0u},
+            {dkg.p, dvg.p, kRbGlob, 0, 1u},
+        };
+        kernels::DflashTreeVerifyOut vout{};
+        vout.accepted = 5;
+        vout.needs_compact = 1;
+        for (int i = 0; i < 6; ++i) vout.path_nodes[i] = path[i];
+
+        CHECK_TRUE(hipMemcpy(dks.p, k_swa.data(), k_swa.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dvs.p, v_swa.data(), v_swa.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dkg.p, k_glob.data(), k_glob.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dvg.p, v_glob.data(), v_glob.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dpt.p, h_pt.data(), h_pt.size() * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(ddescs.p, descs, sizeof(descs), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dvout.p, &vout, sizeof(vout), hipMemcpyHostToDevice) == hipSuccess, "p3 slot5 h2d");
+
+        kernels::k_compact_tree_kv<<<dim3(2u, 2u), 256, 0, stream>>>(
+            static_cast<const kernels::TreeKvLayerDesc*>(ddescs.p),
+            static_cast<const kernels::DflashTreeVerifyOut*>(dvout.p),
+            static_cast<const int32_t*>(dpt.p), kMaxPages, 64, kPos0, kTargetSlot);
+        CHECK_TRUE(hipGetLastError() == hipSuccess && hipStreamSynchronize(stream) == hipSuccess, "p3 slot5 sync");
+
+        std::vector<uint8_t> gks(k_swa.size()), gvs(v_swa.size()), gkg(k_glob.size()), gvg(v_glob.size());
+        CHECK_TRUE(hipMemcpy(gks.data(), dks.p, gks.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                   hipMemcpy(gvs.data(), dvs.p, gvs.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                   hipMemcpy(gkg.data(), dkg.p, gkg.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                   hipMemcpy(gvg.data(), dvg.p, gvg.size(), hipMemcpyDeviceToHost) == hipSuccess, "p3 slot5 d2h");
+
+        // Verify slot 5 compacted bit-for-bit AND slot 0 (and all other slots) remained 100% byte-identical!
+        CHECK_TRUE(std::memcmp(gks.data(), exp_ks.data(), gks.size()) == 0 &&
+                   std::memcmp(gvs.data(), exp_vs.data(), gvs.size()) == 0, "p3 slot5 SWA ring wrap bitwise");
+        CHECK_TRUE(std::memcmp(gkg.data(), exp_kg.data(), gkg.size()) == 0 &&
+                   std::memcmp(gvg.data(), exp_vg.data(), gvg.size()) == 0, "p3 slot5 paged global bitwise");
+        // Explicitly assert slot 0 bytes are untouched vs original initial buffers.
+        CHECK_TRUE(std::memcmp(gks.data(), k_swa.data(), static_cast<size_t>(kRing) * kRbSwa) == 0 &&
+                   std::memcmp(gvs.data(), v_swa.data(), static_cast<size_t>(kRing) * kRbSwa) == 0, "p3 slot0 SWA untouched");
+        for (int p = 0; p < kMaxPages; ++p) {
+            const size_t off0 = static_cast<size_t>(h_pt[p]) * 64u * kRbGlob;
+            CHECK_TRUE(std::memcmp(gkg.data() + off0, k_glob.data() + off0, 64u * kRbGlob) == 0 &&
+                       std::memcmp(gvg.data() + off0, v_glob.data() + off0, 64u * kRbGlob) == 0, "p3 slot0 global untouched");
+        }
+
+        // Verify k_fill_solo_paged_meta with d_slot_override = 5.
+        DevBuf dpos, dsl, dsids, dspos, dgs, dgp0, dgr0, dgl;
+        dpos.alloc(sizeof(int32_t)); dsl.alloc(sizeof(int32_t));
+        dsids.alloc(16 * sizeof(int32_t)); dspos.alloc(16 * sizeof(int32_t));
+        dgs.alloc(4 * sizeof(int32_t)); dgp0.alloc(4 * sizeof(int32_t));
+        dgr0.alloc(4 * sizeof(int32_t)); dgl.alloc(4 * sizeof(int32_t));
+        const int32_t h_pos0 = kPos0, h_sl = kTargetSlot;
+        CHECK_TRUE(hipMemcpy(dpos.p, &h_pos0, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dsl.p, &h_sl, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "p3 meta h2d");
+        kernels::k_fill_solo_paged_meta<<<1, 32, 0, stream>>>(
+            static_cast<const int32_t*>(dpos.p), static_cast<int32_t*>(dsids.p), static_cast<int32_t*>(dspos.p),
+            static_cast<int32_t*>(dgs.p), static_cast<int32_t*>(dgp0.p), static_cast<int32_t*>(dgr0.p),
+            static_cast<int32_t*>(dgl.p), 0, 16, 16, static_cast<const int32_t*>(dsl.p));
+        int32_t g_sids[16] = {}, g_spos[16] = {}, g_gs = -1, g_gp0 = -1, g_gr0 = -1, g_gl = -1;
+        CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess &&
+                   hipMemcpy(g_sids, dsids.p, sizeof(g_sids), hipMemcpyDeviceToHost) == hipSuccess &&
+                   hipMemcpy(g_spos, dspos.p, sizeof(g_spos), hipMemcpyDeviceToHost) == hipSuccess &&
+                   hipMemcpy(&g_gs, dgs.p, sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess &&
+                   hipMemcpy(&g_gp0, dgp0.p, sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess &&
+                   hipMemcpy(&g_gr0, dgr0.p, sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess &&
+                   hipMemcpy(&g_gl, dgl.p, sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess, "p3 meta d2h");
+        for (int i = 0; i < 16; ++i) {
+            CHECK_TRUE(g_sids[i] == kTargetSlot && g_spos[i] == kPos0 + i, "p3 meta slot_ids/pos");
+        }
+        CHECK_TRUE(g_gs == kTargetSlot && g_gp0 == kPos0 && g_gr0 == 0 && g_gl == 16, "p3 meta group");
+    }
+
+    // 3. Adaptive selector (adapt_mode=1, prop_sharp=0.50) + out_tree_cand_scores exactness +
+    //    204,800-draw multi-depth (d=0, 1, 2) GPU Monte Carlo GoF + out_cal_acc FP64 parity!
+    {
+        constexpr int kVocab = 128;
+        constexpr int kRank = 16;
+        constexpr int kTopK = 16;
+        constexpr int kSplits = 2;
+        constexpr float kTopP = 0.92f;
+        constexpr float kMinP = 0.02f;
+
+        // Build target logits for 16 active tokens with non-trivial probabilities under top_k=16, top_p=0.92, min_p=0.02.
+        const int32_t t_ids[16] = {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63};
+        const float t_logits[16] = {4.10f, 3.65f, 3.30f, 2.95f, 2.60f, 2.35f, 2.05f, 1.80f,
+                                    1.55f, 1.30f, 1.00f, 0.70f, 0.40f, 0.05f, -0.40f, -0.90f};
+        // Exact FP64 target distribution p_theo.
+        double p_theo[16] = {};
+        int n_keep = 0;
+        {
+            const double max_l = t_logits[0];
+            const double min_cut = max_l + std::log(static_cast<double>(kMinP));
+            double z = 0.0;
+            for (int j = 0; j < kTopK; ++j) {
+                if (j > 0 && static_cast<double>(t_logits[j]) < min_cut) break;
+                p_theo[j] = std::exp(static_cast<double>(t_logits[j]) - max_l);
+                z += p_theo[j];
+                ++n_keep;
+            }
+            double cum = 0.0;
+            int kp = 0;
+            for (int j = 0; j < n_keep; ++j) {
+                cum += p_theo[j];
+                kp = j + 1;
+                if (cum >= static_cast<double>(kTopP) * z) break;
+            }
+            n_keep = kp;
+            z = 0.0;
+            for (int j = 0; j < n_keep; ++j) z += p_theo[j];
+            for (int j = 0; j < n_keep; ++j) p_theo[j] /= z;
+        }
+        CHECK_TRUE(n_keep >= 8, "p3 target support >= 8");
+
+        // Pack split-2 topk_part (stride 64 per (row, split)) for all 16 tree nodes -> 16 exact draws/launch!
+        std::vector<kernels::DraftCand> h_part(static_cast<size_t>(16 * kSplits) * 64u, kernels::DraftCand{-INFINITY, 0x7fffffff});
+        for (int v = 0; v < 16; ++v) {
+            for (int j = 0; j < 8; ++j) {
+                h_part[(v * kSplits + 0) * 64 + j] = {t_logits[j * 2], t_ids[j * 2]};
+                h_part[(v * kSplits + 1) * 64 + j] = {t_logits[j * 2 + 1], t_ids[j * 2 + 1]};
+            }
+        }
+
+        // Draft candidates deliberately include an out-of-support token (99) and misaligned peaks vs target p_theo!
+        const int32_t d_ids[12] = {7, 3, 99, 11, 15, 19, 23, 27, 31, 35, 39, 43};
+        const float d_scores[12] = {3.20f, 3.05f, 2.75f, 2.55f, 2.25f, 1.95f, 1.70f, 1.45f, 1.20f, 0.95f, 0.70f, 0.45f};
+
+        std::vector<uint16_t> h_pe(kVocab * kRank, 0u), h_se(kVocab * kRank, 0u);
+        std::vector<float> h_ge(15 * kRank, 0.0f);
+        // Set non-zero bilinear features on rank 0 so out_tree_cand_scores tests bilinear addition too!
+        const uint16_t bf16_half = 0x3F00u; // 0.5f in bf16
+        for (int v = 0; v < kVocab; ++v) {
+            h_pe[v * kRank + 0] = bf16_half;
+            h_se[v * kRank + 0] = bf16_half;
+        }
+        for (int d = 0; d < 15; ++d) h_ge[d * kRank + 0] = 0.4f;
+
+        std::vector<kernels::DraftCand> h_ce(15 * 16, kernels::DraftCand{-INFINITY, -1});
+        std::vector<uint8_t> h_cnte(15, 12u);
+        for (int d = 0; d < 15; ++d) {
+            for (int c = 0; c < 12; ++c) h_ce[d * 16 + c] = {d_scores[c], d_ids[c]};
+        }
+        const int32_t anc = 3;
+
+        DevBuf d_part, d_pe, d_se, d_ge, d_ce, d_cnte, d_anc, d_smp, d_ids_out, d_tm, d_tq, d_tsc, d_nnext, d_ntok, d_cal, d_vout;
+        d_part.alloc(h_part.size() * sizeof(kernels::DraftCand));
+        d_pe.alloc(h_pe.size() * sizeof(uint16_t));
+        d_se.alloc(h_se.size() * sizeof(uint16_t));
+        d_ge.alloc(h_ge.size() * sizeof(float));
+        d_ce.alloc(h_ce.size() * sizeof(kernels::DraftCand));
+        d_cnte.alloc(h_cnte.size());
+        d_anc.alloc(sizeof(int32_t));
+        d_smp.alloc(sizeof(kernels::DraftSampleState));
+        d_ids_out.alloc(16u * sizeof(int32_t));
+        d_tm.alloc(sizeof(kernels::DflashTreeMeta));
+        d_tq.alloc(16u * 16u * sizeof(float));
+        d_tsc.alloc(16u * 16u * sizeof(float));
+        d_nnext.alloc(16u * sizeof(int32_t));
+        d_ntok.alloc(16u * sizeof(int32_t));
+        d_cal.alloc(16u * kernels::kOnlineCalN * sizeof(float));
+        d_vout.alloc(sizeof(kernels::DflashTreeVerifyOut));
+
+        CHECK_TRUE(hipMemcpy(d_part.p, h_part.data(), h_part.size() * sizeof(kernels::DraftCand), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_pe.p, h_pe.data(), h_pe.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_se.p, h_se.data(), h_se.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_ge.p, h_ge.data(), h_ge.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_ce.p, h_ce.data(), h_ce.size() * sizeof(kernels::DraftCand), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_cnte.p, h_cnte.data(), h_cnte.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(d_anc.p, &anc, sizeof(anc), hipMemcpyHostToDevice) == hipSuccess, "p3 sel h2d");
+
+        // 3A. Verify adapt_mode=1 + prop_sharp=0.50 with tight top_p=0.55 admits q_v==0 siblings AND
+        //     writes exact post-bilinear scores to out_tree_cand_scores!
+        {
+            const kernels::DraftSampleState st_tight{0xA1A2A3A4ULL, 1u, 1.0f, 0.55f, 0.0f};
+            CHECK_TRUE(hipMemcpy(d_smp.p, &st_tight, sizeof(st_tight), hipMemcpyHostToDevice) == hipSuccess, "p3 tight smp");
+            kernels::k_dflash_selector_tree16<<<1, 512, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(d_pe.p), reinterpret_cast<const __nv_bfloat16*>(d_se.p),
+                static_cast<const kernels::DraftCand*>(d_ce.p), static_cast<const float*>(d_ge.p),
+                static_cast<int32_t*>(d_ids_out.p), static_cast<kernels::DflashTreeMeta*>(d_tm.p),
+                static_cast<float*>(d_tq.p), static_cast<const int32_t*>(d_anc.p),
+                kRank, kVocab, static_cast<const uint8_t*>(d_cnte.p),
+                static_cast<const kernels::DraftSampleState*>(d_smp.p),
+                4, 1.0f, 0.45f, nullptr, 1.0f, 1.0f,
+                static_cast<float*>(d_tsc.p), /*adapt_mode=*/1, /*prop_sharp=*/0.50f);
+            kernels::DflashTreeMeta tm{};
+            float h_tq[16 * 16] = {}, h_tsc[16 * 16] = {};
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess &&
+                       hipMemcpy(&tm, d_tm.p, sizeof(tm), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(h_tq, d_tq.p, sizeof(h_tq), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(h_tsc, d_tsc.p, sizeof(h_tsc), hipMemcpyDeviceToHost) == hipSuccess, "p3 tight d2h");
+            CHECK_TRUE(tm.n_nodes == 16 && tm.child_primary[0] > 0 && tm.child_sib_cnt[0] >= 2, "p3 adapt root siblings");
+            // Under top_p=0.55 and prop_sharp=0.50 (inv_t = 2.0), top-1 has >0.55 mass -> all other q_v[0][c] == 0,
+            // yet adapt_mode=1 must still admit distinct siblings from residual q_cal!
+            bool saw_zero_q_sib = false;
+            for (int s = 0; s < tm.child_sib_cnt[0]; ++s) {
+                const int sn = tm.child_sib_node[0][s];
+                CHECK_TRUE(sn > 0 && sn < 16 && tm.depth[sn] == 1 && tm.parent[sn] == 0, "p3 adapt sib topology");
+                CHECK_TRUE(tm.tokens[sn] != tm.tokens[tm.child_primary[0]], "p3 adapt sib distinct from primary");
+                for (int c = 0; c < 12; ++c) {
+                    if (d_ids[c] == tm.tokens[sn] && h_tq[c] == 0.0f) saw_zero_q_sib = true;
+                }
+            }
+            CHECK_TRUE(saw_zero_q_sib, "p3 adapt_mode=1 must admit q_v==0 deterministic siblings");
+            // Exact post-bilinear score check on root node 0: base + 1.0 * (0.5 * 0.4 * 0.5) = base + 0.1f!
+            for (int c = 0; c < 12; ++c) {
+                const float exp_sc = d_scores[c] + 0.1f;
+                CHECK_TRUE(std::fabs(h_tsc[c] - exp_sc) <= 1e-4f,
+                           "p3 out_tree_cand_scores mismatch at c=" + std::to_string(c));
+            }
+            for (int c = 12; c < 16; ++c) CHECK_TRUE(h_tsc[c] == -INFINITY, "p3 unused cand score -inf");
+
+            // Verify k_verify_tree_leviathan_s2 out_cal_acc matches FP64 exact Rao-Blackwellized E[accept]
+            // across ALL 16 tree nodes (covering accepted primary, rejected -> Step 3 sorted, AND leaf nodes -> -1.0f)!
+            kernels::k_verify_tree_leviathan_s2<<<16, 256, 0, stream>>>(
+                static_cast<const kernels::DraftCand*>(d_part.p),
+                static_cast<const kernels::DflashTreeMeta*>(d_tm.p),
+                static_cast<const kernels::DraftCand*>(d_ce.p),
+                static_cast<const float*>(d_tq.p),
+                static_cast<int32_t*>(d_nnext.p), static_cast<int32_t*>(d_ntok.p),
+                kVocab, 1.0f, kTopK, kTopP, kMinP, 0xCAFEBABE1234ULL, 7u, kSplits,
+                static_cast<const float*>(d_tsc.p), static_cast<float*>(d_cal.p));
+            float h_cal[16 * kernels::kOnlineCalN] = {};
+            int32_t h_nn[16] = {};
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess &&
+                       hipMemcpy(h_cal, d_cal.p, sizeof(h_cal), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(h_nn, d_nnext.p, sizeof(h_nn), hipMemcpyDeviceToHost) == hipSuccess, "p3 cal d2h");
+            int checked_internal = 0, checked_leaf = 0, checked_rej = 0;
+            for (int v = 0; v < 16; ++v) {
+                const bool has_p = (tm.child_primary[v] >= 0 && tm.child_primary[v] < 16 && tm.depth[v] >= 0 && tm.depth[v] < 15);
+                if (!has_p) {
+                    ++checked_leaf;
+                    for (int k = 0; k < kernels::kOnlineCalN; ++k) {
+                        CHECK_TRUE(h_cal[v * kernels::kOnlineCalN + k] == -1.0f, "p3 leaf cal_acc must be -1");
+                    }
+                    continue;
+                }
+                ++checked_internal;
+                if (h_nn[v] < 0) ++checked_rej;
+                for (int k = 0; k < kernels::kOnlineCalN; ++k) {
+                    const double theta = static_cast<double>(kernels::online_cal_scale(k));
+                    const double inv_tk = 1.0 / theta;
+                    double ms = -1e300;
+                    for (int c = 0; c < 12; ++c) ms = std::max(ms, static_cast<double>(h_tsc[v * 16 + c]));
+                    const double mc = ms + std::log(static_cast<double>(kMinP)) / inv_tk;
+                    double wq[12] = {}, zq = 0.0;
+                    int ord[12];
+                    for (int c = 0; c < 12; ++c) ord[c] = c;
+                    std::sort(ord, ord + 12, [&](int a, int b) {
+                        if (h_tsc[v * 16 + a] != h_tsc[v * 16 + b]) return h_tsc[v * 16 + a] > h_tsc[v * 16 + b];
+                        return d_ids[a] < d_ids[b];
+                    });
+                    for (int ii = 0; ii < 12; ++ii) {
+                        const int c = ord[ii];
+                        const double sc_v = static_cast<double>(h_tsc[v * 16 + c]);
+                        if (ii > 0 && sc_v < mc) break;
+                        wq[c] = std::exp((sc_v - ms) * inv_tk);
+                        zq += wq[c];
+                    }
+                    double cum = 0.0;
+                    for (int ii = 0; ii < 12; ++ii) {
+                        const int c = ord[ii];
+                        if (wq[c] <= 0.0) continue;
+                        if (cum >= static_cast<double>(kTopP) * zq && ii > 0) wq[c] = 0.0;
+                        else cum += wq[c];
+                    }
+                    double zq2 = 0.0;
+                    for (int c = 0; c < 12; ++c) zq2 += wq[c];
+                    double e_acc = 0.0;
+                    for (int c = 0; c < 12; ++c) {
+                        const double qk = (zq2 > 0.0) ? (wq[c] / zq2) : 0.0;
+                        double tp = 0.0;
+                        for (int j = 0; j < n_keep; ++j) if (t_ids[j] == d_ids[c]) { tp = p_theo[j]; break; }
+                        e_acc += std::min(tp, qk);
+                    }
+                    CHECK_TRUE(std::fabs(static_cast<double>(h_cal[v * kernels::kOnlineCalN + k]) - e_acc) <= 2e-5,
+                               "p3 out_cal_acc mismatch at v=" + std::to_string(v) + " k=" + std::to_string(k));
+                }
+            }
+            CHECK_TRUE(checked_internal >= 4 && checked_leaf >= 4 && checked_rej >= 1,
+                       "p3 cal check must cover internal, leaf, and rejected (Step-3 sorted) nodes");
+        }
+
+        // 3B. 204,800-draw GPU Monte Carlo GoF under adapt_mode=1, prop_sharp=0.55 across depths d=0, 1, 2!
+        //     Run 12,800 independent selector+verify rounds (16 blocks/round = 204,800 node verifications across d=0,1,2)
+        //     plus exact root + depth-1 + depth-2 stratified counts!
+        {
+            constexpr int kRounds = 12800; // 12,800 * 16 = 204,800 exact GPU verifications across d=0,1,2!
+            std::vector<uint64_t> pooled_cnt(static_cast<size_t>(n_keep), 0ull);
+            std::vector<uint64_t> d0_cnt(static_cast<size_t>(n_keep), 0ull);
+            std::vector<uint64_t> d1_cnt(static_cast<size_t>(n_keep), 0ull);
+            std::vector<uint64_t> d2_cnt(static_cast<size_t>(n_keep), 0ull);
+            uint64_t pooled_n = 0ull, d0_n = 0ull, d1_n = 0ull, d2_n = 0ull, oos = 0ull;
+            uint64_t prim_acc = 0ull, sib_acc = 0ull, res_acc = 0ull;
+            kernels::DflashTreeMeta tm{};
+            int32_t h_nn[16] = {}, h_nt[16] = {};
+            for (int r = 0; r < kRounds; ++r) {
+                const kernels::DraftSampleState st_r{
+                    0x50330001ULL ^ (static_cast<uint64_t>(r) * 0x9e3779b97f4a7c15ULL),
+                    static_cast<uint32_t>(r), 1.0f, kTopP, kMinP
+                };
+                CHECK_TRUE(hipMemcpyAsync(d_smp.p, &st_r, sizeof(st_r), hipMemcpyHostToDevice, stream) == hipSuccess, "p3 gof smp");
+                kernels::k_dflash_selector_tree16<<<1, 512, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(d_pe.p), reinterpret_cast<const __nv_bfloat16*>(d_se.p),
+                    static_cast<const kernels::DraftCand*>(d_ce.p), static_cast<const float*>(d_ge.p),
+                    static_cast<int32_t*>(d_ids_out.p), static_cast<kernels::DflashTreeMeta*>(d_tm.p),
+                    static_cast<float*>(d_tq.p), static_cast<const int32_t*>(d_anc.p),
+                    kRank, kVocab, static_cast<const uint8_t*>(d_cnte.p),
+                    static_cast<const kernels::DraftSampleState*>(d_smp.p),
+                    4, 1.0f, 0.35f, nullptr, 1.0f, 1.0f,
+                    static_cast<float*>(d_tsc.p), /*adapt_mode=*/1, /*prop_sharp=*/0.55f);
+                kernels::k_verify_tree_leviathan_s2<<<16, 256, 0, stream>>>(
+                    static_cast<const kernels::DraftCand*>(d_part.p),
+                    static_cast<const kernels::DflashTreeMeta*>(d_tm.p),
+                    static_cast<const kernels::DraftCand*>(d_ce.p),
+                    static_cast<const float*>(d_tq.p),
+                    static_cast<int32_t*>(d_nnext.p), static_cast<int32_t*>(d_ntok.p),
+                    kVocab, 1.0f, kTopK, kTopP, kMinP,
+                    0x50339999ULL ^ (static_cast<uint64_t>(r) * 0xbf58476d1ce4e5b9ULL),
+                    static_cast<uint32_t>(r), kSplits,
+                    static_cast<const float*>(d_tsc.p), static_cast<float*>(d_cal.p));
+                CHECK_TRUE(hipMemcpyAsync(&tm, d_tm.p, sizeof(tm), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                           hipMemcpyAsync(h_nn, d_nnext.p, sizeof(h_nn), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                           hipMemcpyAsync(h_nt, d_ntok.p, sizeof(h_nt), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                           hipStreamSynchronize(stream) == hipSuccess, "p3 gof sync");
+                for (int v = 0; v < 16; ++v) {
+                    const int dep = tm.depth[v];
+                    if (tm.child_primary[v] >= 0) {
+                        if (h_nn[v] == static_cast<int32_t>(tm.child_primary[v])) ++prim_acc;
+                        else if (h_nn[v] >= 0) ++sib_acc;
+                        else ++res_acc;
+                    }
+                    int found = -1;
+                    for (int j = 0; j < n_keep; ++j) if (h_nt[v] == t_ids[j]) { found = j; break; }
+                    if (found < 0) { ++oos; continue; }
+                    ++pooled_cnt[static_cast<size_t>(found)]; ++pooled_n;
+                    if (dep == 0) { ++d0_cnt[static_cast<size_t>(found)]; ++d0_n; }
+                    else if (dep == 1) { ++d1_cnt[static_cast<size_t>(found)]; ++d1_n; }
+                    else if (dep == 2) { ++d2_cnt[static_cast<size_t>(found)]; ++d2_n; }
+                }
+            }
+            CHECK_TRUE(oos == 0ull && pooled_n == 204800ull, "p3 gof 204,800 zero out-of-support");
+            CHECK_TRUE(d0_n == 12800ull && d1_n >= 25600ull && d2_n >= 12800ull, "p3 gof covers d=0,1,2");
+            CHECK_TRUE(prim_acc > 2000ull && sib_acc > 2000ull && res_acc > 2000ull,
+                       "p3 gof exercises prim/sib/res: prim=" + std::to_string(prim_acc) +
+                       " sib=" + std::to_string(sib_acc) + " res=" + std::to_string(res_acc));
+
+            auto check_gof = [&](const char* tag, const std::vector<uint64_t>& cnt, uint64_t tot, double kl_lim) {
+                double chi2 = 0.0, g_stat = 0.0, kl_raw = 0.0, max_abs = 0.0;
+                for (int j = 0; j < n_keep; ++j) {
+                    const double exp_c = static_cast<double>(tot) * p_theo[j];
+                    const double obs_c = static_cast<double>(cnt[static_cast<size_t>(j)]);
+                    const double p_hat = obs_c / static_cast<double>(tot);
+                    max_abs = std::max(max_abs, std::fabs(p_hat - p_theo[j]));
+                    chi2 += ((obs_c - exp_c) * (obs_c - exp_c)) / exp_c;
+                    if (obs_c > 0.0) {
+                        g_stat += 2.0 * obs_c * std::log(obs_c / exp_c);
+                        kl_raw += p_hat * std::log(p_hat / p_theo[j]);
+                    }
+                }
+                const double dof = static_cast<double>(n_keep - 1);
+                const double kl_debias = std::max(0.0, kl_raw - dof / (2.0 * static_cast<double>(tot)));
+                // Wilson-Hilferty z-score for chi2 upper tail: p > 0.01 <=> z < 2.3263.
+                const double z_wh = (std::cbrt(chi2 / dof) - (1.0 - 2.0 / (9.0 * dof))) / std::sqrt(2.0 / (9.0 * dof));
+                const double p_approx = 0.5 * std::erfc(z_wh / std::sqrt(2.0));
+                CHECK_TRUE(kl_debias <= kl_lim && p_approx > 0.01 && (chi2 / dof) < 2.2 && (g_stat / dof) < 2.2,
+                           std::string("p3 GoF failed [") + tag + "]: N=" + std::to_string(tot) +
+                           " max_abs=" + std::to_string(max_abs) +
+                           " kl_debias=" + std::to_string(kl_debias) +
+                           " chi2/dof=" + std::to_string(chi2 / dof) +
+                           " G/dof=" + std::to_string(g_stat / dof) +
+                           " p=" + std::to_string(p_approx));
+            };
+            check_gof("pooled_204.8k", pooled_cnt, pooled_n, 1e-4);
+            check_gof("depth0_12.8k",  d0_cnt, d0_n, 5e-4);
+            check_gof("depth1",        d1_cnt, d1_n, 2e-4);
+            check_gof("depth2",        d2_cnt, d2_n, 4e-4);
+        }
+    }
+
+    std::printf("[PASS] test_hip_lossless_p3_gates (0-spill x4 + slot=5 paged/SWA compaction & slot=0 isolation + adapt/sharp selector + out_cal_acc FP64 parity + 204,800-draw d=0/1/2 GoF)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -10010,6 +10478,7 @@ int main(int argc, char** argv) {
         {"test_hip_sprints_gh_gates", true, &test_hip_sprints_gh_gates},
         {"test_hip_lossless_p1_gates", true, &test_hip_lossless_p1_gates},
         {"test_hip_lossless_p2_gates", true, &test_hip_lossless_p2_gates},
+        {"test_hip_lossless_p3_gates", true, &test_hip_lossless_p3_gates},
     };
 
     int ran = 0, failed = 0, skipped = 0;
