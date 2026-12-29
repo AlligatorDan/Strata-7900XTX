@@ -999,6 +999,8 @@ struct GlimmerEngine::Impl {
     double batch_prof_taps_s = 0.0;
     bool iq_repack_done = false;
     bool q8_t16_repack_done = false;
+    bool tile_repack_done = false;
+    bool tile_repack_enabled = true;  // GLIMMER_TILE_REPACK: Phase 2 16-row tile-repacked WMMA/DP4A/prefill suite (default ON; =0 rollback)
 
     // Host selector pinned staging (~17 KiB D2H + ~1 KiB H2D)
     PinnedBuf<kernels::DraftCand> h_df_cands;
@@ -1765,6 +1767,9 @@ struct GlimmerEngine::Impl {
         if (const char* e = std::getenv("GLIMMER_RAM_KV_ASYNC"); e && *e) {
             ram_kv_async_env = (std::atoi(e) != 0);
         }
+        if (const char* e = std::getenv("GLIMMER_TILE_REPACK"); e && *e) {
+            tile_repack_enabled = (std::atoi(e) != 0);
+        }
         spec_trace_path = opts.spec_trace_path;
         if (spec_trace_path.empty()) {
             if (const char* e = std::getenv("GLIMMER_DUMP_SPEC_TRACE"); e && *e) {
@@ -1932,6 +1937,8 @@ struct GlimmerEngine::Impl {
         size_t d_direct_stage_cap[2] = {0, 0};
         int direct_repack_count = 0;
         size_t direct_repack_delta_total = 0;
+        int direct_tile_count = 0;
+        int64_t direct_tile_delta_signed = 0;
         const double direct_repack_t0 = now_sec();
         struct DirectStageCleanup {
             void** ptrs;
@@ -1948,9 +1955,12 @@ struct GlimmerEngine::Impl {
         } direct_stage_cleanup{d_direct_stage};
 
         const char* env_iq_off = std::getenv("GLIMMER_IQ_REPACK");
-        const bool want_direct_repack = !ref_f32_mode && !(env_iq_off && env_iq_off[0] == '0') && !preq.is_uma && opts.gpus == 1;
+        const bool iq_repack_off = (env_iq_off && env_iq_off[0] == '0');
+        const bool want_direct_repack = !ref_f32_mode && !iq_repack_off && !preq.is_uma && opts.gpus == 1;
+        const bool want_direct_tile =
+            !ref_f32_mode && tile_repack_enabled && !preq.is_uma && opts.gpus == 1 && hip_wmma::device_has_wmma(0);
         size_t direct_repack_budget = 0;
-        if (want_direct_repack) {
+        if (want_direct_repack || want_direct_tile) {
             size_t free0 = 0, tot0 = 0;
             if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free0, &tot0) == cudaSuccess) {
                 const size_t global_row_b = kv_row_bytes_for_mode(global_kv_mode, 2, 128);
@@ -1966,12 +1976,64 @@ struct GlimmerEngine::Impl {
                 }
             }
         }
-        if (want_direct_repack && direct_repack_budget >= (64ull << 20)) {
+        if (want_direct_tile || (want_direct_repack && direct_repack_budget >= (64ull << 20))) {
             load_opts.direct_repack_fn = [&](int dev, const std::string& name, int src_qt,
                                              int n_in, int n_out, const uint8_t* raw_data, size_t raw_bytes,
                                              void*& out_d_ptr, int& out_qt, size_t& out_bytes) -> bool {
-                (void)name;
                 if (dev != 0 || n_in <= 0 || n_out <= 0 || (n_in & 255) != 0) return false;
+                auto ensure_stage = [&](size_t bytes_needed) -> bool {
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+                    if (bytes_needed > d_direct_stage_cap[dev]) {
+                        if (d_direct_stage[dev]) {
+                            GLIMMER_CUDA_CHECK(cudaFree(d_direct_stage[dev]));
+                            d_direct_stage[dev] = nullptr;
+                            d_direct_stage_cap[dev] = 0;
+                        }
+                        const size_t alloc_cap = std::max(bytes_needed, static_cast<size_t>(96ull << 20));
+                        if (cudaMalloc(&d_direct_stage[dev], alloc_cap) != cudaSuccess || !d_direct_stage[dev]) {
+                            (void)cudaGetLastError();
+                            return false;
+                        }
+                        d_direct_stage_cap[dev] = alloc_cap;
+                    }
+                    return true;
+                };
+
+                // Phase 2: 1-pass direct load -> RP_T16_* (54..61) for target + draft matrices (excl. output/token_embd).
+                if (want_direct_tile && (n_out & 15) == 0 &&
+                    name != "output.weight" && name != "token_embd.weight") {
+                    const int dst_t16 = glimmer_tile_repack_target_qtype(src_qt);
+                    if (dst_t16 != 0 && !(iq_repack_off && glimmer_repack_target_qtype(src_qt) != 0)) {
+                        const size_t new_b = glimmer_t16_bytes(dst_t16, n_in, n_out);
+                        if (new_b > 0u) {
+                            const size_t delta_b = (new_b > raw_bytes) ? (new_b - raw_bytes) : 0u;
+                            if (delta_b == 0u || delta_b <= direct_repack_budget) {
+                                if (!ensure_stage(raw_bytes)) return false;
+                                void* dst_ptr = nullptr;
+                                if (cudaMalloc(&dst_ptr, new_b) != cudaSuccess || !dst_ptr) {
+                                    (void)cudaGetLastError();
+                                    return false;
+                                }
+                                GLIMMER_CUDA_CHECK(cudaMemcpy(d_direct_stage[dev], raw_data, raw_bytes, cudaMemcpyHostToDevice));
+                                if (!glimmer_repack_t16_gpu(src_qt, d_direct_stage[dev], dst_t16, dst_ptr, n_in, n_out, nullptr)) {
+                                    (void)cudaGetLastError();
+                                    (void)cudaFree(dst_ptr);
+                                    return false;
+                                }
+                                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                                direct_repack_budget = (direct_repack_budget >= delta_b) ? (direct_repack_budget - delta_b) : 0u;
+                                direct_tile_delta_signed += static_cast<int64_t>(new_b) - static_cast<int64_t>(raw_bytes);
+                                ++direct_tile_count;
+                                out_d_ptr = dst_ptr;
+                                out_qt = dst_t16;
+                                out_bytes = new_b;
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                if (!want_direct_repack) return false;
                 const int dst_qt = glimmer_repack_target_qtype(src_qt);
                 if (dst_qt == 0) return false;
                 const size_t rb = glimmer_repack_row_bytes(dst_qt, n_in);
@@ -1980,20 +2042,7 @@ struct GlimmerEngine::Impl {
                 const size_t delta_b = (new_b > raw_bytes) ? (new_b - raw_bytes) : 0u;
                 if (delta_b > direct_repack_budget) return false;
 
-                GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
-                if (raw_bytes > d_direct_stage_cap[dev]) {
-                    if (d_direct_stage[dev]) {
-                        GLIMMER_CUDA_CHECK(cudaFree(d_direct_stage[dev]));
-                        d_direct_stage[dev] = nullptr;
-                        d_direct_stage_cap[dev] = 0;
-                    }
-                    const size_t alloc_cap = std::max(raw_bytes, static_cast<size_t>(96ull << 20));
-                    if (cudaMalloc(&d_direct_stage[dev], alloc_cap) != cudaSuccess || !d_direct_stage[dev]) {
-                        (void)cudaGetLastError();
-                        return false;
-                    }
-                    d_direct_stage_cap[dev] = alloc_cap;
-                }
+                if (!ensure_stage(raw_bytes)) return false;
                 void* dst_ptr = nullptr;
                 if (cudaMalloc(&dst_ptr, new_b) != cudaSuccess || !dst_ptr) {
                     (void)cudaGetLastError();
@@ -2027,15 +2076,25 @@ struct GlimmerEngine::Impl {
             }
         }
         (void)cudaSetDevice(0);
-        if (direct_repack_count > 0) {
+        if (direct_tile_count > 0 || direct_repack_count > 0) {
             size_t f_now = 0, t_now = 0;
             (void)cudaMemGetInfo(&f_now, &t_now);
-            std::fprintf(stderr,
-                         "[glimmer] direct_iq_repack: repacked=%d mats (+%.2fGiB, %.3fs, 0 hipFree churn, free=%.2fGiB)\n",
-                         direct_repack_count,
-                         static_cast<double>(direct_repack_delta_total) / (1024.0 * 1024.0 * 1024.0),
-                         now_sec() - direct_repack_t0,
-                         static_cast<double>(f_now) / (1024.0 * 1024.0 * 1024.0));
+            if (direct_tile_count > 0) {
+                std::fprintf(stderr,
+                             "[glimmer] direct_tile_repack: repacked=%d mats (%+.2fGiB vs raw, %.3fs, 0 hipFree churn, free=%.2fGiB)\n",
+                             direct_tile_count,
+                             static_cast<double>(direct_tile_delta_signed) / (1024.0 * 1024.0 * 1024.0),
+                             now_sec() - direct_repack_t0,
+                             static_cast<double>(f_now) / (1024.0 * 1024.0 * 1024.0));
+            }
+            if (direct_repack_count > 0) {
+                std::fprintf(stderr,
+                             "[glimmer] direct_iq_repack: repacked=%d mats (+%.2fGiB, %.3fs, 0 hipFree churn, free=%.2fGiB)\n",
+                             direct_repack_count,
+                             static_cast<double>(direct_repack_delta_total) / (1024.0 * 1024.0 * 1024.0),
+                             now_sec() - direct_repack_t0,
+                             static_cast<double>(f_now) / (1024.0 * 1024.0 * 1024.0));
+            }
         }
 
         // 5. Validate loaded model dimensions & contracts.
@@ -2536,10 +2595,14 @@ struct GlimmerEngine::Impl {
                     }
                 }
                 target_gguf_path = opts.target_gguf;
+                const size_t min_ctx_kv_reserve =
+                    static_cast<size_t>(std::min<int64_t>(max_needed_pages, max_pages_per_slot)) *
+                    static_cast<size_t>(bytes_per_page_all);
+                if (!tile_repack_done) {
+                    repack_tile_weights_on_gpu(min_ctx_kv_reserve);
+                    tile_repack_done = true;
+                }
                 if (!iq_repack_done) {
-                    const size_t min_ctx_kv_reserve =
-                        static_cast<size_t>(std::min<int64_t>(max_needed_pages, max_pages_per_slot)) *
-                        static_cast<size_t>(bytes_per_page_all);
                     repack_iq_weights_on_gpu(min_ctx_kv_reserve);
                     iq_repack_done = true;
                 }
@@ -2877,6 +2940,19 @@ struct GlimmerEngine::Impl {
             dump_attr("k_hip_wmma_rp_q8_t16<1,4,SK,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<1, 4, true, false, 2>));
             dump_attr("k_hip_wmma_rp_q8_t16<2,2,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<2, 2, false, false, 2>));
             dump_attr("k_hip_wmma_rp_q8_t16<4,2,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<4, 2, false, false, 2>));
+            dump_attr("k_hip_wmma_rp_t16<54,1,4,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_t16<54, 1, 4, false, false, 2>));
+            dump_attr("k_hip_wmma_rp_t16<55,1,4,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_t16<55, 1, 4, false, false, 2>));
+            dump_attr("k_hip_wmma_rp_t16<56,1,4,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_t16<56, 1, 4, false, false, 2>));
+            dump_attr("k_hip_wmma_rp_t16<57,1,4,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_t16<57, 1, 4, false, false, 2>));
+            dump_attr("k_hip_wmma_rp_t16<58,1,4,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_t16<58, 1, 4, false, false, 2>));
+            dump_attr("k_hip_wmma_rp_t16<59,1,4,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_t16<59, 1, 4, false, false, 2>));
+            dump_attr("k_hip_wmma_rp_t16<60,1,4,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_t16<60, 1, 4, false, false, 2>));
+            dump_attr("k_hip_wmma_rp_t16<61,1,4,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_t16<61, 1, 4, false, false, 2>));
+            dump_attr("k_hip_wmma_rp_t16_gu<57,56>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_t16_gate_up_q81<57, 56, 2>));
+            dump_attr("k_hip_wmma_rp_t16_gu<59,58>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_t16_gate_up_q81<59, 58, 2>));
+            dump_attr("k_hip_wmma_rp_t16_pg<57,55,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_t16_pair_grid<57, 55, true, 2>));
+            dump_attr("k_hip_wmma_rp_t16_tg<60,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_t16_triple_grid<60, true, 2>));
+            dump_attr("k_hip_wmma_prefill_kq<RP_T16_IQ3S,256>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_prefill_kq<56, 256>));
             dump_attr("k_hip_wmma_q256_lm_topk<IQ4_XS,1>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 1>));
             dump_attr("k_hip_wmma_q256_lm_topk<IQ4_XS,16>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 16>));
             dump_attr("k_hip_wmma_q256_lm_topk<IQ4_XS,64>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 64>));
@@ -2934,6 +3010,10 @@ struct GlimmerEngine::Impl {
 
         // 10b. Priority-ordered lossless VRAM-headroom IQ* -> fast zero-LUT block repacking (< 0.2s on GPU, 0 quality loss).
         target_gguf_path = opts.target_gguf;
+        if (!tile_repack_done) {
+            repack_tile_weights_on_gpu();
+            tile_repack_done = true;
+        }
         if (!iq_repack_done) {
             repack_iq_weights_on_gpu();
             iq_repack_done = true;
@@ -3317,6 +3397,206 @@ struct GlimmerEngine::Impl {
         if (repacked > 0) {
             std::fprintf(stderr, "[glimmer] q8_t16_repack: repacked=%d stacked wkv mats (0.00 GiB delta, %.3fs)\n",
                          repacked, now_sec() - t0);
+        }
+    }
+
+    // Phase 2: Post-load lossless 16-row tile repacker (RP_T16_* qtypes 54..61) for dual-GPU, UMA,
+    // or any target/draft matrix not handled during direct load (excludes output.weight & stacked wkv).
+    void repack_tile_weights_on_gpu(size_t extra_reserve_bytes = 0) {
+        if (ref_f32_mode || !tile_repack_enabled) return;
+        const char* env_iq_off = std::getenv("GLIMMER_IQ_REPACK");
+        const bool iq_repack_off = (env_iq_off && env_iq_off[0] == '0');
+
+        struct Cand {
+            GpuMatrix* mat = nullptr;
+            std::string name;
+            int device = 0;
+            int dst_qt = 0;
+            size_t new_bytes = 0;
+            size_t delta_bytes = 0;
+            int priority = 0;
+            bool is_target_gguf = true;
+        };
+        std::vector<Cand> cands;
+        auto consider = [&](GpuMatrix& m, const std::string& name, int cat_prio, bool is_target) {
+            if (!m.d_ptr || !m.owns_mem || m.n_in <= 0 || m.n_out <= 0) return;
+            if ((m.n_in & 255) != 0 || (m.n_out & 15) != 0) return;
+            if (m.device < 0 || m.device >= model.num_gpus || !ws[m.device].has_wmma) return;
+            const int dst_qt = glimmer_tile_repack_target_qtype(m.qtype);
+            if (dst_qt == 0) return;
+            if (iq_repack_off && glimmer_repack_target_qtype(m.qtype) != 0) return;
+            const size_t nb = glimmer_t16_bytes(dst_qt, m.n_in, m.n_out);
+            if (nb == 0u) return;
+            const size_t delta = (nb > m.bytes) ? (nb - m.bytes) : 0u;
+            cands.push_back(Cand{&m, name, m.device, dst_qt, nb, delta,
+                                 cat_prio + iq_repack_qtype_prio(m.qtype), is_target});
+        };
+
+        for (int l = 0; l < model.cfg.n_layers; ++l) {
+            auto& lw = model.layers[static_cast<size_t>(l)];
+            const std::string p = "blk." + std::to_string(l) + ".";
+            if (!lw.host_ffn.active()) {
+                consider(lw.wffn_gate, p + "ffn_gate.weight", 1000, true);
+                consider(lw.wffn_up,   p + "ffn_up.weight",   1000, true);
+                consider(lw.wffn_down, p + "ffn_down.weight", 1000, true);
+            }
+            consider(lw.wq,    p + "attn_q.weight",      200, true);
+            consider(lw.wgate, p + "attn_gate.weight",   200, true);
+            consider(lw.wo,    p + "attn_output.weight", 200, true);
+        }
+        if (model.df_cfg.enabled) {
+            consider(model.df_fc,         "df.fc.weight",              150, false);
+            consider(model.df_sel_hidden, "df.selector_hidden.weight", 150, false);
+            for (int l = 0; l < model.df_cfg.n_layers; ++l) {
+                auto& dl = model.df_layers[static_cast<size_t>(l)];
+                const std::string p = "df.blk." + std::to_string(l) + ".";
+                consider(dl.wffn_gate,      p + "ffn_gate.weight",       150, false);
+                consider(dl.wffn_up,        p + "ffn_up.weight",         150, false);
+                consider(dl.wffn_down,      p + "ffn_down.weight",       150, false);
+                consider(dl.wq,             p + "attn_q.weight",         150, false);
+                consider(dl.wk,             p + "attn_k.weight",         150, false);
+                consider(dl.wv,             p + "attn_v.weight",         150, false);
+                consider(dl.wo,             p + "attn_output.weight",    150, false);
+                consider(dl.attn_conv_proj, p + "attn_conv_proj.weight", 150, false);
+                consider(dl.ffn_conv_proj,  p + "ffn_conv_proj.weight",  150, false);
+            }
+        }
+        if (cands.empty()) return;
+
+        std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            return a.priority > b.priority;
+        });
+
+        const double t0 = now_sec();
+        int total_repacked = 0;
+        int64_t total_delta_signed = 0;
+        size_t free_after_min = 0;
+
+        for (int d = 0; d < model.num_gpus; ++d) {
+            if (!ws[d].has_wmma) continue;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                (void)cudaGetLastError();
+                continue;
+            }
+            const bool wddm_on = hip_compat::wddm_budget_active(d);
+            size_t base_reserve = ws[d].is_uma
+                ? std::max<size_t>(4ull << 30, total_b / 8u)
+                : std::max<size_t>(768ull << 20, total_b / 16u);
+#ifdef _WIN32
+            if (!ws[d].is_uma) {
+                const size_t wddm_res = paged_batch_active
+                    ? std::max<size_t>(3072ull << 20, total_b / 8u)
+                    : std::max<size_t>(2048ull << 20, total_b / 10u);
+                base_reserve = std::max(base_reserve, wddm_res);
+            }
+#endif
+            const size_t reserve = base_reserve + extra_reserve_bytes;
+            size_t budget = (free_b > reserve) ? (free_b - reserve) : 0u;
+            {
+                uint64_t wddm_b = 0, wddm_u = 0;
+                if (!ws[d].is_uma && hip_compat::query_wddm_local_vram(total_b, wddm_b, wddm_u)) {
+                    const uint64_t wddm_avail = (wddm_b > wddm_u + reserve) ? (wddm_b - wddm_u - reserve) : 0ull;
+                    if (wddm_avail < budget) budget = static_cast<size_t>(wddm_avail);
+                }
+            }
+
+            size_t max_inplace_b = 0u;
+            for (const auto& c : cands) {
+                if (c.device == d && c.new_bytes == c.mat->bytes &&
+                    ((reinterpret_cast<uintptr_t>(c.mat->d_ptr) & 15u) == 0u)) {
+                    max_inplace_b = std::max(max_inplace_b, c.new_bytes);
+                }
+            }
+            void* d_inplace_tmp = nullptr;
+            if (max_inplace_b > 0u) {
+                if (cudaMalloc(&d_inplace_tmp, max_inplace_b) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    d_inplace_tmp = nullptr;
+                }
+            }
+            struct InplaceGuard {
+                void* p;
+                ~InplaceGuard() { if (p) (void)cudaFree(p); }
+            } inplace_guard{d_inplace_tmp};
+
+            for (auto& c : cands) {
+                if (c.device != d) continue;
+                if (c.new_bytes == c.mat->bytes && d_inplace_tmp != nullptr &&
+                    ((reinterpret_cast<uintptr_t>(c.mat->d_ptr) & 15u) == 0u)) {
+                    if (!glimmer_repack_t16_gpu(c.mat->qtype, c.mat->d_ptr, c.dst_qt, d_inplace_tmp,
+                                                c.mat->n_in, c.mat->n_out, ws[d].stream)) {
+                        (void)cudaGetLastError();
+                        continue;
+                    }
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(c.mat->d_ptr, d_inplace_tmp, c.new_bytes,
+                                                       cudaMemcpyDeviceToDevice, ws[d].stream));
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+                    c.mat->qtype = c.dst_qt;
+                    ++total_repacked;
+                    continue;
+                }
+                if (c.delta_bytes > budget) continue;
+                size_t cur_free = 0, cur_tot = 0;
+                if (cudaMemGetInfo(&cur_free, &cur_tot) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    break;
+                }
+                const size_t transient_floor = ws[d].is_uma ? (2ull << 30) : (256ull << 20);
+                const size_t need_free = c.new_bytes + transient_floor + (wddm_on ? extra_reserve_bytes : 0u);
+                if (cur_free < need_free) continue;
+
+                void* dst_ptr = nullptr;
+                if (cudaMalloc(&dst_ptr, c.new_bytes) != cudaSuccess || !dst_ptr) {
+                    (void)cudaGetLastError();
+                    break;
+                }
+                if (!glimmer_repack_t16_gpu(c.mat->qtype, c.mat->d_ptr, c.dst_qt, dst_ptr,
+                                            c.mat->n_in, c.mat->n_out, ws[d].stream)) {
+                    (void)cudaGetLastError();
+                    (void)cudaFree(dst_ptr);
+                    continue;
+                }
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+
+                void* old_ptr = c.mat->d_ptr;
+                const int old_qt = c.mat->qtype;
+                const size_t old_bytes = c.mat->bytes;
+                model.replace_gpu_alloc(d, old_ptr, dst_ptr, old_bytes, c.new_bytes);
+                c.mat->d_ptr = dst_ptr;
+                c.mat->qtype = c.dst_qt;
+                c.mat->bytes = c.new_bytes;
+
+                budget = (budget >= c.delta_bytes) ? (budget - c.delta_bytes) : 0u;
+                total_delta_signed += static_cast<int64_t>(c.new_bytes) - static_cast<int64_t>(old_bytes);
+                ++total_repacked;
+                if (c.is_target_gguf && c.new_bytes > old_bytes) {
+                    repacked_entries.push_back(RepackEntry{
+                        c.mat, c.name, d, old_qt, c.dst_qt, old_bytes, c.new_bytes, c.priority});
+                }
+            }
+#if defined(STRATA_USE_HIP)
+            hipMemPool_t def_pool = nullptr;
+            if (hipDeviceGetDefaultMemPool(&def_pool, d) == hipSuccess && def_pool != nullptr) {
+                (void)hipMemPoolTrimTo(def_pool, 0);
+            } else {
+                (void)hipGetLastError();
+            }
+#endif
+            size_t f_end = 0, t_end = 0;
+            if (cudaMemGetInfo(&f_end, &t_end) == cudaSuccess) {
+                free_after_min = (d == 0) ? f_end : std::min(free_after_min, f_end);
+            }
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        if (total_repacked > 0) {
+            std::fprintf(stderr,
+                         "[glimmer] tile_repack: repacked=%d/%zu mats (%+.2fGiB, %.3fs, free=%.2fGiB)\n",
+                         total_repacked, cands.size(),
+                         static_cast<double>(total_delta_signed) / (1024.0 * 1024.0 * 1024.0),
+                         now_sec() - t0,
+                         static_cast<double>(free_after_min) / (1024.0 * 1024.0 * 1024.0));
         }
     }
 
