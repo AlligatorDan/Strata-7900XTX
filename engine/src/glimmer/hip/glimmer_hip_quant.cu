@@ -6018,6 +6018,37 @@ bool glimmer_gemv_q8_1(int qtype, const void* W, const void* X_q8_1, float* Y_f3
     return cudaGetLastError() == cudaSuccess;
 }
 
+template <bool SWIGLU_UP>
+static inline bool launch_q8_family_unsplit(int qtype, const void* W, const strata::nemochonk::detail::Q81Block* X,
+                                            float* Y, int T, int N, int K, cudaStream_t stream) {
+    if ((K & 31) != 0) return false;
+    if (qtype == kQtRpQ8T16) {
+        if ((N & 15) != 0 || (reinterpret_cast<uintptr_t>(W) & 15u) != 0u) return false;
+        strata::nemochonk::detail::launch_glimmer_gemv_rp_q8_t16<SWIGLU_UP>(
+            static_cast<const uint8_t*>(W), X, Y, T, N, K, stream, /*force_ksplit=*/0);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (qtype == 8) {
+        const int nb32 = K >> 5;
+        for (int t0 = 0; t0 < T; t0 += 3) {
+            const int tc = (T - t0 < 3) ? (T - t0) : 3;
+            const auto* xt = X + static_cast<size_t>(t0) * nb32;
+            float* yt = Y + static_cast<size_t>(t0) * N;
+            if (tc == 1) {
+                pdl::launch(strata::nemochonk::detail::k_glimmer_gemv_q8_1<NcQuantType::Q8_0, 1, 1, 4, SWIGLU_UP>,
+                            dim3(static_cast<unsigned>((N + 3) / 4)), dim3(128), 0, stream,
+                            static_cast<const uint8_t*>(W), xt, yt, 1, N, K);
+            } else {
+                pdl::launch(strata::nemochonk::detail::k_glimmer_gemv_q8_1<NcQuantType::Q8_0, 3, 1, 4, SWIGLU_UP>,
+                            dim3(static_cast<unsigned>((N + 3) / 4)), dim3(128), 0, stream,
+                            static_cast<const uint8_t*>(W), xt, yt, tc, N, K);
+            }
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+    return false;
+}
+
 bool glimmer_gemv_ffn_swiglu_q8_1(int qtype_gate, const void* W_gate,
                                   int qtype_up, const void* W_up,
                                   const void* X_q8_1, float* Y_act,
@@ -6041,13 +6072,13 @@ bool glimmer_gemv_ffn_swiglu_q8_1(int qtype_gate, const void* W_gate,
             return false;
         }
         const auto* x_q = static_cast<const strata::nemochonk::detail::Q81Block*>(X_q8_1);
-        if (qtype_gate == kQtRpQ8T16 && qtype_up == kQtRpQ8T16) {
-            // Preserve exact unsplit row-dot reduction order of homogeneous launch_glimmer_ffn_homo_t<Q8_0>.
-            strata::nemochonk::detail::launch_glimmer_gemv_rp_q8_t16<false>(
-                static_cast<const uint8_t*>(W_gate), x_q, Y_act, T, N, K, stream, /*force_ksplit=*/0);
-            strata::nemochonk::detail::launch_glimmer_gemv_rp_q8_t16<true>(
-                static_cast<const uint8_t*>(W_up), x_q, Y_act, T, N, K, stream, /*force_ksplit=*/0);
-            return cudaGetLastError() == cudaSuccess;
+        const bool both_q8_family = (qtype_gate == 8 || qtype_gate == kQtRpQ8T16) &&
+                                    (qtype_up   == 8 || qtype_up   == kQtRpQ8T16);
+        if (both_q8_family) {
+            // Preserve exact unsplit row-dot reduction order of homogeneous launch_glimmer_ffn_homo_t<Q8_0>
+            // across full (62/62) and partial (62/8, 8/62) repacks.
+            return launch_q8_family_unsplit<false>(qtype_gate, W_gate, x_q, Y_act, T, N, K, stream) &&
+                   launch_q8_family_unsplit<true>(qtype_up, W_up, x_q, Y_act, T, N, K, stream);
         }
         if (qtype_gate == kQtRpQ8T16) {
             NcQuantType qtu_only = NcQuantType::UNKNOWN;
@@ -6114,12 +6145,13 @@ bool glimmer_gemv_ffn_swiglu_to_q8_1(int qtype_gate, const void* W_gate,
         }
         const auto* x_q = static_cast<const strata::nemochonk::detail::Q81Block*>(X_q8_1);
         auto* yq_out = static_cast<strata::nemochonk::detail::Q81Block*>(Y_q8_1_out);
-        if (qtype_gate == kQtRpQ8T16 && qtype_up == kQtRpQ8T16) {
-            // Match exact unsplit row-dot reduction order of k_glimmer_ffn_swiglu_homo_q81<Q8_0>.
-            strata::nemochonk::detail::launch_glimmer_gemv_rp_q8_t16<false>(
-                static_cast<const uint8_t*>(W_gate), x_q, Y_f32_tmp, T, N, K, stream, /*force_ksplit=*/0);
-            strata::nemochonk::detail::launch_glimmer_gemv_rp_q8_t16<true>(
-                static_cast<const uint8_t*>(W_up), x_q, Y_f32_tmp, T, N, K, stream, /*force_ksplit=*/0);
+        const bool both_q8_family = (qtype_gate == 8 || qtype_gate == kQtRpQ8T16) &&
+                                    (qtype_up   == 8 || qtype_up   == kQtRpQ8T16);
+        if (both_q8_family) {
+            // Match exact unsplit row-dot reduction order of k_glimmer_ffn_swiglu_homo_q81<Q8_0>
+            // across full (62/62) and partial (62/8, 8/62) repacks.
+            if (!launch_q8_family_unsplit<false>(qtype_gate, W_gate, x_q, Y_f32_tmp, T, N, K, stream)) return false;
+            if (!launch_q8_family_unsplit<true>(qtype_up, W_up, x_q, Y_f32_tmp, T, N, K, stream)) return false;
             glimmer_quantize_q8_1(Y_f32_tmp, Y_q8_1_out, N, T, stream);
             return cudaGetLastError() == cudaSuccess;
         }
@@ -6288,6 +6320,12 @@ bool glimmer_gemv_qkvg_q8_1(int qtype_q, const void* W_q, int N_q, float* Y_q,
     }
     if (qtype_q == qtype_g) {
         return glimmer_gemv_pair_q8_1(qtype_q, W_q, W_g, X_q8_1, Y_q, Y_g, K, N_q, N_g, T, stream) &&
+               glimmer_gemv_q8_1(qtype_kv, W_kv, X_q8_1, Y_kv, K, N_kv, T, stream);
+    }
+    if ((qtype_q == 8 || qtype_q == kQtRpQ8T16) && (qtype_g == 8 || qtype_g == kQtRpQ8T16)) {
+        const auto* x_q = static_cast<const strata::nemochonk::detail::Q81Block*>(X_q8_1);
+        return launch_q8_family_unsplit<false>(qtype_q, W_q, x_q, Y_q, T, N_q, K, stream) &&
+               launch_q8_family_unsplit<false>(qtype_g, W_g, x_q, Y_g, T, N_g, K, stream) &&
                glimmer_gemv_q8_1(qtype_kv, W_kv, X_q8_1, Y_kv, K, N_kv, T, stream);
     }
     return glimmer_gemv_q8_1(qtype_q, W_q, X_q8_1, Y_q, K, N_q, T, stream) &&

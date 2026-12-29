@@ -9142,17 +9142,57 @@ void test_hip_lossless_p1_gates() {
                 }
             }
 
-            // SwiGLU + to_q8_1 using wk/wv views: MUST compare output Q8_1 bytes!
+            // SwiGLU + to_q8_1 using wk/wv views: MUST compare output Q8_1 bytes across full (62/62) & partial (62/8, 8/62) repacks!
             const size_t q8_bytes = static_cast<size_t>(N_half / 32) * 36u;
             ScopedHipPtr d_q0, d_q1;
             CHECK_TRUE(d_q0.alloc(q8_bytes) && d_q1.alloc(q8_bytes), "p1 swq alloc");
             CHECK_TRUE(glimmer_gemv_ffn_swiglu_to_q8_1(8, d_wk_ref, 8, d_wv_ref, d_xq.p, d_y0.as<float>(), d_q0.p, K, N_half, 1, stream), "p1 swq ref");
-            CHECK_TRUE(glimmer_gemv_ffn_swiglu_to_q8_1(kQtRpQ8T16, d_wk_t16, kQtRpQ8T16, d_wv_t16, d_xq.p, d_y1.as<float>(), d_q1.p, K, N_half, 1, stream), "p1 swq t16");
             TEST_HIP_OK(hipStreamSynchronize(stream));
             std::vector<uint8_t> hq0(q8_bytes), hq1(q8_bytes);
             TEST_HIP_OK(hipMemcpy(hq0.data(), d_q0.p, q8_bytes, hipMemcpyDeviceToHost));
-            TEST_HIP_OK(hipMemcpy(hq1.data(), d_q1.p, q8_bytes, hipMemcpyDeviceToHost));
-            CHECK_TRUE(hq0 == hq1, "p1 RP_Q8_T16 swiglu_to_q8_1 bytes not 0-ULP bit-exact");
+            const struct { int qg; const void* wg; int qu; const void* wu; const char* tag; } sw_cases[] = {
+                {kQtRpQ8T16, d_wk_t16, kQtRpQ8T16, d_wv_t16, "62/62"},
+                {kQtRpQ8T16, d_wk_t16, 8,          d_wv_ref, "62/8"},
+                {8,          d_wk_ref, kQtRpQ8T16, d_wv_t16, "8/62"},
+            };
+            // Also verify direct glimmer_gemv_ffn_swiglu_q8_1 0-ULP parity across 62/62, 62/8, 8/62 vs 8/8!
+            CHECK_TRUE(glimmer_gemv_ffn_swiglu_q8_1(8, d_wk_ref, 8, d_wv_ref, d_xq.p, d_y0.as<float>(), K, N_half, 1, stream), "p1 sw ref");
+            TEST_HIP_OK(hipStreamSynchronize(stream));
+            std::vector<float> sw0(N_half), sw1(N_half);
+            TEST_HIP_OK(hipMemcpy(sw0.data(), d_y0.p, sw0.size() * 4, hipMemcpyDeviceToHost));
+            for (const auto& sc : sw_cases) {
+                CHECK_TRUE(glimmer_gemv_ffn_swiglu_q8_1(sc.qg, sc.wg, sc.qu, sc.wu, d_xq.p, d_y1.as<float>(), K, N_half, 1, stream), std::string("p1 sw ") + sc.tag);
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                TEST_HIP_OK(hipMemcpy(sw1.data(), d_y1.p, sw1.size() * 4, hipMemcpyDeviceToHost));
+                assert_finite_and_exact(sw0, sw1, std::string("p1 swiglu ") + sc.tag);
+
+                CHECK_TRUE(glimmer_gemv_ffn_swiglu_to_q8_1(sc.qg, sc.wg, sc.qu, sc.wu, d_xq.p, d_y1.as<float>(), d_q1.p, K, N_half, 1, stream), std::string("p1 swq ") + sc.tag);
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                TEST_HIP_OK(hipMemcpy(hq1.data(), d_q1.p, q8_bytes, hipMemcpyDeviceToHost));
+                CHECK_TRUE(hq0 == hq1, std::string("p1 swiglu_to_q8_1 ") + sc.tag + " bytes not 0-ULP bit-exact");
+            }
+            // Partial QKVg pair-fallback (N_q != N_g -> skips triple; Q=8, G=62 and Q=62, G=8 match Q=8, G=8 unsplit!)
+            {
+                constexpr int N_q_p = 256, N_g_p = 512, N_kv_p = 256;
+                ScopedHipPtr dq_r, dg_r, dkv_r, dq_c, dg_c, dkv_c;
+                CHECK_TRUE(dq_r.alloc(N_q_p * 4) && dg_r.alloc(N_g_p * 4) && dkv_r.alloc(N_kv_p * 4) &&
+                           dq_c.alloc(N_q_p * 4) && dg_c.alloc(N_g_p * 4) && dkv_c.alloc(N_kv_p * 4), "p1 qkvg pf alloc");
+                CHECK_TRUE(glimmer_gemv_qkvg_q8_1(8, d_wk_ref, N_q_p, dq_r.as<float>(), 8, d_wv_ref, N_kv_p, dkv_r.as<float>(),
+                                                  8, d_w.p, N_g_p, dg_r.as<float>(), d_xq.p, K, 1, stream), "p1 qkvg pf 8/8/8");
+                CHECK_TRUE(glimmer_gemv_qkvg_q8_1(8, d_wk_ref, N_q_p, dq_c.as<float>(), kQtRpQ8T16, d_wv_t16, N_kv_p, dkv_c.as<float>(),
+                                                  kQtRpQ8T16, d_t.p, N_g_p, dg_c.as<float>(), d_xq.p, K, 1, stream), "p1 qkvg pf 8/62/62");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                std::vector<float> qr(N_q_p), qc(N_q_p), gr(N_g_p), gc(N_g_p), kr(N_kv_p), kc(N_kv_p);
+                TEST_HIP_OK(hipMemcpy(qr.data(), dq_r.p, qr.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(qc.data(), dq_c.p, qc.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(gr.data(), dg_r.p, gr.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(gc.data(), dg_c.p, gc.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(kr.data(), dkv_r.p, kr.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(kc.data(), dkv_c.p, kc.size() * 4, hipMemcpyDeviceToHost));
+                assert_finite_and_exact(qr, qc, "p1 qkvg pair-fb Q");
+                assert_finite_and_exact(gr, gc, "p1 qkvg pair-fb G");
+                assert_finite_and_exact(kr, kc, "p1 qkvg pair-fb KV");
+            }
 
             // 2D tiled dequant (BF16, FP16, F32, FP8) with unaligned row0=7, n_rows=29 AND wv view!
             constexpr int row0 = 7, nr = 29;
