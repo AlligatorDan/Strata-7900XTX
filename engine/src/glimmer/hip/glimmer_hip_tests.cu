@@ -10427,6 +10427,325 @@ void test_hip_lossless_p3_gates() {
     std::printf("[PASS] test_hip_lossless_p3_gates (0-spill x4 + slot=5 paged/SWA compaction & slot=0 isolation + adapt/sharp selector + out_cal_acc FP64 parity + 204,800-draw d=0/1/2 GoF)\n");
 }
 
+void test_hip_lossless_p4_gates() {
+    if (!hip_wmma::device_has_wmma()) {
+        std::printf("[SKIP] test_hip_lossless_p4_gates (no WMMA)\n");
+        return;
+    }
+    struct DevBuf {
+        void* p = nullptr;
+        void alloc(size_t b) { CHECK_TRUE(hipMalloc(&p, b) == hipSuccess, "p4 hipMalloc"); }
+        ~DevBuf() { if (p) (void)hipFree(p); }
+    };
+    hipStream_t stream = nullptr;
+    CHECK_TRUE(hipStreamCreate(&stream) == hipSuccess, "p4 stream create");
+    struct StreamCleanup {
+        hipStream_t s;
+        ~StreamCleanup() { if (s) (void)hipStreamDestroy(s); }
+    } sc{stream};
+
+    // 1. Zero-spill runtime check on all 8 PREFETCH=true software-pipelined Split-KV kernels (KV_FMT=1 q8_0 & 4 q4_1).
+    int n_spill_checks = 0;
+    auto check_nospill = [&](const char* name, const void* fn) {
+        hipFuncAttributes attr{};
+        CHECK_TRUE(hipFuncGetAttributes(&attr, fn) == hipSuccess, std::string("p4 func attr ") + name);
+        CHECK_TRUE(attr.localSizeBytes == 0,
+                   std::string("p4 kernel spilled local bytes: ") + name + " = " + std::to_string(attr.localSizeBytes));
+        ++n_spill_checks;
+    };
+    check_nospill("split_w16_q8_pf",      reinterpret_cast<const void*>(&hip_fa::detail::k_hip_flash_split_gqa16_wmma_w16<1, true>));
+    check_nospill("split_w16_q4_pf",      reinterpret_cast<const void*>(&hip_fa::detail::k_hip_flash_split_gqa16_wmma_w16<4, true>));
+    check_nospill("paged_w16_g_q8_pf",    reinterpret_cast<const void*>(&hip_fa::detail::k_hip_paged_flash_split_gqa16_wmma_w16<1, false, true>));
+    check_nospill("paged_w16_g_q4_pf",    reinterpret_cast<const void*>(&hip_fa::detail::k_hip_paged_flash_split_gqa16_wmma_w16<4, false, true>));
+    check_nospill("paged_w16_s_q8_pf",    reinterpret_cast<const void*>(&hip_fa::detail::k_hip_paged_flash_split_gqa16_wmma_w16<1, true, true>));
+    check_nospill("paged_w16_s_q4_pf",    reinterpret_cast<const void*>(&hip_fa::detail::k_hip_paged_flash_split_gqa16_wmma_w16<4, true, true>));
+    check_nospill("paged_allrows_q8_pf",  reinterpret_cast<const void*>(&hip_fa::detail::k_hip_paged_flash_split_allrows_wmma<1, true>));
+    check_nospill("paged_allrows_q4_pf",  reinterpret_cast<const void*>(&hip_fa::detail::k_hip_paged_flash_split_allrows_wmma<4, true>));
+
+    auto make_kv_buf = [](int kv_fmt, int n_rows, int n_kv, uint32_t seed) -> std::vector<uint8_t> {
+        const size_t stride = (kv_fmt == 1) ? static_cast<size_t>(n_kv * 136) : static_cast<size_t>(n_kv * 80);
+        std::vector<uint8_t> buf(static_cast<size_t>(n_rows) * stride, 0u);
+        std::mt19937 rng(seed);
+        if (kv_fmt == 1) {
+            const size_t qs_b = static_cast<size_t>(n_kv * 128);
+            for (int r = 0; r < n_rows; ++r) {
+                uint8_t* row = buf.data() + static_cast<size_t>(r) * stride;
+                for (size_t i = 0; i < qs_b; ++i) row[i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int g = 0; g < n_kv * 4; ++g) {
+                    const float sc = ((rng() & 1u) ? 1.0f : -1.0f) * (0.005f + 0.03f * static_cast<float>(rng() & 255u) / 255.0f);
+                    const __half h = __float2half(sc);
+                    uint16_t bits = 0u;
+                    std::memcpy(&bits, &h, 2);
+                    if (r == n_rows - 1 && g == 0) bits = 0x7E00u;
+                    std::memcpy(row + qs_b + static_cast<size_t>(g) * 2u, &bits, 2);
+                }
+            }
+        } else {
+            for (int r = 0; r < n_rows; ++r) {
+                uint8_t* row = buf.data() + static_cast<size_t>(r) * stride;
+                for (int g = 0; g < n_kv * 4; ++g) {
+                    uint8_t* blk = row + static_cast<size_t>(g) * 20u;
+                    const float d = ((rng() & 1u) ? 1.0f : -1.0f) * (0.01f + 0.04f * static_cast<float>(rng() & 255u) / 255.0f);
+                    const float m = ((rng() & 1u) ? 1.0f : -1.0f) * (0.05f + 0.20f * static_cast<float>(rng() & 255u) / 255.0f);
+                    const __half hd = __float2half(d), hm = __float2half(m);
+                    uint16_t bd = 0u, bm = 0u;
+                    std::memcpy(&bd, &hd, 2); std::memcpy(&bm, &hm, 2);
+                    if (r == n_rows - 1 && g == 1) bd = 0x7C00u;
+                    std::memcpy(blk + 0, &bd, 2);
+                    std::memcpy(blk + 2, &bm, 2);
+                    for (int b = 4; b < 20; ++b) blk[b] = static_cast<uint8_t>(rng() & 0xFFu);
+                }
+            }
+        }
+        return buf;
+    };
+
+    const uint16_t h_tmask[16] = {
+        0x0001u, 0x0003u, 0x0005u, 0x0009u, 0x0013u, 0x0025u, 0x0049u, 0x0093u,
+        0x0113u, 0x0225u, 0x0449u, 0x0893u, 0x1113u, 0x2225u, 0x4449u, 0x8893u
+    };
+    const int32_t h_tdepth[16] = {0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5};
+    DevBuf d_tmask, d_tdepth;
+    d_tmask.alloc(sizeof(h_tmask)); d_tdepth.alloc(sizeof(h_tdepth));
+    CHECK_TRUE(hipMemcpy(d_tmask.p, h_tmask, sizeof(h_tmask), hipMemcpyHostToDevice) == hipSuccess &&
+               hipMemcpy(d_tdepth.p, h_tdepth, sizeof(h_tdepth), hipMemcpyHostToDevice) == hipSuccess, "p4 tree h2d");
+
+    // 2. Direct 0-ULP bitwise parity (PREFETCH=0 vs PREFETCH=1, memcmp == 0) across Q8_0/Q4_1 x n_kv=1,2
+    //    covering solo w16 (Global+SWA+Tree-16), paged w16 (slot=3, Global+SWA+Tree-16, 1-tile & multi-tile splits),
+    //    and paged allrows (shared + diverged pages).
+    for (int kv_fmt : {1, 4}) {
+        for (int n_kv : {1, 2}) {
+            const int n_head = n_kv * 16;
+            constexpr int T = 16;
+            constexpr int kSplits = 8;
+            constexpr int kSlots = 4;
+            constexpr int kMaxPages = 6;
+            constexpr int kPhysPages = kSlots * kMaxPages;
+            constexpr int kPos0 = 180;
+            constexpr int kRing = 128;
+            constexpr int kSwWin = 96;
+            const float scale = 1.0f / std::sqrt(128.0f);
+
+            std::mt19937 qrng(static_cast<uint32_t>(0x5500 + kv_fmt * 31 + n_kv));
+            std::vector<float> h_q(static_cast<size_t>(T) * n_head * 128u);
+            for (auto& x : h_q) x = (static_cast<float>(static_cast<int>(qrng() & 1023u) - 512) / 512.0f);
+
+            auto h_k_solo = make_kv_buf(kv_fmt, 256, n_kv, 0x100u + kv_fmt * 7 + n_kv);
+            auto h_v_solo = make_kv_buf(kv_fmt, 256, n_kv, 0x200u + kv_fmt * 7 + n_kv);
+            auto h_k_page = make_kv_buf(kv_fmt, kPhysPages * 64, n_kv, 0x300u + kv_fmt * 7 + n_kv);
+            auto h_v_page = make_kv_buf(kv_fmt, kPhysPages * 64, n_kv, 0x400u + kv_fmt * 7 + n_kv);
+            auto h_k_swa  = make_kv_buf(kv_fmt, kSlots * kRing, n_kv, 0x500u + kv_fmt * 7 + n_kv);
+            auto h_v_swa  = make_kv_buf(kv_fmt, kSlots * kRing, n_kv, 0x600u + kv_fmt * 7 + n_kv);
+
+            std::vector<int32_t> h_pt(kSlots * kMaxPages, -1);
+            int next_pg = 0;
+            for (int s = 0; s < kSlots; ++s) {
+                h_pt[s * kMaxPages + 0] = 22;
+                h_pt[s * kMaxPages + 1] = 23;
+                for (int p = 2; p < kMaxPages; ++p) h_pt[s * kMaxPages + p] = next_pg++;
+            }
+
+            const size_t po_elems = static_cast<size_t>(T) * n_head * kSplits * 128u;
+            const size_t ml_elems = static_cast<size_t>(T) * n_head * kSplits;
+            DevBuf dq, dks, dvs, dkp, dvp, dkswa, dvswa, dpt, dpos;
+            DevBuf dpo0, dpm0, dpl0, dpo1, dpm1, dpl1;
+            dq.alloc(h_q.size() * sizeof(float));
+            dks.alloc(h_k_solo.size()); dvs.alloc(h_v_solo.size());
+            dkp.alloc(h_k_page.size()); dvp.alloc(h_v_page.size());
+            dkswa.alloc(h_k_swa.size()); dvswa.alloc(h_v_swa.size());
+            dpt.alloc(h_pt.size() * sizeof(int32_t));
+            dpos.alloc(sizeof(int32_t));
+            dpo0.alloc(po_elems * sizeof(float)); dpm0.alloc(ml_elems * sizeof(float)); dpl0.alloc(ml_elems * sizeof(float));
+            dpo1.alloc(po_elems * sizeof(float)); dpm1.alloc(ml_elems * sizeof(float)); dpl1.alloc(ml_elems * sizeof(float));
+            const int32_t h_pos0 = kPos0;
+            CHECK_TRUE(hipMemcpy(dq.p, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dks.p, h_k_solo.data(), h_k_solo.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dvs.p, h_v_solo.data(), h_v_solo.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dkp.p, h_k_page.data(), h_k_page.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dvp.p, h_v_page.data(), h_v_page.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dkswa.p, h_k_swa.data(), h_k_swa.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dvswa.p, h_v_swa.data(), h_v_swa.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dpt.p, h_pt.data(), h_pt.size() * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dpos.p, &h_pos0, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess, "p4 h2d");
+
+            auto cmp_exact = [&](const char* tag) {
+                CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, std::string("p4 sync ") + tag);
+                std::vector<uint8_t> o0(po_elems * 4), o1(po_elems * 4), m0(ml_elems * 4), m1(ml_elems * 4), l0(ml_elems * 4), l1(ml_elems * 4);
+                CHECK_TRUE(hipMemcpy(o0.data(), dpo0.p, o0.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                           hipMemcpy(o1.data(), dpo1.p, o1.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                           hipMemcpy(m0.data(), dpm0.p, m0.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                           hipMemcpy(m1.data(), dpm1.p, m1.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                           hipMemcpy(l0.data(), dpl0.p, l0.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                           hipMemcpy(l1.data(), dpl1.p, l1.size(), hipMemcpyDeviceToHost) == hipSuccess, std::string("p4 d2h ") + tag);
+                CHECK_TRUE(std::memcmp(o0.data(), o1.data(), o0.size()) == 0 &&
+                           std::memcmp(m0.data(), m1.data(), m0.size()) == 0 &&
+                           std::memcmp(l0.data(), l1.data(), l0.size()) == 0,
+                           std::string("p4 prefetch 0-ULP mismatch: ") + tag);
+            };
+
+            for (int is_swa : {0, 1}) {
+                const int sw = is_swa ? kSwWin : 0;
+                const int kc = is_swa ? kRing : 0;
+                CHECK_TRUE(hip_fa::launch_flash_split_wmma(
+                    kv_fmt, static_cast<const float*>(dq.p), dks.p, dvs.p,
+                    static_cast<float*>(dpo0.p), static_cast<float*>(dpm0.p), static_cast<float*>(dpl0.p),
+                    static_cast<const int*>(dpos.p), T, n_head, n_kv, 128, sw, kc, scale, kSplits, stream, kSplits,
+                    static_cast<const uint16_t*>(d_tmask.p), static_cast<const int32_t*>(d_tdepth.p),
+                    /*prefetch=*/0, /*force_w16=*/1), "p4 solo w16 ref");
+                CHECK_TRUE(hip_fa::launch_flash_split_wmma(
+                    kv_fmt, static_cast<const float*>(dq.p), dks.p, dvs.p,
+                    static_cast<float*>(dpo1.p), static_cast<float*>(dpm1.p), static_cast<float*>(dpl1.p),
+                    static_cast<const int*>(dpos.p), T, n_head, n_kv, 128, sw, kc, scale, kSplits, stream, kSplits,
+                    static_cast<const uint16_t*>(d_tmask.p), static_cast<const int32_t*>(d_tdepth.p),
+                    /*prefetch=*/1, /*force_w16=*/1), "p4 solo w16 pf");
+                cmp_exact(is_swa ? "solo_w16_swa_tree" : "solo_w16_g_tree");
+            }
+
+            DevBuf dgs, dgp0, dgr0, dgl;
+            dgs.alloc(sizeof(int32_t)); dgp0.alloc(sizeof(int32_t));
+            dgr0.alloc(sizeof(int32_t)); dgl.alloc(sizeof(int32_t));
+            const int32_t h_gs = 3, h_gp = kPos0, h_gr = 0, h_gl = 16;
+            CHECK_TRUE(hipMemcpy(dgs.p, &h_gs, 4, hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dgp0.p, &h_gp, 4, hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dgr0.p, &h_gr, 4, hipMemcpyHostToDevice) == hipSuccess &&
+                       hipMemcpy(dgl.p, &h_gl, 4, hipMemcpyHostToDevice) == hipSuccess, "p4 paged meta");
+            for (int is_swa : {0, 1}) {
+                const void* ck = is_swa ? dkswa.p : dkp.p;
+                const void* cv = is_swa ? dvswa.p : dvp.p;
+                const int sw = is_swa ? kSwWin : 0;
+                const int sc_cap = is_swa ? kRing : 0;
+                CHECK_TRUE(hip_fa::launch_paged_flash_split_wmma(
+                    kv_fmt, static_cast<const float*>(dq.p), ck, cv,
+                    static_cast<float*>(dpo0.p), static_cast<float*>(dpm0.p), static_cast<float*>(dpl0.p),
+                    static_cast<const int*>(dgs.p), static_cast<const int*>(dgp0.p),
+                    static_cast<const int*>(dgr0.p), static_cast<const int*>(dgl.p),
+                    static_cast<const int*>(dpt.p), kMaxPages, 64, 1, n_head, n_kv, 128,
+                    sw, sc_cap, scale, kSplits, stream, kSplits, 16,
+                    static_cast<const uint16_t*>(d_tmask.p), static_cast<const int32_t*>(d_tdepth.p),
+                    /*prefetch=*/0), "p4 paged w16 ref");
+                CHECK_TRUE(hip_fa::launch_paged_flash_split_wmma(
+                    kv_fmt, static_cast<const float*>(dq.p), ck, cv,
+                    static_cast<float*>(dpo1.p), static_cast<float*>(dpm1.p), static_cast<float*>(dpl1.p),
+                    static_cast<const int*>(dgs.p), static_cast<const int*>(dgp0.p),
+                    static_cast<const int*>(dgr0.p), static_cast<const int*>(dgl.p),
+                    static_cast<const int*>(dpt.p), kMaxPages, 64, 1, n_head, n_kv, 128,
+                    sw, sc_cap, scale, kSplits, stream, kSplits, 16,
+                    static_cast<const uint16_t*>(d_tmask.p), static_cast<const int32_t*>(d_tdepth.p),
+                    /*prefetch=*/1), "p4 paged w16 pf");
+                cmp_exact(is_swa ? "paged_w16_swa_tree" : "paged_w16_g_tree");
+            }
+
+            {
+                int32_t h_sids[16], h_spos[16];
+                for (int r = 0; r < 16; ++r) { h_sids[r] = r / 4; h_spos[r] = 175 + (r % 4) + (r / 4) * 3; }
+                DevBuf dsids, dspos;
+                dsids.alloc(sizeof(h_sids)); dspos.alloc(sizeof(h_spos));
+                CHECK_TRUE(hipMemcpy(dsids.p, h_sids, sizeof(h_sids), hipMemcpyHostToDevice) == hipSuccess &&
+                           hipMemcpy(dspos.p, h_spos, sizeof(h_spos), hipMemcpyHostToDevice) == hipSuccess, "p4 allrows meta");
+                CHECK_TRUE(hip_fa::launch_paged_flash_split_allrows_wmma(
+                    kv_fmt, static_cast<const float*>(dq.p), dkp.p, dvp.p,
+                    static_cast<float*>(dpo0.p), static_cast<float*>(dpm0.p), static_cast<float*>(dpl0.p),
+                    static_cast<const int*>(dsids.p), static_cast<const int*>(dspos.p),
+                    static_cast<const int*>(dpt.p), kMaxPages, 64, 16, n_head, n_kv, 128,
+                    scale, kSplits, stream, kSplits, /*prefetch=*/0), "p4 allrows ref");
+                CHECK_TRUE(hip_fa::launch_paged_flash_split_allrows_wmma(
+                    kv_fmt, static_cast<const float*>(dq.p), dkp.p, dvp.p,
+                    static_cast<float*>(dpo1.p), static_cast<float*>(dpm1.p), static_cast<float*>(dpl1.p),
+                    static_cast<const int*>(dsids.p), static_cast<const int*>(dspos.p),
+                    static_cast<const int*>(dpt.p), kMaxPages, 64, 16, n_head, n_kv, 128,
+                    scale, kSplits, stream, kSplits, /*prefetch=*/1), "p4 allrows pf");
+                cmp_exact("paged_allrows");
+            }
+        }
+    }
+
+    // 3. Single-layer SWA num_splits=8 vs num_splits=24 FP32 mathematical parity (proving GLIMMER_KV_SPLITS_SWA=24
+    //    has zero attention kernel bug across both paged WMMA w16 IS_SWA=true and solo scalar Q8_0 split-KV).
+    {
+        constexpr int n_kv = 2, n_head = 32, T = 16, kSlots = 4, kPos0 = 180, kRing = 128, kSwWin = 96;
+        constexpr int kSpRef = 8, kSpHi = 24;
+        const float scale = 1.0f / std::sqrt(128.0f);
+        std::mt19937 qrng(0x7942u);
+        std::vector<float> h_q(static_cast<size_t>(T) * n_head * 128u);
+        for (auto& x : h_q) x = (static_cast<float>(static_cast<int>(qrng() & 1023u) - 512) / 512.0f);
+        auto h_k = make_kv_buf(1, kSlots * kRing, n_kv, 0x8101u);
+        auto h_v = make_kv_buf(1, kSlots * kRing, n_kv, 0x8202u);
+        // Clear injected NaN in last row so all ring positions are finite for full-ring reduce check.
+        const size_t row_stride = static_cast<size_t>(n_kv * 136);
+        const __half h_one = __float2half(0.02f);
+        uint16_t b_one = 0u;
+        std::memcpy(&b_one, &h_one, 2);
+        std::memcpy(h_k.data() + static_cast<size_t>(kSlots * kRing - 1) * row_stride + static_cast<size_t>(n_kv * 128), &b_one, 2);
+        std::memcpy(h_v.data() + static_cast<size_t>(kSlots * kRing - 1) * row_stride + static_cast<size_t>(n_kv * 128), &b_one, 2);
+
+        const size_t out_elems = static_cast<size_t>(T) * n_head * 128u;
+        const size_t po_elems  = static_cast<size_t>(T) * n_head * kSpHi * 128u;
+        const size_t ml_elems  = static_cast<size_t>(T) * n_head * kSpHi;
+        DevBuf dq, dk, dv, dpo, dpm, dpl, dout8, dout24, dgs, dgp0, dgr0, dgl, dpt, dpos;
+        dq.alloc(h_q.size() * sizeof(float));
+        dk.alloc(h_k.size()); dv.alloc(h_v.size());
+        dpo.alloc(po_elems * sizeof(float)); dpm.alloc(ml_elems * sizeof(float)); dpl.alloc(ml_elems * sizeof(float));
+        dout8.alloc(out_elems * sizeof(float)); dout24.alloc(out_elems * sizeof(float));
+        dgs.alloc(4); dgp0.alloc(4); dgr0.alloc(4); dgl.alloc(4); dpt.alloc(16); dpos.alloc(4);
+        const int32_t h_gs = 3, h_gp = kPos0, h_gr = 0, h_gl = 16, h_pt[4] = {0, 1, 2, 3};
+        CHECK_TRUE(hipMemcpy(dq.p, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dk.p, h_k.data(), h_k.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dv.p, h_v.data(), h_v.size(), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dgs.p, &h_gs, 4, hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dgp0.p, &h_gp, 4, hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dgr0.p, &h_gr, 4, hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dgl.p, &h_gl, 4, hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dpt.p, h_pt, sizeof(h_pt), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipMemcpy(dpos.p, &h_gp, 4, hipMemcpyHostToDevice) == hipSuccess, "p4 swa24 h2d");
+
+        auto check_fp32_parity = [&](const char* tag, float tol) -> float {
+            CHECK_TRUE(hipStreamSynchronize(stream) == hipSuccess, std::string("p4 swa24 sync ") + tag);
+            std::vector<float> r8(out_elems), r24(out_elems);
+            CHECK_TRUE(hipMemcpy(r8.data(), dout8.p, out_elems * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess &&
+                       hipMemcpy(r24.data(), dout24.p, out_elems * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                       std::string("p4 swa24 d2h ") + tag);
+            float max_err = 0.0f;
+            for (size_t i = 0; i < out_elems; ++i) {
+                CHECK_TRUE(std::isfinite(r8[i]) && std::isfinite(r24[i]), std::string("p4 swa24 nonfinite ") + tag);
+                max_err = std::max(max_err, std::fabs(r8[i] - r24[i]));
+            }
+            CHECK_TRUE(max_err <= tol, std::string("p4 swa24 err ") + tag + " max=" + std::to_string(max_err));
+            return max_err;
+        };
+
+        // 3a. Paged WMMA w16 IS_SWA=true: splits=8 vs splits=24 (both PREFETCH=1; FP16 s_p split-local norm <= 5e-4).
+        for (int sp : {kSpRef, kSpHi}) {
+            CHECK_TRUE(hip_fa::launch_paged_flash_split_wmma(
+                1, static_cast<const float*>(dq.p), dk.p, dv.p,
+                static_cast<float*>(dpo.p), static_cast<float*>(dpm.p), static_cast<float*>(dpl.p),
+                static_cast<const int*>(dgs.p), static_cast<const int*>(dgp0.p),
+                static_cast<const int*>(dgr0.p), static_cast<const int*>(dgl.p),
+                static_cast<const int*>(dpt.p), 1, 64, 1, n_head, n_kv, 128,
+                kSwWin, kRing, scale, sp, stream, sp, 16, nullptr, nullptr, /*prefetch=*/1), "p4 swa24 paged launch");
+            kernels::launch_gqa_split_reduce(
+                static_cast<const float*>(dpo.p), static_cast<const float*>(dpm.p), static_cast<const float*>(dpl.p),
+                static_cast<float*>(sp == kSpRef ? dout8.p : dout24.p), T, n_head, 128, sp, sp, stream);
+        }
+        const float err_wmma = check_fp32_parity("paged_wmma_swa_8_vs_24", 5e-4f);
+
+        // 3b. Solo scalar Q8_0 split-KV SWA: splits=8 vs splits=24 (pure FP32 <= 2e-5).
+        for (int sp : {kSpRef, kSpHi}) {
+            const dim3 g1(static_cast<unsigned>(n_kv), static_cast<unsigned>((T + 1) / 2), static_cast<unsigned>(sp));
+            kernels::k_gqa_attention_q8_split_s1<2, false><<<g1, 256, 0, stream>>>(
+                static_cast<const float*>(dq.p), static_cast<const int8_t*>(dk.p), static_cast<const int8_t*>(dv.p),
+                static_cast<float*>(dpo.p), static_cast<float*>(dpm.p), static_cast<float*>(dpl.p),
+                static_cast<const int*>(dpos.p), T, n_head, n_kv, 128, kSwWin, kRing, true, scale, sp);
+            CHECK_TRUE(hipGetLastError() == hipSuccess, "p4 swa24 solo q8 launch");
+            kernels::launch_gqa_split_reduce(
+                static_cast<const float*>(dpo.p), static_cast<const float*>(dpm.p), static_cast<const float*>(dpl.p),
+                static_cast<float*>(sp == kSpRef ? dout8.p : dout24.p), T, n_head, 128, sp, sp, stream);
+        }
+        const float err_scalar = check_fp32_parity("solo_scalar_swa_8_vs_24", 2e-5f);
+        std::printf("[PASS] test_hip_lossless_p4_gates (0-spill x%d + 0-ULP VGPR prefetch parity + SWA 8vs24 wmma=%.2e scalar=%.2e)\n",
+                    n_spill_checks, err_wmma, err_scalar);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -10480,6 +10799,7 @@ int main(int argc, char** argv) {
         {"test_hip_lossless_p1_gates", true, &test_hip_lossless_p1_gates},
         {"test_hip_lossless_p2_gates", true, &test_hip_lossless_p2_gates},
         {"test_hip_lossless_p3_gates", true, &test_hip_lossless_p3_gates},
+        {"test_hip_lossless_p4_gates", true, &test_hip_lossless_p4_gates},
     };
 
     int ran = 0, failed = 0, skipped = 0;

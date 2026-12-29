@@ -853,7 +853,9 @@ struct GlimmerEngine::Impl {
     int kMaxChunk = 256;
     int kv_splits_t1 = 64;
     int kv_splits_t16 = 32;
+    int kv_splits_swa = 8; // GLIMMER_KV_SPLITS_SWA: opt-in SWA Split-KV split count (1..64, default 8)
     bool kv_splits_t16_explicit = false;
+    bool kv_splits_swa_explicit = false;
     bool use_fast_exp2 = false;
     bool disable_tc16 = false;
     bool use_batch_sync_consolidate = false;
@@ -1656,6 +1658,10 @@ struct GlimmerEngine::Impl {
         if (const char* e = std::getenv("GLIMMER_KV_SPLITS_T16"); e && *e) {
             kv_splits_t16 = std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e)));
             kv_splits_t16_explicit = true;
+        }
+        if (const char* e = std::getenv("GLIMMER_KV_SPLITS_SWA"); e && *e) {
+            kv_splits_swa = std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e)));
+            kv_splits_swa_explicit = true;
         }
         if (const char* e = std::getenv("GLIMMER_SPEC_MODE");
             e && (std::strcmp(e, "ze") == 0 || std::strcmp(e, "ZE") == 0)) {
@@ -4742,9 +4748,11 @@ struct GlimmerEngine::Impl {
                                                  ? std::min(kv_splits_t16, w.sm_count)
                                                  : std::min(DeviceWorkspace::kMaxKvSplits, w.sm_count))
                                           : kv_splits_t16;
+        const int eff_swa_t1  = kv_splits_swa_explicit ? std::min(DeviceWorkspace::kMaxKvSplits, kv_splits_swa) : std::min(kv_splits_t1, 8);
+        const int eff_swa_t16 = kv_splits_swa_explicit ? std::min(DeviceWorkspace::kMaxKvSplits, kv_splits_swa) : std::min(eff_kv_splits_t16, 8);
         const int splits = (T == 1)
-                               ? ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t1, 8) : kv_splits_t1)
-                               : ((sw_win > 0 && sw_win <= 2048) ? std::min(eff_kv_splits_t16, 8) : eff_kv_splits_t16);
+                               ? ((sw_win > 0 && sw_win <= 2048) ? eff_swa_t1 : kv_splits_t1)
+                               : ((sw_win > 0 && sw_win <= 2048) ? eff_swa_t16 : eff_kv_splits_t16);
         const dim3 g1(static_cast<unsigned>(cfg.n_kv), static_cast<unsigned>((T + 1) / 2), static_cast<unsigned>(splits));
 
         // 2a. RDNA3 / RDNA3.5 / RDNA4 Wave32 FP16 WMMA FlashAttention-2 (Prefill T > 16; v2 fuses attn_gate when not quantizing Q8_1!).
@@ -9017,8 +9025,10 @@ struct GlimmerEngine::Impl {
                                                          ? std::min(kv_splits_t16, w.sm_count)
                                                          : std::min(DeviceWorkspace::kMaxKvSplits, w.sm_count))
                                                   : kv_splits_t16;
-                const int want_sp = is_local ? std::min(eff_kv_splits_t16, 8)
-                                             : ((B <= 16) ? eff_kv_splits_t16 : 16);
+                const int want_sp = is_local
+                                        ? (kv_splits_swa_explicit ? std::min(DeviceWorkspace::kMaxKvSplits, kv_splits_swa)
+                                                                  : std::min(eff_kv_splits_t16, 8))
+                                        : ((B <= 16) ? eff_kv_splits_t16 : 16);
                 const int num_sp = std::min(max_sp_fit, want_sp);
                 if (num_sp >= 1) {
                     if (d_tree_mask == nullptr && !is_local && prefer_allrows_attn && n_attn_groups >= 2 && B <= 16) {
