@@ -8973,6 +8973,35 @@ void test_hip_lossless_p1_gates() {
         CHECK_TRUE(any_nonzero, label + " all-zero degenerate");
         CHECK_TRUE(std::memcmp(ref.data(), cand.data(), ref.size() * sizeof(float)) == 0, label + " not 0-ULP bit-exact");
     };
+    auto assert_finite_and_close = [](const std::vector<float>& ref, const std::vector<float>& cand, double max_rel_tol, const std::string& label) {
+        CHECK_TRUE(ref.size() == cand.size() && !ref.empty(), label + " empty/size mismatch");
+        bool any_nonzero = false;
+        double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+        double max_abs = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK_TRUE(std::isfinite(ref[i]) && std::isfinite(cand[i]), label + " non-finite at idx=" + std::to_string(i));
+            const double r = static_cast<double>(ref[i]);
+            const double c = static_cast<double>(cand[i]);
+            if (r != 0.0) any_nonzero = true;
+            const double d = std::fabs(r - c);
+            sum_sq_err += d * d;
+            sum_sq_ref += r * r;
+            max_abs = std::max(max_abs, d);
+        }
+        CHECK_TRUE(any_nonzero, label + " all-zero degenerate");
+        const double rms_ref = std::sqrt(sum_sq_ref / static_cast<double>(ref.size()));
+        const double rel_l2 = (sum_sq_ref > 0.0) ? std::sqrt(sum_sq_err / sum_sq_ref) : 0.0;
+        double worst_ratio = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = std::fabs(static_cast<double>(ref[i]) - static_cast<double>(cand[i]));
+            const double allowed = max_rel_tol * (std::max(1.0, rms_ref) + std::fabs(static_cast<double>(ref[i])));
+            worst_ratio = std::max(worst_ratio, d / allowed);
+        }
+        CHECK_TRUE(worst_ratio <= 1.0 && rel_l2 <= max_rel_tol,
+                   label + " rel_l2=" + std::to_string(rel_l2) + " max_abs=" + std::to_string(max_abs) +
+                   " rms=" + std::to_string(rms_ref) + " worst_ratio=" + std::to_string(worst_ratio) +
+                   " tol=" + std::to_string(max_rel_tol));
+    };
 
     // 2 & 3. RP_Q8_T16 (62) repacker, WMMA (0-ULP across T/N/FusedSiLUMul), DP4A GEMV/Pair/QKVg/SwiGLU, 2D tiled dequant & stacked wk/wv views
     {
@@ -9262,11 +9291,13 @@ void test_hip_lossless_p2_gates() {
     hipStream_t stream = nullptr;
 
     // 1. 0-spill check across all Phase 2 RP_T16_* WMMA, Gate+Up, PairGrid, TripleGrid, and Prefill kernels
+    int n_spill_checks = 0;
     if (hip_wmma::device_has_wmma()) {
-        auto check_zero_spill = [](const char* name, const void* fn) {
+        auto check_zero_spill = [&](const char* name, const void* fn) {
             hipFuncAttributes attr{};
             CHECK_TRUE(hipFuncGetAttributes(&attr, fn) == hipSuccess, std::string("hipFuncGetAttributes failed for ") + name);
             CHECK_TRUE(attr.localSizeBytes == 0, std::string("non-zero spill on ") + name + ": " + std::to_string(attr.localSizeBytes));
+            ++n_spill_checks;
         };
         auto check_qt_spills = [&]<int QT>() {
             const std::string qs = std::to_string(QT);
@@ -9310,6 +9341,35 @@ void test_hip_lossless_p2_gates() {
         CHECK_TRUE(any_nonzero, label + " all-zero degenerate");
         CHECK_TRUE(std::memcmp(ref.data(), cand.data(), ref.size() * sizeof(float)) == 0, label + " not 0-ULP bit-exact");
     };
+    auto assert_finite_and_close = [](const std::vector<float>& ref, const std::vector<float>& cand, double max_rel_tol, const std::string& label) {
+        CHECK_TRUE(ref.size() == cand.size() && !ref.empty(), label + " empty/size mismatch");
+        bool any_nonzero = false;
+        double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+        double max_abs = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK_TRUE(std::isfinite(ref[i]) && std::isfinite(cand[i]), label + " non-finite at idx=" + std::to_string(i));
+            const double r = static_cast<double>(ref[i]);
+            const double c = static_cast<double>(cand[i]);
+            if (r != 0.0) any_nonzero = true;
+            const double d = std::fabs(r - c);
+            sum_sq_err += d * d;
+            sum_sq_ref += r * r;
+            max_abs = std::max(max_abs, d);
+        }
+        CHECK_TRUE(any_nonzero, label + " all-zero degenerate");
+        const double rms_ref = std::sqrt(sum_sq_ref / static_cast<double>(ref.size()));
+        const double rel_l2 = (sum_sq_ref > 0.0) ? std::sqrt(sum_sq_err / sum_sq_ref) : 0.0;
+        double worst_ratio = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = std::fabs(static_cast<double>(ref[i]) - static_cast<double>(cand[i]));
+            const double allowed = max_rel_tol * (std::max(1.0, rms_ref) + std::fabs(static_cast<double>(ref[i])));
+            worst_ratio = std::max(worst_ratio, d / allowed);
+        }
+        CHECK_TRUE(worst_ratio <= 1.0 && rel_l2 <= max_rel_tol,
+                   label + " rel_l2=" + std::to_string(rel_l2) + " max_abs=" + std::to_string(max_abs) +
+                   " rms=" + std::to_string(rms_ref) + " worst_ratio=" + std::to_string(worst_ratio) +
+                   " tol=" + std::to_string(max_rel_tol));
+    };
 
     auto sb_bytes_of = [](int qt) -> size_t {
         switch (qt) {
@@ -9338,6 +9398,13 @@ void test_hip_lossless_p2_gates() {
                 else if (qt == 12) { std::memcpy(p + 0, &dh, 2); std::memcpy(p + 2, &mh, 2); }
                 else if (qt == 23) { std::memcpy(p + 0, &dh, 2); }
                 else if (qt == 16 || qt == 17 || qt == 18 || qt == 19 || qt == 21 || qt == 22) { std::memcpy(p + 0, &dh, 2); }
+                else if (qt == 29) {
+                    for (int j = 0; j < 4; ++j) {
+                        uint16_t sw = 0; std::memcpy(&sw, p + 48 + j * 2, 2);
+                        sw = static_cast<uint16_t>((sw & 0x0FFFu) | (((dh >> (j * 4)) & 0xFu) << 12));
+                        std::memcpy(p + 48 + j * 2, &sw, 2);
+                    }
+                }
                 else if (qt == 50) { std::memcpy(p + 76, &dh, 2); p[78] = 0; p[79] = 0; }
                 else if (qt == 51) { std::memcpy(p + 104, &dh, 2); p[106] = 0; p[107] = 0; }
                 else if (qt == 52 || qt == 53) { std::memcpy(p + 132, &dh, 2); p[134] = 0; p[135] = 0; }
@@ -9369,6 +9436,35 @@ void test_hip_lossless_p2_gates() {
             TEST_HIP_OK(hipMemcpy(b1.data(), d_t1.p, t16_bytes, hipMemcpyDeviceToHost));
             TEST_HIP_OK(hipMemcpy(b2.data(), d_t2.p, t16_bytes, hipMemcpyDeviceToHost));
             CHECK_TRUE(b1 == b2, "p2 1-pass IQ*->RP_T16_* mismatch vs 2-pass for sqt=" + std::to_string(sqt));
+            // Also verify direct raw IQ* -> RP_T16_* WMMA parity (catches iq_sign_negate 0x00 carry bug on IQ2_XXS/XS/S!)
+            if (hip_wmma::device_has_wmma()) {
+                constexpr int T_iq = 16;
+                std::vector<float> hx_iq(static_cast<size_t>(T_iq) * K_iq);
+                for (size_t i = 0; i < hx_iq.size(); ++i) {
+                    hx_iq[i] = 0.04f * static_cast<float>(static_cast<int>((i * 23u + 5u) % 33u) - 16);
+                }
+                ScopedHipPtr dx_iq, dxq_iq, dy_raw, dy_t16;
+                CHECK_TRUE(dx_iq.alloc(hx_iq.size() * 4) && dxq_iq.alloc(static_cast<size_t>(T_iq) * (K_iq / 32) * 36u) &&
+                           dy_raw.alloc(T_iq * N_iq * 4) && dy_t16.alloc(T_iq * N_iq * 4), "p2 iq wmma alloc");
+                TEST_HIP_OK(hipMemcpyAsync(dx_iq.p, hx_iq.data(), hx_iq.size() * 4, hipMemcpyHostToDevice, stream));
+                glimmer_quantize_q8_1(dx_iq.as<float>(), dxq_iq.p, K_iq, T_iq, stream);
+                CHECK_TRUE(hip_wmma::dispatch_int8(sqt, d_src.p, dxq_iq.p, dy_raw.as<float>(), K_iq, N_iq, T_iq, stream) &&
+                           hip_wmma::dispatch_int8(t16_qt, d_t1.p, dxq_iq.p, dy_t16.as<float>(), K_iq, N_iq, T_iq, stream), "p2 iq wmma run");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                std::vector<float> yr(T_iq * N_iq), yt(T_iq * N_iq);
+                TEST_HIP_OK(hipMemcpy(yr.data(), dy_raw.p, yr.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(yt.data(), dy_t16.p, yt.size() * 4, hipMemcpyDeviceToHost));
+                if (sqt == 19) {
+                    // IQ1_S multiplies +/-0.125*dl by FP16-rounded Q8_1::ds.y (rel ~1e-4), while RP_Q2/RP_T16_Q2
+                    // compute (8*w +/- 1) exactly in int8 WMMA. Verify <5e-4 vs raw IQ1_S (and 0-ULP vs RP_Q2 in Sec 3).
+                    assert_finite_and_close(yr, yt, 5e-4, "p2 raw IQ1_S vs RP_T16_Q2 WMMA");
+                } else if (sqt == 16) {
+                    // IQ2_XXS uses 32-elem accum_sub32 while RP_Q3/RP_T16_Q3 use 16-elem accum_pair16 (dl0==dl1): ~1-ULP FP32.
+                    assert_finite_and_close(yr, yt, 1e-5, "p2 raw IQ2_XXS vs RP_T16_Q3 WMMA");
+                } else {
+                    assert_finite_and_exact(yr, yt, "p2 raw IQ* vs RP_T16_* WMMA 0-ULP sqt=" + std::to_string(sqt));
+                }
+            }
         }
     }
 
@@ -9405,7 +9501,7 @@ void test_hip_lossless_p2_gates() {
 
     for (const auto& fp : fmts) {
         const std::string tag = "qt" + std::to_string(fp.ref_qt) + "->" + std::to_string(fp.t16_qt);
-        // 3a. WMMA across N in {48, 512, 1024} and T in {13, 16, 28, 32, 48}
+        // 3a. WMMA across N in {48, 512, 1024} and T in {4, 8, 13, 16, 28, 32, 48}
         if (hip_wmma::device_has_wmma()) {
             for (int N : {48, 512, 1024}) {
                 auto hw = make_sb_weights(fp.ref_qt, N, K, 0x54000u + static_cast<uint32_t>(fp.t16_qt * 997 + N));
@@ -9414,7 +9510,7 @@ void test_hip_lossless_p2_gates() {
                 CHECK_TRUE(dw.alloc(hw.size()) && dt.alloc(t16_b), tag + " wmma alloc");
                 TEST_HIP_OK(hipMemcpyAsync(dw.p, hw.data(), hw.size(), hipMemcpyHostToDevice, stream));
                 CHECK_TRUE(glimmer_repack_t16_gpu(fp.ref_qt, dw.p, fp.t16_qt, dt.p, K, N, stream), tag + " repack");
-                for (int T : {13, 16, 28, 32, 48}) {
+                for (int T : {4, 8, 13, 16, 28, 32, 48}) {
                     CHECK_TRUE(hip_wmma::dispatch_int8(fp.ref_qt, dw.p, d_xq.p, d_y0.as<float>(), K, N, T, stream, d_sk.as<float>(), sk_f), tag + " wmma ref");
                     CHECK_TRUE(hip_wmma::dispatch_int8(fp.t16_qt, dt.p, d_xq.p, d_y1.as<float>(), K, N, T, stream, d_sk.as<float>(), sk_f), tag + " wmma t16");
                     TEST_HIP_OK(hipStreamSynchronize(stream));
@@ -9440,7 +9536,7 @@ void test_hip_lossless_p2_gates() {
             CHECK_TRUE(glimmer_repack_t16_gpu(fp.ref_qt, dw0.p, fp.t16_qt, dt0.p, K, N, stream) &&
                        glimmer_repack_t16_gpu(fp.ref_qt, dw1.p, fp.t16_qt, dt1.p, K, N, stream), tag + " n512 repack");
 
-            // DP4A T=1 & T=3: gemv, pair, swiglu, swiglu_to_q8_1, qkvg
+            // DP4A T=1 & T=3: coalesced 0-ULP bit-exact gemv/pair/qkvg/swiglu/swiglu_to_q8_1 vs HEAD!
             for (int T : {1, 3}) {
                 CHECK_TRUE(glimmer_gemv_q8_1(fp.ref_qt, dw0.p, d_xq.p, d_y0.as<float>(), K, N, T, stream), tag + " dp4a ref");
                 CHECK_TRUE(glimmer_gemv_q8_1(fp.t16_qt, dt0.p, d_xq.p, d_y1.as<float>(), K, N, T, stream), tag + " dp4a t16");
@@ -9448,16 +9544,16 @@ void test_hip_lossless_p2_gates() {
                 std::vector<float> y0(T * N), y1(T * N);
                 TEST_HIP_OK(hipMemcpy(y0.data(), d_y0.p, y0.size() * 4, hipMemcpyDeviceToHost));
                 TEST_HIP_OK(hipMemcpy(y1.data(), d_y1.p, y1.size() * 4, hipMemcpyDeviceToHost));
-                assert_finite_and_exact(y0, y1, tag + " DP4A T=" + std::to_string(T));
+                assert_finite_and_exact(y0, y1, tag + " DP4A T=" + std::to_string(T) + " 0-ULP");
 
                 CHECK_TRUE(glimmer_gemv_ffn_swiglu_q8_1(fp.ref_qt, dw0.p, fp.ref_qt, dw1.p, d_xq.p, d_y0.as<float>(), K, N, T, stream), tag + " sw ref");
                 CHECK_TRUE(glimmer_gemv_ffn_swiglu_q8_1(fp.t16_qt, dt0.p, fp.t16_qt, dt1.p, d_xq.p, d_y1.as<float>(), K, N, T, stream), tag + " sw t16");
                 TEST_HIP_OK(hipStreamSynchronize(stream));
                 TEST_HIP_OK(hipMemcpy(y0.data(), d_y0.p, y0.size() * 4, hipMemcpyDeviceToHost));
                 TEST_HIP_OK(hipMemcpy(y1.data(), d_y1.p, y1.size() * 4, hipMemcpyDeviceToHost));
-                assert_finite_and_exact(y0, y1, tag + " DP4A SwiGLU T=" + std::to_string(T));
+                assert_finite_and_exact(y0, y1, tag + " DP4A SwiGLU T=" + std::to_string(T) + " 0-ULP");
             }
-            // Pair + QKVg + SwiGLU->Q8_1 (T=1)
+            // Pair + QKVg (ALL 3 outputs: Y_q, Y_kv, AND Y_g!) + SwiGLU->Q8_1 (T=1): ALL 0-ULP bit-exact vs HEAD!
             {
                 const size_t q8_b = static_cast<size_t>(N / 32) * 36u;
                 ScopedHipPtr dq0, dq1, dpa0, dpb0, dpa1, dpb1, dkv0, dkv1;
@@ -9472,14 +9568,14 @@ void test_hip_lossless_p2_gates() {
                 std::vector<uint8_t> hq0(q8_b), hq1(q8_b);
                 TEST_HIP_OK(hipMemcpy(hq0.data(), dq0.p, q8_b, hipMemcpyDeviceToHost));
                 TEST_HIP_OK(hipMemcpy(hq1.data(), dq1.p, q8_b, hipMemcpyDeviceToHost));
-                CHECK_TRUE(hq0 == hq1, tag + " DP4A SwiGLU->Q8_1 bytes mismatch");
+                CHECK_TRUE(hq0 == hq1, tag + " DP4A SwiGLU->Q8_1 vs HEAD 0-ULP mismatch");
                 std::vector<float> pa0(N), pa1(N), pb0(N), pb1(N);
                 TEST_HIP_OK(hipMemcpy(pa0.data(), dpa0.p, N * 4, hipMemcpyDeviceToHost));
                 TEST_HIP_OK(hipMemcpy(pa1.data(), dpa1.p, N * 4, hipMemcpyDeviceToHost));
                 TEST_HIP_OK(hipMemcpy(pb0.data(), dpb0.p, N * 4, hipMemcpyDeviceToHost));
                 TEST_HIP_OK(hipMemcpy(pb1.data(), dpb1.p, N * 4, hipMemcpyDeviceToHost));
-                assert_finite_and_exact(pa0, pa1, tag + " DP4A pair Y0");
-                assert_finite_and_exact(pb0, pb1, tag + " DP4A pair Y1");
+                assert_finite_and_exact(pa0, pa1, tag + " DP4A pair Y0 vs HEAD 0-ULP");
+                assert_finite_and_exact(pb0, pb1, tag + " DP4A pair Y1 vs HEAD 0-ULP");
 
                 CHECK_TRUE(glimmer_gemv_qkvg_q8_1(fp.ref_qt, dw0.p, N, dpa0.as<float>(), fp.ref_qt, dw1.p, N, dkv0.as<float>(),
                                                   fp.ref_qt, dw0.p, N, dpb0.as<float>(), d_xq.p, K, 1, stream) &&
@@ -9491,8 +9587,11 @@ void test_hip_lossless_p2_gates() {
                 TEST_HIP_OK(hipMemcpy(pa1.data(), dpa1.p, N * 4, hipMemcpyDeviceToHost));
                 TEST_HIP_OK(hipMemcpy(kv0.data(), dkv0.p, N * 4, hipMemcpyDeviceToHost));
                 TEST_HIP_OK(hipMemcpy(kv1.data(), dkv1.p, N * 4, hipMemcpyDeviceToHost));
-                assert_finite_and_exact(pa0, pa1, tag + " DP4A qkvg Q");
-                assert_finite_and_exact(kv0, kv1, tag + " DP4A qkvg KV");
+                TEST_HIP_OK(hipMemcpy(pb0.data(), dpb0.p, N * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(pb1.data(), dpb1.p, N * 4, hipMemcpyDeviceToHost));
+                assert_finite_and_exact(pa0, pa1, tag + " DP4A qkvg Q vs HEAD 0-ULP");
+                assert_finite_and_exact(kv0, kv1, tag + " DP4A qkvg KV vs HEAD 0-ULP");
+                assert_finite_and_exact(pb0, pb1, tag + " DP4A qkvg G vs HEAD 0-ULP");
             }
 
             // WMMA FusedSiLU + Homogeneous Fused Gate+Up->Q8_1 (T=16, 32)
@@ -9519,25 +9618,27 @@ void test_hip_lossless_p2_gates() {
                 }
             }
 
-            // 2D tiled dequant (bf16/fp16/f32/fp8) with unaligned row0=7, nr=29
+            // 2D tiled dequant (bf16/fp16/f32/fp8 + non-null dst_scale_out SF-1 check) with unaligned row0=7, nr=29
             {
                 constexpr int row0 = 7, nr = 29;
-                ScopedHipPtr dbf0, dbf1, dh0, dh1, df0, df1, dp0, dp1;
+                ScopedHipPtr dbf0, dbf1, dh0, dh1, df0, df1, dp0, dp1, dsc0, dsc1;
                 CHECK_TRUE(dbf0.alloc(nr * K * 2) && dbf1.alloc(nr * K * 2) &&
                            dh0.alloc(nr * K * 2) && dh1.alloc(nr * K * 2) &&
                            df0.alloc(nr * K * 4) && df1.alloc(nr * K * 4) &&
-                           dp0.alloc(nr * K) && dp1.alloc(nr * K), tag + " deq alloc");
+                           dp0.alloc(nr * K) && dp1.alloc(nr * K) &&
+                           dsc0.alloc(4) && dsc1.alloc(4), tag + " deq alloc");
                 CHECK_TRUE(glimmer_dequant_tile_bf16(fp.ref_qt, dw0.p, dbf0.as<__nv_bfloat16>(), row0, nr, K, stream) &&
                            glimmer_dequant_tile_bf16(fp.t16_qt, dt0.p, dbf1.as<__nv_bfloat16>(), row0, nr, K, stream), tag + " deq bf16");
                 CHECK_TRUE(glimmer_dequant_tile_fp16(fp.ref_qt, dw0.p, dh0.as<__half>(), row0, nr, K, stream) &&
                            glimmer_dequant_tile_fp16(fp.t16_qt, dt0.p, dh1.as<__half>(), row0, nr, K, stream), tag + " deq fp16");
                 CHECK_TRUE(glimmer_dequant_tile_f32(fp.ref_qt, dw0.p, df0.as<float>(), row0, nr, K, stream) &&
                            glimmer_dequant_tile_f32(fp.t16_qt, dt0.p, df1.as<float>(), row0, nr, K, stream), tag + " deq f32");
-                CHECK_TRUE(glimmer_dequant_tile_fp8_e4m3(fp.ref_qt, dw0.p, dp0.as<uint8_t>(), nullptr, row0, nr, K, 32.0f, stream) &&
-                           glimmer_dequant_tile_fp8_e4m3(fp.t16_qt, dt0.p, dp1.as<uint8_t>(), nullptr, row0, nr, K, 32.0f, stream), tag + " deq fp8");
+                CHECK_TRUE(glimmer_dequant_tile_fp8_e4m3(fp.ref_qt, dw0.p, dp0.as<uint8_t>(), dsc0.as<float>(), row0, nr, K, 32.0f, stream) &&
+                           glimmer_dequant_tile_fp8_e4m3(fp.t16_qt, dt0.p, dp1.as<uint8_t>(), dsc1.as<float>(), row0, nr, K, 32.0f, stream), tag + " deq fp8");
                 TEST_HIP_OK(hipStreamSynchronize(stream));
                 std::vector<uint8_t> b0(nr * K * 2), b1(nr * K * 2), h0(nr * K * 2), h1(nr * K * 2),
                                      f0(nr * K * 4), f1(nr * K * 4), p0(nr * K), p1(nr * K);
+                float sc0 = 0.0f, sc1 = 0.0f;
                 TEST_HIP_OK(hipMemcpy(b0.data(), dbf0.p, b0.size(), hipMemcpyDeviceToHost));
                 TEST_HIP_OK(hipMemcpy(b1.data(), dbf1.p, b1.size(), hipMemcpyDeviceToHost));
                 TEST_HIP_OK(hipMemcpy(h0.data(), dh0.p, h0.size(), hipMemcpyDeviceToHost));
@@ -9546,7 +9647,10 @@ void test_hip_lossless_p2_gates() {
                 TEST_HIP_OK(hipMemcpy(f1.data(), df1.p, f1.size(), hipMemcpyDeviceToHost));
                 TEST_HIP_OK(hipMemcpy(p0.data(), dp0.p, p0.size(), hipMemcpyDeviceToHost));
                 TEST_HIP_OK(hipMemcpy(p1.data(), dp1.p, p1.size(), hipMemcpyDeviceToHost));
-                CHECK_TRUE(b0 == b1 && h0 == h1 && f0 == f1 && p0 == p1, tag + " 2D tiled dequant (4 dtypes) mismatch");
+                TEST_HIP_OK(hipMemcpy(&sc0, dsc0.p, 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(&sc1, dsc1.p, 4, hipMemcpyDeviceToHost));
+                CHECK_TRUE(b0 == b1 && h0 == h1 && f0 == f1 && p0 == p1 && sc0 == sc1 && sc1 == (1.0f / 32.0f),
+                           tag + " 2D tiled dequant (4 dtypes + inv_scale) mismatch");
             }
 
             // Fused FP16 prefill (T=66, N=512) 0-ULP parity for all 8 types
@@ -9674,7 +9778,161 @@ void test_hip_lossless_p2_gates() {
             }
         }
 
-        // 4d. Invalid shape / unaligned pointer guards across all RP_T16_* entrypoints
+        // 4d. B1 Partial-Repack Reduction-Order Preservation (DP4A QKVg/SwiGLU + WMMA Q+Gate one-sided eviction + N>6656 row-parallel DP4A)
+        {
+            // (i) DP4A QKVg mixed 23/61/23 and 23/23/61 at K=6656, N=512: non-repacked operands MUST match 23/23/23 0-ULP!
+            constexpr int N = 512;
+            auto hq = make_sb_weights(23, N, K, 0xB1001u);
+            auto hkv = make_sb_weights(23, N, K, 0xB1002u);
+            auto hg = make_sb_weights(23, N, K, 0xB1003u);
+            const size_t tb = glimmer_t16_bytes(61, K, N);
+            ScopedHipPtr dwq, dwkv, dwg, dtq, dtkv, dtg;
+            ScopedHipPtr dq_ref, dkv_ref, dg_ref, dq_t, dkv_t, dg_t, dq_m, dkv_m, dg_m;
+            CHECK_TRUE(dwq.alloc(hq.size()) && dwkv.alloc(hkv.size()) && dwg.alloc(hg.size()) &&
+                       dtq.alloc(tb) && dtkv.alloc(tb) && dtg.alloc(tb) &&
+                       dq_ref.alloc(3 * N * 4) && dkv_ref.alloc(3 * N * 4) && dg_ref.alloc(3 * N * 4) &&
+                       dq_t.alloc(3 * N * 4) && dkv_t.alloc(3 * N * 4) && dg_t.alloc(3 * N * 4) &&
+                       dq_m.alloc(3 * N * 4) && dkv_m.alloc(3 * N * 4) && dg_m.alloc(3 * N * 4), "p2 b1 qkvg alloc");
+            TEST_HIP_OK(hipMemcpyAsync(dwq.p, hq.data(), hq.size(), hipMemcpyHostToDevice, stream));
+            TEST_HIP_OK(hipMemcpyAsync(dwkv.p, hkv.data(), hkv.size(), hipMemcpyHostToDevice, stream));
+            TEST_HIP_OK(hipMemcpyAsync(dwg.p, hg.data(), hg.size(), hipMemcpyHostToDevice, stream));
+            CHECK_TRUE(glimmer_repack_t16_gpu(23, dwq.p, 61, dtq.p, K, N, stream) &&
+                       glimmer_repack_t16_gpu(23, dwkv.p, 61, dtkv.p, K, N, stream) &&
+                       glimmer_repack_t16_gpu(23, dwg.p, 61, dtg.p, K, N, stream), "p2 b1 qkvg repack");
+            for (int T : {1, 3}) {
+                CHECK_TRUE(glimmer_gemv_qkvg_q8_1(23, dwq.p, N, dq_ref.as<float>(), 23, dwkv.p, N, dkv_ref.as<float>(),
+                                                  23, dwg.p, N, dg_ref.as<float>(), d_xq.p, K, T, stream), "p2 b1 qkvg 23/23/23");
+                CHECK_TRUE(glimmer_gemv_qkvg_q8_1(61, dtq.p, N, dq_t.as<float>(), 61, dtkv.p, N, dkv_t.as<float>(),
+                                                  61, dtg.p, N, dg_t.as<float>(), d_xq.p, K, T, stream), "p2 b1 qkvg 61/61/61");
+                CHECK_TRUE(glimmer_gemv_qkvg_q8_1(23, dwq.p, N, dq_m.as<float>(), 61, dtkv.p, N, dkv_m.as<float>(),
+                                                  23, dwg.p, N, dg_m.as<float>(), d_xq.p, K, T, stream), "p2 b1 qkvg 23/61/23");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                std::vector<float> qr(T * N), kvr(T * N), gr(T * N), qt(T * N), kvt(T * N), gt(T * N), qm(T * N), kvm(T * N), gm(T * N);
+                TEST_HIP_OK(hipMemcpy(qr.data(), dq_ref.p, qr.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(kvr.data(), dkv_ref.p, kvr.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(gr.data(), dg_ref.p, gr.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(qt.data(), dq_t.p, qt.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(kvt.data(), dkv_t.p, kvt.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(gt.data(), dg_t.p, gt.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(qm.data(), dq_m.p, qm.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(kvm.data(), dkv_m.p, kvm.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(gm.data(), dg_m.p, gm.size() * 4, hipMemcpyDeviceToHost));
+                assert_finite_and_exact(qr, qm, "p2 b1 QKVg 23/61/23 Q 0-ULP");
+                assert_finite_and_exact(kvt, kvm, "p2 b1 QKVg 23/61/23 KV 0-ULP");
+                assert_finite_and_exact(gr, gm, "p2 b1 QKVg 23/61/23 G 0-ULP");
+
+                CHECK_TRUE(glimmer_gemv_qkvg_q8_1(23, dwq.p, N, dq_m.as<float>(), 23, dwkv.p, N, dkv_m.as<float>(),
+                                                  61, dtg.p, N, dg_m.as<float>(), d_xq.p, K, T, stream), "p2 b1 qkvg 23/23/61");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                TEST_HIP_OK(hipMemcpy(qm.data(), dq_m.p, qm.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(kvm.data(), dkv_m.p, kvm.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(gm.data(), dg_m.p, gm.size() * 4, hipMemcpyDeviceToHost));
+                assert_finite_and_exact(qr, qm, "p2 b1 QKVg 23/23/61 Q 0-ULP");
+                assert_finite_and_exact(kvr, kvm, "p2 b1 QKVg 23/23/61 KV 4-wave 0-ULP");
+                assert_finite_and_exact(gt, gm, "p2 b1 QKVg 23/23/61 G 0-ULP");
+
+                // (ii) DP4A SwiGLU & SwiGLU->Q8_1 mixed 23/61 and 61/23: preserves unsplit 1-wave on 23 and 1-wave on 61!
+                const size_t q8_b = static_cast<size_t>(T) * static_cast<size_t>(N / 32) * 36u;
+                ScopedHipPtr dsw_r, dsw_m, dq_m0, dq_m1;
+                CHECK_TRUE(dsw_r.alloc(T * N * 4) && dsw_m.alloc(T * N * 4) && dq_m0.alloc(q8_b) && dq_m1.alloc(q8_b), "p2 b1 sw alloc");
+                CHECK_TRUE(glimmer_gemv_ffn_swiglu_q8_1(23, dwq.p, 23, dwg.p, d_xq.p, dsw_r.as<float>(), K, N, T, stream) &&
+                           glimmer_gemv_ffn_swiglu_q8_1(23, dwq.p, 61, dtg.p, d_xq.p, dsw_m.as<float>(), K, N, T, stream), "p2 b1 sw 23/61");
+                glimmer_quantize_q8_1(dsw_m.as<float>(), dq_m0.p, N, T, stream);
+                CHECK_TRUE(glimmer_gemv_ffn_swiglu_to_q8_1(23, dwq.p, 61, dtg.p, d_xq.p, d_y1.as<float>(), dq_m1.p, K, N, T, stream), "p2 b1 swq 23/61");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                std::vector<float> swr(T * N), swm(T * N);
+                std::vector<uint8_t> hq_a(q8_b), hq_b(q8_b);
+                TEST_HIP_OK(hipMemcpy(swr.data(), dsw_r.p, swr.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(swm.data(), dsw_m.p, swm.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(hq_a.data(), dq_m0.p, q8_b, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(hq_b.data(), dq_m1.p, q8_b, hipMemcpyDeviceToHost));
+                assert_finite_and_exact(swr, swm, "p2 b1 SwiGLU 23/61 vs 23/23 0-ULP");
+                CHECK_TRUE(hq_a == hq_b, "p2 b1 SwiGLU->Q8_1 23/61 bytes mismatch");
+
+                CHECK_TRUE(glimmer_gemv_ffn_swiglu_q8_1(61, dtq.p, 23, dwg.p, d_xq.p, dsw_m.as<float>(), K, N, T, stream), "p2 b1 sw 61/23");
+                glimmer_quantize_q8_1(dsw_m.as<float>(), dq_m0.p, N, T, stream);
+                CHECK_TRUE(glimmer_gemv_ffn_swiglu_to_q8_1(61, dtq.p, 23, dwg.p, d_xq.p, d_y1.as<float>(), dq_m1.p, K, N, T, stream), "p2 b1 swq 61/23");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                TEST_HIP_OK(hipMemcpy(swm.data(), dsw_m.p, swm.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(hq_a.data(), dq_m0.p, q8_b, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(hq_b.data(), dq_m1.p, q8_b, hipMemcpyDeviceToHost));
+                assert_finite_and_exact(swr, swm, "p2 b1 SwiGLU 61/23 vs 23/23 0-ULP");
+                CHECK_TRUE(hq_a == hq_b, "p2 b1 SwiGLU->Q8_1 61/23 bytes mismatch");
+            }
+
+            // (iii) Large-N DP4A path (N=8192 > 6656 -> 0-ULP bit-exact vs HEAD gemv, SwiGLU, and pair_grid!)
+            {
+                constexpr int N_big = 8192, K_big = 1024;
+                auto hbig = make_sb_weights(52, N_big, K_big, 0xB2001u);
+                auto hbig2 = make_sb_weights(52, N_big, K_big, 0xB2002u);
+                const size_t tb_big = glimmer_t16_bytes(56, K_big, N_big);
+                ScopedHipPtr dwb0, dwb1, dtb0, dtb1, dy_r, dy_t;
+                CHECK_TRUE(dwb0.alloc(hbig.size()) && dwb1.alloc(hbig2.size()) &&
+                           dtb0.alloc(tb_big) && dtb1.alloc(tb_big) &&
+                           dy_r.alloc(N_big * 4) && dy_t.alloc(N_big * 4), "p2 b3 bigN alloc");
+                TEST_HIP_OK(hipMemcpyAsync(dwb0.p, hbig.data(), hbig.size(), hipMemcpyHostToDevice, stream));
+                TEST_HIP_OK(hipMemcpyAsync(dwb1.p, hbig2.data(), hbig2.size(), hipMemcpyHostToDevice, stream));
+                CHECK_TRUE(glimmer_repack_t16_gpu(52, dwb0.p, 56, dtb0.p, K_big, N_big, stream) &&
+                           glimmer_repack_t16_gpu(52, dwb1.p, 56, dtb1.p, K_big, N_big, stream), "p2 b3 bigN repack");
+                CHECK_TRUE(glimmer_gemv_q8_1(52, dwb0.p, d_xq.p, dy_r.as<float>(), K_big, N_big, 1, stream) &&
+                           glimmer_gemv_q8_1(56, dtb0.p, d_xq.p, dy_t.as<float>(), K_big, N_big, 1, stream), "p2 b3 bigN gemv");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                std::vector<float> yr(N_big), yt(N_big);
+                TEST_HIP_OK(hipMemcpy(yr.data(), dy_r.p, N_big * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(yt.data(), dy_t.p, N_big * 4, hipMemcpyDeviceToHost));
+                assert_finite_and_exact(yr, yt, "p2 b3 N=8192 coalesced gemv 0-ULP");
+                CHECK_TRUE(glimmer_gemv_ffn_swiglu_q8_1(52, dwb0.p, 52, dwb1.p, d_xq.p, dy_r.as<float>(), K_big, N_big, 1, stream) &&
+                           glimmer_gemv_ffn_swiglu_q8_1(56, dtb0.p, 56, dtb1.p, d_xq.p, dy_t.as<float>(), K_big, N_big, 1, stream), "p2 b3 bigN sw");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                TEST_HIP_OK(hipMemcpy(yr.data(), dy_r.p, N_big * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(yt.data(), dy_t.p, N_big * 4, hipMemcpyDeviceToHost));
+                assert_finite_and_exact(yr, yt, "p2 b3 N=8192 coalesced SwiGLU 0-ULP");
+                // Also verify 1-launch pair_exact (N > 2048) matches standalone gemv 0-ULP!
+                ScopedHipPtr dy_p0, dy_p1;
+                CHECK_TRUE(dy_p0.alloc(N_big * 4) && dy_p1.alloc(N_big * 4), "p2 b3 bigN pair alloc");
+                CHECK_TRUE(glimmer_gemv_q8_1(56, dtb0.p, d_xq.p, dy_r.as<float>(), K_big, N_big, 1, stream) &&
+                           glimmer_gemv_q8_1(56, dtb1.p, d_xq.p, dy_t.as<float>(), K_big, N_big, 1, stream) &&
+                           glimmer_gemv_pair_q8_1(56, dtb0.p, dtb1.p, d_xq.p, dy_p0.as<float>(), dy_p1.as<float>(), K_big, N_big, N_big, 1, stream), "p2 b3 bigN pair");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                std::vector<float> yp0(N_big), yp1(N_big);
+                TEST_HIP_OK(hipMemcpy(yr.data(), dy_r.p, N_big * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(yt.data(), dy_t.p, N_big * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(yp0.data(), dy_p0.p, N_big * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(yp1.data(), dy_p1.p, N_big * 4, hipMemcpyDeviceToHost));
+                assert_finite_and_exact(yr, yp0, "p2 b3 N=8192 pair_exact Y0 0-ULP");
+                assert_finite_and_exact(yt, yp1, "p2 b3 N=8192 pair_exact Y1 0-ULP");
+            }
+
+            // (iv) WMMA one-sided Q+Gate eviction parity: standalone unsplit (21,56)/(56,21) matches homo pair_grid (21,21)/(56,56) 0-ULP!
+            {
+                constexpr int N_qg = 1024, T_qg = 16;
+                auto ha = make_sb_weights(21, N_qg, K, 0xB3001u);
+                auto hb = make_sb_weights(21, N_qg, K, 0xB3002u);
+                const size_t tb_qg = glimmer_t16_bytes(56, K, N_qg);
+                ScopedHipPtr dwa, dwb, dta, dtb, dya0, dyb0, dya1, dyb1;
+                CHECK_TRUE(dwa.alloc(ha.size()) && dwb.alloc(hb.size()) &&
+                           dta.alloc(tb_qg) && dtb.alloc(tb_qg) &&
+                           dya0.alloc(T_qg * N_qg * 4) && dyb0.alloc(T_qg * N_qg * 4) &&
+                           dya1.alloc(T_qg * N_qg * 4) && dyb1.alloc(T_qg * N_qg * 4), "p2 b1 wmma qg alloc");
+                TEST_HIP_OK(hipMemcpyAsync(dwa.p, ha.data(), ha.size(), hipMemcpyHostToDevice, stream));
+                TEST_HIP_OK(hipMemcpyAsync(dwb.p, hb.data(), hb.size(), hipMemcpyHostToDevice, stream));
+                CHECK_TRUE(glimmer_repack_t16_gpu(21, dwa.p, 56, dta.p, K, N_qg, stream) &&
+                           glimmer_repack_t16_gpu(21, dwb.p, 56, dtb.p, K, N_qg, stream), "p2 b1 wmma qg repack");
+                CHECK_TRUE(hip_wmma::dispatch_pair_grid_int8(21, dwa.p, dya0.as<float>(), N_qg, 21, dwb.p, dyb0.as<float>(), N_qg, d_xq.p, K, T_qg, stream, d_sk.as<float>(), sk_f), "p2 b1 pg 21/21");
+                CHECK_TRUE(hip_wmma::dispatch_int8(21, dwa.p, d_xq.p, dya1.as<float>(), K, N_qg, T_qg, stream, nullptr, 0u) &&
+                           hip_wmma::dispatch_int8(56, dtb.p, d_xq.p, dyb1.as<float>(), K, N_qg, T_qg, stream, nullptr, 0u), "p2 b1 unsplit 21/56");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                std::vector<float> ya0(T_qg * N_qg), ya1(T_qg * N_qg), yb0(T_qg * N_qg), yb1(T_qg * N_qg);
+                TEST_HIP_OK(hipMemcpy(ya0.data(), dya0.p, ya0.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(ya1.data(), dya1.p, ya1.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(yb0.data(), dyb0.p, yb0.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(yb1.data(), dyb1.p, yb1.size() * 4, hipMemcpyDeviceToHost));
+                assert_finite_and_exact(ya0, ya1, "p2 b1 WMMA one-sided eviction (21,56) Q 0-ULP");
+                assert_finite_and_exact(yb0, yb1, "p2 b1 WMMA one-sided eviction (21,56) G 0-ULP");
+            }
+        }
+
+        // 4e. Invalid shape / unaligned pointer guards across all RP_T16_* entrypoints
         {
             ScopedHipPtr d_dummy;
             CHECK_TRUE(d_dummy.alloc(65536), "p2 guard alloc");
@@ -9697,7 +9955,7 @@ void test_hip_lossless_p2_gates() {
         }
     }
 
-    std::printf("[PASS] test_hip_lossless_p2_gates (0-spill x74 + 7x 1-pass IQ repack + all 8 RP_T16_* WMMA/SiLU/GateUp/PairGrid/TripleGrid/DP4A/2D-dequant/fused-f16-pf/guards 0-ULP)\n");
+    std::printf("[PASS] test_hip_lossless_p2_gates (0-spill x%d + 7x 1-pass IQ repack + all 8 RP_T16_* WMMA[T=4..48]/SiLU/GateUp/PairGrid/TripleGrid/DP4A-coalesced/B1-mixed/2D-dequant+scale/fused-f16-pf/guards)\n", n_spill_checks);
 }
 
 } // namespace

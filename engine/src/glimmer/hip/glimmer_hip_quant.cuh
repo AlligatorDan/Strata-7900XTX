@@ -94,6 +94,21 @@ inline constexpr bool glimmer_is_tile_repack_qtype(int qt) noexcept {
     return qt >= kQtRpT16Q2 && qt <= kQtRpT16Iq4xs;
 }
 
+inline constexpr int glimmer_canonical_logical_qtype(int qtype) noexcept {
+    switch (qtype) {
+        case 19: case 29: case kQtRpQ2:         case kQtRpT16Q2:     return kQtRpQ2;
+        case 16: case 17: case 22: case kQtRpQ3: case kQtRpT16Q3:    return kQtRpQ3;
+        case 21: case kQtRpQ4Iq3s:              case kQtRpT16Iq3s:   return kQtRpQ4Iq3s;
+        case 18: case kQtRpQ4Iq3xxs:            case kQtRpT16Iq3xxs: return kQtRpQ4Iq3xxs;
+        case 11:                                case kQtRpT16Q3K:    return 11;
+        case 10:                                case kQtRpT16Q2K:    return 10;
+        case 12:                                case kQtRpT16Q4K:    return 12;
+        case 23:                                case kQtRpT16Iq4xs:  return 23;
+        case 8:                                 case kQtRpQ8T16:     return 8;
+        default:                                return qtype;
+    }
+}
+
 inline int glimmer_repack_target_qtype(int src_qtype) noexcept {
     switch (src_qtype) {
         case 19: case 29: return kQtRpQ2;

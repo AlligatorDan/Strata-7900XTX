@@ -1094,6 +1094,8 @@ struct GlimmerEngine::Impl {
         int priority = 0;
     };
     std::vector<RepackEntry> repacked_entries;
+    int test_evict_repack_mib = 0;
+    bool test_evict_repack_done = false;
     int64_t target_swa_oldest = 0;
     int64_t draft_kv_oldest = 0;
     int64_t draft_kv_valid_from = 0;
@@ -1770,6 +1772,9 @@ struct GlimmerEngine::Impl {
         if (const char* e = std::getenv("GLIMMER_TILE_REPACK"); e && *e) {
             tile_repack_enabled = (std::atoi(e) != 0);
         }
+        if (const char* e = std::getenv("GLIMMER_TEST_EVICT_REPACK_MIB"); e && *e) {
+            test_evict_repack_mib = std::max(0, std::atoi(e));
+        }
         spec_trace_path = opts.spec_trace_path;
         if (spec_trace_path.empty()) {
             if (const char* e = std::getenv("GLIMMER_DUMP_SPEC_TRACE"); e && *e) {
@@ -1939,6 +1944,16 @@ struct GlimmerEngine::Impl {
         size_t direct_repack_delta_total = 0;
         int direct_tile_count = 0;
         int64_t direct_tile_delta_signed = 0;
+        struct DirectRepackRec {
+            void* d_ptr = nullptr;
+            std::string name;
+            int device = 0;
+            int orig_qtype = 0;
+            int repacked_qtype = 0;
+            size_t orig_bytes = 0;
+            size_t repacked_bytes = 0;
+        };
+        std::vector<DirectRepackRec> direct_repack_recs;
         const double direct_repack_t0 = now_sec();
         struct DirectStageCleanup {
             void** ptrs;
@@ -2024,6 +2039,10 @@ struct GlimmerEngine::Impl {
                                 direct_repack_budget = (direct_repack_budget >= delta_b) ? (direct_repack_budget - delta_b) : 0u;
                                 direct_tile_delta_signed += static_cast<int64_t>(new_b) - static_cast<int64_t>(raw_bytes);
                                 ++direct_tile_count;
+                                if (new_b > raw_bytes) {
+                                    direct_repack_recs.push_back(DirectRepackRec{
+                                        dst_ptr, name, dev, src_qt, dst_t16, raw_bytes, new_b});
+                                }
                                 out_d_ptr = dst_ptr;
                                 out_qt = dst_t16;
                                 out_bytes = new_b;
@@ -2058,6 +2077,10 @@ struct GlimmerEngine::Impl {
                 direct_repack_budget = (direct_repack_budget >= delta_b) ? (direct_repack_budget - delta_b) : 0u;
                 direct_repack_delta_total += delta_b;
                 ++direct_repack_count;
+                if (new_b > raw_bytes) {
+                    direct_repack_recs.push_back(DirectRepackRec{
+                        dst_ptr, name, dev, src_qt, dst_qt, raw_bytes, new_b});
+                }
                 out_d_ptr = dst_ptr;
                 out_qt = dst_qt;
                 out_bytes = new_b;
@@ -2066,6 +2089,52 @@ struct GlimmerEngine::Impl {
         }
 
         model.load(opts.target_gguf, opts.draft_gguf, opts.gpus, split_override, load_opts);
+        target_gguf_path = opts.target_gguf;
+        // Register positive-growth direct-loaded target repacks in repacked_entries so elastic KV / WDDM
+        // eviction can reclaim their expansion cleanly (excludes draft, output/embd, stacked wkv, and <=0-delta mats).
+        size_t direct_evictable_bytes = 0u;
+        int direct_evictable_count = 0;
+        if (!direct_repack_recs.empty()) {
+            std::unordered_map<const void*, size_t> rec_by_ptr;
+            rec_by_ptr.reserve(direct_repack_recs.size() * 2u);
+            for (size_t i = 0; i < direct_repack_recs.size(); ++i) {
+                rec_by_ptr[direct_repack_recs[i].d_ptr] = i;
+            }
+            auto reg_direct = [&](GpuMatrix& m, int cat_prio) {
+                if (!m.d_ptr || !m.owns_mem) return;
+                const auto it = rec_by_ptr.find(m.d_ptr);
+                if (it == rec_by_ptr.end()) return;
+                const auto& r = direct_repack_recs[it->second];
+                if (m.device != r.device || m.qtype != r.repacked_qtype ||
+                    m.bytes != r.repacked_bytes || r.repacked_bytes <= r.orig_bytes) {
+                    return;
+                }
+                repacked_entries.push_back(RepackEntry{
+                    &m, r.name, r.device, r.orig_qtype, r.repacked_qtype,
+                    r.orig_bytes, r.repacked_bytes, cat_prio + iq_repack_qtype_prio(r.orig_qtype)});
+                direct_evictable_bytes += (r.repacked_bytes - r.orig_bytes);
+                ++direct_evictable_count;
+            };
+            for (int l = 0; l < model.cfg.n_layers; ++l) {
+                auto& lw = model.layers[static_cast<size_t>(l)];
+                if (!lw.host_ffn.active()) {
+                    reg_direct(lw.wffn_gate, 1000);
+                    reg_direct(lw.wffn_up,   1000);
+                    reg_direct(lw.wffn_down, 1000);
+                }
+                reg_direct(lw.wq,    200);
+                reg_direct(lw.wgate, 200);
+                reg_direct(lw.wo,    200);
+                if (!lw.wkv.d_ptr) {
+                    reg_direct(lw.wk, 200);
+                    reg_direct(lw.wv, 200);
+                }
+            }
+            std::stable_sort(repacked_entries.begin(), repacked_entries.end(),
+                             [](const RepackEntry& a, const RepackEntry& b) {
+                                 return a.priority > b.priority;
+                             });
+        }
         // Free the single reusable staging buffer immediately so KV pool sees full free VRAM.
         for (int d = 0; d < 2; ++d) {
             if (d_direct_stage[d]) {
@@ -2081,17 +2150,21 @@ struct GlimmerEngine::Impl {
             (void)cudaMemGetInfo(&f_now, &t_now);
             if (direct_tile_count > 0) {
                 std::fprintf(stderr,
-                             "[glimmer] direct_tile_repack: repacked=%d mats (%+.2fGiB vs raw, %.3fs, 0 hipFree churn, free=%.2fGiB)\n",
+                             "[glimmer] direct_tile_repack: repacked=%d mats (%+.2fGiB vs raw, evictable=%d/%.2fGiB, %.3fs, 0 hipFree churn, free=%.2fGiB)\n",
                              direct_tile_count,
                              static_cast<double>(direct_tile_delta_signed) / (1024.0 * 1024.0 * 1024.0),
+                             direct_evictable_count,
+                             static_cast<double>(direct_evictable_bytes) / (1024.0 * 1024.0 * 1024.0),
                              now_sec() - direct_repack_t0,
                              static_cast<double>(f_now) / (1024.0 * 1024.0 * 1024.0));
             }
             if (direct_repack_count > 0) {
                 std::fprintf(stderr,
-                             "[glimmer] direct_iq_repack: repacked=%d mats (+%.2fGiB, %.3fs, 0 hipFree churn, free=%.2fGiB)\n",
+                             "[glimmer] direct_iq_repack: repacked=%d mats (+%.2fGiB, evictable=%d/%.2fGiB, %.3fs, 0 hipFree churn, free=%.2fGiB)\n",
                              direct_repack_count,
                              static_cast<double>(direct_repack_delta_total) / (1024.0 * 1024.0 * 1024.0),
+                             direct_evictable_count,
+                             static_cast<double>(direct_evictable_bytes) / (1024.0 * 1024.0 * 1024.0),
                              now_sec() - direct_repack_t0,
                              static_cast<double>(f_now) / (1024.0 * 1024.0 * 1024.0));
             }
@@ -3328,6 +3401,12 @@ struct GlimmerEngine::Impl {
             }
         }
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        if (!repacked_entries.empty()) {
+            std::stable_sort(repacked_entries.begin(), repacked_entries.end(),
+                             [](const RepackEntry& a, const RepackEntry& b) {
+                                 return a.priority > b.priority;
+                             });
+        }
         const double dt = now_sec() - t0;
         std::fprintf(stderr,
                      "[glimmer] iq_repack: repacked=%d/%zu mats (+%.2fGiB, %.3fs, free=%.2fGiB)\n",
@@ -3443,6 +3522,10 @@ struct GlimmerEngine::Impl {
             consider(lw.wq,    p + "attn_q.weight",      200, true);
             consider(lw.wgate, p + "attn_gate.weight",   200, true);
             consider(lw.wo,    p + "attn_output.weight", 200, true);
+            if (!lw.wkv.d_ptr) {
+                consider(lw.wk, p + "attn_k.weight", 200, true);
+                consider(lw.wv, p + "attn_v.weight", 200, true);
+            }
         }
         if (model.df_cfg.enabled) {
             consider(model.df_fc,         "df.fc.weight",              150, false);
@@ -3590,6 +3673,12 @@ struct GlimmerEngine::Impl {
             }
         }
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        if (!repacked_entries.empty()) {
+            std::stable_sort(repacked_entries.begin(), repacked_entries.end(),
+                             [](const RepackEntry& a, const RepackEntry& b) {
+                                 return a.priority > b.priority;
+                             });
+        }
         if (total_repacked > 0) {
             std::fprintf(stderr,
                          "[glimmer] tile_repack: repacked=%d/%zu mats (%+.2fGiB, %.3fs, free=%.2fGiB)\n",
@@ -3651,6 +3740,14 @@ struct GlimmerEngine::Impl {
             }
             (void)cudaSetDevice(dev);
             destroy_captured_graphs();
+#if defined(STRATA_USE_HIP)
+            hipMemPool_t def_pool = nullptr;
+            if (hipDeviceGetDefaultMemPool(&def_pool, dev) == hipSuccess && def_pool != nullptr) {
+                (void)hipMemPoolTrimTo(def_pool, 0);
+            } else {
+                (void)hipGetLastError();
+            }
+#endif
             rt_info.vram_bytes[dev] = model.vram_bytes[dev] + ws[dev].alloc_bytes;
             std::fprintf(stderr, "[glimmer] iq_repack: evicted %d mats on dev %d (freed %.1fMiB for KV)\n",
                          evicted, dev, static_cast<double>(freed) / (1024.0 * 1024.0));
@@ -3762,11 +3859,12 @@ struct GlimmerEngine::Impl {
     }
 
     void project(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
-                 int T, bool reuse_q8_1 = false, bool is_batched_decode = false) {
+                 int T, bool reuse_q8_1 = false, bool is_batched_decode = false,
+                 bool allow_splitk = true) {
         const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 &&
                                prof_op_cat >= 0 && prof_op_cat < 12 && prof_t_matches(T);
         if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
-        project_inner(w, mat, x_f32, y_f32, T, reuse_q8_1, is_batched_decode);
+        project_inner(w, mat, x_f32, y_f32, T, reuse_q8_1, is_batched_decode, allow_splitk);
         if (time_this) {
             cudaEventRecord(ev_op1.get(), w.stream);
             cudaEventSynchronize(ev_op1.get());
@@ -3784,7 +3882,8 @@ struct GlimmerEngine::Impl {
     }
 
     void project_inner(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
-                       int T, bool reuse_q8_1 = false, bool is_batched_decode = false) {
+                       int T, bool reuse_q8_1 = false, bool is_batched_decode = false,
+                       bool allow_splitk = true) {
         if (!reuse_q8_1) {
             w.q8_1_valid = false;
             w.x_f16_fmt = ActBufFormat::Invalid;
@@ -3887,8 +3986,10 @@ struct GlimmerEngine::Impl {
             }
             if (allow_tc16(w) &&
                 hip_wmma::dispatch_int8(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream,
-                                        w.kv_part_o, w.kv_part_o_floats,
-                                        w.splitk_counters, w.sm_count)) {
+                                        allow_splitk ? w.kv_part_o : nullptr,
+                                        allow_splitk ? w.kv_part_o_floats : 0u,
+                                        allow_splitk ? w.splitk_counters : nullptr,
+                                        w.sm_count)) {
                 maybe_apply_nvfp4_scale(w, mat, y_f32, T);
                 return;
             }
@@ -4345,8 +4446,14 @@ struct GlimmerEngine::Impl {
             prof_op_cat = -1;
             return;
         }
-        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
-        project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
+        const bool ffn_gu_would_be_unsplit =
+            !ref_f32_mode && fuse_ffn_wmma && can_fuse_dn && w.ffn_q8_1 != nullptr &&
+            T >= 4 && T <= fuse_ffn_wmma_max_t && allow_tc16(w) &&
+            hip_wmma::supports_ffn_fused_q8_1(
+                glimmer_canonical_logical_qtype(lw.wffn_gate.qtype),
+                glimmer_canonical_logical_qtype(lw.wffn_up.qtype), H, ff_dim);
+        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode, !ffn_gu_would_be_unsplit);
+        project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode, !ffn_gu_would_be_unsplit);
         if (can_fuse_dn) {
             kernels::launch_swiglu_quant_q8_1(
                 w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * ff_dim, false, w.stream);
@@ -5213,9 +5320,20 @@ struct GlimmerEngine::Impl {
                 if (qg_done) {
                     project(w, lw.wkv, w.x_norm, w.k, T, true);
                 } else {
-                    project(w, lw.wq, w.x_norm, w.q, T, reuse_in_q8);
+                    const bool qg_would_be_unsplit =
+                        !ref_f32_mode && fuse_q_gate && T >= 4 && T <= 16 && allow_tc16(w) &&
+                        lw.wq.n_in == lw.wgate.n_in &&
+                        !lw.wq.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
+                        lw.wq.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f &&
+                        (glimmer_canonical_logical_qtype(lw.wq.qtype) ==
+                             glimmer_canonical_logical_qtype(lw.wgate.qtype) ||
+                         lw.wq.n_out <= 512 || lw.wgate.n_out <= 512) &&
+                        hip_wmma::supports_pair_grid_int8(
+                            glimmer_canonical_logical_qtype(lw.wq.qtype),
+                            glimmer_canonical_logical_qtype(lw.wgate.qtype), lw.wq.n_in);
+                    project(w, lw.wq, w.x_norm, w.q, T, reuse_in_q8, false, !qg_would_be_unsplit);
                     project(w, lw.wkv, w.x_norm, w.k, T, true);
-                    project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, false, !qg_would_be_unsplit);
                 }
             } else {
                 project(w, lw.wq, w.x_norm, w.q, T, reuse_in_q8);
@@ -8738,9 +8856,20 @@ struct GlimmerEngine::Impl {
                 if (qg_done) {
                     project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
                 } else {
-                    project(w, lw.wq, w.x_norm, w.q, B, reuse_in_q8, is_batched_decode);
+                    const bool qg_would_be_unsplit =
+                        !ref_f32_mode && fuse_q_gate && B >= 4 && B <= 16 && allow_tc16(w) &&
+                        lw.wq.n_in == lw.wgate.n_in &&
+                        !lw.wq.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
+                        lw.wq.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f &&
+                        (glimmer_canonical_logical_qtype(lw.wq.qtype) ==
+                             glimmer_canonical_logical_qtype(lw.wgate.qtype) ||
+                         lw.wq.n_out <= 512 || lw.wgate.n_out <= 512) &&
+                        hip_wmma::supports_pair_grid_int8(
+                            glimmer_canonical_logical_qtype(lw.wq.qtype),
+                            glimmer_canonical_logical_qtype(lw.wgate.qtype), lw.wq.n_in);
+                    project(w, lw.wq, w.x_norm, w.q, B, reuse_in_q8, is_batched_decode, !qg_would_be_unsplit);
                     project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
-                    project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode, !qg_would_be_unsplit);
                 }
             } else {
                 project(w, lw.wq, w.x_norm, w.q, B, reuse_in_q8, is_batched_decode);
@@ -14580,6 +14709,16 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
         impl_->kv_valid_end = 0;
+    }
+    if (impl_->test_evict_repack_mib > 0 && !impl_->test_evict_repack_done) {
+        const size_t req_b = static_cast<size_t>(impl_->test_evict_repack_mib) << 20;
+        const size_t freed_b = impl_->evict_repacked_for_vram(0, req_b);
+        impl_->test_evict_repack_done = true;
+        std::fprintf(stderr,
+                     "[glimmer] test_evict_repack: requested=%dMiB freed=%.1fMiB remaining_entries=%zu\n",
+                     impl_->test_evict_repack_mib,
+                     static_cast<double>(freed_b) / (1024.0 * 1024.0),
+                     impl_->repacked_entries.size());
     }
     inv_guard.disarm();
     return generated;

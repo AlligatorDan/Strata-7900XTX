@@ -539,10 +539,13 @@ __device__ __forceinline__ int rp_q3_unpack4(uint32_t sel) {
     return static_cast<int>(__builtin_amdgcn_perm(0x00D5E7F8u, 0x002B1908u, sel));
 }
 
-// 3-instruction sign expansion & bytewise two's complement for IQ3_XXS / IQ3_S / IQ2_S.
+// Exact bytewise sign negation for non-negative int8x4 grid bytes in [0..127]
+// (zero cross-byte carry on 0x00 bytes in IQ2_XXS/IQ2_XS/IQ2_S!).
 __device__ __forceinline__ int iq_sign_negate(uint32_t grid, uint32_t s4) {
     const uint32_t t = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
-    return static_cast<int>((grid ^ (t * 0xFFu)) + t);
+    const uint32_t mask = t * 0xFFu;
+    const uint32_t neg_all = (0x80808080u - grid) ^ 0x80808080u;
+    return static_cast<int>((grid & ~mask) | (neg_all & mask));
 }
 
 // 2-instruction bytewise (x - 32) for Q6_K codes in [0..63].
