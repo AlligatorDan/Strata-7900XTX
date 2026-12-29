@@ -998,6 +998,7 @@ struct GlimmerEngine::Impl {
     double batch_prof_target_s = 0.0;
     double batch_prof_taps_s = 0.0;
     bool iq_repack_done = false;
+    bool q8_t16_repack_done = false;
 
     // Host selector pinned staging (~17 KiB D2H + ~1 KiB H2D)
     PinnedBuf<kernels::DraftCand> h_df_cands;
@@ -2542,6 +2543,10 @@ struct GlimmerEngine::Impl {
                     repack_iq_weights_on_gpu(min_ctx_kv_reserve);
                     iq_repack_done = true;
                 }
+                if (!q8_t16_repack_done) {
+                    repack_q8_t16_weights_on_gpu();
+                    q8_t16_repack_done = true;
+                }
 
                 // Size global physical page pool to fill remaining safe VRAM cleanly
                 // (strictly capped below Windows WDDM dedicated budget so VidMm never spills to system RAM).
@@ -2870,7 +2875,6 @@ struct GlimmerEngine::Impl {
             dump_attr("k_hip_wmma_q256_triple_grid_sk<Q4_K>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid_splitk<12>));
             dump_attr("k_hip_wmma_q8_0<1,1,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q8_0<1, 1, true, false>));
             dump_attr("k_hip_wmma_rp_q8_t16<1,4,SK,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<1, 4, true, false, 2>));
-            dump_attr("k_hip_wmma_rp_q8_t16<2,1,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<2, 1, false, false, 2>));
             dump_attr("k_hip_wmma_rp_q8_t16<2,2,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<2, 2, false, false, 2>));
             dump_attr("k_hip_wmma_rp_q8_t16<4,2,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<4, 2, false, false, 2>));
             dump_attr("k_hip_wmma_q256_lm_topk<IQ4_XS,1>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 1>));
@@ -2932,8 +2936,11 @@ struct GlimmerEngine::Impl {
         target_gguf_path = opts.target_gguf;
         if (!iq_repack_done) {
             repack_iq_weights_on_gpu();
-            repack_q8_t16_weights_on_gpu();
             iq_repack_done = true;
+        }
+        if (!q8_t16_repack_done) {
+            repack_q8_t16_weights_on_gpu();
+            q8_t16_repack_done = true;
         }
 
         // 10c. Pre-warm BOTH glimmer_hip_engine.cu and glimmer_hip_quant.cu HIP code objects & stream queues
