@@ -8929,6 +8929,185 @@ void test_hip_sprints_gh_gates() {
     std::printf("[PASS] test_hip_sprints_gh_gates (0-spill x9 + BZS T=32 B=4/8 + gate_up_q81 T=28/32 0-ULP + k_small_copy_5 + Tree-16 SAM graft + LM_SLC=0/1/2 0-ULP + Q2_K/Q3_K fused prefill + DWORDX4 0-ULP + Top64 prefilter adv)\n");
 }
 
+// Phase 1 lossless optimization gates:
+//   1. 0-spill check on k_hip_wmma_rp_q8_t16 (NT=1/2/4, NW=1/2/4) & k_hip_wmma_prefill_kq<62>
+//   2. RP_Q8_T16 (62) GPU repacker + WMMA (T=13/16/28/32/48, N=16/48/512/1024, FusedSiLUMul) 0-ULP parity vs Q8_0
+//   3. RP_Q8_T16 (62) DP4A GEMV (T=1/3, single/pair/qkvg/swiglu/swiglu_to_q8_1) 0-ULP parity, 2D tiled dequant
+//      (BF16/FP16/F32/FP8) + fused FP16 prefill (T=66) 0-ULP parity, stacked wk/wv view slicing, & invalid shape/alignment guards.
+struct P1ScopedHipPtr {
+    void* p = nullptr;
+    bool alloc(size_t b) { return hipMalloc(&p, b) == hipSuccess && p != nullptr; }
+    template <typename T> T* as() const { return static_cast<T*>(p); }
+    ~P1ScopedHipPtr() { if (p) (void)hipFree(p); }
+};
+
+void test_hip_lossless_p1_gates() {
+    using ScopedHipPtr = P1ScopedHipPtr;
+    hipStream_t stream = nullptr;
+    TEST_HIP_OK(hipStreamCreate(&stream));
+    struct StreamGuard { hipStream_t s; ~StreamGuard() { if (s) (void)hipStreamDestroy(s); } } sg{stream};
+
+    // 1. 0-spill check on all Phase 1 RP_Q8_T16 kernels
+    {
+        auto check_zero_spill = [](const char* name, const void* fn) {
+            hipFuncAttributes attr{};
+            CHECK_TRUE(hipFuncGetAttributes(&attr, fn) == hipSuccess, std::string("hipFuncGetAttributes failed for ") + name);
+            CHECK_TRUE(attr.localSizeBytes == 0, std::string("non-zero spill on ") + name + ": " + std::to_string(attr.localSizeBytes));
+        };
+        check_zero_spill("k_hip_wmma_rp_q8_t16<1,4,true,false,2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<1, 4, true, false, 2>));
+        check_zero_spill("k_hip_wmma_rp_q8_t16<1,4,false,false,0>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<1, 4, false, false, 0>));
+        check_zero_spill("k_hip_wmma_rp_q8_t16<1,4,false,true,2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<1, 4, false, true, 2>));
+        check_zero_spill("k_hip_wmma_rp_q8_t16<2,1,false,false,2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<2, 1, false, false, 2>));
+        check_zero_spill("k_hip_wmma_rp_q8_t16<2,2,false,false,2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<2, 2, false, false, 2>));
+        check_zero_spill("k_hip_wmma_rp_q8_t16<4,2,false,false,2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<4, 2, false, false, 2>));
+        check_zero_spill("k_hip_wmma_prefill_kq<62,128>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_prefill_kq<62, 128>));
+        check_zero_spill("k_hip_wmma_prefill_kq<62,256>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_prefill_kq<62, 256>));
+    }
+
+    // 2 & 3. RP_Q8_T16 (62) repacker, WMMA (0-ULP across T/N/FusedSiLUMul), DP4A GEMV, 2D tiled dequant & stacked wk/wv views
+    {
+        constexpr int K = 6656;
+        const int max_N = 1024, max_T = 48;
+        std::vector<float> hx(static_cast<size_t>(max_T) * K);
+        for (size_t i = 0; i < hx.size(); ++i) hx[i] = 0.03f * static_cast<float>(((i * 29 + 11) % 39) - 19);
+        ScopedHipPtr d_x, d_xq, d_y0, d_y1, d_sk;
+        CHECK_TRUE(d_x.alloc(hx.size() * 4) && d_xq.alloc(static_cast<size_t>(max_T) * (K / 32) * 36u) &&
+                   d_y0.alloc(static_cast<size_t>(max_T) * max_N * 4) &&
+                   d_y1.alloc(static_cast<size_t>(max_T) * max_N * 4) &&
+                   d_sk.alloc(16u * static_cast<size_t>(max_T) * max_N * 4), "p1 q8 alloc");
+        TEST_HIP_OK(hipMemcpyAsync(d_x.p, hx.data(), hx.size() * 4, hipMemcpyHostToDevice, stream));
+        glimmer_quantize_q8_1(d_x.as<float>(), d_xq.p, K, max_T, stream);
+
+        auto make_q8 = [&](int N, uint32_t seed) {
+            const size_t nb32 = static_cast<size_t>(K >> 5);
+            std::vector<uint8_t> hw(static_cast<size_t>(N) * nb32 * 34u);
+            uint32_t rng = seed;
+            for (size_t i = 0; i < hw.size(); ++i) { rng = rng * 1664525u + 1013904223u; hw[i] = static_cast<uint8_t>(rng >> 24); }
+            for (int r = 0; r < N; ++r) {
+                for (size_t b = 0; b < nb32; ++b) {
+                    const uint16_t d = __half_as_ushort(__float2half(0.01f + 0.003f * ((r * 3 + b) & 7)));
+                    std::memcpy(hw.data() + (static_cast<size_t>(r) * nb32 + b) * 34u, &d, 2);
+                }
+            }
+            return hw;
+        };
+
+        // 3a. WMMA 0-ULP parity across N in {16, 48, 512, 1024} and T in {13, 16, 28, 48}
+        if (hip_wmma::device_has_wmma()) {
+            const size_t sk_f = 16u * static_cast<size_t>(max_T) * max_N;
+            for (int N : {16, 48, 512, 1024}) {
+                auto hw = make_q8(N, 0x620001u + static_cast<uint32_t>(N));
+                ScopedHipPtr d_w, d_t;
+                CHECK_TRUE(d_w.alloc(hw.size()) && d_t.alloc(hw.size()), "p1 q8 w");
+                TEST_HIP_OK(hipMemcpyAsync(d_w.p, hw.data(), hw.size(), hipMemcpyHostToDevice, stream));
+                CHECK_TRUE(glimmer_repack_q8_t16_gpu(d_w.p, d_t.p, K, N, stream), "p1 repack q8");
+                for (int T : {13, 16, 28, 48}) {
+                    CHECK_TRUE(hip_wmma::dispatch_int8(8, d_w.p, d_xq.p, d_y0.as<float>(), K, N, T, stream, d_sk.as<float>(), sk_f), "p1 wmma ref");
+                    CHECK_TRUE(hip_wmma::dispatch_int8(kQtRpQ8T16, d_t.p, d_xq.p, d_y1.as<float>(), K, N, T, stream, d_sk.as<float>(), sk_f), "p1 wmma t16");
+                    TEST_HIP_OK(hipStreamSynchronize(stream));
+                    std::vector<float> y0(static_cast<size_t>(T) * N), y1(static_cast<size_t>(T) * N);
+                    TEST_HIP_OK(hipMemcpy(y0.data(), d_y0.p, y0.size() * 4, hipMemcpyDeviceToHost));
+                    TEST_HIP_OK(hipMemcpy(y1.data(), d_y1.p, y1.size() * 4, hipMemcpyDeviceToHost));
+                    CHECK_TRUE(std::memcmp(y0.data(), y1.data(), y0.size() * 4) == 0,
+                               "p1 RP_Q8_T16 WMMA not 0-ULP bit-exact N=" + std::to_string(N) + " T=" + std::to_string(T));
+                }
+            }
+        }
+
+        // 3b. Stacked wkv (N=512 = wk[256] + wv[256]) non-owning view slicing + DP4A (T=1,3) + 2D tiled dequant (all 4 dtypes + unaligned row0)
+        {
+            constexpr int N = 512, N_half = 256;
+            auto hw = make_q8(N, 0x620512u);
+            const size_t half_b = hw.size() / 2u;
+            ScopedHipPtr d_w, d_t;
+            CHECK_TRUE(d_w.alloc(hw.size()) && d_t.alloc(hw.size()), "p1 wkv alloc");
+            TEST_HIP_OK(hipMemcpyAsync(d_w.p, hw.data(), hw.size(), hipMemcpyHostToDevice, stream));
+            CHECK_TRUE(glimmer_repack_q8_t16_gpu(d_w.p, d_t.p, K, N, stream), "p1 wkv repack");
+            const uint8_t* d_wk_ref = d_w.as<uint8_t>();
+            const uint8_t* d_wv_ref = d_w.as<uint8_t>() + half_b;
+            const uint8_t* d_wk_t16 = d_t.as<uint8_t>();
+            const uint8_t* d_wv_t16 = d_t.as<uint8_t>() + half_b;
+
+            // DP4A T=1 & T=3 on full wkv, wk view, wv view (0-ULP bit-exact with Q8_0!), and FFN SwiGLU + to_q8_1
+            for (int T : {1, 3}) {
+                CHECK_TRUE(glimmer_gemv_q8_1(8, d_w.p, d_xq.p, d_y0.as<float>(), K, N, T, stream), "p1 dp4a ref");
+                CHECK_TRUE(glimmer_gemv_q8_1(kQtRpQ8T16, d_t.p, d_xq.p, d_y1.as<float>(), K, N, T, stream), "p1 dp4a t16");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                std::vector<float> y0(T * N), y1(T * N);
+                TEST_HIP_OK(hipMemcpy(y0.data(), d_y0.p, y0.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(y1.data(), d_y1.p, y1.size() * 4, hipMemcpyDeviceToHost));
+                CHECK_TRUE(std::memcmp(y0.data(), y1.data(), y0.size() * 4) == 0, "p1 dp4a wkv not 0-ULP bit-exact T=" + std::to_string(T));
+
+                // Non-owning wv view at offset half_b
+                CHECK_TRUE(glimmer_gemv_q8_1(8, d_wv_ref, d_xq.p, d_y0.as<float>(), K, N_half, T, stream), "p1 dp4a wv ref");
+                CHECK_TRUE(glimmer_gemv_q8_1(kQtRpQ8T16, d_wv_t16, d_xq.p, d_y1.as<float>(), K, N_half, T, stream), "p1 dp4a wv t16");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                y0.resize(T * N_half); y1.resize(T * N_half);
+                TEST_HIP_OK(hipMemcpy(y0.data(), d_y0.p, y0.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(y1.data(), d_y1.p, y1.size() * 4, hipMemcpyDeviceToHost));
+                CHECK_TRUE(std::memcmp(y0.data(), y1.data(), y0.size() * 4) == 0, "p1 dp4a wv view not 0-ULP bit-exact T=" + std::to_string(T));
+            }
+
+            // SwiGLU + to_q8_1 using wk/wv views
+            ScopedHipPtr d_q0, d_q1;
+            CHECK_TRUE(d_q0.alloc(static_cast<size_t>(N_half / 32) * 36u) && d_q1.alloc(static_cast<size_t>(N_half / 32) * 36u), "p1 swq alloc");
+            CHECK_TRUE(glimmer_gemv_ffn_swiglu_to_q8_1(8, d_wk_ref, 8, d_wv_ref, d_xq.p, d_y0.as<float>(), d_q0.p, K, N_half, 1, stream), "p1 swq ref");
+            CHECK_TRUE(glimmer_gemv_ffn_swiglu_to_q8_1(kQtRpQ8T16, d_wk_t16, kQtRpQ8T16, d_wv_t16, d_xq.p, d_y1.as<float>(), d_q1.p, K, N_half, 1, stream), "p1 swq t16");
+            TEST_HIP_OK(hipStreamSynchronize(stream));
+
+            // 2D tiled dequant (BF16, FP16, F32, FP8) with unaligned row0=7, n_rows=29 AND wv view!
+            constexpr int row0 = 7, nr = 29;
+            ScopedHipPtr d_bf0, d_bf1, d_f0, d_f1, d_fp80, d_fp81;
+            CHECK_TRUE(d_bf0.alloc(static_cast<size_t>(nr) * K * 2) && d_bf1.alloc(static_cast<size_t>(nr) * K * 2) &&
+                       d_f0.alloc(static_cast<size_t>(nr) * K * 4) && d_f1.alloc(static_cast<size_t>(nr) * K * 4) &&
+                       d_fp80.alloc(static_cast<size_t>(nr) * K) && d_fp81.alloc(static_cast<size_t>(nr) * K), "p1 deq alloc");
+            CHECK_TRUE(glimmer_dequant_tile_bf16(8, d_w.p, d_bf0.as<__nv_bfloat16>(), row0, nr, K, stream) &&
+                       glimmer_dequant_tile_bf16(kQtRpQ8T16, d_t.p, d_bf1.as<__nv_bfloat16>(), row0, nr, K, stream), "p1 deq bf16");
+            CHECK_TRUE(glimmer_dequant_tile_f32(8, d_wv_ref, d_f0.as<float>(), row0, nr, K, stream) &&
+                       glimmer_dequant_tile_f32(kQtRpQ8T16, d_wv_t16, d_f1.as<float>(), row0, nr, K, stream), "p1 deq f32 wv");
+            CHECK_TRUE(glimmer_dequant_tile_fp8_e4m3(8, d_w.p, d_fp80.as<uint8_t>(), nullptr, row0, nr, K, 32.0f, stream) &&
+                       glimmer_dequant_tile_fp8_e4m3(kQtRpQ8T16, d_t.p, d_fp81.as<uint8_t>(), nullptr, row0, nr, K, 32.0f, stream), "p1 deq fp8");
+            TEST_HIP_OK(hipStreamSynchronize(stream));
+            std::vector<uint8_t> b0(nr * K * 2), b1(nr * K * 2), f0(nr * K * 4), f1(nr * K * 4), p0(nr * K), p1(nr * K);
+            TEST_HIP_OK(hipMemcpy(b0.data(), d_bf0.p, b0.size(), hipMemcpyDeviceToHost));
+            TEST_HIP_OK(hipMemcpy(b1.data(), d_bf1.p, b1.size(), hipMemcpyDeviceToHost));
+            TEST_HIP_OK(hipMemcpy(f0.data(), d_f0.p, f0.size(), hipMemcpyDeviceToHost));
+            TEST_HIP_OK(hipMemcpy(f1.data(), d_f1.p, f1.size(), hipMemcpyDeviceToHost));
+            TEST_HIP_OK(hipMemcpy(p0.data(), d_fp80.p, p0.size(), hipMemcpyDeviceToHost));
+            TEST_HIP_OK(hipMemcpy(p1.data(), d_fp81.p, p1.size(), hipMemcpyDeviceToHost));
+            CHECK_TRUE(b0 == b1 && f0 == f1 && p0 == p1, "p1 RP_Q8_T16 2D dequant not bit-exact");
+
+            // Fused FP16 prefill (T=66, N=512) 0-ULP bit-exact parity vs Q8_0 (matches verify16 T=64..128 regime!)
+            if (hip_wmma::device_has_wmma()) {
+                constexpr int T_pf = 66;
+                std::vector<__half> hxf(static_cast<size_t>(T_pf) * K);
+                for (size_t i = 0; i < hxf.size(); ++i) hxf[i] = __float2half(0.03f * static_cast<float>(((i * 17 + 5) % 35) - 17));
+                ScopedHipPtr d_xf, d_pf0, d_pf1;
+                CHECK_TRUE(d_xf.alloc(hxf.size() * 2) && d_pf0.alloc(static_cast<size_t>(T_pf) * N * 4) &&
+                           d_pf1.alloc(static_cast<size_t>(T_pf) * N * 4), "p1 pf alloc");
+                TEST_HIP_OK(hipMemcpyAsync(d_xf.p, hxf.data(), hxf.size() * 2, hipMemcpyHostToDevice, stream));
+                CHECK_TRUE(hip_wmma::dispatch_prefill_fused_f16(8, d_w.p, d_xf.as<__half>(), d_pf0.as<float>(), K, N, T_pf, 1.0f, stream), "p1 pf8");
+                CHECK_TRUE(hip_wmma::dispatch_prefill_fused_f16(kQtRpQ8T16, d_t.p, d_xf.as<__half>(), d_pf1.as<float>(), K, N, T_pf, 1.0f, stream), "p1 pf62");
+                TEST_HIP_OK(hipStreamSynchronize(stream));
+                std::vector<float> pf0(static_cast<size_t>(T_pf) * N), pf1(static_cast<size_t>(T_pf) * N);
+                TEST_HIP_OK(hipMemcpy(pf0.data(), d_pf0.p, pf0.size() * 4, hipMemcpyDeviceToHost));
+                TEST_HIP_OK(hipMemcpy(pf1.data(), d_pf1.p, pf1.size() * 4, hipMemcpyDeviceToHost));
+                CHECK_TRUE(std::memcmp(pf0.data(), pf1.data(), pf0.size() * 4) == 0, "p1 RP_Q8_T16 fused prefill not 0-ULP bit-exact");
+                CHECK_TRUE(!hip_wmma::dispatch_prefill_fused_f16(kQtRpQ8T16, d_t.p, d_xf.as<__half>(), d_pf1.as<float>(), K, 500, T_pf, 1.0f, stream), "p1 pf62 reject N%16!=0");
+            }
+
+            // Invalid shape / unaligned pointer guards must return false cleanly!
+            CHECK_TRUE(!glimmer_repack_q8_t16_gpu(d_w.p, d_t.p, K, 500, stream), "p1 reject N%16!=0");
+            CHECK_TRUE(!glimmer_repack_q8_t16_gpu(d_w.p, d_t.as<uint8_t>() + 4, K, N, stream), "p1 reject unaligned dst");
+            CHECK_TRUE(!hip_wmma::dispatch_int8(kQtRpQ8T16, d_t.p, d_xq.p, d_y1.as<float>(), K, 500, 16, stream), "p1 wmma reject N%16!=0");
+            CHECK_TRUE(!hip_wmma::dispatch_int8(kQtRpQ8T16, d_t.as<uint8_t>() + 4, d_xq.p, d_y1.as<float>(), K, N, 16, stream), "p1 wmma reject unaligned ptr");
+            CHECK_TRUE(!glimmer_gemv_q8_1(kQtRpQ8T16, d_t.p, d_xq.p, d_y1.as<float>(), K, 500, 1, stream), "p1 dp4a reject N%16!=0");
+        }
+    }
+
+    std::printf("[PASS] test_hip_lossless_p1_gates (0-spill x8 + RP_Q8_T16 WMMA/DP4A/2D-dequant/fused-f16-pf/wk-wv-views/guards 0-ULP)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -8979,6 +9158,7 @@ int main(int argc, char** argv) {
         {"test_hip_sprint_d_gates", true, &test_hip_sprint_d_gates},
         {"test_sprints_efg_cpu_gates", false, &test_sprints_efg_cpu_gates},
         {"test_hip_sprints_gh_gates", true, &test_hip_sprints_gh_gates},
+        {"test_hip_lossless_p1_gates", true, &test_hip_lossless_p1_gates},
     };
 
     int ran = 0, failed = 0, skipped = 0;

@@ -2869,6 +2869,10 @@ struct GlimmerEngine::Impl {
             dump_attr("k_hip_wmma_q256_triple_grid<Q4_K>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid<12>));
             dump_attr("k_hip_wmma_q256_triple_grid_sk<Q4_K>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_triple_grid_splitk<12>));
             dump_attr("k_hip_wmma_q8_0<1,1,SK>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q8_0<1, 1, true, false>));
+            dump_attr("k_hip_wmma_rp_q8_t16<1,4,SK,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<1, 4, true, false, 2>));
+            dump_attr("k_hip_wmma_rp_q8_t16<2,1,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<2, 1, false, false, 2>));
+            dump_attr("k_hip_wmma_rp_q8_t16<2,2,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<2, 2, false, false, 2>));
+            dump_attr("k_hip_wmma_rp_q8_t16<4,2,S2>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_rp_q8_t16<4, 2, false, false, 2>));
             dump_attr("k_hip_wmma_q256_lm_topk<IQ4_XS,1>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 1>));
             dump_attr("k_hip_wmma_q256_lm_topk<IQ4_XS,16>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 16>));
             dump_attr("k_hip_wmma_q256_lm_topk<IQ4_XS,64>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_q256_lm_topk<23, 64>));
@@ -2928,6 +2932,7 @@ struct GlimmerEngine::Impl {
         target_gguf_path = opts.target_gguf;
         if (!iq_repack_done) {
             repack_iq_weights_on_gpu();
+            repack_q8_t16_weights_on_gpu();
             iq_repack_done = true;
         }
 
@@ -3243,6 +3248,69 @@ struct GlimmerEngine::Impl {
                      static_cast<double>(total_delta_bytes) / (1024.0 * 1024.0 * 1024.0),
                      dt,
                      static_cast<double>(free_after_min) / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    // Phase 1B: 0-byte-delta in-place Q8_0 (8) -> RP_Q8_T16 (62) repacker for stacked wkv
+    // (default ON on WMMA GPUs; GLIMMER_Q8_T16=0 rollback; atomically updates non-owning wk/wv views,
+    // uses 1 transient scratch buffer, 0 VRAM delta, excluded from eviction, Tier-0 0-ULP bitwise exact).
+    void repack_q8_t16_weights_on_gpu() {
+        if (ref_f32_mode) return;
+        const char* env_q8 = std::getenv("GLIMMER_Q8_T16");
+        if (env_q8 && *env_q8 && std::atoi(env_q8) == 0) return;
+
+        const double t0 = now_sec();
+        int repacked = 0;
+        for (int d = 0; d < model.num_gpus; ++d) {
+            if (!ws[d].has_wmma) continue;
+            size_t max_b = 0;
+            auto check_stacked = [&](const GlimmerLayerWeights& lw) -> bool {
+                if (lw.device != d) return false;
+                if (!lw.wkv.d_ptr || !lw.wkv.owns_mem || lw.wkv.qtype != 8) return false;
+                if (lw.wkv.n_in <= 0 || lw.wkv.n_out <= 0 || (lw.wkv.n_in & 31) != 0 || (lw.wkv.n_out & 15) != 0) return false;
+                if ((reinterpret_cast<uintptr_t>(lw.wkv.d_ptr) & 15u) != 0u) return false;
+                const size_t want_b = glimmer_q8_t16_bytes(lw.wkv.n_in, lw.wkv.n_out);
+                if (want_b == 0u || want_b != lw.wkv.bytes) return false;
+                // Require exact non-owning stacked views (wk at offset 0, wv at offset wk.bytes, both N%16==0).
+                if (lw.wk.d_ptr != lw.wkv.d_ptr || lw.wk.owns_mem || lw.wk.qtype != 8 || (lw.wk.n_out & 15) != 0) return false;
+                if (lw.wv.d_ptr != static_cast<uint8_t*>(lw.wkv.d_ptr) + lw.wk.bytes || lw.wv.owns_mem || lw.wv.qtype != 8 || (lw.wv.n_out & 15) != 0) return false;
+                if (lw.wk.bytes + lw.wv.bytes != lw.wkv.bytes || (lw.wk.bytes & 15u) != 0u) return false;
+                return true;
+            };
+            for (const auto& lw : model.layers) {
+                if (check_stacked(lw)) max_b = std::max(max_b, lw.wkv.bytes);
+            }
+            if (max_b == 0u) continue;
+
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            void* d_tmp = nullptr;
+            if (cudaMalloc(&d_tmp, max_b) != cudaSuccess || !d_tmp) {
+                (void)cudaGetLastError();
+                continue;
+            }
+            struct TmpGuard {
+                void* p;
+                ~TmpGuard() { if (p) (void)cudaFree(p); }
+            } tmp_guard{d_tmp};
+
+            for (auto& lw : model.layers) {
+                if (!check_stacked(lw)) continue;
+                if (!glimmer_repack_q8_t16_gpu(lw.wkv.d_ptr, d_tmp, lw.wkv.n_in, lw.wkv.n_out, ws[d].stream)) {
+                    (void)cudaGetLastError();
+                    continue;
+                }
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(lw.wkv.d_ptr, d_tmp, lw.wkv.bytes, cudaMemcpyDeviceToDevice, ws[d].stream));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+                lw.wkv.qtype = kQtRpQ8T16;
+                lw.wk.qtype  = kQtRpQ8T16;
+                lw.wv.qtype  = kQtRpQ8T16;
+                ++repacked;
+            }
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        if (repacked > 0) {
+            std::fprintf(stderr, "[glimmer] q8_t16_repack: repacked=%d stacked wkv mats (0.00 GiB delta, %.3fs)\n",
+                         repacked, now_sec() - t0);
+        }
     }
 
     size_t evict_repacked_for_vram(int dev, size_t need_bytes) {

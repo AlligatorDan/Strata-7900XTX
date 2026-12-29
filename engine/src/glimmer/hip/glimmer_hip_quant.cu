@@ -23,6 +23,7 @@ enum class NcQuantType : uint8_t {
     Q4_0 = 24, Q4_1 = 25, Q5_0 = 26, Q5_1 = 27, S8_K = 28, S6_K = 29,
     S2_E8P = 30, Q2_0 = 31, NVFP4 = 32,
     RP_Q2 = 33, RP_Q3 = 34, RP_Q4_IQ3S = 35, RP_Q4_IQ3XXS = 36,
+    RP_Q8_T16 = 37,
     UNKNOWN = 255
 };
 
@@ -57,6 +58,7 @@ inline bool nc_qtype_from_gguf(uint32_t qid, NcQuantType& out) noexcept {
         case 51: out = NcQuantType::RP_Q3;       return true;
         case 52: out = NcQuantType::RP_Q4_IQ3S;  return true;
         case 53: out = NcQuantType::RP_Q4_IQ3XXS; return true;
+        case 62: out = NcQuantType::RP_Q8_T16;   return true;
         default: out = NcQuantType::UNKNOWN;   return false;
     }
 }
@@ -93,6 +95,7 @@ __host__ __device__ inline size_t glimmer_qtype_row_bytes(int qtype, int K) noex
         case 51: return (K & 255) ? 0u : static_cast<size_t>(K >> 8) * 108u;
         case 52: return (K & 255) ? 0u : static_cast<size_t>(K >> 8) * 136u;
         case 53: return (K & 255) ? 0u : static_cast<size_t>(K >> 8) * 136u;
+        case 62: return (K & 31)  ? 0u : static_cast<size_t>(K >> 5) * 34u;
         default: return 0u;
     }
 }
@@ -4970,6 +4973,228 @@ k_repack_iq3xxs_to_rp_q4(const uint8_t* __restrict__ src, uint8_t* __restrict__ 
     *reinterpret_cast<uint16_t*>(out + 134) = 0u;
 }
 
+// Phase 1 lossless 0-B-delta Q8_0 (8) -> RP_Q8_T16 (62) 16-row tile repacker (544 B / (16 rows x 32 elems)).
+// Tile layout per [t16 = row >> 4, b = 0..nb32-1]:
+//   [0..511]   32 lanes x 16 B:
+//              hi=0 (lane=l16):    qs[0..7] (u32[0..1]) & qs[16..23] (u32[2..3]) for row (t16*16 + l16)
+//              hi=1 (lane=16+l16): qs[8..15] (u32[0..1]) & qs[24..31] (u32[2..3]) for row (t16*16 + l16)
+//   [512..543] 16 x fp16 d (row 0..15)
+__global__ void __launch_bounds__(256)
+k_repack_q8_0_to_t16(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int nb32, int n_tiles) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + static_cast<int64_t>(threadIdx.x);
+    const int64_t total_jobs = static_cast<int64_t>(n_tiles) * static_cast<int64_t>(nb32) * 16LL;
+    if (idx >= total_jobs) return;
+    const int r = static_cast<int>(idx & 15LL);
+    const int64_t tb_idx = idx >> 4;
+    const int t16 = static_cast<int>(tb_idx / nb32);
+    const int b   = static_cast<int>(tb_idx - static_cast<int64_t>(t16) * nb32);
+    const int row = (t16 << 4) + r;
+    const uint8_t* sp = src + (static_cast<size_t>(row) * static_cast<size_t>(nb32) + static_cast<size_t>(b)) * 34u;
+    uint8_t* tp = dst + (static_cast<size_t>(t16) * static_cast<size_t>(nb32) + static_cast<size_t>(b)) * 544u;
+    const uint16_t d_u16 = ld_u16(sp);
+    const uint32_t q0 = ld_u32_a2(sp + 2u);
+    const uint32_t q1 = ld_u32_a2(sp + 6u);
+    const uint32_t q2 = ld_u32_a2(sp + 10u);
+    const uint32_t q3 = ld_u32_a2(sp + 14u);
+    const uint32_t q4 = ld_u32_a2(sp + 18u);
+    const uint32_t q5 = ld_u32_a2(sp + 22u);
+    const uint32_t q6 = ld_u32_a2(sp + 26u);
+    const uint32_t q7 = ld_u32_a2(sp + 30u);
+    *reinterpret_cast<uint4*>(tp + r * 16)         = make_uint4(q0, q1, q4, q5);
+    *reinterpret_cast<uint4*>(tp + (16 + r) * 16)  = make_uint4(q2, q3, q6, q7);
+    *reinterpret_cast<uint16_t*>(tp + 512 + r * 2) = d_u16;
+}
+
+// 2D tiled dequantizer for RP_Q8_T16 (62), supporting arbitrary (row0, n_rows) slices.
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
+k_dequant_rp_q8_t16(const uint8_t* __restrict__ src, DstT* __restrict__ dst,
+                    int row0, int n_rows, int nb32,
+                    float fp8_scale = 32.0f, float* dst_scale_out = nullptr) {
+    kq_maybe_write_inv_scale(dst_scale_out, fp8_scale);
+    const int64_t blk_idx = static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 4);
+    const int j = threadIdx.x & 15;
+    const int64_t total_blks = static_cast<int64_t>(n_rows) * static_cast<int64_t>(nb32);
+    if (blk_idx >= total_blks) return;
+    const int r_out = static_cast<int>(blk_idx / nb32);
+    const int b     = static_cast<int>(blk_idx - static_cast<int64_t>(r_out) * nb32);
+    const int g_row = row0 + r_out;
+    const int t16   = g_row >> 4;
+    const int l16   = g_row & 15;
+    const uint8_t* tp = src + (static_cast<size_t>(t16) * static_cast<size_t>(nb32) + static_cast<size_t>(b)) * 544u;
+    const float d = ld_f16_f32(tp + 512 + l16 * 2);
+    const int hi = (j >= 8) ? 1 : 0;
+    const int jj = j & 7;
+    const uint8_t* q_lane = tp + (hi * 16 + l16) * 16;
+    const int8_t v0 = static_cast<int8_t>(__ldg(q_lane + jj));
+    const int8_t v1 = static_cast<int8_t>(__ldg(q_lane + 8 + jj));
+    DstT* y = dst + blk_idx * 32;
+    y[j]      = cvt_f32_dst<DstT>(d * static_cast<float>(v0), fp8_scale);
+    y[j + 16] = cvt_f32_dst<DstT>(d * static_cast<float>(v1), fp8_scale);
+}
+
+// Direct Q8_1 DP4A GEMV for RP_Q8_T16 (62): 16-byte aligned uint4 loads (zero 2-byte split loads!).
+template <int NC, int NW_K, bool SWIGLU_UP>
+__global__ void __launch_bounds__(NW_K * 32, 4)
+k_gemv_rp_q8_t16_ksplit(const uint8_t* __restrict__ W, const Q81Block* __restrict__ X,
+                        float* __restrict__ Y, int T, int N, int K) {
+    pdl::wait();
+    pdl::trigger();
+    const int row     = static_cast<int>(blockIdx.x);
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane    = static_cast<int>(threadIdx.x & 31);
+    if (row >= N) return;
+    const int nb32 = K >> 5;
+    const int t16  = row >> 4;
+    const int l16  = row & 15;
+    const int bl   = lane >> 1;
+    const int hf   = lane & 1;
+    const int src_lane = bl << 1;
+    const uint8_t* tile_base = W + static_cast<size_t>(t16) * static_cast<size_t>(nb32) * 544u;
+
+    float acc[NC];
+    #pragma unroll
+    for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
+
+    #pragma unroll 2
+    for (int b0 = 0; b0 < nb32; b0 += NW_K * 16) {
+        const int b = b0 + warp_id * 16 + bl;
+        const bool ok = (b < nb32);
+        const uint8_t* tp = tile_base + static_cast<size_t>(ok ? b : 0) * 544u;
+        const float d_src = (ok && hf == 0) ? pdl::ld_cs_f16_f32(tp + 512 + l16 * 2) : 0.0f;
+        const float dw = __shfl_sync(0xFFFFFFFFu, d_src, src_lane);
+        if (ok) {
+            const uint4 qv = *reinterpret_cast<const uint4*>(tp + (hf * 16 + l16) * 16);
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < T) {
+                    const Q81Block* xb = X + static_cast<size_t>(j) * nb32 + b;
+                    const float da = __low2float(pdl::ld_act(&xb->ds));
+                    const int* qa = reinterpret_cast<const int*>(xb->qs);
+                    const int o = hf * 2;
+                    int p_lo = GLIMMER_DP4A(static_cast<int>(qv.x), pdl::ld_act(qa + o + 0), 0);
+                    p_lo     = GLIMMER_DP4A(static_cast<int>(qv.y), pdl::ld_act(qa + o + 1), p_lo);
+                    int p_hi = GLIMMER_DP4A(static_cast<int>(qv.z), pdl::ld_act(qa + o + 4), 0);
+                    p_hi     = GLIMMER_DP4A(static_cast<int>(qv.w), pdl::ld_act(qa + o + 5), p_hi);
+                    const int peer = __shfl_xor_sync(0xFFFFFFFFu, (hf == 0) ? p_hi : p_lo, 1);
+                    const int isum = ((hf == 0) ? p_lo : p_hi) + peer;
+                    acc[j] = fmaf(q81_i32_to_f32(isum), dw * da, acc[j]);
+                }
+            }
+        }
+    }
+
+    __shared__ float s_part[NW_K][NC];
+    #pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        if (j < T) {
+            const float s = kq_warp_sum(acc[j]);
+            if (lane == 0) s_part[warp_id][j] = s;
+        }
+    }
+    __syncthreads();
+    if (warp_id == 0 && lane < T) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NW_K; ++w) tot += s_part[w][lane];
+        const int64_t idx = static_cast<int64_t>(lane) * N + row;
+        if constexpr (SWIGLU_UP) {
+            const float g = pdl::ld_act(Y + idx);
+            Y[idx] = (g / (1.0f + expf(-g))) * tot;
+        } else {
+            Y[idx] = tot;
+        }
+    }
+}
+
+template <int NC, int WPB, bool SWIGLU_UP>
+__global__ void __launch_bounds__(WPB * 32, 4)
+k_gemv_rp_q8_t16(const uint8_t* __restrict__ W, const Q81Block* __restrict__ X,
+                 float* __restrict__ Y, int T, int N, int K) {
+    pdl::wait();
+    pdl::trigger();
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane    = static_cast<int>(threadIdx.x & 31);
+    const int row     = static_cast<int>(blockIdx.x) * WPB + warp_id;
+    if (row >= N) return;
+    const int nb32 = K >> 5;
+    const int t16  = row >> 4;
+    const int l16  = row & 15;
+    const int bl   = lane >> 1;
+    const int hf   = lane & 1;
+    const int src_lane = bl << 1;
+    const uint8_t* tile_base = W + static_cast<size_t>(t16) * static_cast<size_t>(nb32) * 544u;
+
+    float acc[NC];
+    #pragma unroll
+    for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
+
+    #pragma unroll 2
+    for (int b0 = 0; b0 < nb32; b0 += 16) {
+        const int b = b0 + bl;
+        const bool ok = (b < nb32);
+        const uint8_t* tp = tile_base + static_cast<size_t>(ok ? b : 0) * 544u;
+        const float d_src = (ok && hf == 0) ? pdl::ld_cs_f16_f32(tp + 512 + l16 * 2) : 0.0f;
+        const float dw = __shfl_sync(0xFFFFFFFFu, d_src, src_lane);
+        if (ok) {
+            const uint4 qv = *reinterpret_cast<const uint4*>(tp + (hf * 16 + l16) * 16);
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < T) {
+                    const Q81Block* xb = X + static_cast<size_t>(j) * nb32 + b;
+                    const float da = __low2float(pdl::ld_act(&xb->ds));
+                    const int* qa = reinterpret_cast<const int*>(xb->qs);
+                    const int o = hf * 2;
+                    int p_lo = GLIMMER_DP4A(static_cast<int>(qv.x), pdl::ld_act(qa + o + 0), 0);
+                    p_lo     = GLIMMER_DP4A(static_cast<int>(qv.y), pdl::ld_act(qa + o + 1), p_lo);
+                    int p_hi = GLIMMER_DP4A(static_cast<int>(qv.z), pdl::ld_act(qa + o + 4), 0);
+                    p_hi     = GLIMMER_DP4A(static_cast<int>(qv.w), pdl::ld_act(qa + o + 5), p_hi);
+                    const int peer = __shfl_xor_sync(0xFFFFFFFFu, (hf == 0) ? p_hi : p_lo, 1);
+                    const int isum = ((hf == 0) ? p_lo : p_hi) + peer;
+                    acc[j] = fmaf(q81_i32_to_f32(isum), dw * da, acc[j]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        if (j < T) {
+            const float s = kq_warp_sum(acc[j]);
+            if (lane == 0) {
+                const int64_t idx = static_cast<int64_t>(j) * N + row;
+                if constexpr (SWIGLU_UP) {
+                    const float g = pdl::ld_act(Y + idx);
+                    Y[idx] = (g / (1.0f + expf(-g))) * s;
+                } else {
+                    Y[idx] = s;
+                }
+            }
+        }
+    }
+}
+
+template <bool SWIGLU_UP>
+void launch_glimmer_gemv_rp_q8_t16(const uint8_t* W, const Q81Block* X, float* Y,
+                                   int T, int N, int K, cudaStream_t stream) {
+    const int nb32 = K >> 5;
+    for (int t0 = 0; t0 < T; t0 += 3) {
+        const int tc = (T - t0 < 3) ? (T - t0) : 3;
+        const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;
+        float* yt = Y + static_cast<size_t>(t0) * N;
+        if (N <= 512 && K >= 1024) {
+            if (tc == 1) pdl::launch(k_gemv_rp_q8_t16_ksplit<1, 8, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, W, xt, yt, 1, N, K);
+            else         pdl::launch(k_gemv_rp_q8_t16_ksplit<3, 8, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, W, xt, yt, tc, N, K);
+        } else if (N <= 1024 && K >= 1024) {
+            if (tc == 1) pdl::launch(k_gemv_rp_q8_t16_ksplit<1, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, xt, yt, 1, N, K);
+            else         pdl::launch(k_gemv_rp_q8_t16_ksplit<3, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, xt, yt, tc, N, K);
+        } else {
+            if (tc == 1) pdl::launch(k_gemv_rp_q8_t16<1, 4, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 3) / 4)), dim3(128), 0, stream, W, xt, yt, 1, N, K);
+            else         pdl::launch(k_gemv_rp_q8_t16<3, 4, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 3) / 4)), dim3(128), 0, stream, W, xt, yt, tc, N, K);
+        }
+    }
+}
+
 // 32-element block dequantizers (2 blocks per warp = 16 lanes/block, 2 outputs/lane).
 template <typename DstT>
 __global__ void __launch_bounds__(128, 8)
@@ -5766,6 +5991,14 @@ bool glimmer_gemv_q8_1(int qtype, const void* W, const void* X_q8_1, float* Y_f3
         std::fprintf(stderr, "[glimmer][q8_1] ERROR: invalid args qtype=%d K=%d N=%d T=%d\n", qtype, K, N, T);
         return false;
     }
+    if (qtype == kQtRpQ8T16) {
+        if ((K & 31) != 0 || (N & 15) != 0 || ((reinterpret_cast<uintptr_t>(W) & 15u) != 0u)) return false;
+        strata::nemochonk::detail::launch_glimmer_gemv_rp_q8_t16<false>(
+            static_cast<const uint8_t*>(W),
+            static_cast<const strata::nemochonk::detail::Q81Block*>(X_q8_1),
+            Y_f32, T, N, K, stream);
+        return cudaGetLastError() == cudaSuccess;
+    }
     const size_t rb = glimmer_qtype_row_bytes(qtype, K);
     if (rb == 0 || qtype == 0 || qtype == 1 || qtype == 30) {
         std::fprintf(stderr, "[glimmer][q8_1] ERROR: unsupported qtype=%d or unaligned K=%d\n", qtype, K);
@@ -5790,6 +6023,26 @@ bool glimmer_gemv_ffn_swiglu_q8_1(int qtype_gate, const void* W_gate,
         std::fprintf(stderr, "[glimmer][swiglu] ERROR: invalid args qg=%d qu=%d K=%d N=%d T=%d\n",
                      qtype_gate, qtype_up, K, N, T);
         return false;
+    }
+    if (qtype_gate == kQtRpQ8T16 || qtype_up == kQtRpQ8T16) {
+        if ((qtype_gate == kQtRpQ8T16 && ((K & 31) != 0 || (N & 15) != 0 || (reinterpret_cast<uintptr_t>(W_gate) & 15u) != 0u)) ||
+            (qtype_up   == kQtRpQ8T16 && ((K & 31) != 0 || (N & 15) != 0 || (reinterpret_cast<uintptr_t>(W_up)   & 15u) != 0u))) {
+            return false;
+        }
+        if (!glimmer_gemv_q8_1(qtype_gate, W_gate, X_q8_1, Y_act, K, N, T, stream)) return false;
+        if (qtype_up == kQtRpQ8T16) {
+            strata::nemochonk::detail::launch_glimmer_gemv_rp_q8_t16<true>(
+                static_cast<const uint8_t*>(W_up),
+                static_cast<const strata::nemochonk::detail::Q81Block*>(X_q8_1),
+                Y_act, T, N, K, stream);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        NcQuantType qtu_only = NcQuantType::UNKNOWN;
+        if (!nc_qtype_from_gguf(static_cast<uint32_t>(qtype_up), qtu_only)) return false;
+        GLIMMER_Q81_DISPATCH(qtu_only, strata::nemochonk::detail::launch_glimmer_gemv_q8_1_t<kQT, true>(
+            static_cast<const uint8_t*>(W_up), static_cast<const strata::nemochonk::detail::Q81Block*>(X_q8_1),
+            Y_act, T, N, K, stream));
+        return cudaGetLastError() == cudaSuccess;
     }
     const size_t rbg = glimmer_qtype_row_bytes(qtype_gate, K);
     const size_t rbu = glimmer_qtype_row_bytes(qtype_up, K);
@@ -5831,6 +6084,14 @@ bool glimmer_gemv_ffn_swiglu_to_q8_1(int qtype_gate, const void* W_gate,
                      qtype_gate, qtype_up, K, N, T);
         return false;
     }
+    if (qtype_gate == kQtRpQ8T16 || qtype_up == kQtRpQ8T16) {
+        if (!Y_f32_tmp) return false;
+        if (!glimmer_gemv_ffn_swiglu_q8_1(qtype_gate, W_gate, qtype_up, W_up, X_q8_1, Y_f32_tmp, K, N, T, stream)) {
+            return false;
+        }
+        glimmer_quantize_q8_1(Y_f32_tmp, Y_q8_1_out, N, T, stream);
+        return cudaGetLastError() == cudaSuccess;
+    }
     const size_t rbg = glimmer_qtype_row_bytes(qtype_gate, K);
     const size_t rbu = glimmer_qtype_row_bytes(qtype_up, K);
     if (rbg == 0 || rbu == 0 || qtype_gate == 0 || qtype_gate == 1 || qtype_gate == 30 ||
@@ -5871,6 +6132,10 @@ bool glimmer_gemv_pair_q8_1(int qtype, const void* W0, const void* W1,
                      qtype, K, N0, N1, T);
         return false;
     }
+    if (qtype == kQtRpQ8T16) {
+        return glimmer_gemv_q8_1(qtype, W0, X_q8_1, Y0_f32, K, N0, T, stream) &&
+               glimmer_gemv_q8_1(qtype, W1, X_q8_1, Y1_f32, K, N1, T, stream);
+    }
     const size_t rb = glimmer_qtype_row_bytes(qtype, K);
     if (rb == 0 || qtype == 0 || qtype == 1 || qtype == 30) {
         std::fprintf(stderr, "[glimmer][pair] ERROR: unsupported qtype=%d or unaligned K=%d\n", qtype, K);
@@ -5897,7 +6162,7 @@ bool glimmer_gemv_qkvg_q8_1(int qtype_q, const void* W_q, int N_q, float* Y_q,
                      K, N_q, N_kv, N_g, T);
         return false;
     }
-    if (qtype_q == qtype_g && qtype_q == qtype_kv && N_q == N_g && N_kv <= 1024 && K >= 1024) {
+    if (qtype_q == qtype_g && qtype_q == qtype_kv && qtype_q != kQtRpQ8T16 && N_q == N_g && N_kv <= 1024 && K >= 1024) {
         const size_t rb = glimmer_qtype_row_bytes(qtype_q, K);
         NcQuantType qt = NcQuantType::UNKNOWN;
         if (rb != 0 && qtype_q != 0 && qtype_q != 1 && qtype_q != 30 &&
@@ -5929,6 +6194,14 @@ bool glimmer_dequant_tile_bf16(int qtype, const void* W, __nv_bfloat16* dst,
                      qtype, row0, n_rows, K);
         return false;
     }
+    if (qtype == kQtRpQ8T16) {
+        if ((K & 31) != 0 || ((reinterpret_cast<uintptr_t>(W) & 15u) != 0u)) return false;
+        const int nb32 = K >> 5;
+        const int64_t total_blks = static_cast<int64_t>(n_rows) * static_cast<int64_t>(nb32);
+        strata::nemochonk::detail::k_dequant_rp_q8_t16<__nv_bfloat16><<<static_cast<unsigned>((total_blks + 7) / 8), 128, 0, stream>>>(
+            static_cast<const uint8_t*>(W), dst, row0, n_rows, nb32);
+        return cudaGetLastError() == cudaSuccess;
+    }
     const size_t rb = glimmer_qtype_row_bytes(qtype, K);
     NcQuantType qt = NcQuantType::UNKNOWN;
     if (rb == 0 || !nc_qtype_from_gguf(static_cast<uint32_t>(qtype), qt)) {
@@ -5946,6 +6219,14 @@ bool glimmer_dequant_tile_fp16(int qtype, const void* W, __half* dst,
         std::fprintf(stderr, "[glimmer][deq_fp16] ERROR: invalid args qtype=%d row0=%d n_rows=%d K=%d\n",
                      qtype, row0, n_rows, K);
         return false;
+    }
+    if (qtype == kQtRpQ8T16) {
+        if ((K & 31) != 0 || ((reinterpret_cast<uintptr_t>(W) & 15u) != 0u)) return false;
+        const int nb32 = K >> 5;
+        const int64_t total_blks = static_cast<int64_t>(n_rows) * static_cast<int64_t>(nb32);
+        strata::nemochonk::detail::k_dequant_rp_q8_t16<__half><<<static_cast<unsigned>((total_blks + 7) / 8), 128, 0, stream>>>(
+            static_cast<const uint8_t*>(W), dst, row0, n_rows, nb32);
+        return cudaGetLastError() == cudaSuccess;
     }
     const size_t rb = glimmer_qtype_row_bytes(qtype, K);
     NcQuantType qt = NcQuantType::UNKNOWN;
@@ -5965,6 +6246,14 @@ bool glimmer_dequant_tile_f32(int qtype, const void* W, float* dst,
                      qtype, row0, n_rows, K);
         return false;
     }
+    if (qtype == kQtRpQ8T16) {
+        if ((K & 31) != 0 || ((reinterpret_cast<uintptr_t>(W) & 15u) != 0u)) return false;
+        const int nb32 = K >> 5;
+        const int64_t total_blks = static_cast<int64_t>(n_rows) * static_cast<int64_t>(nb32);
+        strata::nemochonk::detail::k_dequant_rp_q8_t16<float><<<static_cast<unsigned>((total_blks + 7) / 8), 128, 0, stream>>>(
+            static_cast<const uint8_t*>(W), dst, row0, n_rows, nb32);
+        return cudaGetLastError() == cudaSuccess;
+    }
     const size_t rb = glimmer_qtype_row_bytes(qtype, K);
     NcQuantType qt = NcQuantType::UNKNOWN;
     if (rb == 0 || !nc_qtype_from_gguf(static_cast<uint32_t>(qtype), qt)) {
@@ -5983,6 +6272,15 @@ bool glimmer_dequant_tile_fp8_e4m3(int qtype, const void* W, uint8_t* dst_fp8,
         std::fprintf(stderr, "[glimmer][deq_fp8] ERROR: invalid args qtype=%d row0=%d n_rows=%d K=%d\n",
                      qtype, row0, n_rows, K);
         return false;
+    }
+    if (qtype == kQtRpQ8T16) {
+        if ((K & 31) != 0 || ((reinterpret_cast<uintptr_t>(W) & 15u) != 0u)) return false;
+        const float scale = (fixed_scale > 0.0f) ? fixed_scale : 32.0f;
+        const int nb32 = K >> 5;
+        const int64_t total_blks = static_cast<int64_t>(n_rows) * static_cast<int64_t>(nb32);
+        strata::nemochonk::detail::k_dequant_rp_q8_t16<uint8_t><<<static_cast<unsigned>((total_blks + 7) / 8), 128, 0, stream>>>(
+            static_cast<const uint8_t*>(W), dst_fp8, row0, n_rows, nb32, scale, dst_scale_or_null);
+        return cudaGetLastError() == cudaSuccess;
     }
     const size_t rb = glimmer_qtype_row_bytes(qtype, K);
     NcQuantType qt = NcQuantType::UNKNOWN;
@@ -6043,6 +6341,18 @@ bool glimmer_repack_iq_gpu(int src_qtype, const void* src_W, int dst_qtype, void
         case 18: k_repack_iq3xxs_to_rp_q4<<<blocks, 256, 0, stream>>>(src, dst, nsb); break;
         default: return false;
     }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool glimmer_repack_q8_t16_gpu(const void* src_W, void* dst_W, int K, int N, cudaStream_t stream) {
+    if (!src_W || !dst_W || K <= 0 || N <= 0 || (K & 31) != 0 || (N & 15) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(dst_W) & 15u) != 0u) return false;
+    const int nb32 = K >> 5;
+    const int n_tiles = N >> 4;
+    const int64_t total_jobs = static_cast<int64_t>(n_tiles) * static_cast<int64_t>(nb32) * 16LL;
+    const unsigned blocks = static_cast<unsigned>((total_jobs + 255) / 256);
+    strata::nemochonk::detail::k_repack_q8_0_to_t16<<<blocks, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(src_W), static_cast<uint8_t*>(dst_W), nb32, n_tiles);
     return cudaGetLastError() == cudaSuccess;
 }
 

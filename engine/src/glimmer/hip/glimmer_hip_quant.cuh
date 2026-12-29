@@ -70,6 +70,7 @@ inline constexpr int kQtRpQ2       = 50;
 inline constexpr int kQtRpQ3       = 51;
 inline constexpr int kQtRpQ4Iq3s   = 52;
 inline constexpr int kQtRpQ4Iq3xxs = 53;
+inline constexpr int kQtRpQ8T16    = 62;  // 0 B delta 16-row tile layout for Q8_0 (544 B / (16 rows x 32 elems))
 
 inline int glimmer_repack_target_qtype(int src_qtype) noexcept {
     switch (src_qtype) {
@@ -82,7 +83,11 @@ inline int glimmer_repack_target_qtype(int src_qtype) noexcept {
 }
 
 inline size_t glimmer_repack_row_bytes(int qtype, int K) noexcept {
-    if (K <= 0 || (K & 255) != 0) return 0u;
+    if (K <= 0) return 0u;
+    if (qtype == kQtRpQ8T16) {
+        return ((K & 31) != 0) ? 0u : static_cast<size_t>(K >> 5) * 34u;
+    }
+    if ((K & 255) != 0) return 0u;
     const size_t nsb = static_cast<size_t>(K >> 8);
     switch (qtype) {
         case kQtRpQ2:       return nsb * 80u;
@@ -93,8 +98,16 @@ inline size_t glimmer_repack_row_bytes(int qtype, int K) noexcept {
     }
 }
 
+inline size_t glimmer_q8_t16_bytes(int K, int N) noexcept {
+    if (K <= 0 || N <= 0 || (K & 31) != 0 || (N & 15) != 0) return 0u;
+    return static_cast<size_t>(N >> 4) * static_cast<size_t>(K >> 5) * 544u;
+}
+
 // GPU load-time lossless IQ* -> zero-LUT block repacker (100% bit-exact, < 0.1s for full 30B model).
 bool glimmer_repack_iq_gpu(int src_qtype, const void* src_W, int dst_qtype, void* dst_W,
                            int K, int N, cudaStream_t stream);
+
+// GPU lossless 0-byte-delta Q8_0 (8) -> RP_Q8_T16 (62) 16-row tile repacker (requires K%32==0, N%16==0, 16B aligned dst).
+bool glimmer_repack_q8_t16_gpu(const void* src_W, void* dst_W, int K, int N, cudaStream_t stream);
 
 }  // namespace strata::glimmer
