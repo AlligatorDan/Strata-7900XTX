@@ -3901,11 +3901,12 @@ struct GlimmerEngine::Impl {
 
     void project(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
                  int T, bool reuse_q8_1 = false, bool is_batched_decode = false,
-                 bool allow_splitk = true) {
+                 bool allow_splitk = true,
+                 hip_wmma::Bf16GemmCaller bf16_caller = hip_wmma::Bf16GemmCaller::Other) {
         const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 &&
                                prof_op_cat >= 0 && prof_op_cat < 12 && prof_t_matches(T);
         if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
-        project_inner(w, mat, x_f32, y_f32, T, reuse_q8_1, is_batched_decode, allow_splitk);
+        project_inner(w, mat, x_f32, y_f32, T, reuse_q8_1, is_batched_decode, allow_splitk, bf16_caller);
         if (time_this) {
             cudaEventRecord(ev_op1.get(), w.stream);
             cudaEventSynchronize(ev_op1.get());
@@ -3924,7 +3925,8 @@ struct GlimmerEngine::Impl {
 
     void project_inner(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
                        int T, bool reuse_q8_1 = false, bool is_batched_decode = false,
-                       bool allow_splitk = true) {
+                       bool allow_splitk = true,
+                       hip_wmma::Bf16GemmCaller bf16_caller = hip_wmma::Bf16GemmCaller::Other) {
         if (!reuse_q8_1) {
             w.q8_1_valid = false;
             w.x_f16_fmt = ActBufFormat::Invalid;
@@ -4098,8 +4100,10 @@ struct GlimmerEngine::Impl {
                     op_stats[10].bytes += static_cast<double>(tile_n) * static_cast<double>(K) * 2.0;
                     cudaEventRecord(ev_pf0.get(), w.stream);
                 }
-                const bool use_small_grid_opt = !is_batched_decode && T > 64 && prefill_gemm_opt_enabled();
-                if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true, use_small_grid_opt)) {
+                const hip_wmma::Bf16GemmCaller eff_caller =
+                    is_batched_decode ? hip_wmma::Bf16GemmCaller::BatchedDecode : bf16_caller;
+                if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true,
+                                         eff_caller, prefill_gemm_opt_enabled())) {
                     throw CudaError("hip_wmma::gemm_bf16 tiled prefill failed qtype=" + std::to_string(qt));
                 }
                 if (time_pf_split) {
@@ -4360,8 +4364,10 @@ struct GlimmerEngine::Impl {
             !up_uses_fused_f16 && !dn_uses_fused_f16 &&
             ((H & 31) == 0) && ((ff_dim & 31) == 0) &&
             (branch_bytes + act_bf16_bytes <= w.arena_b_bytes);
+        const hip_wmma::Bf16GemmCaller ffn_caller =
+            is_batched_decode ? hip_wmma::Bf16GemmCaller::BatchedDecode : hip_wmma::Bf16GemmCaller::TargetPrefill;
         if (can_prefill_fuse_swiglu) {
-            project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, false);
+            project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
             auto* x_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
             if (w.x_f16_fmt != ActBufFormat::Bf16) {
                 kernels::k_f32_to_bf16<<<(T * H + 255) / 256, 256, 0, w.stream>>>(w.x_norm, x_bf16, T * H);
@@ -4455,7 +4461,8 @@ struct GlimmerEngine::Impl {
                         op_stats[10].bytes += static_cast<double>(tile_n) * static_cast<double>(ff_dim) * 2.0;
                         cudaEventRecord(ev_pf0.get(), w.stream);
                     }
-                    if (!hip_wmma::gemm_bf16(act_bf16, panel, w.branch + row0, T, tile_n, ff_dim, H, alpha_dn, w.stream, true, prefill_gemm_opt_enabled())) {
+                    if (!hip_wmma::gemm_bf16(act_bf16, panel, w.branch + row0, T, tile_n, ff_dim, H, alpha_dn, w.stream, true,
+                                             hip_wmma::Bf16GemmCaller::TargetPrefill, prefill_gemm_opt_enabled())) {
                         throw CudaError("hip_wmma::gemm_bf16 failed for fused FFN down qtype=" + std::to_string(lw.wffn_down.qtype));
                     }
                     if (time_pf_split) {
@@ -4494,8 +4501,8 @@ struct GlimmerEngine::Impl {
             hip_wmma::supports_ffn_fused_q8_1(
                 glimmer_canonical_logical_qtype(lw.wffn_gate.qtype),
                 glimmer_canonical_logical_qtype(lw.wffn_up.qtype), H, ff_dim);
-        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode, !ffn_gu_would_be_unsplit);
-        project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode, !ffn_gu_would_be_unsplit);
+        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode, !ffn_gu_would_be_unsplit, ffn_caller);
+        project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode, !ffn_gu_would_be_unsplit, ffn_caller);
         if (can_fuse_dn) {
             kernels::launch_swiglu_quant_q8_1(
                 w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * ff_dim, false, w.stream);
@@ -4507,7 +4514,7 @@ struct GlimmerEngine::Impl {
                 w.ffn_g, w.ffn_u, T * ff_dim);
         }
         prof_op_cat = 4;
-        project(w, lw.wffn_down, w.ffn_act, w.branch, T, reuse_dn, is_batched_decode);
+        project(w, lw.wffn_down, w.ffn_act, w.branch, T, reuse_dn, is_batched_decode, true, ffn_caller);
         prof_op_cat = -1;
     }
 
@@ -5332,10 +5339,10 @@ struct GlimmerEngine::Impl {
             if (last_layer && !compute_logits && !is_tap_layer) {
                 const bool reuse_in_q8 = w.q8_1_valid;
                 if (kv_stacked) {
-                    project(w, lw.wkv, w.x_norm, w.k, T, reuse_in_q8);
+                    project(w, lw.wkv, w.x_norm, w.k, T, reuse_in_q8, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
                 } else {
-                    project(w, lw.wk, w.x_norm, w.k, T, reuse_in_q8);
-                    project(w, lw.wv, w.x_norm, w.v, T, true);
+                    project(w, lw.wk, w.x_norm, w.k, T, reuse_in_q8, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
+                    project(w, lw.wv, w.x_norm, w.v, T, true, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
                 }
                 write_solo_kv_only(w, l, lw, T, use_rope, kv_cap, lkv, lfmt, kv_stacked);
                 break;
@@ -5350,10 +5357,10 @@ struct GlimmerEngine::Impl {
                 !lw.host_ffn.active() && !w.q8_1_valid && T > 64 &&
                 (logit_mode == LogitMode::LastRaw || logit_mode == LogitMode::LastGreedyArgmax)) {
                 if (kv_stacked) {
-                    project(w, lw.wkv, w.x_norm, w.k, T, false);
+                    project(w, lw.wkv, w.x_norm, w.k, T, false, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
                 } else {
-                    project(w, lw.wk, w.x_norm, w.k, T, false);
-                    project(w, lw.wv, w.x_norm, w.v, T, true);
+                    project(w, lw.wk, w.x_norm, w.k, T, false, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
+                    project(w, lw.wv, w.x_norm, w.v, T, true, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
                 }
                 write_solo_kv_only(w, l, lw, T, use_rope, kv_cap, lkv, lfmt, kv_stacked);
 
@@ -5523,9 +5530,9 @@ struct GlimmerEngine::Impl {
                     }
                 }
                 if (qg_done) {
-                    project(w, lw.wkv, w.x_norm, w.k, T, true);
+                    project(w, lw.wkv, w.x_norm, w.k, T, true, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
                 } else if (try_prefill_fused_wq_wkv(w, lw, T, false)) {
-                    project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
                 } else {
                     const bool reuse_in_act = reuse_in_q8 || (w.x_f16_fmt == ActBufFormat::Bf16);
                     const bool qg_would_be_unsplit =
@@ -5539,16 +5546,16 @@ struct GlimmerEngine::Impl {
                         hip_wmma::supports_pair_grid_int8(
                             glimmer_canonical_logical_qtype(lw.wq.qtype),
                             glimmer_canonical_logical_qtype(lw.wgate.qtype), lw.wq.n_in);
-                    project(w, lw.wq, w.x_norm, w.q, T, reuse_in_act, false, !qg_would_be_unsplit);
-                    project(w, lw.wkv, w.x_norm, w.k, T, true);
-                    project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, false, !qg_would_be_unsplit);
+                    project(w, lw.wq, w.x_norm, w.q, T, reuse_in_act, false, !qg_would_be_unsplit, hip_wmma::Bf16GemmCaller::TargetPrefill);
+                    project(w, lw.wkv, w.x_norm, w.k, T, true, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, false, !qg_would_be_unsplit, hip_wmma::Bf16GemmCaller::TargetPrefill);
                 }
             } else {
                 const bool reuse_in_act = reuse_in_q8 || (w.x_f16_fmt == ActBufFormat::Bf16);
-                project(w, lw.wq, w.x_norm, w.q, T, reuse_in_act);
-                project(w, lw.wk, w.x_norm, w.k, T, true);
-                project(w, lw.wv, w.x_norm, w.v, T, true);
-                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+                project(w, lw.wq, w.x_norm, w.q, T, reuse_in_act, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
+                project(w, lw.wk, w.x_norm, w.k, T, true, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
+                project(w, lw.wv, w.x_norm, w.v, T, true, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
+                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
             }
 
             static const bool fuse_q8_epi =
@@ -5602,7 +5609,7 @@ struct GlimmerEngine::Impl {
             }
 
             prof_op_cat = 2;
-            project(w, lw.wo, w.attn_out, w.branch, T, reuse_wo);
+            project(w, lw.wo, w.attn_out, w.branch, T, reuse_wo, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
 
             // Post-attention norm (post_norm_eps = 1e-8f) + FFN pre-norm (rms_eps = 1e-5f) + fused Q8_1 or BF16!
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, T, false);
@@ -6541,7 +6548,7 @@ struct GlimmerEngine::Impl {
         auto& w = ws[model.draft_device];
         const int dcap = draft_kv_ring_cap;
 
-        project(w, model.df_fc, w.taps, w.df_ctx, T, false);
+        project(w, model.df_fc, w.taps, w.df_ctx, T, false, false, true, hip_wmma::Bf16GemmCaller::DraftIngest);
         const bool kv_q8 = (dc.n_layers > 0) && ((dc.n_embd & 31) == 0) &&
                            will_use_q8_1_proj(w, model.df_layers[0].wk, T, false);
         if (kv_q8) {
@@ -6559,8 +6566,8 @@ struct GlimmerEngine::Impl {
 
         for (int l = 0; l < dc.n_layers; ++l) {
             const auto& dl = model.df_layers[l];
-            project(w, dl.wk, w.df_ctx, w.k, T, kv_q8 || (l > 0));
-            project(w, dl.wv, w.df_ctx, w.v, T, true);
+            project(w, dl.wk, w.df_ctx, w.k, T, kv_q8 || (l > 0), false, true, hip_wmma::Bf16GemmCaller::DraftIngest);
+            project(w, dl.wv, w.df_ctx, w.v, T, true, false, true, hip_wmma::Bf16GemmCaller::DraftIngest);
             kernels::k_qk_norm_rope_kv<<<dim3(static_cast<unsigned>(dc.n_kv), static_cast<unsigned>(T)),
                                          static_cast<unsigned>(dc.head_dim / 2), 0, w.stream>>>(
                 nullptr, w.k, w.v, dl.q_norm.d_ptr, dl.k_norm.d_ptr,
@@ -8150,13 +8157,13 @@ struct GlimmerEngine::Impl {
         }
         GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_df_tap_h2d.get(), w.stream));
         h_df_tap_busy = true;
-        project(w, model.df_fc, w.taps, w.df_ctx, T, false);
+        project(w, model.df_fc, w.taps, w.df_ctx, T, false, false, true, hip_wmma::Bf16GemmCaller::DraftIngest);
         kernels::launch_rmsnorm(
             w.df_ctx, model.df_hidden_norm.d_ptr, w.df_ctx, T, dc.n_embd, dc.rms_eps, w.stream);
         for (int l = 0; l < dc.n_layers; ++l) {
             const auto& dl = model.df_layers[l];
-            project(w, dl.wk, w.df_ctx, w.k, T, l > 0);
-            project(w, dl.wv, w.df_ctx, w.v, T, true);
+            project(w, dl.wk, w.df_ctx, w.k, T, l > 0, false, true, hip_wmma::Bf16GemmCaller::DraftIngest);
+            project(w, dl.wv, w.df_ctx, w.v, T, true, false, true, hip_wmma::Bf16GemmCaller::DraftIngest);
             kernels::k_qk_norm_rope_kv_batched_df<<<
                 dim3(static_cast<unsigned>(dc.n_kv), static_cast<unsigned>(T)),
                 static_cast<unsigned>(dc.head_dim / 2), 0, w.stream>>>(
@@ -8827,13 +8834,13 @@ struct GlimmerEngine::Impl {
         }
         GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_df_tap_h2d.get(), w.stream));
         h_df_tap_busy = true;
-        project(w, model.df_fc, w.taps, w.df_ctx, T_total, false);
+        project(w, model.df_fc, w.taps, w.df_ctx, T_total, false, false, true, hip_wmma::Bf16GemmCaller::DraftIngest);
         kernels::launch_rmsnorm(
             w.df_ctx, model.df_hidden_norm.d_ptr, w.df_ctx, T_total, dc.n_embd, dc.rms_eps, w.stream);
         for (int l = 0; l < dc.n_layers; ++l) {
             const auto& dl = model.df_layers[l];
-            project(w, dl.wk, w.df_ctx, w.k, T_total, l > 0);
-            project(w, dl.wv, w.df_ctx, w.v, T_total, true);
+            project(w, dl.wk, w.df_ctx, w.k, T_total, l > 0, false, true, hip_wmma::Bf16GemmCaller::DraftIngest);
+            project(w, dl.wv, w.df_ctx, w.v, T_total, true, false, true, hip_wmma::Bf16GemmCaller::DraftIngest);
             kernels::k_qk_norm_rope_kv_batched_df<<<
                 dim3(static_cast<unsigned>(dc.n_kv), static_cast<unsigned>(T_total)),
                 static_cast<unsigned>(dc.head_dim / 2), 0, w.stream>>>(
@@ -8899,14 +8906,16 @@ struct GlimmerEngine::Impl {
                                       tap_idx < static_cast<int>(model.df_cfg.target_layers.size()) &&
                                       (l + 1) == model.df_cfg.target_layers[tap_idx];
 
+            const hip_wmma::Bf16GemmCaller paged_caller =
+                is_batched_decode ? hip_wmma::Bf16GemmCaller::BatchedDecode : hip_wmma::Bf16GemmCaller::TargetPrefill;
             if (last_layer && !compute_logits && !is_tap_layer) {
                 const bool reuse_in_q8 = w.q8_1_valid;
                 const float* kv_buf = w.k;
                 if (kv_stacked) {
-                    project(w, lw.wkv, w.x_norm, w.k, B, reuse_in_q8, is_batched_decode);
+                    project(w, lw.wkv, w.x_norm, w.k, B, reuse_in_q8, is_batched_decode, true, paged_caller);
                 } else {
-                    project(w, lw.wk, w.x_norm, w.k, B, reuse_in_q8, is_batched_decode);
-                    project(w, lw.wv, w.x_norm, w.v, B, true, is_batched_decode);
+                    project(w, lw.wk, w.x_norm, w.k, B, reuse_in_q8, is_batched_decode, true, paged_caller);
+                    project(w, lw.wv, w.x_norm, w.v, B, true, is_batched_decode, true, paged_caller);
                     k_interleave_kv_rows<<<dim3(static_cast<unsigned>((kv_dim + 255) / 256), static_cast<unsigned>(B)),
                                            256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim);
                     kv_buf = w.attn_out;
@@ -8928,10 +8937,10 @@ struct GlimmerEngine::Impl {
                 (logit_mode == LogitMode::LastRaw || logit_mode == LogitMode::LastGreedyArgmax)) {
                 const float* kv_buf = w.k;
                 if (kv_stacked) {
-                    project(w, lw.wkv, w.x_norm, w.k, B, false, false);
+                    project(w, lw.wkv, w.x_norm, w.k, B, false, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
                 } else {
-                    project(w, lw.wk, w.x_norm, w.k, B, false, false);
-                    project(w, lw.wv, w.x_norm, w.v, B, true, false);
+                    project(w, lw.wk, w.x_norm, w.k, B, false, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
+                    project(w, lw.wv, w.x_norm, w.v, B, true, false, true, hip_wmma::Bf16GemmCaller::TargetPrefill);
                     k_interleave_kv_rows<<<dim3(static_cast<unsigned>((kv_dim + 255) / 256), static_cast<unsigned>(B)),
                                            256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim);
                     kv_buf = w.attn_out;
@@ -9128,9 +9137,9 @@ struct GlimmerEngine::Impl {
                     }
                 }
                 if (qg_done) {
-                    project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
+                    project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode, true, paged_caller);
                 } else if (try_prefill_fused_wq_wkv(w, lw, B, is_batched_decode)) {
-                    project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode, true, paged_caller);
                 } else {
                     const bool reuse_in_act = reuse_in_q8 || (w.x_f16_fmt == ActBufFormat::Bf16);
                     const bool qg_would_be_unsplit =
@@ -9144,16 +9153,16 @@ struct GlimmerEngine::Impl {
                         hip_wmma::supports_pair_grid_int8(
                             glimmer_canonical_logical_qtype(lw.wq.qtype),
                             glimmer_canonical_logical_qtype(lw.wgate.qtype), lw.wq.n_in);
-                    project(w, lw.wq, w.x_norm, w.q, B, reuse_in_act, is_batched_decode, !qg_would_be_unsplit);
-                    project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
-                    project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode, !qg_would_be_unsplit);
+                    project(w, lw.wq, w.x_norm, w.q, B, reuse_in_act, is_batched_decode, !qg_would_be_unsplit, paged_caller);
+                    project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode, true, paged_caller);
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode, !qg_would_be_unsplit, paged_caller);
                 }
             } else {
                 const bool reuse_in_act = reuse_in_q8 || (w.x_f16_fmt == ActBufFormat::Bf16);
-                project(w, lw.wq, w.x_norm, w.q, B, reuse_in_act, is_batched_decode);
-                project(w, lw.wk, w.x_norm, w.k, B, true, is_batched_decode);
-                project(w, lw.wv, w.x_norm, w.v, B, true, is_batched_decode);
-                project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
+                project(w, lw.wq, w.x_norm, w.q, B, reuse_in_act, is_batched_decode, true, paged_caller);
+                project(w, lw.wk, w.x_norm, w.k, B, true, is_batched_decode, true, paged_caller);
+                project(w, lw.wv, w.x_norm, w.v, B, true, is_batched_decode, true, paged_caller);
+                project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode, true, paged_caller);
                 k_interleave_kv_rows<<<dim3(static_cast<unsigned>((kv_dim + 255) / 256), static_cast<unsigned>(B)),
                                        256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim);
                 kv_buf = w.attn_out;
@@ -9287,7 +9296,7 @@ struct GlimmerEngine::Impl {
 
             // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1 or BF16!
             prof_op_cat = 2;
-            project(w, lw.wo, w.attn_out, w.branch, B, wo_reuse_q8, is_batched_decode);
+            project(w, lw.wo, w.attn_out, w.branch, B, wo_reuse_q8, is_batched_decode, true, paged_caller);
             prof_op_cat = -1;
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, B, is_batched_decode);
             if (ffn_in_q8) {

@@ -6836,8 +6836,20 @@ inline bool dispatch_prefill_fused_f16(
 #undef LAUNCH_PF_KQ
 }
 
-inline bool bf16_uses_small_grid_opt(int M, int N, int K, bool allow_small_grid_opt) noexcept {
-    if (!allow_small_grid_opt || M < 128 || N < 128 || (K & 31) != 0) return false;
+enum class Bf16GemmCaller : uint8_t {
+    Other = 0,          // Vision, LM head, float weights, default fail-closed exclusion
+    BatchedDecode = 1,  // Target batched decode or batched DFlash proposal
+    DraftIngest = 2,    // DFlash solo / per-slot / packed tap ingestion & draft layers
+    TargetPrefill = 3,  // Target transformer layer quantized prefill
+};
+
+inline bool bf16_uses_small_grid_opt(int M, int N, int K,
+                                     Bf16GemmCaller caller,
+                                     bool env_enabled) noexcept {
+    if (!env_enabled || caller != Bf16GemmCaller::TargetPrefill ||
+        M < 128 || N < 128 || (K & 31) != 0) {
+        return false;
+    }
     const unsigned blocks = static_cast<unsigned>(((M + 127) / 128) * ((N + 127) / 128));
     return blocks <= 96u;
 }
@@ -6845,7 +6857,9 @@ inline bool bf16_uses_small_grid_opt(int M, int N, int K, bool allow_small_grid_
 inline bool gemm_bf16(
     const __hip_bfloat16* A, const __hip_bfloat16* B, float* C,
     int M, int N, int K, int ldc, float alpha, hipStream_t stream,
-    bool has_wmma = true, bool allow_small_grid_opt = false) {
+    bool has_wmma = true,
+    Bf16GemmCaller caller = Bf16GemmCaller::Other,
+    bool allow_small_grid_opt = false) {
     if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0 || ldc < N) return false;
     const auto* a16 = reinterpret_cast<const uint16_t*>(A);
     const auto* b16 = reinterpret_cast<const uint16_t*>(B);
@@ -6869,7 +6883,7 @@ inline bool gemm_bf16(
                 return (e && *e) ? std::atoi(e) : 32;
             }();
             const unsigned blocks = static_cast<unsigned>(((M + 127) / 128) * ((N + 127) / 128));
-            if (bf16_uses_small_grid_opt(M, N, K, allow_small_grid_opt)) {
+            if (bf16_uses_small_grid_opt(M, N, K, caller, allow_small_grid_opt)) {
                 const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));
                 detail::k_hip_wmma_dense_64x64<true><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
                 return hipGetLastError() == hipSuccess;

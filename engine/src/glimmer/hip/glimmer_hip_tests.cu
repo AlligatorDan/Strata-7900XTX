@@ -10838,14 +10838,18 @@ void test_hip_prefill_p1_gates() {
         return static_cast<uint16_t>(bits >> 16);
     };
 
-    // 2. 0-ULP bitwise parity: 64x64 small-grid prefill opt vs 128x128 reference + caller-scope exclusion test
+    // 2. 0-ULP bitwise parity: 64x64 small-grid prefill opt vs 128x128 reference + caller-scope exclusion tests
     {
-        // Scope guard: non-prefill callers (Vision, batched DFlash/decode) pass default allow_small_grid_opt=false
-        // and must NEVER enter small-grid dispatch even on blocks <= 96 shapes (e.g. 128x4096, 512x1664).
-        CHECK_TRUE(!hip_wmma::bf16_uses_small_grid_opt(128, 4096, 6656, false), "pf_p1 exclude non-prefill 128x4096");
-        CHECK_TRUE(!hip_wmma::bf16_uses_small_grid_opt(512, 1664, 19968, false), "pf_p1 exclude non-prefill 512x1664");
-        CHECK_TRUE(hip_wmma::bf16_uses_small_grid_opt(512, 2304, 19968, true), "pf_p1 allow prefill blocks=72");
-        CHECK_TRUE(!hip_wmma::bf16_uses_small_grid_opt(2048, 2304, 19968, true), "pf_p1 keep 128x128 blocks=288");
+        using hip_wmma::Bf16GemmCaller;
+        // Scope guards: Vision/Other, BatchedDecode (incl. batched DFlash), and DraftIngest (solo/per-slot/packed
+        // draft tap ingestion, e.g. Q4_K draft K/V K=6656, N=1024 @ T=512 -> 32 blocks <= 96) MUST be excluded
+        // even when env_enabled=true. Only TargetPrefill with env_enabled=true and blocks <= 96 opts in.
+        CHECK_TRUE(!hip_wmma::bf16_uses_small_grid_opt(128, 4096, 6656, Bf16GemmCaller::Other, true), "pf_p1 exclude Vision/Other");
+        CHECK_TRUE(!hip_wmma::bf16_uses_small_grid_opt(128, 4096, 6656, Bf16GemmCaller::BatchedDecode, true), "pf_p1 exclude BatchedDecode/DFlash");
+        CHECK_TRUE(!hip_wmma::bf16_uses_small_grid_opt(512, 1024, 6656, Bf16GemmCaller::DraftIngest, true), "pf_p1 exclude DraftIngest K/V blocks=32");
+        CHECK_TRUE(!hip_wmma::bf16_uses_small_grid_opt(512, 2304, 19968, Bf16GemmCaller::TargetPrefill, false), "pf_p1 exclude TargetPrefill env=off");
+        CHECK_TRUE(hip_wmma::bf16_uses_small_grid_opt(512, 2304, 19968, Bf16GemmCaller::TargetPrefill, true), "pf_p1 allow TargetPrefill blocks=72");
+        CHECK_TRUE(!hip_wmma::bf16_uses_small_grid_opt(2048, 2304, 19968, Bf16GemmCaller::TargetPrefill, true), "pf_p1 keep 128x128 blocks=288");
 
         auto test_gemm_shape = [&](int M, int N, int K, bool allow_opt, const char* tag) {
             std::mt19937 rng(0x504632u + M + N);
@@ -10860,10 +10864,12 @@ void test_hip_prefill_p1_gates() {
             TEST_HIP_OK(hipMemcpyAsync(dB.p, hB.data(), hB.size() * 2, hipMemcpyHostToDevice, stream));
             CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p),
                                            static_cast<const __hip_bfloat16*>(dB.p),
-                                           static_cast<float*>(dC0.p), M, N, K, N, 1.0f, stream, true, false), tag);
+                                           static_cast<float*>(dC0.p), M, N, K, N, 1.0f, stream, true,
+                                           Bf16GemmCaller::Other, false), tag);
             CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p),
                                            static_cast<const __hip_bfloat16*>(dB.p),
-                                           static_cast<float*>(dC1.p), M, N, K, N, 1.0f, stream, true, allow_opt), tag);
+                                           static_cast<float*>(dC1.p), M, N, K, N, 1.0f, stream, true,
+                                           Bf16GemmCaller::TargetPrefill, allow_opt), tag);
             TEST_HIP_OK(hipStreamSynchronize(stream));
             std::vector<float> c0(static_cast<size_t>(M) * N), c1(static_cast<size_t>(M) * N);
             TEST_HIP_OK(hipMemcpy(c0.data(), dC0.p, c0.size() * 4, hipMemcpyDeviceToHost));
@@ -10893,8 +10899,8 @@ void test_hip_prefill_p1_gates() {
         TEST_HIP_OK(hipMemcpyAsync(dB.p, hB.data(), hB.size() * 2, hipMemcpyHostToDevice, stream));
         const auto* b0 = static_cast<const __hip_bfloat16*>(dB.p);
         const auto* b1 = b0 + static_cast<size_t>(N0) * K;
-        CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p), b0, static_cast<float*>(dC0r.p), M, N0, K, N0, 1.0f, stream, true, false), "pf_p1 dual ref0");
-        CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p), b1, static_cast<float*>(dC1r.p), M, N1, K, N1, 0.75f, stream, true, false), "pf_p1 dual ref1");
+        CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p), b0, static_cast<float*>(dC0r.p), M, N0, K, N0, 1.0f, stream, true), "pf_p1 dual ref0");
+        CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p), b1, static_cast<float*>(dC1r.p), M, N1, K, N1, 0.75f, stream, true), "pf_p1 dual ref1");
         CHECK_TRUE(hip_wmma::gemm_bf16_dual(static_cast<const __hip_bfloat16*>(dA.p), b0, static_cast<float*>(dC0d.p), N0, static_cast<float*>(dC1d.p), N1, M, K, 1.0f, 0.75f, stream), "pf_p1 dual run");
         // Negative guard: unaligned N0 (not multiple of 128) must reject cleanly
         CHECK_TRUE(!hip_wmma::gemm_bf16_dual(static_cast<const __hip_bfloat16*>(dA.p), b0, static_cast<float*>(dC0d.p), 500, static_cast<float*>(dC1d.p), N1, M, K, 1.0f, 1.0f, stream), "pf_p1 dual reject N0%128!=0");
