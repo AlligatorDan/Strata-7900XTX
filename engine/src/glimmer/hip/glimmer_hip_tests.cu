@@ -10838,9 +10838,16 @@ void test_hip_prefill_p1_gates() {
         return static_cast<uint16_t>(bits >> 16);
     };
 
-    // 2. 0-ULP bitwise parity: 128x64 & 64x64 small-grid GEMM vs 128x128 reference (aligned + unaligned tail)
+    // 2. 0-ULP bitwise parity: 64x64 small-grid prefill opt vs 128x128 reference + caller-scope exclusion test
     {
-        auto test_gemm_shape = [&](int M, int N, int K, int opt_mode, const char* tag) {
+        // Scope guard: non-prefill callers (Vision, batched DFlash/decode) pass default allow_small_grid_opt=false
+        // and must NEVER enter small-grid dispatch even on blocks <= 96 shapes (e.g. 128x4096, 512x1664).
+        CHECK_TRUE(!hip_wmma::bf16_uses_small_grid_opt(128, 4096, 6656, false), "pf_p1 exclude non-prefill 128x4096");
+        CHECK_TRUE(!hip_wmma::bf16_uses_small_grid_opt(512, 1664, 19968, false), "pf_p1 exclude non-prefill 512x1664");
+        CHECK_TRUE(hip_wmma::bf16_uses_small_grid_opt(512, 2304, 19968, true), "pf_p1 allow prefill blocks=72");
+        CHECK_TRUE(!hip_wmma::bf16_uses_small_grid_opt(2048, 2304, 19968, true), "pf_p1 keep 128x128 blocks=288");
+
+        auto test_gemm_shape = [&](int M, int N, int K, bool allow_opt, const char* tag) {
             std::mt19937 rng(0x504632u + M + N);
             std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
             std::vector<uint16_t> hA(M * K), hB(N * K);
@@ -10853,10 +10860,10 @@ void test_hip_prefill_p1_gates() {
             TEST_HIP_OK(hipMemcpyAsync(dB.p, hB.data(), hB.size() * 2, hipMemcpyHostToDevice, stream));
             CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p),
                                            static_cast<const __hip_bfloat16*>(dB.p),
-                                           static_cast<float*>(dC0.p), M, N, K, N, 1.0f, stream, true, 0), tag);
+                                           static_cast<float*>(dC0.p), M, N, K, N, 1.0f, stream, true, false), tag);
             CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p),
                                            static_cast<const __hip_bfloat16*>(dB.p),
-                                           static_cast<float*>(dC1.p), M, N, K, N, 1.0f, stream, true, opt_mode), tag);
+                                           static_cast<float*>(dC1.p), M, N, K, N, 1.0f, stream, true, allow_opt), tag);
             TEST_HIP_OK(hipStreamSynchronize(stream));
             std::vector<float> c0(static_cast<size_t>(M) * N), c1(static_cast<size_t>(M) * N);
             TEST_HIP_OK(hipMemcpy(c0.data(), dC0.p, c0.size() * 4, hipMemcpyDeviceToHost));
@@ -10864,10 +10871,10 @@ void test_hip_prefill_p1_gates() {
             for (float v : c1) CHECK_TRUE(std::isfinite(v), std::string(tag) + " nonfinite");
             CHECK_TRUE(std::memcmp(c0.data(), c1.data(), c0.size() * 4) == 0, std::string(tag) + " 0-ULP mismatch");
         };
-        test_gemm_shape(512, 1664, 512, 1, "pf_p1 64x64 ffn_down blocks=52");
-        test_gemm_shape(512, 2304, 512, 1, "pf_p1 64x64 ffn_down_88m blocks=72");
-        test_gemm_shape(512, 512, 512, 1, "pf_p1 64x64 wkv blocks=16");
-        test_gemm_shape(200, 300, 256, 1, "pf_p1 64x64 small unaligned tail");
+        test_gemm_shape(512, 1664, 512, true, "pf_p1 64x64 ffn_down blocks=52");
+        test_gemm_shape(512, 2304, 512, true, "pf_p1 64x64 ffn_down_88m blocks=72");
+        test_gemm_shape(512, 512, 512, true, "pf_p1 64x64 wkv blocks=16");
+        test_gemm_shape(200, 300, 256, true, "pf_p1 64x64 small unaligned tail");
     }
 
     // 3. 0-ULP bitwise parity: gemm_bf16_dual vs two separate gemm_bf16 calls + negative guards
@@ -10886,8 +10893,8 @@ void test_hip_prefill_p1_gates() {
         TEST_HIP_OK(hipMemcpyAsync(dB.p, hB.data(), hB.size() * 2, hipMemcpyHostToDevice, stream));
         const auto* b0 = static_cast<const __hip_bfloat16*>(dB.p);
         const auto* b1 = b0 + static_cast<size_t>(N0) * K;
-        CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p), b0, static_cast<float*>(dC0r.p), M, N0, K, N0, 1.0f, stream, true, 0), "pf_p1 dual ref0");
-        CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p), b1, static_cast<float*>(dC1r.p), M, N1, K, N1, 0.75f, stream, true, 0), "pf_p1 dual ref1");
+        CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p), b0, static_cast<float*>(dC0r.p), M, N0, K, N0, 1.0f, stream, true, false), "pf_p1 dual ref0");
+        CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p), b1, static_cast<float*>(dC1r.p), M, N1, K, N1, 0.75f, stream, true, false), "pf_p1 dual ref1");
         CHECK_TRUE(hip_wmma::gemm_bf16_dual(static_cast<const __hip_bfloat16*>(dA.p), b0, static_cast<float*>(dC0d.p), N0, static_cast<float*>(dC1d.p), N1, M, K, 1.0f, 0.75f, stream), "pf_p1 dual run");
         // Negative guard: unaligned N0 (not multiple of 128) must reject cleanly
         CHECK_TRUE(!hip_wmma::gemm_bf16_dual(static_cast<const __hip_bfloat16*>(dA.p), b0, static_cast<float*>(dC0d.p), 500, static_cast<float*>(dC1d.p), N1, M, K, 1.0f, 1.0f, stream), "pf_p1 dual reject N0%128!=0");

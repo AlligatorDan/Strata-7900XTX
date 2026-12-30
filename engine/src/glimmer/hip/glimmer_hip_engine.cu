@@ -2448,7 +2448,7 @@ struct GlimmerEngine::Impl {
 
             // Single-panel tile dequantization pool: 64 MiB on >= 19 GiB GPUs (eliminates 128 MiB ti&1 ping-pong L3 thrash & saves 64 MiB VRAM!).
             // Opt-in GLIMMER_PREFILL_TILE_MIB (clamped 32..96 MiB) lets e.g. 88 MiB fit 3x L3-resident FFN tiles (6912/6912/6144 & 2304/2304/2048),
-            // 65 MiB fused wq+wkv, and 82.875 MiB single-transfer SWA snapshots inside 96 MiB Infinity Cache.
+            // 58.5 MiB fused wq+wkv, and 82.875 MiB single-transfer SWA snapshots inside 96 MiB Infinity Cache.
             const size_t hip_default_tile_pool = [&]() -> size_t {
                 if (!w.is_uma && prop.totalGlobalMem >= (19ull << 30)) {
                     if (const char* e = std::getenv("GLIMMER_PREFILL_TILE_MIB"); e && *e) {
@@ -4098,7 +4098,8 @@ struct GlimmerEngine::Impl {
                     op_stats[10].bytes += static_cast<double>(tile_n) * static_cast<double>(K) * 2.0;
                     cudaEventRecord(ev_pf0.get(), w.stream);
                 }
-                if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true)) {
+                const bool use_small_grid_opt = !is_batched_decode && T > 64 && prefill_gemm_opt_enabled();
+                if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true, use_small_grid_opt)) {
                     throw CudaError("hip_wmma::gemm_bf16 tiled prefill failed qtype=" + std::to_string(qt));
                 }
                 if (time_pf_split) {
@@ -4454,7 +4455,7 @@ struct GlimmerEngine::Impl {
                         op_stats[10].bytes += static_cast<double>(tile_n) * static_cast<double>(ff_dim) * 2.0;
                         cudaEventRecord(ev_pf0.get(), w.stream);
                     }
-                    if (!hip_wmma::gemm_bf16(act_bf16, panel, w.branch + row0, T, tile_n, ff_dim, H, alpha_dn, w.stream, true)) {
+                    if (!hip_wmma::gemm_bf16(act_bf16, panel, w.branch + row0, T, tile_n, ff_dim, H, alpha_dn, w.stream, true, prefill_gemm_opt_enabled())) {
                         throw CudaError("hip_wmma::gemm_bf16 failed for fused FFN down qtype=" + std::to_string(lw.wffn_down.qtype));
                     }
                     if (time_pf_split) {
@@ -4508,6 +4509,14 @@ struct GlimmerEngine::Impl {
         prof_op_cat = 4;
         project(w, lw.wffn_down, w.ffn_act, w.branch, T, reuse_dn, is_batched_decode);
         prof_op_cat = -1;
+    }
+
+    static bool prefill_gemm_opt_enabled() noexcept {
+        static const bool en = []() {
+            const char* e = std::getenv("GLIMMER_PREFILL_GEMM_OPT");
+            return e && *e && std::atoi(e) != 0; // opt-in target prefill only (never Vision or batched DFlash/decode!)
+        }();
+        return en;
     }
 
     static bool prefill_norm_bf16_enabled() noexcept {

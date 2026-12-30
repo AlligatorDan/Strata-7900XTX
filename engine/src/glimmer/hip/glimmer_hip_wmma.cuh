@@ -5328,7 +5328,7 @@ __global__ void __launch_bounds__(256) k_hip_wmma_dense_128x128(
 
 // Phase 1 Prefill (0-ULP): Dual-output 128x128 BK=32 WMMA dense GEMM for horizontal wq+wkv concatenation!
 // B holds [N0 rows of W0 | N1 rows of W1] contiguously in the L3 tile panel (N0 must be multiple of 128).
-// Eliminates wkv's small-grid launch & x_bf16 re-read (65 MiB panel -> 640 CTAs @ T=2048, 480 = 5x96 @ T=1536).
+// Eliminates wkv's separate small-grid launch & wave underfill (58.5 MiB panel -> 576 CTAs @ T=2048, 432 @ T=1536).
 template <bool IsBF16, int BK_T = 32>
 __global__ void __launch_bounds__(256) k_hip_wmma_dense_128x128_dual(
     const uint16_t* __restrict__ A,
@@ -6836,10 +6836,16 @@ inline bool dispatch_prefill_fused_f16(
 #undef LAUNCH_PF_KQ
 }
 
+inline bool bf16_uses_small_grid_opt(int M, int N, int K, bool allow_small_grid_opt) noexcept {
+    if (!allow_small_grid_opt || M < 128 || N < 128 || (K & 31) != 0) return false;
+    const unsigned blocks = static_cast<unsigned>(((M + 127) / 128) * ((N + 127) / 128));
+    return blocks <= 96u;
+}
+
 inline bool gemm_bf16(
     const __hip_bfloat16* A, const __hip_bfloat16* B, float* C,
     int M, int N, int K, int ldc, float alpha, hipStream_t stream,
-    bool has_wmma = true, int opt_override = -1) {
+    bool has_wmma = true, bool allow_small_grid_opt = false) {
     if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0 || ldc < N) return false;
     const auto* a16 = reinterpret_cast<const uint16_t*>(A);
     const auto* b16 = reinterpret_cast<const uint16_t*>(B);
@@ -6862,13 +6868,8 @@ inline bool gemm_bf16(
                 const char* e = std::getenv("GLIMMER_DENSE_BK");
                 return (e && *e) ? std::atoi(e) : 32;
             }();
-            static const int env_gemm_opt = []() {
-                const char* e = std::getenv("GLIMMER_PREFILL_GEMM_OPT");
-                return (e && *e && std::atoi(e) != 0) ? 1 : 0; // opt-in: 1 = 64x64 small-grid CU-fill for blocks <= 96
-            }();
-            const int gemm_opt = (opt_override >= 0) ? opt_override : env_gemm_opt;
             const unsigned blocks = static_cast<unsigned>(((M + 127) / 128) * ((N + 127) / 128));
-            if (gemm_opt != 0 && blocks <= 96u) {
+            if (bf16_uses_small_grid_opt(M, N, K, allow_small_grid_opt)) {
                 const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));
                 detail::k_hip_wmma_dense_64x64<true><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
                 return hipGetLastError() == hipSuccess;
