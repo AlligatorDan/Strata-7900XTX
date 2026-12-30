@@ -10752,6 +10752,158 @@ void test_hip_lossless_p4_gates() {
 
 } // namespace
 
+void test_hip_prefill_p1_gates() {
+    if (!hip_wmma::device_has_wmma()) {
+        std::printf("[PASS] test_hip_prefill_p1_gates (skipped on non-WMMA GPU)\n");
+        return;
+    }
+    struct DevBuf {
+        void* p = nullptr;
+        void alloc(size_t b) { CHECK_TRUE(hipMalloc(&p, b) == hipSuccess, "pf_p1 hipMalloc"); }
+        ~DevBuf() { if (p) (void)hipFree(p); }
+    };
+    hipStream_t stream = nullptr;
+    CHECK_TRUE(hipStreamCreate(&stream) == hipSuccess, "pf_p1 stream");
+    struct StreamGuard {
+        hipStream_t s;
+        ~StreamGuard() { if (s) (void)hipStreamDestroy(s); }
+    } sg{stream};
+
+    auto check_nospill = [&](const char* name, const void* fn) {
+        hipFuncAttributes attr{};
+        CHECK_TRUE(hipFuncGetAttributes(&attr, fn) == hipSuccess, std::string("pf_p1 attr ") + name);
+        CHECK_TRUE(attr.localSizeBytes == 0, std::string("pf_p1 spill ") + name + "=" + std::to_string(attr.localSizeBytes));
+    };
+    check_nospill("k_rmsnorm_bf16_vec<512,4>", reinterpret_cast<const void*>(&kernels::k_rmsnorm_bf16_vec<512, 4>));
+    check_nospill("k_residual_rmsnorm_bf16_vec<512,4>", reinterpret_cast<const void*>(&kernels::k_residual_rmsnorm_bf16_vec<512, 4>));
+    check_nospill("k_hip_wmma_dense_64x64<BF16>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_64x64<true>));
+    check_nospill("k_hip_wmma_dense_128x128_dual<BF16,32>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_128x128_dual<true, 32>));
+
+    // 1. 0-ULP bitwise parity: launch_rmsnorm_bf16 & launch_residual_rmsnorm_bf16 vs reference norm + k_f32_to_bf16
+    {
+        constexpr int T = 128, H = 6656;
+        std::mt19937 rng(0x504631u);
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        std::vector<float> h_res(T * H), h_br(T * H), h_pw(H), h_nw(H);
+        for (auto& v : h_res) v = dist(rng);
+        for (auto& v : h_br)  v = dist(rng);
+        for (auto& v : h_pw)  v = 0.5f + 0.5f * dist(rng);
+        for (auto& v : h_nw)  v = 0.5f + 0.5f * dist(rng);
+
+        DevBuf d_r0, d_r1, d_br, d_pw, d_nw, d_xn, d_b0, d_b1;
+        d_r0.alloc(h_res.size() * 4); d_r1.alloc(h_res.size() * 4); d_br.alloc(h_br.size() * 4);
+        d_pw.alloc(h_pw.size() * 4);  d_nw.alloc(h_nw.size() * 4);  d_xn.alloc(h_res.size() * 4);
+        d_b0.alloc(h_res.size() * 2); d_b1.alloc(h_res.size() * 2);
+        TEST_HIP_OK(hipMemcpyAsync(d_r0.p, h_res.data(), h_res.size() * 4, hipMemcpyHostToDevice, stream));
+        TEST_HIP_OK(hipMemcpyAsync(d_r1.p, h_res.data(), h_res.size() * 4, hipMemcpyHostToDevice, stream));
+        TEST_HIP_OK(hipMemcpyAsync(d_br.p, h_br.data(),  h_br.size() * 4,  hipMemcpyHostToDevice, stream));
+        TEST_HIP_OK(hipMemcpyAsync(d_pw.p, h_pw.data(),  h_pw.size() * 4,  hipMemcpyHostToDevice, stream));
+        TEST_HIP_OK(hipMemcpyAsync(d_nw.p, h_nw.data(),  h_nw.size() * 4,  hipMemcpyHostToDevice, stream));
+
+        // 1a. Standalone rmsnorm_bf16
+        kernels::launch_rmsnorm(static_cast<const float*>(d_r0.p), static_cast<const float*>(d_nw.p),
+                                static_cast<float*>(d_xn.p), T, H, 1e-5f, stream);
+        kernels::k_f32_to_bf16<<<(T * H + 255) / 256, 256, 0, stream>>>(
+            static_cast<const float*>(d_xn.p), static_cast<__nv_bfloat16*>(d_b0.p), T * H);
+        kernels::launch_rmsnorm_bf16(static_cast<const float*>(d_r0.p), static_cast<const float*>(d_nw.p),
+                                     nullptr, static_cast<__nv_bfloat16*>(d_b1.p), T, H, 1e-5f, stream);
+        TEST_HIP_OK(hipStreamSynchronize(stream));
+        std::vector<uint16_t> b0(T * H), b1(T * H);
+        TEST_HIP_OK(hipMemcpy(b0.data(), d_b0.p, b0.size() * 2, hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(b1.data(), d_b1.p, b1.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_TRUE(b0 == b1, "pf_p1 rmsnorm_bf16 0-ULP mismatch");
+
+        // 1b. Residual rmsnorm_bf16 (out_norm=nullptr)
+        kernels::launch_residual_rmsnorm(static_cast<float*>(d_r0.p), static_cast<const float*>(d_br.p),
+                                         static_cast<const float*>(d_pw.p), static_cast<const float*>(d_nw.p),
+                                         static_cast<float*>(d_xn.p), T, H, 1e-8f, 1e-5f, stream);
+        kernels::k_f32_to_bf16<<<(T * H + 255) / 256, 256, 0, stream>>>(
+            static_cast<const float*>(d_xn.p), static_cast<__nv_bfloat16*>(d_b0.p), T * H);
+        kernels::launch_residual_rmsnorm_bf16(static_cast<float*>(d_r1.p), static_cast<const float*>(d_br.p),
+                                              static_cast<const float*>(d_pw.p), static_cast<const float*>(d_nw.p),
+                                              nullptr, static_cast<__nv_bfloat16*>(d_b1.p), T, H, 1e-8f, 1e-5f, stream);
+        TEST_HIP_OK(hipStreamSynchronize(stream));
+        std::vector<float> r0(T * H), r1(T * H);
+        TEST_HIP_OK(hipMemcpy(r0.data(), d_r0.p, r0.size() * 4, hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(r1.data(), d_r1.p, r1.size() * 4, hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(b0.data(), d_b0.p, b0.size() * 2, hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(b1.data(), d_b1.p, b1.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_TRUE(std::memcmp(r0.data(), r1.data(), r0.size() * 4) == 0, "pf_p1 residual_rmsnorm_bf16 res mismatch");
+        CHECK_TRUE(b0 == b1, "pf_p1 residual_rmsnorm_bf16 bf16 0-ULP mismatch");
+    }
+
+    auto h_f32_to_bf16_u16 = [](float f) -> uint16_t {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        return static_cast<uint16_t>(bits >> 16);
+    };
+
+    // 2. 0-ULP bitwise parity: 128x64 & 64x64 small-grid GEMM vs 128x128 reference (aligned + unaligned tail)
+    {
+        auto test_gemm_shape = [&](int M, int N, int K, int opt_mode, const char* tag) {
+            std::mt19937 rng(0x504632u + M + N);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<uint16_t> hA(M * K), hB(N * K);
+            for (auto& u : hA) u = h_f32_to_bf16_u16(dist(rng));
+            for (auto& u : hB) u = h_f32_to_bf16_u16(dist(rng));
+            DevBuf dA, dB, dC0, dC1;
+            dA.alloc(hA.size() * 2); dB.alloc(hB.size() * 2);
+            dC0.alloc(static_cast<size_t>(M) * N * 4); dC1.alloc(static_cast<size_t>(M) * N * 4);
+            TEST_HIP_OK(hipMemcpyAsync(dA.p, hA.data(), hA.size() * 2, hipMemcpyHostToDevice, stream));
+            TEST_HIP_OK(hipMemcpyAsync(dB.p, hB.data(), hB.size() * 2, hipMemcpyHostToDevice, stream));
+            CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p),
+                                           static_cast<const __hip_bfloat16*>(dB.p),
+                                           static_cast<float*>(dC0.p), M, N, K, N, 1.0f, stream, true, 0), tag);
+            CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p),
+                                           static_cast<const __hip_bfloat16*>(dB.p),
+                                           static_cast<float*>(dC1.p), M, N, K, N, 1.0f, stream, true, opt_mode), tag);
+            TEST_HIP_OK(hipStreamSynchronize(stream));
+            std::vector<float> c0(static_cast<size_t>(M) * N), c1(static_cast<size_t>(M) * N);
+            TEST_HIP_OK(hipMemcpy(c0.data(), dC0.p, c0.size() * 4, hipMemcpyDeviceToHost));
+            TEST_HIP_OK(hipMemcpy(c1.data(), dC1.p, c1.size() * 4, hipMemcpyDeviceToHost));
+            for (float v : c1) CHECK_TRUE(std::isfinite(v), std::string(tag) + " nonfinite");
+            CHECK_TRUE(std::memcmp(c0.data(), c1.data(), c0.size() * 4) == 0, std::string(tag) + " 0-ULP mismatch");
+        };
+        test_gemm_shape(512, 1664, 512, 1, "pf_p1 64x64 ffn_down blocks=52");
+        test_gemm_shape(512, 2304, 512, 1, "pf_p1 64x64 ffn_down_88m blocks=72");
+        test_gemm_shape(512, 512, 512, 1, "pf_p1 64x64 wkv blocks=16");
+        test_gemm_shape(200, 300, 256, 1, "pf_p1 64x64 small unaligned tail");
+    }
+
+    // 3. 0-ULP bitwise parity: gemm_bf16_dual vs two separate gemm_bf16 calls + negative guards
+    {
+        constexpr int M = 256, N0 = 512, N1 = 256, K = 512;
+        std::mt19937 rng(0x504633u);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<uint16_t> hA(M * K), hB((N0 + N1) * K);
+        for (auto& u : hA) u = h_f32_to_bf16_u16(dist(rng));
+        for (auto& u : hB) u = h_f32_to_bf16_u16(dist(rng));
+        DevBuf dA, dB, dC0r, dC1r, dC0d, dC1d;
+        dA.alloc(hA.size() * 2); dB.alloc(hB.size() * 2);
+        dC0r.alloc(M * N0 * 4); dC1r.alloc(M * N1 * 4);
+        dC0d.alloc(M * N0 * 4); dC1d.alloc(M * N1 * 4);
+        TEST_HIP_OK(hipMemcpyAsync(dA.p, hA.data(), hA.size() * 2, hipMemcpyHostToDevice, stream));
+        TEST_HIP_OK(hipMemcpyAsync(dB.p, hB.data(), hB.size() * 2, hipMemcpyHostToDevice, stream));
+        const auto* b0 = static_cast<const __hip_bfloat16*>(dB.p);
+        const auto* b1 = b0 + static_cast<size_t>(N0) * K;
+        CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p), b0, static_cast<float*>(dC0r.p), M, N0, K, N0, 1.0f, stream, true, 0), "pf_p1 dual ref0");
+        CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p), b1, static_cast<float*>(dC1r.p), M, N1, K, N1, 0.75f, stream, true, 0), "pf_p1 dual ref1");
+        CHECK_TRUE(hip_wmma::gemm_bf16_dual(static_cast<const __hip_bfloat16*>(dA.p), b0, static_cast<float*>(dC0d.p), N0, static_cast<float*>(dC1d.p), N1, M, K, 1.0f, 0.75f, stream), "pf_p1 dual run");
+        // Negative guard: unaligned N0 (not multiple of 128) must reject cleanly
+        CHECK_TRUE(!hip_wmma::gemm_bf16_dual(static_cast<const __hip_bfloat16*>(dA.p), b0, static_cast<float*>(dC0d.p), 500, static_cast<float*>(dC1d.p), N1, M, K, 1.0f, 1.0f, stream), "pf_p1 dual reject N0%128!=0");
+        TEST_HIP_OK(hipStreamSynchronize(stream));
+        std::vector<float> c0r(M * N0), c0d(M * N0), c1r(M * N1), c1d(M * N1);
+        TEST_HIP_OK(hipMemcpy(c0r.data(), dC0r.p, c0r.size() * 4, hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(c0d.data(), dC0d.p, c0d.size() * 4, hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(c1r.data(), dC1r.p, c1r.size() * 4, hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(c1d.data(), dC1d.p, c1d.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_TRUE(std::memcmp(c0r.data(), c0d.data(), c0r.size() * 4) == 0, "pf_p1 dual C0 0-ULP mismatch");
+        CHECK_TRUE(std::memcmp(c1r.data(), c1d.data(), c1r.size() * 4) == 0, "pf_p1 dual C1 0-ULP mismatch");
+    }
+
+    std::printf("[PASS] test_hip_prefill_p1_gates (0-spill x4 + rmsnorm_bf16/residual_rmsnorm_bf16/64x64-smallgrid/dual-qkv 0-ULP bitwise + guards)\n");
+}
+
 int main(int argc, char** argv) {
     bool cpu_only = false;
     std::string filter;
@@ -10804,6 +10956,7 @@ int main(int argc, char** argv) {
         {"test_hip_lossless_p2_gates", true, &test_hip_lossless_p2_gates},
         {"test_hip_lossless_p3_gates", true, &test_hip_lossless_p3_gates},
         {"test_hip_lossless_p4_gates", true, &test_hip_lossless_p4_gates},
+        {"test_hip_prefill_p1_gates", true, &test_hip_prefill_p1_gates},
     };
 
     int ran = 0, failed = 0, skipped = 0;

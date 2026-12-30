@@ -339,6 +339,299 @@ inline void launch_residual_rmsnorm(float* res, const float* branch, const float
     launch_residual_rmsnorm(res, branch, post_w, next_w, out_norm, T, n_embd, 1e-8f, eps, s);
 }
 
+// Phase 1 Prefill (0-ULP): Fused RMSNorm -> BF16 (eliminates dead FP32 w.x_norm write + k_f32_to_bf16 read).
+__device__ __forceinline__ uint2 pack_f32x4_bf16_u2(float a, float b, float c, float d) {
+    const uint16_t b0 = __bfloat16_as_ushort(glimmer_f32_to_bf16(a));
+    const uint16_t b1 = __bfloat16_as_ushort(glimmer_f32_to_bf16(b));
+    const uint16_t b2 = __bfloat16_as_ushort(glimmer_f32_to_bf16(c));
+    const uint16_t b3 = __bfloat16_as_ushort(glimmer_f32_to_bf16(d));
+    return make_uint2(
+        static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16),
+        static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16));
+}
+
+__global__ void k_rmsnorm_bf16(const float* __restrict__ x, const float* __restrict__ w,
+                               float* __restrict__ out_norm_opt, __nv_bfloat16* __restrict__ out_bf16,
+                               int n_embd, float eps) {
+    const int row = blockIdx.x;
+    const float* xr = x + static_cast<size_t>(row) * n_embd;
+    float* yr = out_norm_opt ? (out_norm_opt + static_cast<size_t>(row) * n_embd) : nullptr;
+    __nv_bfloat16* yb = out_bf16 + static_cast<size_t>(row) * n_embd;
+
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        const float v = xr[i];
+        sum += v * v;
+    }
+    __shared__ float warp_sum[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    if (lane == 0) warp_sum[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        const int nw = (blockDim.x + 31) >> 5;
+        float tot = (lane < nw) ? warp_sum[lane] : 0.0f;
+        for (int d = 16; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+        __syncwarp();
+        if (lane == 0) warp_sum[0] = rsqrtf(tot / static_cast<float>(n_embd) + eps);
+    }
+    __syncthreads();
+    const float inv = warp_sum[0];
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        const float v = xr[i] * inv * w[i];
+        if (yr) yr[i] = v;
+        yb[i] = glimmer_f32_to_bf16(v);
+    }
+}
+
+template <int kBlock, int kMaxV4>
+__global__ void __launch_bounds__(kBlock) k_rmsnorm_bf16_vec(
+    const float* __restrict__ x, const float* __restrict__ w,
+    float* __restrict__ out_norm_opt, __nv_bfloat16* __restrict__ out_bf16,
+    int n_embd, float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    constexpr int kWarps = kBlock >> 5;
+    const int n4 = n_embd >> 2;
+    const float4* xr4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(row) * n_embd);
+    const float4* wr4 = reinterpret_cast<const float4*>(w);
+    float4* yr4 = out_norm_opt ? reinterpret_cast<float4*>(out_norm_opt + static_cast<size_t>(row) * n_embd) : nullptr;
+    uint2* yb2 = reinterpret_cast<uint2*>(out_bf16 + static_cast<size_t>(row) * n_embd);
+
+    float4 xreg[kMaxV4];
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kMaxV4; ++k) {
+        const int idx = tid + k * kBlock;
+        if (idx < n4) {
+            const float4 v = xr4[idx];
+            xreg[k] = v;
+            sum = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum))));
+        }
+    }
+    __shared__ float warp_sum[32];
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    if (lane == 0) warp_sum[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < kWarps) ? warp_sum[lane] : 0.0f;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+        __syncwarp();
+        if (lane == 0) warp_sum[0] = rsqrtf(tot / static_cast<float>(n_embd) + eps);
+    }
+    __syncthreads();
+    const float inv = warp_sum[0];
+#pragma unroll
+    for (int k = 0; k < kMaxV4; ++k) {
+        const int idx = tid + k * kBlock;
+        if (idx < n4) {
+            const float4 wv = __ldg(wr4 + idx);
+            const float4 v = xreg[k];
+            float4 outv;
+            outv.x = v.x * inv * wv.x;
+            outv.y = v.y * inv * wv.y;
+            outv.z = v.z * inv * wv.z;
+            outv.w = v.w * inv * wv.w;
+            if (yr4) yr4[idx] = outv;
+            yb2[idx] = pack_f32x4_bf16_u2(outv.x, outv.y, outv.z, outv.w);
+        }
+    }
+}
+
+__global__ void k_residual_rmsnorm_bf16(float* __restrict__ res, const float* __restrict__ branch,
+                                        const float* __restrict__ post_w, const float* __restrict__ next_w,
+                                        float* __restrict__ out_norm_opt, __nv_bfloat16* __restrict__ out_bf16,
+                                        int n_embd, float post_eps, float pre_eps) {
+    const int row = blockIdx.x;
+    float* rr = res + static_cast<size_t>(row) * n_embd;
+    const float* br = branch + static_cast<size_t>(row) * n_embd;
+    float* yr = out_norm_opt ? (out_norm_opt + static_cast<size_t>(row) * n_embd) : nullptr;
+    __nv_bfloat16* yb = out_bf16 + static_cast<size_t>(row) * n_embd;
+
+    __shared__ float warp_sum_b[32];
+    __shared__ float warp_sum_r[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nw = (blockDim.x + 31) >> 5;
+
+    float bsum = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        const float v = br[i];
+        bsum += v * v;
+    }
+    for (int d = 16; d > 0; d >>= 1) bsum += __shfl_xor_sync(0xffffffffu, bsum, d);
+    if (lane == 0) warp_sum_b[warp] = bsum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < nw) ? warp_sum_b[lane] : 0.0f;
+        for (int d = 16; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+        __syncwarp();
+        if (lane == 0) warp_sum_b[0] = rsqrtf(tot / static_cast<float>(n_embd) + post_eps);
+    }
+    __syncthreads();
+    const float binv = warp_sum_b[0];
+
+    float rsum = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        const float updated = rr[i] + br[i] * binv * post_w[i];
+        rr[i] = updated;
+        rsum += updated * updated;
+    }
+    for (int d = 16; d > 0; d >>= 1) rsum += __shfl_xor_sync(0xffffffffu, rsum, d);
+    if (lane == 0) warp_sum_r[warp] = rsum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < nw) ? warp_sum_r[lane] : 0.0f;
+        for (int d = 16; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+        __syncwarp();
+        if (lane == 0) warp_sum_r[0] = rsqrtf(tot / static_cast<float>(n_embd) + pre_eps);
+    }
+    __syncthreads();
+    const float rinv = warp_sum_r[0];
+
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        const float v = rr[i] * rinv * next_w[i];
+        if (yr) yr[i] = v;
+        yb[i] = glimmer_f32_to_bf16(v);
+    }
+}
+
+template <int kBlock, int kMaxV4>
+__global__ void __launch_bounds__(kBlock) k_residual_rmsnorm_bf16_vec(
+    float* __restrict__ res, const float* __restrict__ branch,
+    const float* __restrict__ post_w, const float* __restrict__ next_w,
+    float* __restrict__ out_norm_opt, __nv_bfloat16* __restrict__ out_bf16,
+    int n_embd, float post_eps, float pre_eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    constexpr int kWarps = kBlock >> 5;
+    const int n4 = n_embd >> 2;
+    float4* rr4 = reinterpret_cast<float4*>(res + static_cast<size_t>(row) * n_embd);
+    const float4* br4 = reinterpret_cast<const float4*>(branch + static_cast<size_t>(row) * n_embd);
+    const float4* pw4 = reinterpret_cast<const float4*>(post_w);
+    const float4* nw4 = reinterpret_cast<const float4*>(next_w);
+    float4* yr4 = out_norm_opt ? reinterpret_cast<float4*>(out_norm_opt + static_cast<size_t>(row) * n_embd) : nullptr;
+    uint2* yb2 = reinterpret_cast<uint2*>(out_bf16 + static_cast<size_t>(row) * n_embd);
+
+    __shared__ float warp_sum_b[32];
+    __shared__ float warp_sum_r[32];
+    float4 reg[kMaxV4];
+
+    float bsum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kMaxV4; ++k) {
+        const int idx = tid + k * kBlock;
+        if (idx < n4) {
+            const float4 v = br4[idx];
+            reg[k] = v;
+            bsum = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, bsum))));
+        }
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) bsum += __shfl_xor_sync(0xffffffffu, bsum, d);
+    if (lane == 0) warp_sum_b[warp] = bsum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < kWarps) ? warp_sum_b[lane] : 0.0f;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+        __syncwarp();
+        if (lane == 0) warp_sum_b[0] = rsqrtf(tot / static_cast<float>(n_embd) + post_eps);
+    }
+    __syncthreads();
+    const float binv = warp_sum_b[0];
+
+    float rsum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kMaxV4; ++k) {
+        const int idx = tid + k * kBlock;
+        if (idx < n4) {
+            const float4 r = rr4[idx];
+            const float4 pw = __ldg(pw4 + idx);
+            const float4 b = reg[k];
+            float4 u;
+            u.x = r.x + b.x * binv * pw.x;
+            u.y = r.y + b.y * binv * pw.y;
+            u.z = r.z + b.z * binv * pw.z;
+            u.w = r.w + b.w * binv * pw.w;
+            rr4[idx] = u;
+            reg[k] = u;
+            rsum = fmaf(u.x, u.x, fmaf(u.y, u.y, fmaf(u.z, u.z, fmaf(u.w, u.w, rsum))));
+        }
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) rsum += __shfl_xor_sync(0xffffffffu, rsum, d);
+    if (lane == 0) warp_sum_r[warp] = rsum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < kWarps) ? warp_sum_r[lane] : 0.0f;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+        __syncwarp();
+        if (lane == 0) warp_sum_r[0] = rsqrtf(tot / static_cast<float>(n_embd) + pre_eps);
+    }
+    __syncthreads();
+    const float rinv = warp_sum_r[0];
+
+#pragma unroll
+    for (int k = 0; k < kMaxV4; ++k) {
+        const int idx = tid + k * kBlock;
+        if (idx < n4) {
+            const float4 nw = __ldg(nw4 + idx);
+            const float4 u = reg[k];
+            float4 y;
+            y.x = u.x * rinv * nw.x;
+            y.y = u.y * rinv * nw.y;
+            y.z = u.z * rinv * nw.z;
+            y.w = u.w * rinv * nw.w;
+            if (yr4) yr4[idx] = y;
+            yb2[idx] = pack_f32x4_bf16_u2(y.x, y.y, y.z, y.w);
+        }
+    }
+}
+
+inline void launch_rmsnorm_bf16(const float* x, const float* w, float* out_norm_opt, __nv_bfloat16* out_bf16,
+                                int T, int n_embd, float eps, cudaStream_t s) {
+    const uintptr_t align = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
+                            reinterpret_cast<uintptr_t>(out_norm_opt) | reinterpret_cast<uintptr_t>(out_bf16);
+    if ((n_embd & 3) == 0 && (align & 15u) == 0 && (n_embd >> 2) <= 2048) {
+        if (T <= 32) {
+            k_rmsnorm_bf16_vec<1024, 2><<<T, 1024, 0, s>>>(x, w, out_norm_opt, out_bf16, n_embd, eps);
+        } else {
+            k_rmsnorm_bf16_vec<512, 4><<<T, 512, 0, s>>>(x, w, out_norm_opt, out_bf16, n_embd, eps);
+        }
+        return;
+    }
+    k_rmsnorm_bf16<<<T, 256, 0, s>>>(x, w, out_norm_opt, out_bf16, n_embd, eps);
+}
+
+inline void launch_residual_rmsnorm_bf16(float* res, const float* branch, const float* post_w, const float* next_w,
+                                         float* out_norm_opt, __nv_bfloat16* out_bf16, int T, int n_embd,
+                                         float post_eps, float pre_eps, cudaStream_t s) {
+    const uintptr_t align = reinterpret_cast<uintptr_t>(res) | reinterpret_cast<uintptr_t>(branch) |
+                            reinterpret_cast<uintptr_t>(post_w) | reinterpret_cast<uintptr_t>(next_w) |
+                            reinterpret_cast<uintptr_t>(out_norm_opt) | reinterpret_cast<uintptr_t>(out_bf16);
+    if ((n_embd & 3) == 0 && (align & 15u) == 0 && (n_embd >> 2) <= 2048) {
+        if (T <= 32) {
+            k_residual_rmsnorm_bf16_vec<1024, 2><<<T, 1024, 0, s>>>(
+                res, branch, post_w, next_w, out_norm_opt, out_bf16, n_embd, post_eps, pre_eps);
+        } else {
+            k_residual_rmsnorm_bf16_vec<512, 4><<<T, 512, 0, s>>>(
+                res, branch, post_w, next_w, out_norm_opt, out_bf16, n_embd, post_eps, pre_eps);
+        }
+        return;
+    }
+    k_residual_rmsnorm_bf16<<<T, 256, 0, s>>>(
+        res, branch, post_w, next_w, out_norm_opt, out_bf16, n_embd, post_eps, pre_eps);
+}
+
 // Portable cache-streaming (evict-first in L1/L2) global load helpers so long-context KV scans
 // do not thrash L2 weight/activation caches. Uses scalar/uint2/uint32_t intrinsics for full
 // CUDA 11/12/13 & SM70-SM121 overload portability.
