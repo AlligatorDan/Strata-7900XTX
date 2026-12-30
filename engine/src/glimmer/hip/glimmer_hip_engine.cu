@@ -4103,7 +4103,7 @@ struct GlimmerEngine::Impl {
                 const hip_wmma::Bf16GemmCaller eff_caller =
                     is_batched_decode ? hip_wmma::Bf16GemmCaller::BatchedDecode : bf16_caller;
                 if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true,
-                                         eff_caller, prefill_gemm_opt_enabled())) {
+                                         eff_caller, prefill_gemm_opt_enabled(), prefill_wmma_256x128_enabled())) {
                     throw CudaError("hip_wmma::gemm_bf16 tiled prefill failed qtype=" + std::to_string(qt));
                 }
                 if (time_pf_split) {
@@ -4406,7 +4406,8 @@ struct GlimmerEngine::Impl {
                     }
                     if (!hip_wmma::gemm_bf16_fused_swiglu_bf16(
                             x_bf16, panel, w.ffn_g + row0, act_bf16 + row0,
-                            T, tile_n, H, ff_dim, alpha_up, w.stream)) {
+                            T, tile_n, H, ff_dim, alpha_up, w.stream,
+                            hip_wmma::Bf16GemmCaller::TargetPrefill, prefill_wmma_256x128_enabled())) {
                         throw CudaError("hip_wmma::gemm_bf16_fused_swiglu_bf16 failed qtype=" + std::to_string(lw.wffn_up.qtype));
                     }
                     if (time_pf_split) {
@@ -4462,7 +4463,8 @@ struct GlimmerEngine::Impl {
                         cudaEventRecord(ev_pf0.get(), w.stream);
                     }
                     if (!hip_wmma::gemm_bf16(act_bf16, panel, w.branch + row0, T, tile_n, ff_dim, H, alpha_dn, w.stream, true,
-                                             hip_wmma::Bf16GemmCaller::TargetPrefill, prefill_gemm_opt_enabled())) {
+                                             hip_wmma::Bf16GemmCaller::TargetPrefill, prefill_gemm_opt_enabled(),
+                                             prefill_wmma_256x128_enabled())) {
                         throw CudaError("hip_wmma::gemm_bf16 failed for fused FFN down qtype=" + std::to_string(lw.wffn_down.qtype));
                     }
                     if (time_pf_split) {
@@ -4516,6 +4518,14 @@ struct GlimmerEngine::Impl {
         prof_op_cat = 4;
         project(w, lw.wffn_down, w.ffn_act, w.branch, T, reuse_dn, is_batched_decode, true, ffn_caller);
         prof_op_cat = -1;
+    }
+
+    static bool prefill_wmma_256x128_enabled() noexcept {
+        static const bool en = []() {
+            const char* e = std::getenv("GLIMMER_PREFILL_WMMA_256X128");
+            return e && *e && std::atoi(e) != 0; // opt-in Phase 2 (0-ULP target prefill only; default OFF until signed off)
+        }();
+        return en;
     }
 
     static bool prefill_gemm_opt_enabled() noexcept {

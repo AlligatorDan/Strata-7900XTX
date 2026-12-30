@@ -10917,6 +10917,83 @@ void test_hip_prefill_p1_gates() {
     std::printf("[PASS] test_hip_prefill_p1_gates (0-spill x4 + rmsnorm_bf16/residual_rmsnorm_bf16/64x64-smallgrid/dual-qkv 0-ULP bitwise + guards)\n");
 }
 
+void test_hip_prefill_p2_gates() {
+    if (!hip_wmma::device_has_wmma()) {
+        std::printf("[PASS] test_hip_prefill_p2_gates (skipped on non-WMMA GPU)\n");
+        return;
+    }
+    struct DevBuf {
+        void* p = nullptr;
+        void alloc(size_t b) { CHECK_TRUE(hipMalloc(&p, b) == hipSuccess, "pf_p2 hipMalloc"); }
+        ~DevBuf() { if (p) (void)hipFree(p); }
+    };
+    hipStream_t stream = nullptr;
+    CHECK_TRUE(hipStreamCreate(&stream) == hipSuccess, "pf_p2 stream");
+    struct SG { hipStream_t s; ~SG() { if (s) (void)hipStreamDestroy(s); } } sg{stream};
+
+    auto check_nospill = [&](const char* name, const void* fn) {
+        hipFuncAttributes attr{};
+        CHECK_TRUE(hipFuncGetAttributes(&attr, fn) == hipSuccess, std::string("pf_p2 attr ") + name);
+        CHECK_TRUE(attr.localSizeBytes == 0, std::string("pf_p2 spill ") + name + "=" + std::to_string(attr.localSizeBytes));
+    };
+    // 1. Zero-spill runtime audit on both Phase 2 256x128_8w kernel instantiations (plain + fused SwiGLU)
+    check_nospill("256x128_8w<F>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_256x128_8w<false>));
+    check_nospill("256x128_8w<T>", reinterpret_cast<const void*>(&hip_wmma::detail::k_hip_wmma_dense_256x128_8w<true>));
+
+    // 2. Caller-scope exclusion guards + 0-ULP bitwise parity (plain + fused SwiGLU on unaligned 1050x310 tails!)
+    {
+        using hip_wmma::Bf16GemmCaller;
+        CHECK_TRUE(!hip_wmma::bf16_uses_256x128_prefill(1024, 1024, 6656, Bf16GemmCaller::DraftIngest, true), "pf_p2 exclude DraftIngest");
+        CHECK_TRUE(!hip_wmma::bf16_uses_256x128_prefill(1024, 1024, 6656, Bf16GemmCaller::BatchedDecode, true), "pf_p2 exclude BatchedDecode");
+        CHECK_TRUE(!hip_wmma::bf16_uses_256x128_prefill(1024, 1024, 6656, Bf16GemmCaller::Other, true), "pf_p2 exclude Vision/Other");
+        CHECK_TRUE(!hip_wmma::bf16_uses_256x128_prefill(512, 6912, 6656, Bf16GemmCaller::TargetPrefill, true), "pf_p2 M<1024 c512 guard");
+        CHECK_TRUE(!hip_wmma::bf16_uses_256x128_prefill(1024, 6912, 6656, Bf16GemmCaller::TargetPrefill, false), "pf_p2 env=0 disabled");
+        CHECK_TRUE( hip_wmma::bf16_uses_256x128_prefill(1024, 6912, 6656, Bf16GemmCaller::TargetPrefill, true), "pf_p2 TargetPrefill enabled");
+
+        auto h_bf16 = [](float f) -> uint16_t { uint32_t b = 0; std::memcpy(&b, &f, 4); return static_cast<uint16_t>(b >> 16); };
+        constexpr int M = 1050, N = 310, K = 256;
+        std::mt19937 rng(0x50463211u);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<uint16_t> hA(M * K), hB(N * K);
+        std::vector<float> hG(M * N);
+        for (auto& u : hA) u = h_bf16(dist(rng));
+        for (auto& u : hB) u = h_bf16(dist(rng));
+        for (auto& g : hG) g = dist(rng);
+
+        DevBuf dA, dB, dG, dC0, dC1, dS0, dS1;
+        dA.alloc(hA.size() * 2); dB.alloc(hB.size() * 2); dG.alloc(hG.size() * 4);
+        dC0.alloc(M * N * 4); dC1.alloc(M * N * 4);
+        dS0.alloc(M * N * 2); dS1.alloc(M * N * 2);
+        TEST_HIP_OK(hipMemcpyAsync(dA.p, hA.data(), hA.size() * 2, hipMemcpyHostToDevice, stream));
+        TEST_HIP_OK(hipMemcpyAsync(dB.p, hB.data(), hB.size() * 2, hipMemcpyHostToDevice, stream));
+        TEST_HIP_OK(hipMemcpyAsync(dG.p, hG.data(), hG.size() * 4, hipMemcpyHostToDevice, stream));
+
+        CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p), static_cast<const __hip_bfloat16*>(dB.p),
+                                       static_cast<float*>(dC0.p), M, N, K, N, 1.0f, stream, true), "pf_p2 ref gemm");
+        CHECK_TRUE(hip_wmma::gemm_bf16_fused_swiglu_bf16(
+                       static_cast<const __hip_bfloat16*>(dA.p), static_cast<const __hip_bfloat16*>(dB.p),
+                       static_cast<const float*>(dG.p), static_cast<__hip_bfloat16*>(dS0.p),
+                       M, N, K, N, 1.0f, stream), "pf_p2 ref swiglu");
+        CHECK_TRUE(hip_wmma::gemm_bf16(static_cast<const __hip_bfloat16*>(dA.p), static_cast<const __hip_bfloat16*>(dB.p),
+                                       static_cast<float*>(dC1.p), M, N, K, N, 1.0f, stream, true,
+                                       Bf16GemmCaller::TargetPrefill, false, true), "pf_p2 256x128 gemm");
+        CHECK_TRUE(hip_wmma::gemm_bf16_fused_swiglu_bf16(
+                       static_cast<const __hip_bfloat16*>(dA.p), static_cast<const __hip_bfloat16*>(dB.p),
+                       static_cast<const float*>(dG.p), static_cast<__hip_bfloat16*>(dS1.p),
+                       M, N, K, N, 1.0f, stream, Bf16GemmCaller::TargetPrefill, true), "pf_p2 256x128 swiglu");
+        TEST_HIP_OK(hipStreamSynchronize(stream));
+        std::vector<float> c0(M * N), c1(M * N);
+        std::vector<uint16_t> s0(M * N), s1(M * N);
+        TEST_HIP_OK(hipMemcpy(c0.data(), dC0.p, c0.size() * 4, hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(c1.data(), dC1.p, c1.size() * 4, hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(s0.data(), dS0.p, s0.size() * 2, hipMemcpyDeviceToHost));
+        TEST_HIP_OK(hipMemcpy(s1.data(), dS1.p, s1.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_TRUE(std::memcmp(c0.data(), c1.data(), c0.size() * 4) == 0, "pf_p2 plain 0-ULP mismatch");
+        CHECK_TRUE(s0 == s1, "pf_p2 swiglu 0-ULP mismatch");
+    }
+    std::printf("[PASS] test_hip_prefill_p2_gates (0-spill x2 + 256x128_8w plain & fused SwiGLU 0-ULP bitwise + caller scope guards)\n");
+}
+
 int main(int argc, char** argv) {
     bool cpu_only = false;
     std::string filter;
@@ -10970,6 +11047,7 @@ int main(int argc, char** argv) {
         {"test_hip_lossless_p3_gates", true, &test_hip_lossless_p3_gates},
         {"test_hip_lossless_p4_gates", true, &test_hip_lossless_p4_gates},
         {"test_hip_prefill_p1_gates", true, &test_hip_prefill_p1_gates},
+        {"test_hip_prefill_p2_gates", true, &test_hip_prefill_p2_gates},
     };
 
     int ran = 0, failed = 0, skipped = 0;

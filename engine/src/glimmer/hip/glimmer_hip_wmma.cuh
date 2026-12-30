@@ -5326,6 +5326,124 @@ __global__ void __launch_bounds__(256) k_hip_wmma_dense_128x128(
 #endif
 }
 
+// Phase 2 Prefill (0-ULP): High-AI 256x128 BK=32 8-wave dense BF16 WMMA kernel (zero v_permlanex16!).
+// Each wave computes a 64x64 tile (4x4 WMMAs), cutting B (L3-resident weight panel) L2/L3 traffic by 50%
+// and LDS reads/FLOP by 33% while preserving identical ascending K-order WMMA accumulation (0-ULP bitwise).
+template <bool FusedSwiGLUBF16 = false>
+__global__ void __launch_bounds__(256) k_hip_wmma_dense_256x128_8w(
+    const uint16_t* __restrict__ A,
+    const uint16_t* __restrict__ B,
+    float* __restrict__ C,
+    int M, int N, int K, int ldc, float alpha,
+    const float* __restrict__ G_f32 = nullptr,
+    uint16_t* __restrict__ C_bf16 = nullptr) {
+#if GLIMMER_HIP_HAS_WMMA
+    constexpr int BM = 256, BN = 128, BK = 32, LDK = BK + 8, GM = 4;
+    constexpr int NP_A = 4, NP_B = 2;
+    __shared__ alignas(16) uint16_t sA[BM][LDK];
+    __shared__ alignas(16) uint16_t sB[BN][LDK];
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;   // 0..7
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int wm   = wave >> 1;  // 0..3 -> 64 rows each = 256
+    const int wn   = wave & 1;   // 0..1 -> 64 cols each = 128
+
+    const int num_m = (M + BM - 1) / BM;
+    const int num_n = (N + BN - 1) / BN;
+    const int bidx  = static_cast<int>(blockIdx.x);
+    const int group = bidx / (GM * num_n);
+    const int first_m = group * GM;
+    const int gsize = min(GM, num_m - first_m);
+    const int loc_b = bidx % (GM * num_n);
+    const int m0 = (first_m + (loc_b % gsize)) * BM;
+    const int n0 = (loc_b / gsize) * BN;
+
+    const int sr = tid >> 2;  // 0..63
+    const int sq = tid & 3;   // 0..3
+    uint4 ra[NP_A], rb[NP_B];
+    auto loadAB = [&](int k0) {
+#pragma unroll
+        for (int p = 0; p < NP_A; ++p)
+            ra[p] = __ldg(reinterpret_cast<const uint4*>(A + static_cast<size_t>(min(m0 + sr + p * 64, M - 1)) * K + k0 + 8 * sq));
+#pragma unroll
+        for (int p = 0; p < NP_B; ++p)
+            rb[p] = __ldg(reinterpret_cast<const uint4*>(B + static_cast<size_t>(min(n0 + sr + p * 64, N - 1)) * K + k0 + 8 * sq));
+    };
+    auto storeAB = [&]() {
+#pragma unroll
+        for (int p = 0; p < NP_A; ++p) *reinterpret_cast<uint4*>(&sA[sr + p * 64][8 * sq]) = ra[p];
+#pragma unroll
+        for (int p = 0; p < NP_B; ++p) *reinterpret_cast<uint4*>(&sB[sr + p * 64][8 * sq]) = rb[p];
+    };
+
+    f32x8_t acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+
+    loadAB(0);
+    storeAB();
+    hip_dev::lds_barrier();
+
+    const int ar = 64 * wm + l16;
+    const int br = 64 * wn + l16;
+#pragma nounroll
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const bool more = (k0 + BK < K);
+        if (more) loadAB(k0 + BK);
+#pragma nounroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            const typename WmmaBF16::frag_t a0 = WmmaBF16::load_lds(&sA[ar +  0][ks], hi);
+            const typename WmmaBF16::frag_t a1 = WmmaBF16::load_lds(&sA[ar + 16][ks], hi);
+            const typename WmmaBF16::frag_t a2 = WmmaBF16::load_lds(&sA[ar + 32][ks], hi);
+            const typename WmmaBF16::frag_t a3 = WmmaBF16::load_lds(&sA[ar + 48][ks], hi);
+            { const typename WmmaBF16::frag_t b0 = WmmaBF16::load_lds(&sB[br +  0][ks], hi); acc[0][0] = WmmaBF16::mma(a0, b0, acc[0][0]); acc[1][0] = WmmaBF16::mma(a1, b0, acc[1][0]); acc[2][0] = WmmaBF16::mma(a2, b0, acc[2][0]); acc[3][0] = WmmaBF16::mma(a3, b0, acc[3][0]); }
+            { const typename WmmaBF16::frag_t b1 = WmmaBF16::load_lds(&sB[br + 16][ks], hi); acc[0][1] = WmmaBF16::mma(a0, b1, acc[0][1]); acc[1][1] = WmmaBF16::mma(a1, b1, acc[1][1]); acc[2][1] = WmmaBF16::mma(a2, b1, acc[2][1]); acc[3][1] = WmmaBF16::mma(a3, b1, acc[3][1]); }
+            { const typename WmmaBF16::frag_t b2 = WmmaBF16::load_lds(&sB[br + 32][ks], hi); acc[0][2] = WmmaBF16::mma(a0, b2, acc[0][2]); acc[1][2] = WmmaBF16::mma(a1, b2, acc[1][2]); acc[2][2] = WmmaBF16::mma(a2, b2, acc[2][2]); acc[3][2] = WmmaBF16::mma(a3, b2, acc[3][2]); }
+            { const typename WmmaBF16::frag_t b3 = WmmaBF16::load_lds(&sB[br + 48][ks], hi); acc[0][3] = WmmaBF16::mma(a0, b3, acc[0][3]); acc[1][3] = WmmaBF16::mma(a1, b3, acc[1][3]); acc[2][3] = WmmaBF16::mma(a2, b3, acc[2][3]); acc[3][3] = WmmaBF16::mma(a3, b3, acc[3][3]); }
+        }
+        if (more) {
+            hip_dev::lds_barrier();
+            storeAB();
+            hip_dev::lds_barrier();
+        }
+    }
+
+    auto store_tile = [&](int ii, int jj, const f32x8_t& ctile) {
+        const int gn = n0 + 64 * wn + 16 * jj + l16;
+        if (gn < N) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int gm = m0 + 64 * wm + 16 * ii + wmma_d_row(r, hi);
+                if (gm < M) {
+                    const size_t idx = static_cast<size_t>(gm) * static_cast<size_t>(ldc) + gn;
+                    const float val = alpha * ctile[r];
+                    if constexpr (FusedSwiGLUBF16) {
+                        const float g = __ldg(G_f32 + idx);
+                        const float sw = (g / (1.0f + expf(-g))) * val;
+                        C_bf16[idx] = __bfloat16_as_ushort(__float2bfloat16_rn(sw));
+                    } else {
+                        C[idx] = val;
+                    }
+                }
+            }
+        }
+    };
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            store_tile(i, j, acc[i][j]);
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)ldc; (void)alpha; (void)G_f32; (void)C_bf16;
+#endif
+}
+
 // Phase 1 Prefill (0-ULP): Dual-output 128x128 BK=32 WMMA dense GEMM for horizontal wq+wkv concatenation!
 // B holds [N0 rows of W0 | N1 rows of W1] contiguously in the L3 tile panel (N0 must be multiple of 128).
 // Eliminates wkv's separate small-grid launch & wave underfill (58.5 MiB panel -> 576 CTAs @ T=2048, 432 @ T=1536).
@@ -6854,12 +6972,22 @@ inline bool bf16_uses_small_grid_opt(int M, int N, int K,
     return blocks <= 96u;
 }
 
+inline bool bf16_uses_256x128_prefill(int M, int N, int K,
+                                      Bf16GemmCaller caller,
+                                      bool env_enabled) noexcept {
+    // M >= 1024 prevents tail-wave underfill on 512-token chunks (e.g., c512 / small batches)
+    // while enabling 256x128 across all standard 1024/1536/2048 prefill chunks.
+    return env_enabled && caller == Bf16GemmCaller::TargetPrefill &&
+           M >= 1024 && N >= 128 && (K & 31) == 0;
+}
+
 inline bool gemm_bf16(
     const __hip_bfloat16* A, const __hip_bfloat16* B, float* C,
     int M, int N, int K, int ldc, float alpha, hipStream_t stream,
     bool has_wmma = true,
     Bf16GemmCaller caller = Bf16GemmCaller::Other,
-    bool allow_small_grid_opt = false) {
+    bool allow_small_grid_opt = false,
+    bool allow_256x128_opt = false) {
     if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0 || ldc < N) return false;
     const auto* a16 = reinterpret_cast<const uint16_t*>(A);
     const auto* b16 = reinterpret_cast<const uint16_t*>(B);
@@ -6886,6 +7014,11 @@ inline bool gemm_bf16(
             if (bf16_uses_small_grid_opt(M, N, K, caller, allow_small_grid_opt)) {
                 const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));
                 detail::k_hip_wmma_dense_64x64<true><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
+                return hipGetLastError() == hipSuccess;
+            }
+            if (bf16_uses_256x128_prefill(M, N, K, caller, allow_256x128_opt)) {
+                const unsigned bw = static_cast<unsigned>(((M + 255) / 256) * ((N + 127) / 128));
+                detail::k_hip_wmma_dense_256x128_8w<false><<<bw, 256, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
                 return hipGetLastError() == hipSuccess;
             }
             if (dense_bk == 64 && (K & 63) == 0) {
@@ -6941,7 +7074,9 @@ inline bool gemm_bf16_dual(
 inline bool gemm_bf16_fused_swiglu_bf16(
     const __hip_bfloat16* A, const __hip_bfloat16* B,
     const float* G_f32, __hip_bfloat16* C_bf16,
-    int M, int N, int K, int ldc, float alpha, hipStream_t stream) {
+    int M, int N, int K, int ldc, float alpha, hipStream_t stream,
+    Bf16GemmCaller caller = Bf16GemmCaller::Other,
+    bool allow_256x128_opt = false) {
     if (!A || !B || !G_f32 || !C_bf16 || M <= 0 || N <= 0 || K <= 0 || ldc < N ||
         (K & 31) != 0 || ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(B)) & 15u) != 0u ||
         !device_has_wmma()) {
@@ -6954,6 +7089,12 @@ inline bool gemm_bf16_fused_swiglu_bf16(
         const char* e = std::getenv("GLIMMER_DENSE_BK");
         return (e && *e) ? std::atoi(e) : 32;
     }();
+    if (bf16_uses_256x128_prefill(M, N, K, caller, allow_256x128_opt)) {
+        const unsigned bw = static_cast<unsigned>(((M + 255) / 256) * ((N + 127) / 128));
+        detail::k_hip_wmma_dense_256x128_8w<true><<<bw, 256, 0, stream>>>(
+            a16, b16, nullptr, M, N, K, ldc, alpha, G_f32, c16);
+        return hipGetLastError() == hipSuccess;
+    }
     const unsigned blocks = static_cast<unsigned>(((M + 127) / 128) * ((N + 127) / 128));
     if (dense_bk == 64 && (K & 63) == 0) {
         detail::k_hip_wmma_dense_128x128<true, 64, true><<<blocks, 256, 0, stream>>>(
