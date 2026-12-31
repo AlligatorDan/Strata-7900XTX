@@ -157,3 +157,40 @@ Interleaved `0 -> 1 -> 2 -> 2 -> 1 -> 0` ABBA (`chunk=2048`, `tg128`, DFlash-2 `
 | **Phase 4 HIP GPU V3 (+ precomputed 2D RoPE + 12-thr GELU/LN/patch + `STREAM=1`)** | **11.03 s** | **1.14 s** | **46.5×** | **0 MiB** *(0 WDDM spill)* | **Identical** |
 
 *(Reference check on Bundle B `Unbound IQ4_XS` + `dflash Q8_0` + `mmproj BF16`, `18.48 GiB` VRAM, 4/4 HIP graphs: verified working end-to-end — `75.33` greedy / `64.13` official solo, `1,036 / 1,013 tok/s` `pp2048 / pp8192` @ `chunk=512`, `127.96 agg tok/s` `B=4` greedy, Vision V1 `55.36 s` GPU vs `285.98 s` CPU = `5.17×`.)*
+
+---
+
+## 7. Subsequent Lossless Campaigns on RX 7900 XTX (`a3582cad9` & `9b11dace1`, 2026-12-29–30)
+
+Two follow-on 100% lossless (`0-ULP` bitwise `KL = 0.0`) optimization campaigns extended the Phase 4 baseline across decode and prefill, verified with 2-pack direct-HEAD full-vocabulary KLD (`ISTA GSQ-RCO-IQ3_S` + `Unbound IQ4_XS`), 4-arch `0`-spill builds (`gfx1031;gfx1100;gfx1151;gfx1201`), `490K` `0`-TDR FP32 finiteness soaks, and live 8-subagent orchestrated multi-agent runs.
+
+### 7.1 Lossless Decode & Tile-Repack Campaign (`1760a22f2 → a3582cad9`)
+
+- **Default-ON `RP_Q8_T16` (`kQtRpQ8T16=62`) & Direct-on-Load `RP_T16_*` (`54..61`):** Coalesced 16-row tile repacking across `52` stacked `Q8_0` `wkv` matrices and `354` `K`/`IQ` target matrices (`-138.8 MiB` net VRAM on `IQ3_S`, dynamic raw-GGUF eviction fallback preserving canonical FP32 reduction order; rollback `GLIMMER_Q8_T16=0`, `GLIMMER_TILE_REPACK=0`).
+- **Opt-In Lossless Tier-0 `GLIMMER_ATTN_KV_PREFETCH=1`:** Software-pipelined VGPR `ku/vu` tile prefetch in `Q8_0`/`Q4_1` Split-KV WMMA kernels (`0` extra LDS, `0` spills, `2,560/2,560` W16-active bitwise `KL=0`, `+1.02%` at 128K solo and `+0.16%..+0.52%` + lower `p95` across `B=4/7` batch).
+- **Measured Official `T=1.0, top_p=0.95, top_k=64` 2-Block ABBA Gain:** **`+7.40%` (3-pillar) / `+7.63%` (9-case geomean)** — solo `+7.5%..+9.5%` (`80.2` prose / `198.9` code / `288.9` edit), `32K/64K` `+6.16% / +5.15%`, batched `B=4/7` `+7.1%..+8.5%` (`409.1` `B=4 64K sh`, `386.0` `B=7 sh`), greedy `B=4..7` `+7.1%..+9.3%` (`435.3` `B=4 64K sh`), **`12,800/12,800`** bitwise `tier0` KLD rows (`KL=0.0`).
+- **Pruned RDNA3 Losers:** `ds_bpermute` cooperative KV loads regressed 8/8 GPU workloads; `GLIMMER_KV_SPLITS_SWA=24` failed Tier-1 KLD (`KL_mean=1.57e-3`, `mflips=21`) due to 52-layer FP16 `s_p` split-local norm rounding and remains excluded from lossless presets.
+
+### 7.2 Lossless `0-ULP` RDNA3 Prefill Stack (`b53ea0e42 → 9b11dace1`)
+
+Profiled `pp_2k` (`GLIMMER_PROFILE_PREFILL=1`) showed `pf_deq` already saturated at **`963.6 GB/s` (`100.4%` of 960 GB/s GDDR6 peak)** while `pf_gemm` BF16 WMMA accounted for **`80.3%`** of kernel sum (`1,107.1 / 1,379.0 ms`). Five `0-ULP` winners were landed in 4 files under `engine/src/glimmer/hip/` (`+1,153/-64` lines) and enabled by default with explicit rollback:
+
+1. **88 MiB Single-Panel L3 Tile Pool (`GLIMMER_PREFILL_TILE_MIB`, default `88 MiB` on discrete `>= 19 GiB` GPUs; `< 19 GiB` / UMA stays `32 MiB`; rollback `=64`):** Fits 3 FFN panels (`6,912` / `2,304` rows = `87.75 MiB`) inside the 96 MiB Infinity Cache L3 (`4 → 3` tile passes) and fits the `82.875 MiB` SWA-snapshot bulk transfer in one pass (`+24 MiB` VRAM, keeping all `11,264` paged KV pages intact).
+2. **Fused RMSNorm → BF16 (`GLIMMER_PREFILL_NORM_BF16`, default ON, `=0` rollback):** `launch_rmsnorm_bf16` / `launch_residual_rmsnorm_bf16` eliminate FP32→BF16 conversion roundtrips for `T > 64` prefill inputs while preserving exact Layer-52 FP32 output.
+3. **Fused Dual-Panel QKV (`GLIMMER_PREFILL_FUSE_QKV`, default ON, `=0` rollback):** `k_hip_wmma_dense_128x128_dual` packs `wq` (`4096`) + stacked `wkv` (`512`) into one `58.5 MiB` panel (`T >= 128`, `qkvg -10.4%`, `-51` launches).
+4. **Fail-Closed `64×64` Small-Grid Dispatch (`GLIMMER_PREFILL_GEMM_OPT`, default ON, `=0` rollback):** Scoped strictly via `Bf16GemmCaller::TargetPrefill` (excluding Vision, batched decode, DFlash proposal, and all 3 draft tap-ingestion paths), lifting low-CTA (`blocks <= 96u`) target prefill occupancy (`pp_16k_c512 +11.92%`).
+5. **`0-ULP` `256×128` 8-Wave BF16 WMMA (`GLIMMER_PREFILL_WMMA_256X128`, default ON, `=0` rollback):** `k_hip_wmma_dense_256x128_8w<FusedSwiGLUBF16>` (`BM=256, BN=128, BK=32, GM=4`, `64×64`/wave, `30 KiB` LDS with `BK+8` padding, `#pragma nounroll` + single-`b` streaming → `235` VGPRs on `gfx1100` / `204` on `gfx1201`, `0` spills across `48/48` 4-arch compiler records and `12/12` `gfx1100` ELF kernels). Halves B-panel L2/L3 traffic and cuts LDS reads/FLOP by `33%` without `v_permlanex16`. Gated by `TargetPrefill && M >= 1024 && N >= 128 && (K & 31) == 0` so `M=512` (`c512`) avoids a 96-CU tail-wave cliff (`108` CTAs = `56%` CU utilization).
+
+**Pruned RDNA3 Prefill Losers (deleted cleanly before merge):**
+- `SWIZZLE_B` (`-12.2%`) & `FA_OPT` (`-5.7%`): `v_permlanex16` steals RDNA3 VALU/WMMA pipeline cycles.
+- Dual-stream `ASYNC_DEQ` (`-6.1%` to `-6.8%`): halving the tile pool doubles FFN tiles and causes L3 thrash against concurrent WMMA.
+- `FA_PRETILED=2` (wrapped SWA `1e-8` norm rounding failed KLD) and `FA_KT32` (`-15.9%` at 128K, 251 VGPRs + Tier-1 KLD failure).
+- `128×128_4w`, `128×128_db`, `128×256_8w`, `256×128_dual`, `LowVgpr`, `128×64`, `BK=64`: all beaten by `256×128_8w`.
+
+**Measured `9b11dace1` Gains & Validation (RX 7900 XTX, `ISTA GSQ-RCO-IQ3_S` + `Unbound IQ4_XS`):**
+- **2-Block ABBA Prefill (`{}` empty prefill env, `100%` exact IDs):** `pp_2k` `1,653.6 → 1,775.4` (**`+7.37%`**), `pp_16k` `1,561.3 → 1,670.9` (**`+7.02%`**), `pp_32k` `1,494.5 → 1,593.5` (**`+6.62%`**), `pp_64k` `1,374.7 → 1,456.3` (**`+5.94%`**), `pp_128k` `1,173.0 → 1,217.9` (**`+3.82%`**), `pp_16k_c512` `1,182.1 → 1,322.9` (**`+11.92%`**).
+- **Deep-Context Single-Pair (`+GLIMMER_WDDM_C2=1024, T2=262144`, `32/32` exact SHA-256 IDs, `0` WinEvent TDRs):** `pp_256k` `835.6 → 939.0` (**`+12.37%`**, `-34.55 s`), `pp_399k` `616.8 → 725.4` (**`+17.61%`**, **`-99.17 s`**). Raising `C2` from `512 → 1024` at `>= 256K` halves 52-layer dequant passes and unlocks `M >= 1024` `256×128` WMMA eligibility, verified TDR-free through a **`490K` (`501,752` tok)** soak (`800.59 s`, `12,931,072/12,931,072` finite FP32 logits, `0` WinEvent TDRs).
+- **Zero Decode Regression + Faster Batched Prefill:** Solo `T=0` (`-0.01%` prose / `+0.30%` code / `-0.40%` edit, `100%` exact); batched `B=4 64K sh` `+0.11%` dec (**`+6.79%`** faster prefill `13.33 → 12.43 s`), `B=7 sh` `-0.03%` dec (**`+6.60%`** faster prefill `13.74 → 12.83 s`).
+- **2-Pack Direct-HEAD `Tier-0` KLD & Unit Gates:** **`13,056 / 13,056`** bitwise-identical FP32 rows (**`2.638B`** logits, `KL = 0.0`, `204/204` greedy across `ISTA IQ3_S` + `Unbound IQ4_XS` incl. explicit rollback), **`37/37`** `glimmer_hip_tests` pass.
+- **Live 8-Subagent Varied-Complexity Orchestrated E2E (`--parallel 8`, `2×low, 2×med, 3×high, 1×xhigh`):** `8/8 PASS`, `93` requests, `5.03M` total tokens served (`107.1K` max ctx) in `557.64 s`, **`91.16%`** KV prefix reuse, **`8/8`** peak active and simultaneously decoding slots, `100.74 tok/s` aggregate wall output (`21.63 tok/s/slot` normalized decode, `+4.8%` over `a3582cad9`'s `20.64` despite `+29%` deeper median context), `+2.9%..+7.2%` faster matched-context warm `>= 4K` file reads (up to `1,429.1 tok/s`) and `+13.0%` faster `256–1023`-tok warm deltas (`611.9 → 691.2 tok/s`), `61.44 Wh` active board energy (`44.0 mJ/total tok`, `-17.2%` vs `a3582cad9`'s `53.1 mJ/total tok`), `0` errors/leaks/recoveries.
+
