@@ -1634,5 +1634,32 @@ int main(int argc, char** argv) {
         return 0;
     }
     unit_tests();
+    // R8: opt-in periodic tail extension (i mod p) when suffix match ends at history tail with >=2 full periods
+    {
+        strata::spec::SuffixDrafter sd(3);
+        const std::vector<int32_t> pat = {10, 20, 30, 40, 10, 20, 30, 40};
+        sd.append(pat.data(), pat.size());
+        int32_t draft[16] = {};
+        const int k_off = sd.propose(16, draft);
+        if (sd.periodic_tail_enabled() || k_off != 4) {
+            std::fprintf(stderr, "FAIL R8 default-off: expected k=4, got %d\n", k_off);
+            ++g_fail;
+        }
+        sd.set_periodic_tail(true);
+        const int k = sd.propose(16, draft);
+        if (k != 16) {
+            std::fprintf(stderr, "FAIL R8 periodic tail: expected k=16, got %d\n", k);
+            ++g_fail;
+        } else {
+            const int32_t want[4] = {10, 20, 30, 40};
+            for (int i = 0; i < 16; ++i) {
+                if (draft[i] != want[i % 4]) {
+                    std::fprintf(stderr, "FAIL R8 periodic tail mismatch at %d: got %d want %d\n", i, draft[i], want[i % 4]);
+                    ++g_fail;
+                    break;
+                }
+            }
+        }
+    }
     return g_fail ? 1 : 0;
 }

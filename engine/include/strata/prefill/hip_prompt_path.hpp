@@ -171,9 +171,11 @@ constexpr Path prompt_path(const Card& c, int gu_type, int d_type) noexcept {
         if (c.g1151 && c.kqp_strix_h11p && is_kqp_gu(gu_type) && is_kqp_d(d_type, c.n_ff_256)) return Path::kH11p;
         if (c.h11p_f16_2) {
             if (gu_type == T_NVFP4 && d_type == T_NVFP4 && c.nvfp4_w4a8) return Path::kH11p;
-            const bool h11_gu = is_iq_gu(gu_type) || gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
+            const bool h11_gu = is_iq_gu(gu_type) || gu_type == T_Q2_0 || gu_type == T_Q2_K || gu_type == T_Q3_K ||
+                                gu_type == T_Q4_K || gu_type == T_Q5_K;
             const bool h11_d = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0 ||
-                               (c.n_ff_256 && (d_type == T_Q5_K || d_type == T_Q6_K));
+                               (c.n_ff_256 && (d_type == T_Q2_K || d_type == T_Q3_K || d_type == T_Q4_K ||
+                                               d_type == T_Q5_K || d_type == T_Q6_K || d_type == T_IQ4_XS || is_iq_down(d_type)));
             if (h11_gu && h11_d) return Path::kH11p;
         }
     }

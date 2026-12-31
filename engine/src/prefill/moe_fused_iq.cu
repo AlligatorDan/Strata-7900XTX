@@ -4513,9 +4513,10 @@ bool h11p_takes_pair(int gu_type, int d_type) {
     if (gu_type == T_NVFP4 && d_type == T_NVFP4) return true;
     const bool gu_ok = gu_type == T_IQ2_XXS || gu_type == T_IQ2_XS || gu_type == T_IQ2_S ||
                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
-                       gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
+                       gu_type == T_Q2_0 || gu_type == T_Q2_K || gu_type == T_Q3_K || gu_type == T_Q4_K || gu_type == T_Q5_K;
     const bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0 ||
-                      ((d_type == T_Q5_K || d_type == T_Q6_K) && D_ROWS_K % 256 == 0);
+                      ((d_type == T_Q2_K || d_type == T_Q3_K || d_type == T_Q4_K || d_type == T_Q5_K || d_type == T_Q6_K ||
+                        d_type == T_IQ4_XS || iq_down_format(d_type)) && D_ROWS_K % 256 == 0);
     return gu_ok && d_ok;
 #else
     (void) gu_type; (void) d_type;

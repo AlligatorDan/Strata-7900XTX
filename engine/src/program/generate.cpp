@@ -11979,6 +11979,23 @@ int main(int argc, char** argv) {
             else if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_FULL_KV", false)) o.mtp_window = 0;
             else o.mtp_window = 16384;
         }
+        if (!o.mtp.empty() && !o.mtp_window_given) {
+            if (const char* mw = ::strata::program::RuntimeConfig::value("STRATA_MTP_WINDOW"); mw && mw[0]) {
+                o.mtp_window = std::atoll(mw);
+            }
+#if defined(STRATA_USE_HIP)
+            else if (o.batch >= 2 && o.mtp_window == 0) {
+                int md = 0;
+                cudaDeviceProp mp;
+                if (cudaGetDevice(&md) == cudaSuccess && cudaGetDeviceProperties(&mp, md) == cudaSuccess &&
+                    !mp.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(mp.gcnArchName)) {
+                    // Discrete RDNA3 multi-slot MTP KV ring: 2048 saves ~215 MiB on B=6 (lossless: MTP is speculative only; STRATA_MTP_WINDOW=0 disables).
+                    o.mtp_window = 2048;
+                }
+                (void) cudaGetLastError();
+            }
+#endif
+        }
         const bool want_skip_mtp_kv = batch_direct_slot && batch_mtp && !batch_df2_wanted && !o.mtp.empty() && !strata::core::mtp_prefix_cascade_env();
         uint64_t saved_mtp_kv_bytes = 0;
         if (want_skip_mtp_kv) {
@@ -18846,18 +18863,37 @@ int main(int argc, char** argv) {
                     const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPLIT_OWN_BUFFERS");
                     return v == nullptr || v[0] != '0';
                 }();
-                if (pf_parts.size() > 1 && own_ok) {
+                static const bool serve_own_1gpu = [] {
+                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_SERVE_OWN_BUFFERS");
+                    if (v != nullptr && v[0] != '\0') return v[0] != '0';
+#if defined(STRATA_USE_HIP)
+                    int od = 0;
+                    cudaDeviceProp op;
+                    const bool g11d = cudaGetDevice(&od) == cudaSuccess && cudaGetDeviceProperties(&op, od) == cudaSuccess &&
+                                      !op.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(op.gcnArchName);
+                    (void) cudaGetLastError();
+                    return g11d;
+#else
+                    return false;
+#endif
+                }();
+                if ((pf_parts.size() > 1 && own_ok) || (pf_parts.size() == 1 && serve_own_1gpu)) {
                     for (PfPart& p : pf_parts) {
                         const strata::core::OnDevice on(p.dev);
                         size_t fb = 0, tb = 0;
                         if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                        if (pf_parts.size() == 1 && p.cache->slots() >= (int64_t) g.n_layers * g.n_expert)
+                            strata::prefill::Prefill::set_ring_override(16);
                         const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, chunk, srcp != nullptr);
-                        if ((uint64_t) fb >= need + (3ull << 29)) {
+                        const uint64_t headroom = pf_parts.size() == 1 ? (1024ull << 20) : (3ull << 29);
+                        if ((uint64_t) fb >= need + headroom) {
                             std::fprintf(stderr, "strata serve:   CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                                  "%.2f GiB free): no loan\n", p.dev < 0 ? 0 : p.dev,
                                          (double) need / 1073741824.0, (double) fb / 1073741824.0);
                             p.first = -1;
                             p.first_now = -1;
+                        } else if (pf_parts.size() == 1) {
+                            strata::prefill::Prefill::set_ring_override(0);
                         }
                     }
                 }

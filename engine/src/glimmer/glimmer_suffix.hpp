@@ -1112,12 +1112,14 @@ public:
         bool from_gen = false;
         if (!find_best_match(max_width, best_end, best_len, best_cont, from_cur, from_gen)) return prop;
 
-        const int w = adaptive_width(1 + best_cont, max_width);
+        const int period = detect_periodic_tail(best_end, best_len, best_cont);
+        const int eff_cont = (period > 0) ? std::max(best_cont, std::min(max_width - 1, kMaxDraft)) : best_cont;
+        const int w = adaptive_width(1 + eff_cont, max_width);
         if (w < 2) return prop;
 
         prop.match_len = best_len;
         prop.matched_ctx_len = best_len;
-        prop.cont_len = best_cont;
+        prop.cont_len = eff_cont;
         prop.draft_len = w - 1;
         prop.tentative_cursor = best_end;
         prop.width = w;
@@ -1126,7 +1128,8 @@ public:
         prop.ids.resize(static_cast<size_t>(w));
         prop.ids[0] = anchor_tok;
         for (int i = 1; i < w; ++i) {
-            prop.ids[static_cast<size_t>(i)] = hist_[static_cast<size_t>(best_end + i)];
+            const int off = (period > 0) ? ((i - 1) % period) : (i - 1);
+            prop.ids[static_cast<size_t>(i)] = hist_[static_cast<size_t>(best_end + 1 + off)];
         }
         return prop;
     }
@@ -1173,8 +1176,10 @@ public:
         bool from_gen = false;
         if (!find_best_match(max_width, best_end, best_len, best_cont, from_cur, from_gen)) return res;
 
+        const int period = detect_periodic_tail(best_end, best_len, best_cont);
         const int max_draft = std::min(std::max(0, max_width - 1), kMaxDraft);
-        const int dlen = std::min(best_cont, max_draft);
+        const int eff_cont = (period > 0) ? std::max(best_cont, max_draft) : best_cont;
+        const int dlen = std::min(eff_cont, max_draft);
         if (dlen < 1) return res;
 
         res.matched_ctx_len = best_len;
@@ -1193,9 +1198,29 @@ public:
         }
         res.draft_tokens.resize(static_cast<size_t>(dlen));
         for (int i = 0; i < dlen; ++i) {
-            res.draft_tokens[static_cast<size_t>(i)] = hist_[static_cast<size_t>(best_end + 1 + i)];
+            const int off = (period > 0) ? (i % period) : i;
+            res.draft_tokens[static_cast<size_t>(i)] = hist_[static_cast<size_t>(best_end + 1 + off)];
         }
         return res;
+    }
+
+    // Opt-in R8 periodic tail extension (GLIMMER_SUFFIX_PERIODIC=1, default off).
+    void set_periodic_tail(bool on) noexcept { periodic_tail_ = on; }
+    bool periodic_tail_enabled() const noexcept { return periodic_tail_; }
+
+    // R8 (opt-in lossless): detect exact periodic tail (period p in [1..16]) when suffix match hits end of history.
+    int detect_periodic_tail(int best_end, int best_len, int best_cont) const noexcept {
+        const int n = static_cast<int>(hist_.size());
+        if (!periodic_tail_ || best_end < 0 || best_cont <= 0 || best_cont > 16) return 0;
+        if (best_end + 1 + best_cont != n) return 0;
+        const int p = best_cont;
+        const int min_confirm = (p <= 2) ? (2 * p) : p;
+        if (best_len < min_confirm || n < p + min_confirm) return 0;
+        const int cur = n - 1;
+        for (int j = 0; j < min_confirm; ++j) {
+            if (hist_[static_cast<size_t>(cur - j)] != hist_[static_cast<size_t>(cur - p - j)]) return 0;
+        }
+        return p;
     }
 
     // Read-only peek_result that also verifies the caller's anchor matches hist_.back().
@@ -1723,6 +1748,10 @@ private:
     int miss_cooldown_ = 0;
     int last_match_ = 0;
     int last_source_ = kSourceNone;
+    bool periodic_tail_ = []() {
+        const char* e = std::getenv("GLIMMER_SUFFIX_PERIODIC");
+        return e != nullptr && *e != '\0' && std::atoi(e) != 0;
+    }();
 };
 
 } // namespace strata::glimmer

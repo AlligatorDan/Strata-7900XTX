@@ -7226,8 +7226,22 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         cudaMemGetInfo(&fb, &tb);
         free_vram[(size_t)i] = fb;
         g.init_free_vram = fb;
+#if defined(STRATA_USE_HIP)
+        const char* prio_env = std::getenv("STRATA_NC_COPY_STREAM_PRIO");
+        const bool use_prio = (!prio_env || !prio_env[0] || std::atoi(prio_env) != 0);
+        int least_prio = 0, greatest_prio = 0;
+        if (use_prio && hipDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == hipSuccess &&
+            least_prio != greatest_prio) {
+            NC_CUDA_CHECK(hipStreamCreateWithPriority(&g.stream, hipStreamDefault, greatest_prio));
+            NC_CUDA_CHECK(hipStreamCreateWithPriority(&g.copy_stream, hipStreamNonBlocking, least_prio));
+        } else {
+            NC_CUDA_CHECK(cudaStreamCreate(&g.stream));
+            NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.copy_stream, cudaStreamNonBlocking));
+        }
+#else
         NC_CUDA_CHECK(cudaStreamCreate(&g.stream));
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.copy_stream, cudaStreamNonBlocking));
+#endif
         if (cublasCreate(&g.cublas) != CUBLAS_STATUS_SUCCESS) { err = "cublasCreate failed"; return false; }
         cublasSetMathMode(g.cublas, CUBLAS_DEFAULT_MATH);
 #if !defined(STRATA_USE_HIP)

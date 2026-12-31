@@ -65,6 +65,30 @@ bool fit_column(const std::vector<long long>& v, ColFit& f) {
     }
     return false;
 }
+bool suffix_periodic_env() noexcept {
+    const char* v = std::getenv("STRATA_SUFFIX_PERIODIC");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+// R8 (opt-in lossless): when a suffix match ends within one period p <= 16 of the current token and at least two
+// full periods are confirmed in history (three for p <= 2), cyclically extend out[k++] = out[k - p] up to max_k.
+inline int extend_periodic_tail(const std::vector<int32_t>& hist, size_t match_end, size_t cur,
+                                int match_len, int32_t* out, int k, int max_k, bool enabled) noexcept {
+    if (!enabled || k <= 0 || k >= max_k || cur <= match_end) return k;
+    const size_t p = cur - match_end;
+    if (p == 0 || p > 16 || static_cast<size_t>(k) != p) return k;
+    const int min_confirm = (p <= 2) ? static_cast<int>(2 * p) : static_cast<int>(p);
+    if (match_len < min_confirm || cur < p + static_cast<size_t>(min_confirm) - 1) return k;
+    for (int j = 0; j < min_confirm; ++j) {
+        if (hist[cur - static_cast<size_t>(j)] != hist[cur - p - static_cast<size_t>(j)]) return k;
+    }
+    while (k < max_k) {
+        out[k] = out[k - static_cast<int>(p)];
+        ++k;
+    }
+    return k;
+}
+
 }  // namespace
 
 int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, int32_t* out) {
@@ -2030,6 +2054,7 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
     series_counter_ = series_counter_default();
     raw_guard_ = raw_guard_default();
     long8_ = long8_default();
+    periodic_tail_ = suffix_periodic_env();
     ways_ = v2_ ? WAYS : 4;
     sam_mode_ = sam_default();
     if (sam_mode_) {
@@ -2053,6 +2078,7 @@ void SuffixDrafter::configure_from_env() {
     set_series_counter(series_counter_default());
     set_raw_guard(raw_guard_default());
     set_long8_index(long8_default());
+    periodic_tail_ = suffix_periodic_env();
 }
 
 SuffixDrafter::~SuffixDrafter() = default;
@@ -2273,7 +2299,7 @@ int SuffixDrafter::propose_raw_guarded(size_t committed_len, int max_k, int32_t*
                     has_cursor_ = true;
                     int k = 0;
                     for (size_t q = cand_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
-                    return k;
+                    return extend_periodic_tail(hist_, cand_end, cur, mlen, out, k, max_k, periodic_tail_);
                 }
             }
         }
@@ -2361,7 +2387,7 @@ int SuffixDrafter::propose_raw_guarded(size_t committed_len, int max_k, int32_t*
     }
     int k = 0;
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
-    return k;
+    return extend_periodic_tail(hist_, best_end, cur, best_len, out, k, max_k, periodic_tail_);
 }
 
 int SuffixDrafter::propose_plain(int max_k, int32_t* out, size_t committed_len) {
@@ -2464,7 +2490,7 @@ int SuffixDrafter::propose_plain(int max_k, int32_t* out, size_t committed_len) 
     }
     int k = 0;
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
-    return k;
+    return extend_periodic_tail(hist_, best_end, cur, best_len, out, k, max_k, periodic_tail_);
 }
 
 // the continuation the latest earlier occurrences of the current suffix agree on, or a single long match

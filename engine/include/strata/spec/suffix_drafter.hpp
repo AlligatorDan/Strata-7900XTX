@@ -144,6 +144,9 @@ public:
     static bool long8_default();
     void set_long8_index(bool on);
     bool long8_index_enabled() const { return long8_; }
+    /// Opt-in periodic tail extension (STRATA_SUFFIX_PERIODIC=1, default off).
+    void set_periodic_tail(bool on) { periodic_tail_ = on; }
+    bool periodic_tail_enabled() const { return periodic_tail_; }
     ~SuffixDrafter();
     SuffixDrafter(SuffixDrafter&&) noexcept;
     SuffixDrafter& operator=(SuffixDrafter&&) noexcept;
@@ -232,6 +235,7 @@ private:
     bool series_counter_ = false;     // opt-in STRATA_SPEC_SERIES_COUNTER=1 repeating-series / advancing-counter proposer
     bool raw_guard_ = false;          // opt-in STRATA_SFX_RAW_GUARD=1 Table A/B + miss_cooldown hysteresis
     bool long8_ = false;              // opt-in STRATA_SPEC_MID_SPLICE=1 8-gram long-order index
+    bool periodic_tail_ = false;      // opt-in STRATA_SUFFIX_PERIODIC=1 cyclic periodic tail extension
     int ways_ = WAYS;                 // WAYS, or 4 (the released index)
     int cons_single_ = 0;
     int digit0_ = -1;

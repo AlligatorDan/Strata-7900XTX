@@ -74,6 +74,17 @@ int main() {
         require(prompt_path(c, (int) Type::Q4_K, (int) Type::Q5_K) == Path::kFallback, "STRATA_PF_FUSED=0 disables all");
     }
 
+    // 6. Discrete gfx11 with STRATA_PF_F16=2 (h11p_f16_2) unlocks 256-superblock IQ/K downs when n_ff_256
+    {
+        Card c{};
+        c.ok = true; c.g11_wmma = true; c.g11 = true; c.n_ff_256 = true; c.has_x16 = true; c.h11p_f16_2 = true;
+        require(prompt_path(c, (int) Type::IQ3_S, (int) Type::IQ3_S) == Path::kH11p, "gfx11 h11p covers IQ3_S/IQ3_S");
+        require(prompt_path(c, (int) Type::IQ3_S, (int) Type::IQ4_XS) == Path::kH11p, "gfx11 h11p covers IQ3_S/IQ4_XS");
+        require(prompt_path(c, (int) Type::IQ3_XXS, (int) Type::IQ2_S) == Path::kH11p, "gfx11 h11p covers IQ3_XXS/IQ2_S");
+        c.n_ff_256 = false;
+        require(prompt_path(c, (int) Type::IQ3_S, (int) Type::IQ3_S) == Path::kFallback, "gfx11 h11p blocks IQ3_S down when !n_ff_256");
+    }
+
     std::printf("hip_prompt_path_test: all checks passed\n");
     return 0;
 }

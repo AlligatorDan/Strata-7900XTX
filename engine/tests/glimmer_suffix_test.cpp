@@ -625,6 +625,30 @@ void test_boundaries_and_failure_safety() {
         (void)sd.try_draft(t, 16, out);
     }
 
+    // R8: opt-in periodic tail extension (i mod p) when suffix hits end of history with >=2 full periods.
+    {
+        strata::glimmer::SuffixDrafter sdp;
+        const std::vector<int32_t> pat = {10, 20, 30, 40, 10, 20, 30};
+        sdp.reset(pat, 40);
+        assert(!sdp.periodic_tail_enabled());
+        const auto pr_off = sdp.peek_result(16);
+        assert(pr_off.draft_len == 4 && pr_off.draft_tokens.size() == 4);
+        const auto pk_off = sdp.peek(16);
+        assert(pk_off.width < 16 && pk_off.ids.size() == static_cast<size_t>(pk_off.width));
+        sdp.set_periodic_tail(true);
+        const auto pk = sdp.peek(16);
+        assert(pk.width == 16 && pk.ids.size() == 16 && pk.ids[0] == 40);
+        const int32_t want[4] = {10, 20, 30, 40};
+        for (int i = 1; i < 16; ++i) {
+            assert(pk.ids[static_cast<size_t>(i)] == want[(i - 1) % 4]);
+        }
+        const auto pr = sdp.peek_result(16);
+        assert(pr.draft_len == 15 && pr.draft_tokens.size() == 15);
+        for (int i = 0; i < 15; ++i) {
+            assert(pr.draft_tokens[static_cast<size_t>(i)] == want[i % 4]);
+        }
+    }
+
     // Block size 1.
     const std::vector<int32_t> p = {1, 2, 3, 4, 5};
     sd.reset(p, 6);
