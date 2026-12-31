@@ -101,7 +101,7 @@ Unit tests:
 
 **Recommended client settings (e.g. OpenCode):**
 - **Reasoning caps:** Default (`high`) `8,192` tokens · `low` `2,048` tokens *(recommended for parallel subagents)* · `xhigh` `16,384` tokens · `off` disabled (`32,768` max output tokens)
-- **Parallelism:** Check `/props` → `total_slots` (`6`). An external orchestrator can dispatch up to **6 concurrent workers** (`6 → 6`); a local Qwen 4 orchestrator holds 1 slot itself (`6 → 5` workers).
+- **Parallelism:** Check `/props` → `total_slots` (`5`). An external orchestrator can dispatch up to **5 concurrent workers** (`5 → 5`); a local Qwen 4 orchestrator holds 1 slot itself (`5 → 4` workers).
 - **Non-thinking (`off`) sampling preset:** `temperature: 0.7`, `top_p: 0.80`, `top_k: 20`, `min_p: 0.0`, `presence_penalty: 1.5` (thinking turns keep the server defaults above: `temperature: 0.6`, `top_p: 0.95`, `top_k: 20`, `presence_penalty: 0.0`).
 
 **Environment variables (`env`):**
@@ -148,7 +148,7 @@ Unit tests:
   "STRATA_GDN_BV8": "2",
   "STRATA_GDN_SPLIT": "8",
   "STRATA_Q6_PACKED": "0",
-  "STRATA_HC_Q8": "1",
+  "STRATA_HC_Q8": "0",
   "STRATA_GR_DOWN_RPW": "1",
   "STRATA_GR_Q32_G": "1",
   "STRATA_GR_DOWN_HIP": "2",
@@ -221,7 +221,7 @@ Unit tests:
   "STRATA_LM_HIP": "1",
   "STRATA_COALESCE_LCP": "1",
   "STRATA_PREFILL_LM_TOKENS": "16384",
-  "STRATA_COALESCE_PREFILL": "6",
+  "STRATA_COALESCE_PREFILL": "5",
   "STRATA_COALESCE_TOKENS": "524288",
   "STRATA_COALESCE_DELTA_BUDGET": "1",
   "STRATA_COALESCE_MIN_REQS": "2",
@@ -235,7 +235,7 @@ Unit tests:
 }
 ```
 
-> **Why 6 slots (`parallel: 6`) + `--prefill 8192 --kv-resident 8192 --ple-io mmap` + `STRATA_SLOT_READ=1` + `STRATA_SPEC_PROB_GATE=top` is the RX 7900 XTX sweet spot:** Earlier `--batch 6` runs with `--prefill 16384 --kv-resident 16384 --ple-io ram` left only `914–1,011 MiB` free VRAM (below `Prefill::run_multi`'s `960 MiB` Windows-HIP super-chunk guard, causing `0/7` live swarm `BCO` coalescing) and locked `33.7+ GiB` RAM. Combining **`--prefill 8192`** (`+952 MiB` VRAM, prompt buffers `2.35 → 1.42 GiB`), **`--kv-resident 8192`** (`+500 MiB` VRAM, `73.0%` VRAM hit rate even at 64K with zero quality loss), **`--ple-io mmap`** (`-10.2 GiB` working-set RAM, `-13.7 s` faster cold boot, zero steady-state slowdown vs `-30.3%` B5 loss with `direct`), and **`--conversation-cache-mib 6144` / `STRATA_PARK_SEGPOOL_MIB=1024`** (`-10 GiB` peak cache RAM backed by `STRATA_SPILL_STREAM=1`) unlocks **full 6-slot production with `~2,156 MiB` free VRAM** (`+1,196 MiB` above `BCO`'s `960 MiB` floor → **`5/5` `BCO` coalesced prefills at `31,001 tok/s`**), **`26.4 GiB` working-set RAM** (`-7.3 GiB` less than old Batch 5!), **`14.5 s` cold start**, **`592–606 agg tok/s`** batched decode, **`268.5 tok/s`** solo decode, and **`8,725 pp / 223.2 dec`** at 64K — all with Pure `Q6_K` LM Head (`STRATA_HEAD_Q4=0`), `10,240/10,240` resident experts, `no loan` dedicated prompt buffers, `STRATA_SLOT_READ=1`, and exact `STRATA_SPEC_PROB_GATE=top`. Use `parallel: 5` with the same headroom flags if you want **`2,660 MiB` free VRAM / `23.5 GiB` RAM WS** and faster per-slot 16K decode (`101/slot` vs `90/slot`). Even `--batch 8` now fits `no loan` dedicated prompt buffers (`8.8K` prefill, `659 agg tok/s`), though `1,148 MiB` free VRAM still triggers occasional 8-way `BCO` declines. Set `"STRATA_HEAD_Q4": "1"` only if you need an extra `+125 MiB` VRAM.
+> **Why 5 slots (`parallel: 5`) + `--prefill 8192 --kv-resident 8192 --ple-io mmap` + `STRATA_HC_Q8=0` + `STRATA_HEAD_Q4=0` + `STRATA_SLOT_READ=1` + `STRATA_SPEC_PROB_GATE=top` is the RX 7900 XTX Engine `0.1.99` sweet spot:** Earlier runs with `--prefill 16384 --kv-resident 16384 --ple-io ram` locked `33.7+ GiB` RAM and left only `914–1,211 MiB` free VRAM. Combining **`--prefill 8192`** (`+952 MiB` VRAM, prompt buffers `2.35 → 1.42 GiB`), **`--kv-resident 8192`** (`+500 MiB` VRAM, `73.0%` VRAM hit rate at 64K), **`--ple-io mmap`** (`-10.2 GiB` working-set RAM, `-12.4 s` cold boot, vs `-30.3%` B5 loss with `direct`), and **`--conversation-cache-mib 6144` / `STRATA_PARK_SEGPOOL_MIB=1024`** (`STRATA_SPILL_STREAM=1`) frees enough VRAM for **100% lossless BF16 hyper-connections (`STRATA_HC_Q8=0`) + Pure `Q6_K` LM Head (`STRATA_HEAD_Q4=0`) + `10,240/10,240` resident experts + HIP Zero-Loan Tail Arena**. On Engine `0.1.99` (`v0.2.47`), **`parallel: 5`** keeps post-load free VRAM at **`2,863–2,921 MiB`** — cleanly above the Windows WDDM `~2.8 GiB` local-VRAM cliff — delivering **`4,226.0 tok/s` `B=5` Shared-14K PP (`3.04×` vs `0.1.96`)**, **`1,454.3 tok/s` Diverse-3.5K PP (`+14.1%`)**, **`328.6 tok/s` `B=5` Decode (`p50=69.4`, `min=66.3`)**, and `5.4–5.7 s` co-reads with `0` `layer-major` declines. (`parallel: 6` on `0.1.99` drops free VRAM to `~2,278 MiB`, below the `2.8 GiB` WDDM cliff, where single-super-chunk `layer-major` co-reads stall; use `parallel: 6` only on `0.1.96` or with `STRATA_HEAD_Q4=1` if you need `+125 MiB` VRAM.)
 
 ## Benchmarks (RX 7900 XTX · Qwen4-35B-A3B IQ3_S · 256K INT8 KV)
 
@@ -367,9 +367,10 @@ Dedicated zero-GGML HIP + AVX-512 engine (`engine/src/nemochonk/`, commits throu
 - **Native RDNA3 WMMA Chunked WY GDP Prefill, Dynamic `IDX_TILE` & 4×8 PCIe Staging Ring (Phase 10B / 10C / 13B / 13C):** Wave32 WMMA Chunked WY GDP prefill (**`1.93×`** kernel speedup, `1.678 -> 0.871 ms`), dynamic `IDX_TILE` (**`-34.9%`** `DsaIdxAttn` at PP16K, `688.8 -> 448.1 ms`), calibrated CPU/PCIe cold-expert prefill split + 4×8 staging ring (**`-76.6%`** `exposed_wait`, `1,705 -> 399.4 ms`), RDNA3 WMMA MQA decode, and 256-CTA F32 router GEMV.
 - **Windows Direct-IO GGUF Loader (`FILE_FLAG_NO_BUFFERING`, Phase 13C):** 4 MiB sector-aligned bounce reader bypasses the Windows Standby File Cache, cutting 52+ GB cold model load from **`66–82 s` -> `28.5 s`** (**`-60.9%`**) with zero pagefile eviction.
 - **Dynamic Any-Slot Solo MTP Handoff, Auto Decode Promo Cap (1/4) & Opt-In Confidence Early-Stop (Phase 11 / 13D):** Any active slot automatically switches to Solo MTP (`d=3` + lookup `3`) when concurrent streams drop to 1; automatic `step_promo_cap` (`1` solo, `4` batched `B>=2`) warms VRAM hit rate `63.4% -> 70.4%` in 128 steps (**`+19.5%`** on `B=4 32K`); opt-in `STRATA_NC_MTP_CONF_STOP=0.70` (`nc_argmax_conf_f32`) lifts greedy solo peak to `122.5 tok/s` (`-O` default OFF).
+- **Track A/B/C `0.1.99` Upgrades (`6ac61a752..65d62b1f1`):** Wired Strata's line-number-stripped **`ShadowCodec`** into NemoChonk's suffix drafter (**`+34.1%`** on code rewrites: `112.2 → 150.4 tok/s`, peak `157.4`), linked adapter-wide **`nc_win_hip_wddm.cpp`** (`D3DKMTQueryStatistics` + `3,584 MiB` safety margin preventing `286 tok/s` WDDM paging collapse → `~3,000 tok/s`), added **`STRATA_NC_COPY_STREAM_PRIO=1`** + `GPU_MAX_HW_QUEUES=8` (`+6.1%` solo prose `T=0.7`), enabled Zen 5 AVX-512 VNNI + DPP shuffle build flags, and ported PR **`#12485`** Wave32 `permlane16` DPP shuffles into the `ncx` HIP runtime (`ncx_hip_dpp_test` `0/4096` max, `0/131072` FWHT, `6/6` zero-spill).
 - **Opt-In Zero-Copy Pinned Host Expert DMA & Expanded `STRATA_NC_DECODE_PROMO_CAP=1..28` (Phase 14, `d0552558a`):** Single-file change in `engine/src/nemochonk/nc_engine.cu` (`+200/-21`, zero GPU kernel changes). Aligns host expert arenas to 4 KiB (`NcAlignedHostBuf`) and, when **`STRATA_NC_PIN_EXPERTS=1`** (default `0`, honoring the ROCm/HIP multi-GiB `hipHostRegister` caveat), registers trunk MoE layers via `cudaHostRegister` up to **`STRATA_NC_PIN_EXPERTS_GIB`** (auto cap `min(62% RAM, RAM - 18 GiB)` = `39.31 GiB` on 64 GiB Windows 11, `75%` on Linux; fails closed when budget is `0`), pinning **24/29 MoE layers (`38.25 GiB`)** on 64 GiB Windows (`mtp.moe` layer 29 stays unpinned) and cleanly unpinning in `NcEngine::unload()` before arena free (`2.63–3.23 s` verified across 2 full reload cycles with `0` warnings). Skips the 3.15 MiB synchronous `std::memcpy` bounce copy at `finish_decode_mailbox_step`, `finish_moe_routed` (retaining the 8-slot `promo_ring_ev` throttle for `T >= 32` prefill), `arena_step_refill`, and `arena_warm_from_prompt`, and raises `STRATA_NC_DECODE_PROMO_CAP` clamp from `1..8` to `1..28` (unset defaults unchanged: `1` solo / `4` batched).
 
-### Building `strata-nemochonk` on Windows (ROCm 7.2 / HIP `gfx1100`)
+### Building `strata-nemochonk` on Windows (TheRock ROCm 10.2 / HIP 7.17 / `gfx1100`)
 
 ```powershell
 cmake -S engine/src/nemochonk -B build-nemochonk-gfx1100 -G Ninja `
@@ -424,15 +425,15 @@ strata-nemochonk.exe `
 | **Default-Path Check (`PIN=0`, stock flags)** | `97.62` → `97.95` (`+0.34%`, `n=8`) | `98.16` → `98.17` (`+0.01%`) | `2,227.91` → `2,297.20` (`+3.11%`; cold `n=2/arm` `-10.3%`, unexplained) | `61.4% → 61.2%`; default path stays `PIN=0` |
 | **Verification Gates (`d0552558a` / `cbacc94ac`)** | **`54/54`** `nc_unit_test` (`0` fail, `3` skip) | **`64/64`** top-1 across **8** `64×262K` FP32 KLD pairs (`0` non-finite, within `~2–3e-6` base noise) | 2-cycle `PIN=1` reload (`24/29` pinned/unpinned, `16/16` match, `0` warnings) + fail-closed `GIB=0` | Cleanroom Trio **`PASS`** (`0` GGML / `0` MMQ) |
 
-*\*In live serving (`nemochonk-server.ps1` / `nemochonk-scheduled.ps1`), `STRATA_NC_PREFILL_WARM` is left unset so solo prefill avoids the ~`49–80 ms` `PP2048` warm-up tax; single-shot HTTP E2E without `PREFILL_WARM` (`n=1/prompt`, `--ctx 32768`) reached `83.3%` VRAM hit rate (`+8.74%` prose `T=0.7`, `+17.04%` code rewrite, `+4.10%` 3-prompt mean).*
+*\*In live serving (`nemochonk-server.ps1` / `nemochonk-scheduled.ps1`), `STRATA_NC_PREFILL_WARM` is left unset so solo prefill avoids the ~`49–80 ms` `PP2048` warm-up tax; single-shot HTTP E2E without `PREFILL_WARM` (`n=1/prompt`, `--ctx 32768`) reached `83.3%` VRAM hit rate (`+8.74%` prose `T=0.7`, `+17.04%` code rewrite, `+4.10%` 3-prompt mean). Live promoted `:8092` Task Scheduler smoke (`524K ctx`, `24/29` layers pinned = `38.25 GiB`): `solo-mtp` delivered **`107.63 tok/s`** cold (`hit=63.4%`) → **`128.00 tok/s`** warm (`hit=82.8%`); `batch4` completed a 4-way concurrent burst at **`189.3 agg tok/s`** (`47.3/slot`, `hit=69.8%–70.4%`).*
 
 ---
 
-## Meta Muse-Glimmer 1.5 30B (`strata-glimmer`, `v0.2.39` + `gfx1100` Phases G1–G4 + Phases 1–6 / Sprints A–H)
+## Meta Muse-Glimmer 1.5 30B (`strata-glimmer`, `v0.2.47` / `0.1.99` + `gfx1100` Phases G1–G4 + Sprints A–H + Waves 1–2 + Tile-Repack & 0-ULP Prefill)
 
 Native zero-rocBLAS Wave32 WMMA + Batched/Stochastic DFlash-2 + GPU Vision engine (`engine/src/glimmer/`), running **100% VRAM-resident** on RX 7900 XTX (`24 GiB` GDDR6, `960 GB/s` theoretical bandwidth) up to **512K context** with zero WDDM spill and verified 4-arch build (`gfx1031;gfx1100;gfx1151;gfx1201`). See **[docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md](docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md)** for the cross-engine engineering transfer analysis.
 
-### `gfx1100` HIP Enhancements Over Upstream `v0.2.39`
+### `gfx1100` HIP Enhancements Over Upstream
 - **Windows RDNA3 Prefill Stack (`GLIMMER_WDDM_CHUNK_CAP=2048`, `GLIMMER_PREFILL_CHUNK=2048`, `GLIMMER_BATCH_PREFILL_CHUNK=2048`, `GLIMMER_PREFILL_FA_PRETILED=1`, `GLIMMER_PREFILL_FA_V2=1`, `GLIMMER_PREFILL_FUSE_SWIGLU=1`, `GLIMMER_LAST_LAYER_FAST=1`, `GLIMMER_GPU_EMBED_PREFILL=1`, `GLIMMER_WDDM_T1/C1/T2/C2`):** Pre-tiled zero-KV-LDS RDNA3 WMMA FlashAttention (0-ULP on Global + non-wrap SWA), FA2 v2 fallback, fused `SwiGLU -> BF16` dense 128×128 epilogue, opt-in `Q2_K`/`Q3_K` fused prefill (`GLIMMER_PREFILL_FUSED_Q23=1`), Layer-52 `T=1` fast path, exact-FP64 GPU prefill embedding, env-overridable WDDM chunk tiers (`GLIMMER_WDDM_C1=1536` at 64K–192K), and startup code-object pre-warm — delivering **`1,576 tok/s`** at 2K (`+16.4%` vs G4), **`1,506 tok/s`** at 32K (`+20.3%`), **`1,135 tok/s`** at 128K (`+19.9%`), and **`+65.2%`** on cold 27-token prompts (`0` WDDM TDR resets through 490K).
 - **Decode & Verify Kernels (`GLIMMER_FUSE_FFN_WMMA=1`, `GLIMMER_ATTN_SPLIT_W16=1`, `GLIMMER_WIN_POLL_WAIT=1`, `GLIMMER_SMALL_COPY=1`, `NWAVES=4` Split-K & Selective `pack2_shfl`, opt-in `GLIMMER_LM_SLC=1|2`, `GLIMMER_WMMA_DWORDX4=1`):** Fixed fused FFN gate+up→`Q8_1` (`-INF`/NaN sanitized), upgraded Split-K pair/triple/single WMMA grids to `NWAVES=4` (`BN=64`) with selective `permlanex16` `pack2_shfl` on VALU/LUT quants (`Q3_K`/`IQ4_XS`/`RP_Q4_IQ3XXS`), paged `w16` Split-KV, 0-ULP parallel reduce & Wave32 QK-RoPE-KV, polled mapped-fence sync (`poll_fence_wait`), compute-stream `k_small_copy_4`/`k_small_copy_5`, `k_top64_s1` fast prefilter, opt-in non-temporal SLC persistent `lm_topk` (`GLIMMER_LM_SLC`), and opt-in 32-lane cooperative 128-bit raw-buffer staging (`GLIMMER_WMMA_DWORDX4=1` for 16B-aligned blocks).
 - **1-Sync Super-Graph (`T=16` & Opt-In `T=32`), `GLIMMER_BCO=1` Coalesced/Packed Prefill, Async Pinned RAM-KV Ring & Prefix-First Serve (`9201651af`):**
@@ -454,7 +455,7 @@ Native zero-rocBLAS Wave32 WMMA + Batched/Stochastic DFlash-2 + GPU Vision engin
   - **0-ULP `256×128` 8-Wave BF16 WMMA (`GLIMMER_PREFILL_WMMA_256X128`, default ON, `=0` rollback):** `k_hip_wmma_dense_256x128_8w<FusedSwiGLUBF16>` (`BM=256, BN=128, BK=32, GM=4`, `64×64`/wave, `30 KiB` LDS `BK+8` padding, `#pragma nounroll` + single-`b` streaming → `235` VGPRs on `gfx1100` / `204` on `gfx1201`, `0` spills across `48/48` 4-arch compiler records and `12/12` `gfx1100` ELF kernels), gated by `TargetPrefill && M >= 1024 && N >= 128 && (K & 31) == 0` so `M=512` (`c512`) avoids 96-CU tail-wave quantization.
 - **Zero-rocBLAS HIP GPU Vision V3 & Multimodal Prefix/Image Cache (`--vision-mode gpu`, `GLIMMER_VISION_STREAM=1`, `--image-cache-mib`, `--image-cache-dir`, `--image-cache-disk-mib`):** Wave32 BF16 WMMA GEMM, 16-key LDS online-softmax ViT attention (`attn_err=5.96e-08`), single-layer streaming weight buffer (`0 MiB` permanent VRAM / `0` WDDM spill), image-digest-keyed Radix multimodal KV prefix reuse, and persistent RAM + disk vision embedding cache — **`5.45 s` cold / `0.31 s` warm** on OCR (`46.5×` vs CPU on 1080p).
 
-### Building `strata-glimmer` on Windows (ROCm 7.2 / HIP `gfx1100`)
+### Building `strata-glimmer` on Windows (TheRock ROCm 10.2 / HIP 7.17 / `gfx1100`)
 
 ```powershell
 cmake -S engine/src/glimmer -B build-glimmer-gfx1100 -G Ninja `
@@ -467,7 +468,7 @@ cmake --build build-glimmer-gfx1100 --target strata-glimmer glimmer_hip_tests gl
 .\build-glimmer-gfx1100\glimmer_suffix_test.exe    # ALL PASSED
 .\build-glimmer-gfx1100\glimmer_protocol_tests.exe # ALL PASSED
 ```
-*(4-arch compile verified clean with `--offload-arch=gfx1031 --offload-arch=gfx1100 --offload-arch=gfx1151 --offload-arch=gfx1201` through commit `9b11dace1`; KLD/GoF verification harness in [tools/glimmer_kld_verify.py](tools/glimmer_kld_verify.py).)*
+*(4-arch compile verified clean with `--offload-arch=gfx1031 --offload-arch=gfx1100 --offload-arch=gfx1151 --offload-arch=gfx1201` through `9b11dace1`; `v0.2.47` merge `b2516196e` verified `37/37` HIP tests, `768/768` bitwise FP32 exact `KL=0`, and `4/4` 0-spill WMMA kernels; KLD/GoF verification harness in [tools/glimmer_kld_verify.py](tools/glimmer_kld_verify.py).)*
 
 ### Recommended RX 7900 XTX Production Configs (Port `8093`, LAN `0.0.0.0:8093`, Official `T=1.0, top_p=0.95, top_k=64`)
 
@@ -659,6 +660,29 @@ Synced `q4-turbo-gfx1100` with `upstream/main` (`464a7bde8`, `v0.2.44` / Engine 
 | **Live `:8094` Smoke (`23.25K` Cold / Warm / Bypass / Burst)** | — | **`1,620.7 t/s`** cold · **`37.1 ms`** warm (`99.97%` hit) | **`386.68×` prompt_ms / `173.20×` 1st-tok** | Explicit `"READY"`/`"CONFIRMED"`/`"BYPASS"` stop + streaming tool call + 8-slot burst `236.85 agg` (`8/8` peak decoding) |
 | **Live 8-Subagent Varied-Complexity T3 Code Pi E2E (`:8093`)** | — | **`8/8 PASS` · `93` reqs · `5.03M` total tok** | **`91.16%` KV reuse · `100.74` agg wall out** | `557.6 s` span (`2×low, 2×med, 3×high, 1×xhigh`), `107K` max ctx, **`1,340.5 t/s`** `>=1K` fresh prefill (BCO cold **`3,668–4,649 t/s`**), **`8/8`** peak active & decoding slots, `61.44 Wh` active (`396.8 W` avg), `0` errors/leaks/recoveries |
 | **Cleanroom, 4-Arch 0-Spill & Unit Gates** | — | **`37/37` HIP tests · `48/48` 0-spill · `12/12` 0-scratch** | `0` GGML/MMQ | Strictly 4 files under `engine/src/glimmer/hip/` (`+1,153/-64` lines) |
+
+---
+
+## Upstream `v0.2.47` / Engine `0.1.99` Sync & Track A/B/C 3-Engine Campaign (`fd5cde33a → b2516196e`)
+
+Phased upstream merge (`v0.2.46 → v0.2.47`, `03bfd7fa6`, `648` commits since `464a7bde8`) + audited open PRs (`#12355`, `#12485`, `#12510`, `#12532`, `#12542`, `#12660`, `#12694`) + Track A/C lossless R&D across all three native `gfx1100` engines, independently reviewed and signed off (`PASS — CAMPAIGN SIGNED OFF`, Astra `max`):
+
+- **Key Track A/B/C Engineering Changes:**
+  - **Qwen4 `native_h11p_kernel` (`IQ3_S`/`IQ4_XS` FP16 WMMA Prefill, `51/51` zero-spill) + HIP Zero-Loan Tail Arena (`08ee48d09`):** Cuts MoE prefill compute `-62.5%`, reserves prompt buffers inside `xcache`'s contiguous `cudaMalloc` with a `4,608 MiB` Windows WDDM pre-cache headroom floor (`0` expert evictions, `0` post-cache `cudaMalloc`s), fixes upstream `A24.8` (`#11074`) co-read `kv_stage_to` OOB (`NaN` logits when followers exceed leader length), and guards multi-super-chunk `layer-major` under WDDM (`STRATA_LM_HIP_MULTI_SUPER=1` overrides).
+  - **NemoChonk `ShadowCodec`, `nc_win_hip_wddm.cpp` & `ncx` PR `#12485` (`6ac61a752`, `b4fd54380`, `65d62b1f1`):** Wires line-number-stripped `ShadowCodec` suffix drafting (`+34.1%` code rewrites), links adapter-wide `D3DKMTQueryStatistics` WDDM guard (`3,584 MiB` margin preventing `286 tok/s` WDDM paging collapse → `~3,000 tok/s`), adds `STRATA_NC_COPY_STREAM_PRIO=1` + `GPU_MAX_HW_QUEUES=8`, and ports PR `#12485` `permlane16` DPP shuffles (`ncx_hip_dpp_test` `0/4096` max, `0/131072` FWHT, `6/6` zero-spill).
+  - **Glimmer & Serve Preservation (`5597963b3`, `b2516196e`):** Preserves 100% of `9b11dace1` prefill defaults, `GLIMMER_WDDM_CHUNK_CAP`, HIP `bitplane_head` `768 MiB` guard, Pi-harness compatibility, PR `#12542` aspect-ratio `projected_rows`, and PR `#12510` Z1 idle-warmup KV-poison guard, plus opt-in periodic-tail switches (`STRATA_SUFFIX_PERIODIC`, `GLIMMER_SUFFIX_PERIODIC`).
+
+### Same-Day 3-Engine Before vs After (`fd5cde33a` `0.1.96` vs `b2516196e` `0.1.99`, RX 7900 XTX, `repeats=3` Medians)
+
+| Engine & Profile | Workload | `0.1.96` Base (`fd5cde33a`) | **`0.1.99` + Track A/B/C (`b2516196e`)** | Delta / Notes |
+|---|---|---:|---:|---|
+| **Qwen4 `P=1`** *(lossless `HC_Q8=0`, `HEAD_Q4=0`)* | Solo PP14K (eng / wall) · Prose `T=0.6` | `2,747.0` / `2,725.6` · `194.4 tok/s` | **`7,594.4` / `7,527.0`** · **`202.6 tok/s`** | **`+176.5%` (`2.76×`) PP** · **`+4.2%` dec** (`0` evictions) |
+| **Qwen4 `B=5`** *(recommended lossless)* | Shared-14K PP · Div-3.5K PP · Decode `T=0.6` | `1,390.6` · `1,274.1` · `343.2` (`134.4` e2e) | **`4,226.0`** · **`1,454.3`** · **`328.6`** (`123.9` e2e) | **`+203.9%` (`3.04×`) sh-PP · `+14.1%` div-PP** (`p50=69.4`, `min=66.3`, `2,863–2,921 MiB` free VRAM) |
+| **Qwen4 `B=6`** *(WDDM cliff reference)* | Shared-14K PP · Div-3.5K PP · Decode `T=0.6` | `1,357.9` (`61.85 s`) · `1,287.7` · `341.9` | **`2,847.8`** (`29.50 s`) · `894.2` · `331.4` (`70.6` e2e) | **`+109.7%` (`2.10×`) sh-PP**; `2,278 MiB` free `<2.8 GiB` WDDM cliff stalls co-read (`B=5` avoids) |
+| **NemoChonk `P=1`** *(512K, MTP `d=3`, `--lookup 3`)* | Solo Prose `T=0.7` · Code Rewrite `T=0` · PP12.4K | `96.7` · `112.2` · `3,047.1` | **`102.6`** · **`150.4`** *(peak `157.4`)* · `2,936.9` | **`+6.1%` prose** (`COPY_STREAM_PRIO=1`) · **`+34.1%` code rewrite** (`ShadowCodec`) |
+| **NemoChonk `B=4`** *(512K, MTP `d=3`)* | Shared-12K PP · Div-3.1K PP · Decode `T=0.7` | `5,958.3` · `2,588.8` · `190.5` (`162.1` e2e) | `5,928.0` *(r2 `6,076`)* · `2,571.0` · **`192.6`** (`163.8` e2e) | **`+1.1%` dec** (peak `195.6`, `p50=51.2`, `min=48.9`) — further lifted to **`198.8` warm / `202.4` peak** in Phase 14 (`d0552558a`) |
+| **Glimmer `B=1` / `B=8`** *(512K, `q4_1`/`q8_0`)* | Solo PP12.2K · Code Rewrite · `B=8` Sh-PP / Dec | `1,667.4` · `566.9` · `4,411.9` / `424.3` | **`1,667.5`** · **`570.6`** · **`4,414.3` / `425.4`** | 100% preserved across `v0.2.47` (bit-exact rewrite SHA, `p50=59.5`, `min=55.6`) |
+| **Verification Gates (`b2516196e`, Astra `max` PASS)** | Cleanroom · Unit Tests · Spills · Parity | — | **`10/10`** Cleanroom · **`9/9`** C++/HIP suites · `0`-spill `h11p`/`dpp`/WMMA | Glimmer **`768/768` `KL=0`** · NemoChonk **`64/64` top-1** (`1.64e-6` KL) · Qwen4 **`8/8` top-1** (`1.434e-4` 5-long-prompt KL, `0` non-finite) |
 
 ---
 
