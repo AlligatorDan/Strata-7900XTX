@@ -2446,16 +2446,16 @@ struct GlimmerEngine::Impl {
             // Cleanroom AMD HIP backend uses native Wave32 WMMA + tiled dense GEMMs (0 rocBLAS/hipBLAS/hipBLASLt!).
 
 
-            // Single-panel tile dequantization pool: 64 MiB on >= 19 GiB GPUs (eliminates 128 MiB ti&1 ping-pong L3 thrash & saves 64 MiB VRAM!).
-            // Opt-in GLIMMER_PREFILL_TILE_MIB (clamped 32..96 MiB) lets e.g. 88 MiB fit 3x L3-resident FFN tiles (6912/6912/6144 & 2304/2304/2048),
-            // 58.5 MiB fused wq+wkv, and 82.875 MiB single-transfer SWA snapshots inside 96 MiB Infinity Cache.
+            // Single-panel tile dequantization pool: 88 MiB default on >= 19 GiB discrete GPUs (fits 3x L3-resident FFN tiles
+            // 6912/6912/6144 & 2304/2304/2048, 58.5 MiB fused wq+wkv, and 82.875 MiB single-transfer SWA snapshots inside 96 MiB
+            // Infinity Cache while still saving 40 MiB vs 128 MiB ping-pong; override via GLIMMER_PREFILL_TILE_MIB=32..96).
             const size_t hip_default_tile_pool = [&]() -> size_t {
                 if (!w.is_uma && prop.totalGlobalMem >= (19ull << 30)) {
                     if (const char* e = std::getenv("GLIMMER_PREFILL_TILE_MIB"); e && *e) {
                         const int mib = std::clamp(std::atoi(e), 32, 96);
                         return static_cast<size_t>(mib) << 20;
                     }
-                    return 64ull << 20;
+                    return 88ull << 20;
                 }
                 return 2ull * DeviceWorkspace::kTileDeqPanelBytes;
             }();
@@ -4523,7 +4523,7 @@ struct GlimmerEngine::Impl {
     static bool prefill_wmma_256x128_enabled() noexcept {
         static const bool en = []() {
             const char* e = std::getenv("GLIMMER_PREFILL_WMMA_256X128");
-            return e && *e && std::atoi(e) != 0; // opt-in Phase 2 (0-ULP target prefill only; default OFF until signed off)
+            return !e || !*e || std::atoi(e) != 0; // default ON (0-ULP target prefill M>=1024 only; =0 rolls back)
         }();
         return en;
     }
@@ -4531,7 +4531,7 @@ struct GlimmerEngine::Impl {
     static bool prefill_gemm_opt_enabled() noexcept {
         static const bool en = []() {
             const char* e = std::getenv("GLIMMER_PREFILL_GEMM_OPT");
-            return e && *e && std::atoi(e) != 0; // opt-in target prefill only (never Vision or batched DFlash/decode!)
+            return !e || !*e || std::atoi(e) != 0; // default ON (0-ULP target prefill blocks<=96 only; =0 rolls back)
         }();
         return en;
     }
@@ -4539,7 +4539,7 @@ struct GlimmerEngine::Impl {
     static bool prefill_norm_bf16_enabled() noexcept {
         static const bool en = []() {
             const char* e = std::getenv("GLIMMER_PREFILL_NORM_BF16");
-            return e && *e && std::atoi(e) != 0; // opt-in default OFF until ABBA+KLD verified
+            return !e || !*e || std::atoi(e) != 0; // default ON (0-ULP fused RMSNorm->BF16; =0 rolls back)
         }();
         return en;
     }
@@ -4547,7 +4547,7 @@ struct GlimmerEngine::Impl {
     static bool prefill_fuse_qkv_enabled() noexcept {
         static const bool en = []() {
             const char* e = std::getenv("GLIMMER_PREFILL_FUSE_QKV");
-            return e && *e && std::atoi(e) != 0; // opt-in default OFF until ABBA+KLD verified
+            return !e || !*e || std::atoi(e) != 0; // default ON (0-ULP fused wq+wkv dual WMMA; =0 rolls back)
         }();
         return en;
     }
