@@ -51,12 +51,10 @@ else()
 endif()
 
 if(WIN32)
-  # Windows: cudaMemGetInfo is routed through the main engine's WDDM-budget helper (DXGI QueryVideoMemoryInfo), the Windows
-  # counterpart of the Linux sysfs VRAM cap: free VRAM is counted inside what Windows budgets for this process.
-  set(_nc_cu ${_nc_cu} ${_engine_root}/src/core/device.cu)
-  set_source_files_properties(${_engine_root}/src/core/device.cu PROPERTIES LANGUAGE HIP)
-  string(REPLACE ";" "," NC_HIP_ARCHS_STR "${NC_HIP_ARCH}")
-  set_source_files_properties(${_engine_root}/src/core/device.cu PROPERTIES COMPILE_DEFINITIONS "STRATA_HIP_ARCHS=\"${NC_HIP_ARCHS_STR}\"")
+  # Windows: route cudaMemGetInfo through NemoChonk's adapter-wide WDDM VRAM guard (nc_win_hip_wddm.cpp,
+  # DXGI + D3DKMTQueryStatistics + safety margin) so desktop apps + arena sizing never trigger silent WDDM paging.
+  set(_nc_cu ${_nc_cu} ${_nc_dir}/nc_win_hip_wddm.cpp)
+  set_source_files_properties(${_nc_dir}/nc_win_hip_wddm.cpp PROPERTIES LANGUAGE HIP)
 endif()
 add_library(nemochonk_core STATIC ${_nc_cu} ${_nc_cpp})
 target_include_directories(nemochonk_core BEFORE PUBLIC "${_hc}")
