@@ -726,7 +726,7 @@ static int nc_decode_promo_cap(bool is_batched) {
 }
 
 // Phase 14: zero-copy page-locked host expert DMA (STRATA_NC_PIN_EXPERTS: 0=off [opt-in], 1=auto safe cap).
-// STRATA_NC_PIN_EXPERTS_GIB overrides the GiB ceiling (0=auto: ~62% of total RAM on Windows, ~75% on Linux).
+// STRATA_NC_PIN_EXPERTS_GIB overrides the GiB ceiling (unset=auto: ~62% of total RAM on Windows, ~75% on Linux; <=0/non-finite pins nothing).
 static bool nc_pin_experts_enabled() {
     static const bool on = []() {
         const char* v = std::getenv("STRATA_NC_PIN_EXPERTS");
