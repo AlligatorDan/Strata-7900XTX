@@ -717,7 +717,7 @@ _LITERAL_TAGS_PLAN = _build_tags_plan(tuple(LITERAL_TAGS.items()), True)
 def _tags_plan(tags: dict[str, str]) -> _TagsPlan:
     if tags is LITERAL_TAGS:
         return _LITERAL_TAGS_PLAN
-    return _build_tags_plan(tuple(tags.items()), True)
+    return _build_tags_plan(tuple(tags.items()) if isinstance(tags, dict) else tuple(tags), True)
 
 
 def _mark_with_plan(text: str, plan: _TagsPlan) -> str:

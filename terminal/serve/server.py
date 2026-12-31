@@ -8439,7 +8439,7 @@ class Service:
         threading.Thread(target=loop, daemon=True).start()
 
     # ---- Z1: idle 2s speculative warmup of last client's system prompt + formatted history ----
-    def _warmup_lock(self):
+    def _get_warmup_lock(self):
         return getattr(self, "status_lock", None) or contextlib.nullcontext()
 
     def record_warmup_prompt(self, prompt_ids: list[int] | tuple[int, ...] | None, *,
@@ -8449,14 +8449,14 @@ class Service:
         never replays a stale prompt or text-only placeholder IDs over cached vision embeddings. Changing the
         remembered token IDs also invalidates any prior warm marker (even when the new prompt has the same length)
         until `mark_warmup_prompt_warm` (or explicit `already_warm_gen`) confirms it is warm."""
-        with self._warmup_lock():
+        with self._get_warmup_lock():
             if has_images or not prompt_ids or len(prompt_ids) < 16:
                 self._last_warmup_prompt = None
                 self._last_warmup_gen = None
                 self._last_warmed_len = None
                 return
             new_prompt = list(prompt_ids)
-            if new_prompt != self._last_warmup_prompt:
+            if new_prompt != getattr(self, "_last_warmup_prompt", None):
                 self._last_warmup_prompt = new_prompt
                 self._last_warmup_gen = None
                 self._last_warmed_len = None
@@ -8472,8 +8472,8 @@ class Service:
         if not prompt_ids or len(prompt_ids) < 16:
             return
         want = list(prompt_ids)
-        with self._warmup_lock():
-            if self._last_warmup_prompt == want:
+        with self._get_warmup_lock():
+            if getattr(self, "_last_warmup_prompt", None) == want:
                 self._last_warmup_gen = gen
                 self._last_warmed_len = len(want)
 
@@ -8488,7 +8488,7 @@ class Service:
         engine generation), run a cancellable 4-token speculative warmup once to warm decode kernels."""
         if not getattr(self, "idle_warmup_enabled", False) or getattr(self, "idle_warmup_s", 0.0) <= 0:
             return "disabled"
-        with self._warmup_lock():
+        with self._get_warmup_lock():
             prompt = getattr(self, "_last_warmup_prompt", None)
             warmed_gen = getattr(self, "_last_warmup_gen", None)
             warmed_len = getattr(self, "_last_warmed_len", None)
@@ -8507,7 +8507,7 @@ class Service:
             return "busy"
         cancel = threading.Event()
         try:
-            with self._warmup_lock():
+            with self._get_warmup_lock():
                 self._warmup_cancel = cancel
                 if not self.loaded() or cancel.is_set():
                     return "cancelled"
@@ -8529,9 +8529,9 @@ class Service:
             for _ in gen:
                 if cancel.is_set():
                     return "cancelled"
-            with self._warmup_lock():
+            with self._get_warmup_lock():
                 if (not cancel.is_set()
-                        and self._last_warmup_prompt == prompt
+                        and getattr(self, "_last_warmup_prompt", None) == prompt
                         and getattr(self.engine, "gen", 0) == cur_gen):
                     self._last_warmup_gen = cur_gen
                     self._last_warmed_len = len(prompt)
@@ -8539,8 +8539,8 @@ class Service:
         except Exception:  # noqa: BLE001 - warmup never crashes the server
             return "error"
         finally:
-            with self._warmup_lock():
-                if self._warmup_cancel is cancel:
+            with self._get_warmup_lock():
+                if getattr(self, "_warmup_cancel", None) is cancel:
                     self._warmup_cancel = None
             self.fifo.release()
 
@@ -9023,7 +9023,7 @@ class Service:
         owner = engine if engine is not None and hasattr(engine, "_encode_pending") else self
         lock = getattr(owner, "_encode_pending_lock", None)
         if lock is None:
-            lock = self._encode_pending_lock
+            lock = getattr(self, "_encode_pending_lock", None) or contextlib.nullcontext()
         with lock:
             owner._encode_pending = getattr(owner, "_encode_pending", 0) + 1
         try:
@@ -12383,14 +12383,19 @@ def make_handler(svc: Service):
                             return
                 if path in ("/completion", "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req)
+                    rt = getattr(svc, "request_trace", None)
                     try:
                         from serve.caller import identify_caller
                         srv_port = getattr(self.server, "server_port", 0) or 0
-                        svc.request_trace.caller = identify_caller(
-                            self.headers, self.client_address, srv_port, path, req, detail=svc.caller_detail,
+                        caller = identify_caller(
+                            self.headers, self.client_address, srv_port, path, req,
+                            detail=getattr(svc, "caller_detail", "off"),
                         )
+                        if rt is not None:
+                            rt.caller = caller
                     except Exception:
-                        svc.request_trace.caller = None
+                        if rt is not None:
+                            rt.caller = None
                 if path == "/v1/responses":
                     self._responses(req)
                 elif path.startswith("/slots/"):
@@ -12487,13 +12492,16 @@ def make_handler(svc: Service):
                     with svc.status_lock:
                         svc.active_cancels.discard(self.cancel_event)
                 record = self.record
+                rt = getattr(svc, "request_trace", None)
                 if record is not None:
                     with svc.status_lock:
                         record["wallclock_s"] = round(time.perf_counter() - record["_clock"], 3)
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
-                    svc.request_trace.record = None
-                svc.request_trace.caller = None
+                    if rt is not None:
+                        rt.record = None
+                if rt is not None:
+                    rt.caller = None
 
         def _images(self, req):
             """POST /v1/images/generations (serve/images.py): one sd-cli job in the GPU's turn."""
@@ -13422,7 +13430,6 @@ def make_handler(svc: Service):
             self._json(200, {"input_tokens": len(ids)})
 
         def _anthropic(self, req):
-            svc.load()
             # #6460: capture client's own thinking/effort/budget BEFORE with_shared injects server defaults
             raw_effort = (req.get("output_config") or {}).get("effort") if isinstance(req.get("output_config"), dict) else None
             asked_thinking = (req.get("thinking") is not None or bool(raw_effort)
