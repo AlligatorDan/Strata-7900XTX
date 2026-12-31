@@ -739,7 +739,11 @@ static size_t nc_pin_experts_budget_bytes() {
     const char* v = std::getenv("STRATA_NC_PIN_EXPERTS_GIB");
     if (v && v[0]) {
         const double gib = std::atof(v);
-        if (gib > 0.0) return static_cast<size_t>(gib * 1024.0 * 1024.0 * 1024.0);
+        if (std::isfinite(gib) && gib > 0.0) {
+            const double clamped = std::min(gib, 1024.0);
+            return static_cast<size_t>(clamped * 1024.0 * 1024.0 * 1024.0);
+        }
+        return 0u;
     }
 #if defined(_WIN32)
     MEMORYSTATUSEX ms{};
@@ -3126,15 +3130,31 @@ struct NcEngine::Impl {
                 (void)cudaStreamSynchronize(g.copy_stream);
             }
         }
-        auto unpin_one = [](MoeLayerWeights& m) {
+        if (!gpus.empty()) {
+            (void)cudaSetDevice(gpus[0].dev_id);
+        }
+        int unpinned = 0, unpin_errs = 0;
+        auto unpin_one = [&](MoeLayerWeights& m) {
             if (m.host_arena_pinned && m.host_arena) {
-                (void)cudaHostUnregister(m.host_arena.get());
-                (void)cudaGetLastError();
+                const cudaError_t rc = cudaHostUnregister(m.host_arena.get());
+                if (rc == cudaSuccess) {
+                    ++unpinned;
+                } else {
+                    ++unpin_errs;
+                    std::fprintf(stderr, "[nc] WARNING: cudaHostUnregister(%p, %zu B) failed: %s\n",
+                                 static_cast<const void*>(m.host_arena.get()), m.host_arena_bytes,
+                                 cudaGetErrorString(rc));
+                    (void)cudaGetLastError();
+                }
                 m.host_arena_pinned = false;
             }
         };
         for (auto& bw : blocks) unpin_one(bw.moe);
         unpin_one(mtp.moe);
+        if (unpin_errs > 0) {
+            std::fprintf(stderr, "[nc] WARNING: Host expert unpin completed with %d errors (%d ok)\n",
+                         unpin_errs, unpinned);
+        }
     }
 
     ~Impl() {
@@ -6620,12 +6640,14 @@ struct NcEngine::Impl {
             const uint64_t safe_ts_cap = (T >= 32) ? plan.pre_chunk_lru
                                                    : std::min(plan.pre_chunk_lru, m.lru_clock > 40 ? (m.lru_clock - 40) : 0);
             const bool zero_copy = m.host_arena_pinned;
+            const bool use_ring_throttle = !zero_copy || (T >= 32);
             int launched = 0;
             for (int ci = 0; ci < max_b; ++ci) {
                 int cand = plan.promote_candidates[(size_t)ci];
                 if (m.expert_to_slot[(size_t)cand] >= 0) continue;
                 int ri = g.promo_ring_cur;
-                if (!zero_copy && (g.h_promo_ring[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess)) break;
+                if (!zero_copy && g.h_promo_ring[ri] == nullptr) break;
+                if (use_ring_throttle && (g.promo_ring_ev[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess)) break;
                 const int victim_slot = find_promo_victim_slot(g, m, cand, safe_ts_cap, T >= 32, m.promo_slots, launched);
                 if (victim_slot < 0) break;
                 const int old_e = g.arena_active ? (int)g.arena_slot_exp[(size_t)victim_slot]
@@ -6652,7 +6674,7 @@ struct NcEngine::Impl {
                 }
                 copy_expert_h2d_async(g, m, m.gpu_slot_base(victim_slot, m.eb),
                                       h_src, L, I, g.copy_stream);
-                if (!zero_copy) {
+                if (use_ring_throttle) {
                     cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
                     g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
                 }
@@ -7184,6 +7206,7 @@ void NcEngine::unload() {
     impl_->prof.destroy();
     impl_->arena_free_host_resources();
     for (auto& g : impl_->gpus) g.free_all();
+    impl_->unpin_all_moe_host_arenas();
     impl_->gpus.clear();
     impl_->blocks.clear();
     impl_->gdp_states.clear();
@@ -8816,35 +8839,41 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     // Stops gracefully on OS budget cap or first cudaHostRegister failure; unpinned layers transparently use h_promo_ring.
     if (nc_pin_experts_enabled() && !impl_->gpus.empty()) {
         const size_t pin_budget = nc_pin_experts_budget_bytes();
-        size_t pinned_bytes = 0;
-        int pinned_layers = 0, total_layers = 0;
-        bool reg_failed = false;
-        NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[0].dev_id));
-        auto try_pin_layer = [&](MoeLayerWeights& m) {
-            if (!m.host_arena || m.host_arena_bytes == 0 || m.pinned_mxfp4_no_host) return;
-            ++total_layers;
-            if (reg_failed) return;
-            if (pin_budget > 0 && pinned_bytes + m.host_arena_bytes > pin_budget) return;
-            const cudaError_t rc = cudaHostRegister(m.host_arena.get(), m.host_arena_bytes, 0u);
-            if (rc == cudaSuccess) {
-                m.host_arena_pinned = true;
-                pinned_bytes += m.host_arena_bytes;
-                ++pinned_layers;
-            } else {
-                (void)cudaGetLastError();
-                reg_failed = true;
+        if (pin_budget == 0u) {
+            if (!opts.quiet) {
+                std::fprintf(stderr, "[nc]   Host expert zero-copy DMA pin: skipped (budget=0.00 GiB)\n");
             }
-        };
-        for (auto& bw : impl_->blocks) {
-            if (bw.spec.ffn == FfnKind::MOE) try_pin_layer(bw.moe);
-        }
-        if (impl_->mtp.loaded) try_pin_layer(impl_->mtp.moe);
-        if (!opts.quiet) {
-            std::fprintf(stderr, "[nc]   Host expert zero-copy DMA pin: %d/%d MoE layers (%.2f GiB / %.2f GiB budget%s)\n",
-                         pinned_layers, total_layers,
-                         (double)pinned_bytes / (1024.0 * 1024.0 * 1024.0),
-                         (double)pin_budget / (1024.0 * 1024.0 * 1024.0),
-                         reg_failed ? ", stopped at OS limit" : "");
+        } else {
+            size_t pinned_bytes = 0;
+            int pinned_layers = 0, total_layers = 0;
+            bool reg_failed = false;
+            NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[0].dev_id));
+            auto try_pin_layer = [&](MoeLayerWeights& m) {
+                if (!m.host_arena || m.host_arena_bytes == 0 || m.pinned_mxfp4_no_host) return;
+                ++total_layers;
+                if (reg_failed) return;
+                if (m.host_arena_bytes > pin_budget || pinned_bytes > pin_budget - m.host_arena_bytes) return;
+                const cudaError_t rc = cudaHostRegister(m.host_arena.get(), m.host_arena_bytes, 0u);
+                if (rc == cudaSuccess) {
+                    m.host_arena_pinned = true;
+                    pinned_bytes += m.host_arena_bytes;
+                    ++pinned_layers;
+                } else {
+                    (void)cudaGetLastError();
+                    reg_failed = true;
+                }
+            };
+            for (auto& bw : impl_->blocks) {
+                if (bw.spec.ffn == FfnKind::MOE) try_pin_layer(bw.moe);
+            }
+            if (impl_->mtp.loaded) try_pin_layer(impl_->mtp.moe);
+            if (!opts.quiet) {
+                std::fprintf(stderr, "[nc]   Host expert zero-copy DMA pin: %d/%d MoE layers (%.2f GiB / %.2f GiB budget%s)\n",
+                             pinned_layers, total_layers,
+                             (double)pinned_bytes / (1024.0 * 1024.0 * 1024.0),
+                             (double)pin_budget / (1024.0 * 1024.0 * 1024.0),
+                             reg_failed ? ", stopped at OS limit" : "");
+            }
         }
     }
 
