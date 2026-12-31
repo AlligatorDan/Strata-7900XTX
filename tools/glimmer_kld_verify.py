@@ -101,9 +101,25 @@ def load_tf_bin(path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def full_vocab_metrics_row(lb: np.ndarray, lc: np.ndarray) -> Dict[str, float]:
     """Compute exact full-vocab FP64 metrics for one position row."""
-    if not (np.all(np.isfinite(lb)) and np.all(np.isfinite(lc))):
+    if not np.all(np.isfinite(lb)):
         return {"nonfinite": 1.0}
     bitwise = bool(np.array_equal(lb.view(np.uint32), lc.view(np.uint32)))
+    if bitwise:
+        return {
+            "nonfinite": 0.0,
+            "bitwise": 1.0,
+            "kl": 0.0,
+            "top1_ok": 1.0,
+            "top5_overlap": 1.0,
+            "high_conf_flip": 0.0,
+            "margin_b": 0.0,
+            "centered_max_diff": 0.0,
+            "cos": 1.0,
+            "top64_cdiff": 0.0,
+            "top64_cos": 1.0,
+        }
+    if not np.all(np.isfinite(lc)):
+        return {"nonfinite": 1.0}
 
     b64 = lb.astype(np.float64)
     c64 = lc.astype(np.float64)
@@ -170,13 +186,29 @@ def full_vocab_metrics_row(lb: np.ndarray, lc: np.ndarray) -> Dict[str, float]:
 
 def topk_tf_metrics_row(ids_b, lg_b, lse_b, ids_c, lg_c, lse_c) -> Dict[str, float]:
     """Fallback metrics from .tf.bin (top-64 + exact LSE) when full .logits.f32.bin is absent."""
-    if not (np.all(np.isfinite(lg_b)) and np.all(np.isfinite(lg_c)) and math.isfinite(lse_b) and math.isfinite(lse_c)):
+    if not (np.all(np.isfinite(lg_b)) and math.isfinite(lse_b)):
         return {"nonfinite": 1.0}
     bitwise = bool(
         np.array_equal(ids_b, ids_c)
         and np.array_equal(lg_b.view(np.uint32), lg_c.view(np.uint32))
         and np.float32(lse_b).view(np.uint32) == np.float32(lse_c).view(np.uint32)
     )
+    if bitwise:
+        return {
+            "nonfinite": 0.0,
+            "bitwise": 1.0,
+            "kl": 0.0,
+            "top1_ok": 1.0,
+            "top5_overlap": 1.0,
+            "high_conf_flip": 0.0,
+            "margin_b": 0.0,
+            "centered_max_diff": 0.0,
+            "cos": 1.0,
+            "top64_cdiff": 0.0,
+            "top64_cos": 1.0,
+        }
+    if not (np.all(np.isfinite(lg_c)) and math.isfinite(lse_c)):
+        return {"nonfinite": 1.0}
     map_c = {int(i): float(v) for i, v in zip(ids_c, lg_c)}
     floor_c = float(lg_c[-1])
     log_pb = lg_b.astype(np.float64) - float(lse_b)
@@ -297,33 +329,48 @@ def cmd_compare(args: argparse.Namespace) -> int:
             lr = None
             if ref_dir is not None and (ref_dir / f"{stem}.logits.f32.bin").exists():
                 lr = load_logits_f32(ref_dir / f"{stem}.logits.f32.bin")
-            for r in range(n_cmp):
-                m = full_vocab_metrics_row(lb[r], lc[r])
-                total_rows += 1
-                p_rows += 1
-                if m["nonfinite"] > 0:
-                    nonfinite += 1
-                    continue
-                bitwise_rows += int(m["bitwise"])
-                kls.append(m["kl"])
-                p_kls.append(m["kl"])
-                top1s.append(m["top1_ok"])
-                p_top1 += int(m["top1_ok"])
-                top5s.append(m["top5_overlap"])
-                flips += int(m["high_conf_flip"])
-                p_flips += int(m["high_conf_flip"])
-                if m["top1_ok"] < 0.5 and m["margin_b"] >= gate["greedy_margin_fail"]:
-                    margin_flips += 1
-                max_cdiff = max(max_cdiff, m["centered_max_diff"])
-                min_cos = min(min_cos, m["cos"])
-                max_t64_cdiff = max(max_t64_cdiff, m["top64_cdiff"])
-                min_t64_cos = min(min_t64_cos, m["top64_cos"])
-                if lr is not None and r < lr.shape[0]:
-                    mb = full_vocab_metrics_row(lr[r], lb[r])
-                    mc = full_vocab_metrics_row(lr[r], lc[r])
-                    if mb.get("nonfinite", 0) == 0 and mc.get("nonfinite", 0) == 0:
-                        ref_kl_base.append(mb["kl"])
-                        ref_kl_cand.append(mc["kl"])
+            if (
+                ref_dir is None
+                and n_cmp > 0
+                and np.array_equal(lb[:n_cmp].view(np.uint32), lc[:n_cmp].view(np.uint32))
+                and np.all(np.isfinite(lb[:n_cmp]))
+            ):
+                total_rows += n_cmp
+                p_rows += n_cmp
+                bitwise_rows += n_cmp
+                kls.extend([0.0] * n_cmp)
+                p_kls.extend([0.0] * n_cmp)
+                top1s.extend([1.0] * n_cmp)
+                p_top1 += n_cmp
+                top5s.extend([1.0] * n_cmp)
+            else:
+                for r in range(n_cmp):
+                    m = full_vocab_metrics_row(lb[r], lc[r])
+                    total_rows += 1
+                    p_rows += 1
+                    if m["nonfinite"] > 0:
+                        nonfinite += 1
+                        continue
+                    bitwise_rows += int(m["bitwise"])
+                    kls.append(m["kl"])
+                    p_kls.append(m["kl"])
+                    top1s.append(m["top1_ok"])
+                    p_top1 += int(m["top1_ok"])
+                    top5s.append(m["top5_overlap"])
+                    flips += int(m["high_conf_flip"])
+                    p_flips += int(m["high_conf_flip"])
+                    if m["top1_ok"] < 0.5 and m["margin_b"] >= gate["greedy_margin_fail"]:
+                        margin_flips += 1
+                    max_cdiff = max(max_cdiff, m["centered_max_diff"])
+                    min_cos = min(min_cos, m["cos"])
+                    max_t64_cdiff = max(max_t64_cdiff, m["top64_cdiff"])
+                    min_t64_cos = min(min_t64_cos, m["top64_cos"])
+                    if lr is not None and r < lr.shape[0]:
+                        mb = full_vocab_metrics_row(lr[r], lb[r])
+                        mc = mb if m["bitwise"] > 0.5 else full_vocab_metrics_row(lr[r], lc[r])
+                        if mb.get("nonfinite", 0) == 0 and mc.get("nonfinite", 0) == 0:
+                            ref_kl_base.append(mb["kl"])
+                            ref_kl_cand.append(mc["kl"])
         else:
             ib, gb, eb = load_tf_bin(base_dir / f"{stem}.tf.bin")
             ic, gc, ec = load_tf_bin(cand_dir / f"{stem}.tf.bin")
