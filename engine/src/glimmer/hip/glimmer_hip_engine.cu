@@ -7323,6 +7323,7 @@ struct GlimmerEngine::Impl {
         }
 
         const int df_k = std::clamp(draft_offer_k, 1, std::max(1, M - 1));
+        const bool need_q = (smp_opts != nullptr && smp_opts->temperature > 0.0f && !use_ze_spec);
         if (model.selector_on_host && host_selector.ready()) {
             const int rows = short_host_rows ? short_host_rows : M - 1;
             const size_t count = static_cast<size_t>(rows);
@@ -11039,10 +11040,6 @@ struct GlimmerEngine::Impl {
                     out_err = "cancelled";
                     return false;
                 }
-            }
-            off += chunk;
-            if (interleave_now && off < prefix_end) {
-                on_prefill_chunk(off, n_prompt);
             }
         }
         {

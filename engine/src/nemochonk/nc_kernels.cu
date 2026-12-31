@@ -2398,26 +2398,26 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
         ((((uintptr_t)q | (uintptr_t)k) & 7u) == 0u) &&
         ((((uintptr_t)v | (uintptr_t)out) & 3u) == 0u);
     static const bool block_on = !std::getenv("NC_GDP_BLOCK") || std::atoi(std::getenv("NC_GDP_BLOCK")) != 0;
-#if defined(STRATA_USE_HIP)
-    if (dk == 128 && (dv & 7) == 0 && nc_gdp_nobarrier_enabled() && current_hip_has_gfx11_wmma()) {
-        const bool skip_last_hist = (ssm_hist != nullptr && T > 1);
-        k_gdp_recurrence_128x8_w32<<<grid, 128, 0, stream>>>(
-            q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, n_hh,
-            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, skip_last_hist);
-        return;
-    }
-#endif
     if (block_on && T >= 8 && ssm_hist == nullptr && dk == 128 && (dv & 7) == 0 && n_hh == 3 && aligned) {
         k_gdp_recurrence_block<<<grid, 128, 0, stream>>>(
             q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv,
             decay_lower_bound, neg_exp_a_prebaked, hh_outer);
         return;
     }
-    if (dk == 128 && (dv & 7) == 0 && aligned) {
-        ncpdl::launch(k_gdp_recurrence_warp128x8, grid, dim3(128), 0, stream,
-            q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv, n_hh,
-            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
-        return;
+    if (dk == 128 && (dv & 7) == 0 && nc_gdp_nobarrier_enabled()) {
+#if defined(STRATA_USE_HIP)
+        if (current_hip_has_gfx11_wmma()) {
+            const bool skip_last_hist = (ssm_hist != nullptr && T > 1);
+            k_gdp_recurrence_128x8_w32<<<grid, 128, 0, stream>>>(
+                q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, n_hh,
+                decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, skip_last_hist);
+            return;
+        }
+#else
+        const bool skip_last_hist = (ssm_hist != nullptr && T > 1);
+        k_gdp_recurrence_128x8_w32<<<grid, 128, 0, stream>>>(
+            q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, n_hh,
+            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, skip_last_hist);
         return;
 #endif
     }
