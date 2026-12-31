@@ -132,11 +132,13 @@ public:
     /// Opt-in RTX 30 (STRATA_RTX30_Q4=1) spilling-card layer-major prefill auto mode (off by default).
     static void set_rtx30_lm_auto(bool on);
     static bool rtx30_lm_auto();
-    /// Extra device bytes needed for layer-major super-chunk `S` (matching lm_prepare::dev_bytes + slack).
-    static uint64_t lm_device_bytes(int64_t S, int64_t T, bool r_dev, bool fused_act = true);
     /// True if current borrowed tail can hold layer-major buffers for `S` tokens with R in VRAM.
     bool lm_borrow_fits(int64_t S, int64_t T) const;
 #endif  // STRATA_RTX30_CUDA
+#if defined(STRATA_RTX30_CUDA) || defined(STRATA_USE_HIP)
+    /// Extra device bytes needed for layer-major super-chunk `S` (matching lm_prepare::dev_bytes + slack).
+    static uint64_t lm_device_bytes(int64_t S, int64_t T, bool r_dev, bool fused_act = true);
+#endif
     /// The tail the layout in place was carved with (-1: the default, floor - 1), and the MMQ tokens a chunk below the
     /// floor may bring into it (a layout that is not fused takes any chunk it has: INT64_MAX).
     int64_t layout_tail() const;

@@ -8405,7 +8405,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
                         } else if (fused_nat) {
                             // When native_h12p/h11p (FP16 WMMA on m.mixed_h) handles this layer, skip unused INT8 activation quant
-                            if (!((strata::core::r9700_pf_active() || (strata::core::kqp_amd_pf() && m.mixed_h != nullptr)) && !had_gu && !had_d && fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt)))
+                            const bool h11p_direct_fp16 =
+                                m.mixed_h != nullptr && (size_t) T * K * kFF * 2 <= m.H_bytes && !had_gu && !had_d &&
+                                fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt);
+                            if (!h11p_direct_fp16)
                                 fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         }
                         else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
@@ -11701,11 +11704,15 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
 }
 // R4: layer-major spill int8 path (native_expert_i8) for layers not taken by Q4S or fused native kernels.
 bool lm_i8_layer(int64_t l, bool group_scratch) {
+    static const bool lm_i8_env = [] {
+        const char* v = std::getenv("STRATA_LM_I8");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
     static const bool group_env = [] {
         const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    if (group_scratch || !group_env) return false;
+    if (group_scratch || !group_env || !lm_i8_env) return false;
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || l < 0 || l >= (int64_t) lay.fmt.size()) return false;
     const auto& f = lay.fmt[(size_t) l];
@@ -11724,10 +11731,6 @@ bool lm_i8_layer(int64_t l, bool group_scratch) {
 #ifdef STRATA_RTX30_CUDA
 void Prefill::set_rtx30_lm_auto(bool on) { g_rtx30_lm_auto.store(on, std::memory_order_relaxed); }
 bool Prefill::rtx30_lm_auto() { return g_rtx30_lm_auto.load(std::memory_order_relaxed); }
-uint64_t Prefill::lm_device_bytes(int64_t S, int64_t T, bool r_dev, bool fused_act) {
-    if (S <= 0 || T <= 0) return 0;
-    return lm_dev_bytes_calc(S, T, T * K, r_dev, fused_act) + (4ULL << 20);
-}
 bool Prefill::lm_borrow_fits(int64_t S, int64_t T) const {
     const Impl& m = *impl_;
     if (!m.borrowed || !m.borrow_base || S <= 0 || T <= 0) return false;
@@ -11737,8 +11740,13 @@ bool Prefill::lm_borrow_fits(int64_t S, int64_t T) const {
     const int64_t G = m.group_cap > 0 ? std::min(T * K, m.group_cap) : T * K;
     return tail >= lm_dev_bytes_calc(S, T, G, /*r_dev=*/true, /*fz=*/true);
 }
-
 #endif  // STRATA_RTX30_CUDA
+#if defined(STRATA_RTX30_CUDA) || defined(STRATA_USE_HIP)
+uint64_t Prefill::lm_device_bytes(int64_t S, int64_t T, bool r_dev, bool fused_act) {
+    if (S <= 0 || T <= 0) return 0;
+    return lm_dev_bytes_calc(S, T, T * K, r_dev, fused_act) + (4ULL << 20);
+}
+#endif
 void Prefill::lm_release() {
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
@@ -11901,18 +11909,35 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     uint64_t borrow_off = 0;
     int64_t s_use = 0;
     // Prefer R in VRAM (zero residual-row PCIe traffic: 2*L*S*D*4 = 85+ GB at 32K!).
+    // On Windows HIP, check the borrowed primary xcache tail FIRST so layer-major buffers stay in
+    // verified local VRAM instead of issuing a large post-cache cudaMalloc that WDDM can demote.
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    if (m.borrowed && m.borrow_base != nullptr && mode != 2) {
+        borrow_off = (m.borrow_used + 255u) & ~uint64_t(255u);
+        const uint64_t btail = m.borrow_cap > borrow_off ? (m.borrow_cap - borrow_off) : 0;
+        int64_t sb = S;
+        while (sb >= min_s && (dev_bytes(sb, true) > btail || (int64_t) q4s_prep_bytes(sb) > room)) sb -= m.T;
+        if (sb >= min_s) {
+            s_use = sb;
+            r_dev = true;
+            use_borrow_tail = true;
+        }
+    }
+#endif
     // Order: (1) free VRAM with R in VRAM; (2) borrow-tail with R in VRAM if it fits a strictly larger super-chunk;
     // (3) only if R in VRAM cannot fit even min_s, fall back to R in pinned RAM (and in auto mode only if saved expert
     // bytes strictly outweigh the extra R_host H2D+D2H PCIe traffic).
-    const int64_t sv = mode == 2 ? (int64_t) 0 : fit(true);
-    if (mode == 1) {
-        s_use = sv;
-        r_dev = sv > 0;
-    } else if (mode == 2) {
-        s_use = fit(false);
-    } else if (sv >= min_s) {
-        s_use = sv;
-        r_dev = true;
+    if (s_use <= 0) {
+        const int64_t sv = mode == 2 ? (int64_t) 0 : fit(true);
+        if (mode == 1) {
+            s_use = sv;
+            r_dev = sv > 0;
+        } else if (mode == 2) {
+            s_use = fit(false);
+        } else if (sv >= min_s) {
+            s_use = sv;
+            r_dev = true;
+        }
     }
     if (s_use < S && m.borrowed && m.borrow_base != nullptr) {
         borrow_off = (m.borrow_used + 255u) & ~uint64_t(255u);
@@ -11976,6 +12001,22 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
               " MiB with the " + std::to_string(margin >> 20) + " MiB margin)";
         return 0;
     }
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    // On Windows WDDM with tight VRAM (<3 GiB free), multi-super-chunk post-cache layer-major allocations
+    // push local VRAM into WDDM paging and block prefix-cache reuse on long bursts, while single-super-chunk
+    // bursts (e.g. B=6 decode admission) stay fast and synchronize slot entry. STRATA_LM_HIP_MULTI_SUPER=1 forces it.
+    if (lm_force_ && !use_borrow_tail && n > s_use && free_b < (3072ULL << 20)) {
+        static const bool force_ms = [] {
+            const char* e = std::getenv("STRATA_LM_HIP_MULTI_SUPER");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (!force_ms) {
+            why = "Windows WDDM: multi-super-chunk post-cache layer-major declined under tight VRAM (" +
+                  std::to_string(free_b >> 20) + " MiB free; STRATA_LM_HIP_MULTI_SUPER=1 overrides)";
+            return 0;
+        }
+    }
+#endif
     Impl::LmBufs& lb = m.lm;
     // pinned host: the routing's copy, the tables, and (host mode) the residual rows
     const size_t idsw = (size_t) (2 * s_use * K), tab = (size_t) lm_table_ints(s_use * K, G);

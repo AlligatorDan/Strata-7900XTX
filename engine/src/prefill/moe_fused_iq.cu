@@ -4662,17 +4662,23 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #else
     constexpr bool kqd_pair = false;
 #endif
+#if defined(__HIPCC__)
+    const bool h11p_pair = h11p_wanted() && g_p1a_x16 != nullptr && !g_rot_on && d.g11_wmma && !d.w12 &&
+                           h11p_takes_pair(g.gu_type, g.d_type) && (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes;
+#else
+    constexpr bool h11p_pair = false;
+#endif
     const bool gu_ok = gu_covered(g.gu_type) &&
                        (!iq_down_format(g.d_type) || strata::prefill::fused_tile::default_gate_format(g.gu_type)
 #if defined(__HIPCC__)
-                        || (d.w12 && r9700_fused_moe_on()) || (d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())
+                        || (d.w12 && r9700_fused_moe_on()) || (d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on()) || h11p_pair
 #endif
                        );
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
     // (STRATA_PP890_MOE: the PP890 kernels take their pair whatever d_covered_on says of an IQ3_S down)
-    if (!d.ok || (!gu_ok && !pp890_takes_pair(g.gu_type, g.d_type)) || (!d_covered_on(g.d_type, d) && !kqd_pair && !pp890_takes_pair(g.gu_type, g.d_type)) || t75_missing) {
+    if (!d.ok || (!gu_ok && !pp890_takes_pair(g.gu_type, g.d_type)) || (!d_covered_on(g.d_type, d) && !kqd_pair && !h11p_pair && !pp890_takes_pair(g.gu_type, g.d_type)) || t75_missing) {
 #else
-    if (!d.ok || !gu_ok || (!d_covered_on(g.d_type, d) && !kqd_pair) || t75_missing) {
+    if (!d.ok || !gu_ok || (!d_covered_on(g.d_type, d) && !kqd_pair && !h11p_pair) || t75_missing) {
 #endif
         std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);

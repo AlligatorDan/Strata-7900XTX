@@ -13855,6 +13855,9 @@ int main(int argc, char** argv) {
     // blobs, and the quota is however many copies of every layer fit in it.
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
+    int64_t hip_spare_tail_start = -1;
+    int64_t hip_spare_tail_chunk = 0;
+    bool hip_spare_ring_set = false;
 #if defined(STRATA_HAVE_Q4S)
     if (native_pack && !strata::kernels::cpu::expert_layout().sk && g_nv8211_main && !o.expert_cache_per_layer && o.expert_cache >= g.n_layers * g.n_expert && g.n_layers > 0) {   // M3
 #else
@@ -14020,6 +14023,92 @@ int main(int argc, char** argv) {
                          profile.size(), o.expert_profile.c_str(), profile.size());
         o.expert_cache = (int) sized_slots.size();
         auto_noborrow(!profile.empty() && sized_slots.size() == profile.size(), true);
+#if defined(STRATA_USE_HIP)
+        // Windows/HIP zero-loan tail arena: on discrete RDNA3 where every expert fits in VRAM, append spare
+        // empty tail slots onto xcache's OWN primary contiguous cudaMalloc BEFORE open_sized(). Prefill then
+        // borrows strictly inside [model_experts .. xcache.slots()) -> 0 expert evictions, 0 SSD refills,
+        // and 0 large post-cache cudaMallocs (which WDDM can demote out of local VRAM).
+        // Opt-out: STRATA_SERVE_OWN_BUFFERS=0 or STRATA_PREFILL_BORROW=1.
+        if (auto_cache && pf_borrow && !o.expert_cache_per_layer && !multi_gpu && stages.empty() &&
+            !peer_on(o) && !o.vram_elastic && !strata::core::qsa_kv_elastic() && !nib::any_on() &&
+            std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; }) &&
+            g.n_layers > 0 && g.n_expert > 0 &&
+            (int64_t) sized_slots.size() == (int64_t) g.n_layers * g.n_expert &&
+            sized_slots.size() == profile.size()) {
+            const char* own_env = ::strata::program::RuntimeConfig::value("STRATA_SERVE_OWN_BUFFERS");
+            const char* brw_env = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_BORROW");
+            const bool tail_on = !(own_env != nullptr && own_env[0] == '0') &&
+                                 !(brw_env != nullptr && brw_env[0] == '1');
+            int td = 0;
+            cudaDeviceProp tp{};
+            const bool g11d = tail_on && cudaGetDevice(&td) == cudaSuccess &&
+                              cudaGetDeviceProperties(&tp, td) == cudaSuccess && !tp.integrated &&
+                              strata::kernels::gfx_arch_is_discrete_rdna3(tp.gcnArchName);
+            (void) cudaGetLastError();
+            if (g11d) {
+                const bool user_ring = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_RING") != nullptr;
+                if (!user_ring) {
+                    strata::prefill::Prefill::set_ring_override(32);
+                    hip_spare_ring_set = true;
+                }
+#if defined(_WIN32)
+                // Windows WDDM lazy-commit over-reports free VRAM before xcache zeroing by ~2 GiB, and
+                // physical local-VRAM eviction begins below ~2.8 GiB reported free after load. Hold 4.5 GiB
+                // pre-cache margin so the zero-loan tail arena only engages when >=~2.8 GiB stays free.
+                const int64_t min_keep_mib = std::max<int64_t>(o.vram_reserve_mib, 1280) + 3328;
+#else
+                const int64_t min_keep_mib = std::max<int64_t>(o.vram_reserve_mib, 512);
+#endif
+                const uint64_t keep_tail = ((uint64_t) min_keep_mib << 20) + (uint64_t) pipe_first +
+                                           (uint64_t) std::max<int64_t>(0, post_cache_extra_b);
+                const uint64_t avail_tail = (free_b > used + keep_tail) ? ((uint64_t) free_b - used - keep_tail) : 0ULL;
+                std::vector<int64_t> cands;
+                if (!o.prefill_auto && o.prefill_chunk > 0) {
+                    cands.push_back(o.prefill_chunk);
+                } else {
+                    int64_t cap_c = o.max_context > 0 ? std::min<int64_t>(o.prefill_auto_max, o.max_context) : o.prefill_auto_max;
+                    if (o.prefill_auto_cap > 0) cap_c = std::min<int64_t>(cap_c, o.prefill_auto_cap);
+                    for (int64_t c : {8192ll, 6144ll, 4096ll, 3072ll, 2048ll}) {
+                        if (c <= cap_c) cands.push_back(c);
+                    }
+                }
+                int64_t pick_c = 0;
+                uint64_t pick_need = 0;
+                for (int64_t c : cands) {
+                    const uint64_t need_pf = strata::prefill::Prefill::bytes_needed(g, ss, c, srcp != nullptr);
+                    const uint64_t need_lm = (o.batch >= 2)
+                        ? strata::prefill::Prefill::lm_device_bytes(std::max<int64_t>(8192, c), c, /*r_dev=*/true, /*fused_act=*/true)
+                        : 0ULL;
+                    const uint64_t need_tot = need_pf + need_lm + (16ull << 20);
+                    if (need_tot <= avail_tail) {
+                        pick_c = c;
+                        pick_need = need_tot;
+                        break;
+                    }
+                }
+                if (pick_c > 0) {
+                    const int64_t tail_sb = (int64_t) nibble_max_slot_bytes();
+                    const uint64_t tail_stride = (uint64_t) strata::core::ExpertCache::slot_stride(tail_sb, slot_guard);
+                    const int64_t n_extra = tail_stride > 0 ? (int64_t) ((pick_need + tail_stride - 1) / tail_stride) : 0;
+                    if (n_extra > 0) {
+                        hip_spare_tail_start = (int64_t) sized_slots.size();
+                        hip_spare_tail_chunk = pick_c;
+                        sized_slots.reserve(sized_slots.size() + (size_t) n_extra);
+                        for (int64_t k = 0; k < n_extra; ++k) sized_slots.push_back(tail_sb);
+                        o.expert_cache = (int) sized_slots.size();
+                        std::fprintf(stderr, "strata generate: HIP zero-loan tail arena: +%lld empty tail slots (%.2f GiB) "
+                                             "inside primary xcache for chunk %lld%s (0 expert evictions, 0 post-cache cudaMalloc)\n",
+                                     (long long) n_extra, (double) ((uint64_t) n_extra * tail_stride) / 1073741824.0,
+                                     (long long) pick_c, o.batch >= 2 ? " + layer-major" : "");
+                    }
+                }
+                if (hip_spare_tail_start < 0 && hip_spare_ring_set) {
+                    strata::prefill::Prefill::set_ring_override(0);
+                    hip_spare_ring_set = false;
+                }
+            }
+        }
+#endif
     }
 #if !defined(STRATA_GPU_METAL)
     // STRATA_PF_OWN_CHUNK (opt-in, default off): when --prefill auto fell back to 2048 because no --expert-profile
@@ -14435,6 +14524,14 @@ int main(int argc, char** argv) {
             (int64_t) xcache.slots() < g.n_layers * g.n_expert) {
             strata::prefill::Prefill::set_ring_override(0);
             pf_alias_nb_ring_set = false;
+        }
+        if (hip_spare_tail_start > 0 && (int64_t) xcache.slots() <= hip_spare_tail_start) {
+            hip_spare_tail_start = -1;
+            hip_spare_tail_chunk = 0;
+            if (hip_spare_ring_set) {
+                strata::prefill::Prefill::set_ring_override(0);
+                hip_spare_ring_set = false;
+            }
         }
     }
     if (o.expert_cache > 0) {
@@ -18832,6 +18929,10 @@ int main(int argc, char** argv) {
                 }
             }
             if (chunk > 0) {
+                if (hip_spare_tail_start > 0 && pf_parts.size() == 1 && pf_parts[0].cache == &xcache &&
+                    o.prefill_auto && hip_spare_tail_chunk > 0 && chunk > hip_spare_tail_chunk) {
+                    chunk = hip_spare_tail_chunk;
+                }
                 if (o.prefill_auto)
                     // the RESOLVED ring, not the room offered: ring_slots() clamps to [16, RING_MAX] and a chunk
                     // under stream_all_min() gets STAGE, and STRATA_PREFILL_RING overrides both.  This is what
@@ -18851,6 +18952,9 @@ int main(int argc, char** argv) {
                 o.prefill_chunk = chunk;
                 for (PfPart& p : pf_parts) {
                     p.first = (int32_t) (p.cache->slots() - part_slots(p, chunk));
+                    if (hip_spare_tail_start > 0 && p.cache == &xcache && p.first > hip_spare_tail_start) {
+                        p.first = (int32_t) hip_spare_tail_start;
+                    }
                     p.first_now = p.first;
                 }
                 // #340: a split stage whose card still has room for the chunk's buffers (its cache already holds
@@ -18863,37 +18967,18 @@ int main(int argc, char** argv) {
                     const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPLIT_OWN_BUFFERS");
                     return v == nullptr || v[0] != '0';
                 }();
-                static const bool serve_own_1gpu = [] {
-                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_SERVE_OWN_BUFFERS");
-                    if (v != nullptr && v[0] != '\0') return v[0] != '0';
-#if defined(STRATA_USE_HIP)
-                    int od = 0;
-                    cudaDeviceProp op;
-                    const bool g11d = cudaGetDevice(&od) == cudaSuccess && cudaGetDeviceProperties(&op, od) == cudaSuccess &&
-                                      !op.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(op.gcnArchName);
-                    (void) cudaGetLastError();
-                    return g11d;
-#else
-                    return false;
-#endif
-                }();
-                if ((pf_parts.size() > 1 && own_ok) || (pf_parts.size() == 1 && serve_own_1gpu)) {
+                if (pf_parts.size() > 1 && own_ok) {
                     for (PfPart& p : pf_parts) {
                         const strata::core::OnDevice on(p.dev);
                         size_t fb = 0, tb = 0;
                         if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
-                        if (pf_parts.size() == 1 && p.cache->slots() >= (int64_t) g.n_layers * g.n_expert)
-                            strata::prefill::Prefill::set_ring_override(16);
                         const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, chunk, srcp != nullptr);
-                        const uint64_t headroom = pf_parts.size() == 1 ? (1024ull << 20) : (3ull << 29);
-                        if ((uint64_t) fb >= need + headroom) {
+                        if ((uint64_t) fb >= need + (3ull << 29)) {
                             std::fprintf(stderr, "strata serve:   CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                                  "%.2f GiB free): no loan\n", p.dev < 0 ? 0 : p.dev,
                                          (double) need / 1073741824.0, (double) fb / 1073741824.0);
                             p.first = -1;
                             p.first_now = -1;
-                        } else if (pf_parts.size() == 1) {
-                            strata::prefill::Prefill::set_ring_override(0);
                         }
                     }
                 }
@@ -32581,6 +32666,9 @@ int main(int argc, char** argv) {
                             }
                         }
                         first = (int32_t) (p.cache->slots() - need_p);
+                        if (hip_spare_tail_start > 0 && p.cache == &xcache && first > hip_spare_tail_start) {
+                            first = (int32_t) hip_spare_tail_start;
+                        }
                     }
                     if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail()) ||
                         !kv_stage_ok) {
@@ -34606,7 +34694,13 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (!win && !lend(scratch_rows, err, plan_lend, to)) {
+                int64_t kv_stage_to = to;
+                if (!co_set.empty()) {
+                    for (const CoReq& c : co_set) {
+                        if ((int64_t) c.ids.size() > kv_stage_to) kv_stage_to = (int64_t) c.ids.size();
+                    }
+                }
+                if (!win && !lend(scratch_rows, err, plan_lend, kv_stage_to)) {
                     exit_if_gpu_fatal(err);
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     std::fflush(stdout);
