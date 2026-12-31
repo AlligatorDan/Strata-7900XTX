@@ -2,13 +2,13 @@
 
 RX 7900 XTX (`gfx1100` / RDNA3 Wave32, 24 GiB VRAM) + Ryzen 9 9900X (`~64 GB/s` DDR5, 64 GiB RAM, Windows 11 ROCm / TheRock HIP WDDM) optimized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (synced through **`v0.2.47` / Engine `0.1.99`** + audited PRs `#12355`, `#12485`, `#12510`, `#12532`, `#12542`, `#12660`, `#12694`), covering three native `gfx1100` engines on one branch:
 
-1. **Mistral 5 NemoChonk-Nano-95B-A7B MXFP4 (`strata-nemochonk` + `ncx` HIP runtime, Phase 13 + `0.1.99` Track A/B/C)** — 512K context, 4-slot hybrid Solo-MTP + Continuous Batching, Track A **`ShadowCodec` line-number-stripped suffix drafter** (`+34.1%` on code rewrites: `112.2 → 150.4 tok/s`, peak `157.4`), **`STRATA_NC_COPY_STREAM_PRIO=1` + `GPU_MAX_HW_QUEUES=8`** (`+6.1%` solo prose `T=0.7` `96.7 → 102.6 tok/s`, `B=4` `192.6` / peak `195.6 tok/s`, `5,928` / peak `6,076 tok/s` `B=4` Shared PP), adapter-wide `nc_win_hip_wddm.cpp` Windows WDDM guard (`3,584 MiB` margin preventing `286 tok/s` WDDM paging collapse → `~3,000 tok/s`), `64×262K` full-vocab FP32 `mean_kl = 1.64e-6` (`64/64` top-1, within single-repeat baseline envelope `1.21e-6`), plus `ncx` HIP runtime with PR `#12485` Wave32 `permlane16` DPP shuffles (`ncx_hip_dpp_test` `0/4096` max, `0/131072` FWHT, `6/6` zero-spill).
+1. **Mistral 5 NemoChonk-Nano-95B-A7B MXFP4 (`strata-nemochonk` + `ncx` HIP runtime, Phase 13–14 + `0.1.99` Track A/B/C)** — 512K context, 4-slot hybrid Solo-MTP + Continuous Batching, Track A **`ShadowCodec` line-number-stripped suffix drafter** (`+34.1%` on code rewrites: `112.2 → 150.4 tok/s`, peak `157.4`), **`STRATA_NC_COPY_STREAM_PRIO=1` + `GPU_MAX_HW_QUEUES=8`** (`+6.1%` solo prose `T=0.7` `96.7 → 102.6 tok/s`, `B=4` `192.6` / peak `195.6 tok/s`, `5,928` / peak `6,076 tok/s` `B=4` Shared PP), **Phase 14 opt-in zero-copy pinned host expert DMA (`STRATA_NC_PIN_EXPERTS=1`, `0` default; `STRATA_NC_DECODE_PROMO_CAP=1..28`, `d0552558a`)** (`+8.83%` all / `+8.91%` warm solo MTP `97.87 → 106.51 tok/s`, `+5.66%` warm `B=4` `188.19 → 198.84 tok/s` / peak `202.35`, pooled pure-C++ isolation `+4.65%` warm `p≈0.01`, `64/64` top-1 FP32 KLD parity across 8 pairs), adapter-wide `nc_win_hip_wddm.cpp` Windows WDDM guard (`3,584 MiB` margin preventing `286 tok/s` WDDM paging collapse → `~3,000 tok/s`), `64×262K` full-vocab FP32 `mean_kl = 1.64e-6` (`64/64` top-1, within single-repeat baseline envelope `1.21e-6`), plus `ncx` HIP runtime with PR `#12485` Wave32 `permlane16` DPP shuffles (`ncx_hip_dpp_test` `0/4096` max, `0/131072` FWHT, `6/6` zero-spill).
 2. **Meta Muse-Glimmer 1.5 30B (`strata-glimmer`, `v0.2.47` / `0.1.99` + `gfx1100` Phases G1–G4 + Sprints A–H + Waves 1–2 + Pi-Harness Caching + Lossless Tile-Repack `a3582cad9` + Lossless Prefill Stack `9b11dace1` + PR `#12510`/`#12542`)** — 100% VRAM-resident 30B dense + batched/stochastic DFlash-2 at **512K context** (`q4_1` global / `q8_0` SWA, zero WDDM spill via direct-on-load `RP_Q8_T16` + `RP_T16_*` coalesced 16-row tile repacking [`-138.8 MiB` net VRAM on `IQ3_S`, dynamic raw-GGUF eviction fallback] + default-ON `0-ULP` prefill stack [`88 MiB` L3 single-panel tile pool, fused RMSNorm→BF16, dual `4096+512` fused QKV, fail-closed `64×64` small-grid & `256×128` 8-wave BF16 WMMA] + `GLIMMER_WDDM_CHUNK_CAP` & 768 MiB `bitplane_head` guard + D3DKMT guard + 12 GiB Tier-1 RAM KV swap with 64 MiB async pinned staging ring + multimodal RAM/disk image cache + PR `#12542` aspect-ratio `projected_rows` + PR `#12510` Z1 idle-warmup guard): preserves 100% of `9b11dace1`/`a3582cad9` speed across `v0.2.47` (`1,667.5 tok/s` Solo PP12.2K, `570.6 tok/s` bit-exact code rewrite, `4,414.3 tok/s` `B=8` Shared PP, `425.4 tok/s` `B=8` decode `p50=59.5`) with **`768/768` bitwise-identical FP32 full-vocab (`202,048`) logit rows (`KL=0.000e+00`, `12/12` greedy exact)**, `37/37` HIP unit tests, and `0` scratch/spills. See [docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md](docs/GLIMMER_GFX1100_OPTIMIZATION_NOTES.md).
 3. **Qwen4-35B-A3B (`strata` `q4_lite`, Pure `Q6_K` Head, Lossless `STRATA_HC_Q8=0` BF16, Engine `0.1.99` Track C)** — 100% lossless **5-slot (`B=5`)** 256K elastic INT8 KV (`10,240/10,240` experts VRAM-resident, `2,863–2,921 MiB` post-load free VRAM clearing the Windows WDDM `~2.8 GiB` cliff), Track C **`native_h11p_kernel` (`IQ3_S`/`IQ4_XS` FP16 WMMA prefill, `51/51` zero-spill)** + **HIP Zero-Loan Tail Arena** (`0` expert evictions, `0` post-cache `cudaMalloc`s) + upstream `A24.8` (`#11074`) co-read `kv_stage_to` OOB fix + Windows WDDM multi-super-chunk `layer-major` guard (`STRATA_LM_HIP_MULTI_SUPER=1` overrides): **`7,594.4 tok/s` `P=1` Solo PP14K (`+176.5%` / `2.76×` vs `0.1.96`)**, **`202.6 tok/s` `P=1` Prose `T=0.6` (`+4.2%`)**, **`4,226.0 tok/s` `B=5` Shared-14K PP (`+203.9%` / `3.04×` vs `base B=5`)**, **`1,454.3 tok/s` `B=5` Diverse-3.5K PP (`+14.1%`)**, and **`328.6 tok/s` `B=5` Decode (`p50=69.4`, `min=66.3`, `5.4–5.7 s` co-read)**, with `8/8` top-1 agreement (`1.43e-4` 5-long-prompt shared top-20 KL vs `40/40 int8`, `0` non-finite).
 
 ## Branch Layout
 
-- `q4-turbo-gfx1100` *(sole default branch)* — Unified RX 7900 XTX (`gfx1100`) branch synced to **`v0.2.47` / Engine `0.1.99`** (`b2516196e`, Astra `max` `PASS` signed off): Mistral 5 NemoChonk Phase 13 + Track A/B/C (`ShadowCodec`, `nc_win_hip_wddm.cpp`, `STRATA_NC_COPY_STREAM_PRIO=1`, `ncx` PR `#12485` DPP shuffles), Meta Muse-Glimmer 1.5 (`v0.2.47` + `a3582cad9` + `9b11dace1` + PR `#12510`/`#12542`), Qwen4 `0.1.99` (`q4_lite` + Track C `native_h11p_kernel` `IQ3_S`/`IQ4_XS` + HIP zero-loan tail arena + `A24.8` co-read `kv_stage` fix + Windows WDDM `lm_prepare` guard + `B=5` lossless config), opt-in periodic-tail switches (`STRATA_SUFFIX_PERIODIC`, `GLIMMER_SUFFIX_PERIODIC`), opt-in AVX-512 CPU offload paths, opt-in shell/read-only/OpenCode loop guards, and SSD-swap stack.
+- `q4-turbo-gfx1100` *(sole default branch)* — Unified RX 7900 XTX (`gfx1100`) branch synced to **`v0.2.47` / Engine `0.1.99`** (`b2516196e`, Astra `max` `PASS` signed off) + NemoChonk Phase 14 (`d0552558a`, Opus 5.6 `max` `PASS` signed off): Mistral 5 NemoChonk Phase 13–14 + Track A/B/C (`ShadowCodec`, `nc_win_hip_wddm.cpp`, `STRATA_NC_COPY_STREAM_PRIO=1`, opt-in `STRATA_NC_PIN_EXPERTS=1` zero-copy pinned host expert DMA + `STRATA_NC_DECODE_PROMO_CAP=1..28`, `ncx` PR `#12485` DPP shuffles), Meta Muse-Glimmer 1.5 (`v0.2.47` + `a3582cad9` + `9b11dace1` + PR `#12510`/`#12542`), Qwen4 `0.1.99` (`q4_lite` + Track C `native_h11p_kernel` `IQ3_S`/`IQ4_XS` + HIP zero-loan tail arena + `A24.8` co-read `kv_stage` fix + Windows WDDM `lm_prepare` guard + `B=5` lossless config), opt-in periodic-tail switches (`STRATA_SUFFIX_PERIODIC`, `GLIMMER_SUFFIX_PERIODIC`), opt-in AVX-512 CPU offload paths, opt-in shell/read-only/OpenCode loop guards, and SSD-swap stack.
 
 ## Key Additions Over `upstream/main`
 
@@ -356,17 +356,18 @@ Measured on RX 7900 XTX (`gfx1100`, 24 GiB VRAM, Windows 11, HIP `q4_lite`, `Qwe
 | Stock Strata (`0.1.75.2` IQ3_S baseline) | 159.3 | 186.5 | 191.7 | 179.2 t/s | 2,560 t/s |
 | **Strata-7900XTX (`0.1.75.2` DFlash-2)** | **171.4** | **246.9** | **369.1** | **262.4 t/s** | **6,109 t/s** |
 
-## Mistral 5 NemoChonk-Nano-95B-A7B MXFP4 (`strata-nemochonk`, Phase 13)
+## Mistral 5 NemoChonk-Nano-95B-A7B MXFP4 (`strata-nemochonk`, Phase 13–14)
 
-Dedicated zero-GGML HIP + AVX-512 engine (`engine/src/nemochonk/`, commits through `ecfcc024a`) tuned for hybrid 24 GiB VRAM + 64 GiB DDR5 (`~64 GB/s`) on RX 7900 XTX + Ryzen 9 9900X:
+Dedicated zero-GGML HIP + AVX-512 engine (`engine/src/nemochonk/`, commits through `d0552558a`) tuned for hybrid 24 GiB VRAM + 64 GiB DDR5 (`~64 GB/s` practical / `92.8 GB/s` DDR5-5800 dual-channel theoretical peak) on RX 7900 XTX + Ryzen 9 9900X:
 
-### Phase 9–13 Engineering Highlights (Default-ON on `gfx1100`, Zero Stale Env Overrides Needed)
+### Phase 9–14 Engineering Highlights (Phase 9–13 Default-ON, Phase 14 Strictly Opt-In)
 - **Logical VRAM Arena & 4K-Paged DSA KV (Phase 9B.4 / 11 / 12A):** Dynamic 4K-paged Q8_0 KV + Q8_0 indexer cache sharing VRAM with the resident expert cache (~4,558–4,630 / 14,848 experts resident, ~31%), bounded 4K MTP KV ring (`MTP_ARENA_MAX=64`), deferred arena refill, and in-place multi-slot prefix rewind.
 - **Single-Submission GPU<->CPU Decode Mailbox & Dedicated 10+1+1 Pinning (Phase 9B.2 / 12B / `2aaba159c`):** Lock-free coherent 64B-aligned GPU<->CPU cold-expert handoff with 10 physical Zen 5 decode workers + 1 dedicated GPU/HTTP host core + 1 OS spare core, pinned `h_argmax_id`, and compute-queue row scatter.
 - **Hybrid Split-64 Column-Major MXFP4 W2 (Phase 13A):** ReLU² produces ~84% exact-zero activations; CPU column-major zero-skip cuts `pool_compute` by **`-40.8%`**, paired with 3.5 µs GPU repack + row-major `unsafeAtomicAdd`.
 - **Native RDNA3 WMMA Chunked WY GDP Prefill, Dynamic `IDX_TILE` & 4×8 PCIe Staging Ring (Phase 10B / 10C / 13B / 13C):** Wave32 WMMA Chunked WY GDP prefill (**`1.93×`** kernel speedup, `1.678 -> 0.871 ms`), dynamic `IDX_TILE` (**`-34.9%`** `DsaIdxAttn` at PP16K, `688.8 -> 448.1 ms`), calibrated CPU/PCIe cold-expert prefill split + 4×8 staging ring (**`-76.6%`** `exposed_wait`, `1,705 -> 399.4 ms`), RDNA3 WMMA MQA decode, and 256-CTA F32 router GEMV.
 - **Windows Direct-IO GGUF Loader (`FILE_FLAG_NO_BUFFERING`, Phase 13C):** 4 MiB sector-aligned bounce reader bypasses the Windows Standby File Cache, cutting 52+ GB cold model load from **`66–82 s` -> `28.5 s`** (**`-60.9%`**) with zero pagefile eviction.
 - **Dynamic Any-Slot Solo MTP Handoff, Auto Decode Promo Cap (1/4) & Opt-In Confidence Early-Stop (Phase 11 / 13D):** Any active slot automatically switches to Solo MTP (`d=3` + lookup `3`) when concurrent streams drop to 1; automatic `step_promo_cap` (`1` solo, `4` batched `B>=2`) warms VRAM hit rate `63.4% -> 70.4%` in 128 steps (**`+19.5%`** on `B=4 32K`); opt-in `STRATA_NC_MTP_CONF_STOP=0.70` (`nc_argmax_conf_f32`) lifts greedy solo peak to `122.5 tok/s` (`-O` default OFF).
+- **Opt-In Zero-Copy Pinned Host Expert DMA & Expanded `STRATA_NC_DECODE_PROMO_CAP=1..28` (Phase 14, `d0552558a`):** Single-file change in `engine/src/nemochonk/nc_engine.cu` (`+200/-21`, zero GPU kernel changes). Aligns host expert arenas to 4 KiB (`NcAlignedHostBuf`) and, when **`STRATA_NC_PIN_EXPERTS=1`** (default `0`, honoring the ROCm/HIP multi-GiB `hipHostRegister` caveat), registers trunk MoE layers via `cudaHostRegister` up to **`STRATA_NC_PIN_EXPERTS_GIB`** (auto cap `min(62% RAM, RAM - 18 GiB)` = `39.31 GiB` on 64 GiB Windows 11, `75%` on Linux; fails closed when budget is `0`), pinning **24/29 MoE layers (`38.25 GiB`)** on 64 GiB Windows (`mtp.moe` layer 29 stays unpinned) and cleanly unpinning in `NcEngine::unload()` before arena free (`2.63–3.23 s` verified across 2 full reload cycles with `0` warnings). Skips the 3.15 MiB synchronous `std::memcpy` bounce copy at `finish_decode_mailbox_step`, `finish_moe_routed` (retaining the 8-slot `promo_ring_ev` throttle for `T >= 32` prefill), `arena_step_refill`, and `arena_warm_from_prompt`, and raises `STRATA_NC_DECODE_PROMO_CAP` clamp from `1..8` to `1..28` (unset defaults unchanged: `1` solo / `4` batched).
 
 ### Building `strata-nemochonk` on Windows (ROCm 7.2 / HIP `gfx1100`)
 
@@ -380,11 +381,11 @@ cmake -S engine/src/nemochonk -B build-nemochonk-gfx1100 -G Ninja `
 cmake --build build-nemochonk-gfx1100 --target strata-nemochonk nc_unit_test
 ```
 
-### Recommended RX 7900 XTX Production Config (`strata-nemochonk` Phase 13)
+### Recommended RX 7900 XTX Production Config (`strata-nemochonk` Phase 13–14)
 
-All Phase 9B–13 optimizations are **default-ON** in the binary (leave `STRATA_NC_*` env vars unset; optionally set `STRATA_NC_MTP_CONF_STOP=0.70` for greedy-heavy solo coding). Launch at **High** process priority:
+All Phase 9B–13 optimizations are **default-ON** in the binary; Phase 14 zero-copy pinned host expert DMA is **opt-in** (`STRATA_NC_PIN_EXPERTS=1`, set automatically by `D:\llm\nemochonk-server.ps1` and `D:\llm\nemochonk-scheduled.ps1`). Launch at **High** process priority with `GPU_MAX_HW_QUEUES=8`:
 
-**Batch-4 Hybrid Solo-MTP + Continuous Batching (`--parallel 4`, default multi-agent profile, port `8092`):**
+**Batch-4 Hybrid Solo-MTP + Continuous Batching (`--parallel 4`, port `8092`, env: `GPU_MAX_HW_QUEUES=8`, `STRATA_NC_PIN_EXPERTS=1`):**
 ```powershell
 strata-nemochonk.exe `
   --model <path/to/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-MTP.gguf> `
@@ -396,9 +397,9 @@ strata-nemochonk.exe `
   --reasoning low --temp 0.7 --top-p 0.95 --min-p 0.005
 ```
 
-**Solo MTP 512K (`--parallel 1`, maximum single-stream VRAM residency):** identical flags with `--parallel 1`.
+**Solo MTP 512K (`--parallel 1`, maximum single-stream decode speed):** set `GPU_MAX_HW_QUEUES=8`, `STRATA_NC_PIN_EXPERTS=1`, `STRATA_NC_DECODE_PROMO_CAP=28`, `STRATA_NC_MTP_ARENA_MAX=256`, `STRATA_NC_DRAFT_VOCAB=0` (leave `STRATA_NC_PREFILL_WARM` unset in live serving to avoid `PP2048` prefill warm-up tax) and pass `--parallel 1 --promote 1 --mtp-depth 4`.
 
-### Verified Phase 13 Benchmarks (RX 7900 XTX 24 GB + Ryzen 9 9900X ~64 GB/s DDR5, `Q8_0` KV & Indexer, 512K Ctx)
+### Verified Phase 13–14 Benchmarks (RX 7900 XTX 24 GB + Ryzen 9 9900X DDR5-5800, `Q8_0` KV & Indexer, 512K Ctx)
 
 | Benchmark / Workload | Pre-12 / Phase 10 | Phase 13 Default | Phase 13 Opt-In / Notes |
 |---|---:|---:|---|
@@ -409,6 +410,21 @@ strata-nemochonk.exe `
 | **Solo Prefill Scaling (2K / 4K / 16K / 32K)** | `2,012 / 2,699 / 2,965 / —` *(P10)* | **`1,766 / 2,609 / 3,141 / 3,251 tok/s`** | Peak **`3,191`** @ 16K / **`3,286`** @ 32K (`B=4 32K`: **`3,128`**; matches Pyroclast 16K `3,155` on same PC) |
 | **Cold Model Load (52+ GB GGUF, Windows 11)** | `66–82 s` *(paged)* | **`28.5 s`** | **`-60.9%`** via Direct-IO (`FILE_FLAG_NO_BUFFERING`) |
 | **Live 4-Subagent OpenCode E2E (116 SSE Turns, 0 Errors)** | — | **`159.6 agg`** B=4 full-run (**`183.8`** `<80K`), **`139.8`** B=3, **`113.6`** B=2, **`84.4`** B=1 MTP | Reached **`410K`** single-slot / **`>1.1M`** combined live KV (`91.0 tok/s` solo MTP @ `405K`, `1,709 tok/s` mean / `828K` tok GPU prefill); `45/45` `nc_unit_test` + `VERIFY-BATCH-SPEC` PASS |
+
+#### Phase 14 Interleaved `A1-B1-B2-A2` ABBA & Parity Verification (`e9426bd32 → d0552558a`)
+
+*Measured on the identical Windows 11 WDDM workstation state (`~3.35 GiB` desktop VRAM occupied → `4,185/14,848` solo / `4,145/14,848` `B=4` resident experts) with exclusive GPU access; independently audited and signed off (`PASS — SIGNED OFF`, Opus 5.6 `max`):*
+
+| Phase 14 Interleaved ABBA Suite (`e9426bd32` vs `d0552558a`) | Decode `tg` All Mean (`min–max`, `n`) | Decode `tg` Warm Mean | Prefill `pp` Warm Mean | VRAM Hit% / Notes |
+|---|---:|---:|---:|---|
+| **Solo MTP Turbo (`PIN=1, CAP=28, MTP_ARENA=256, DRAFT_VOCAB=0, PREFILL_WARM=256, --promote 1 --mtp-depth 4`)** | `97.87` → **`106.51 tok/s`** (**`+8.83%`**, `p<0.001`, `n=8`) | `98.00` → **`106.73`** (**`+8.91%`**, zero overlap) | `2,230.96` → `2,039.81` (`-8.57%`*, `PREFILL_WARM`) | `61.6% → 71.4%` (`104.02–111.24`) |
+| **Pure C++ Isolation (`PIN=1, CAP=28` on top of identical tuned flags, `cbacc94ac`)** | `100.03` → **`105.37 tok/s`** (**`+5.34%`**, `p=0.03`, `n=8`) | `101.20` → **`106.88`** (**`+5.61%`**, `p=0.047`, `n=6`) | `2,083.41` → `2,030.34` (`-2.55%`, `p=0.16`) | `65.4% → 70.6%`; pooled 2-session warm **`+4.65%`** (`p≈0.01`, `n=12`) |
+| **Batch-4 Pure `PIN=1` Isolation (`B=4, --promote 3`, identical flags)** | `184.66` → **`192.24 tok/s`** (`+4.10%`, `p=0.19`, `n=6`) | `188.19` → **`198.84`** (**`+5.66%`**, `p=0.01`, peak **`202.35`**) | `2,253.69` → `2,230.82` (`-1.01%`) | `71.8% → 72.7%` (zero `PREFILL_WARM` tax) |
+| **Long Prefill Pure `PIN=1` Isolation (`PP12288/TG32`, `--promote 0`)** | `81.88` → `82.34` (`+0.56%`, `n=4`) | `83.25` → `83.00` (`-0.30%`) | `3,100.32` → **`3,125.88`** (`+0.82%`) | `64.5% → 65.1%` |
+| **Default-Path Check (`PIN=0`, stock flags)** | `97.62` → `97.95` (`+0.34%`, `n=8`) | `98.16` → `98.17` (`+0.01%`) | `2,227.91` → `2,297.20` (`+3.11%`; cold `n=2/arm` `-10.3%`, unexplained) | `61.4% → 61.2%`; default path stays `PIN=0` |
+| **Verification Gates (`d0552558a` / `cbacc94ac`)** | **`54/54`** `nc_unit_test` (`0` fail, `3` skip) | **`64/64`** top-1 across **8** `64×262K` FP32 KLD pairs (`0` non-finite, within `~2–3e-6` base noise) | 2-cycle `PIN=1` reload (`24/29` pinned/unpinned, `16/16` match, `0` warnings) + fail-closed `GIB=0` | Cleanroom Trio **`PASS`** (`0` GGML / `0` MMQ) |
+
+*\*In live serving (`nemochonk-server.ps1` / `nemochonk-scheduled.ps1`), `STRATA_NC_PREFILL_WARM` is left unset so solo prefill avoids the ~`49–80 ms` `PP2048` warm-up tax; single-shot HTTP E2E without `PREFILL_WARM` (`n=1/prompt`, `--ctx 32768`) reached `83.3%` VRAM hit rate (`+8.74%` prose `T=0.7`, `+17.04%` code rewrite, `+4.10%` 3-prompt mean).*
 
 ---
 
