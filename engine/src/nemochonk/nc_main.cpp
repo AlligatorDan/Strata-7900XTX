@@ -706,6 +706,40 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!tok.id_to_bytes.empty()) {
+        auto piece_fn = [](void* ctx, int32_t id, const char** data, size_t* len) -> bool {
+            const auto* t = static_cast<const TekkenTokenizer*>(ctx);
+            if (!t || id < 0 || id >= (int32_t)t->id_to_bytes.size()) return false;
+            if ((size_t)id < t->is_control.size() && t->is_control[(size_t)id]) return false;
+            const std::string& s = t->id_to_bytes[(size_t)id];
+            *data = s.data();
+            *len = s.size();
+            return true;
+        };
+        auto decode_fn = [](void* ctx, const int32_t* ids, size_t n, std::string& out) -> bool {
+            const auto* t = static_cast<const TekkenTokenizer*>(ctx);
+            if (!t) return false;
+            out.clear();
+            out.reserve(n * 4);
+            for (size_t i = 0; i < n; ++i) {
+                const int32_t id = ids[i];
+                if (id < 0 || id >= (int32_t)t->id_to_bytes.size()) continue;
+                if ((size_t)id < t->is_control.size() && t->is_control[(size_t)id]) continue;
+                out += t->id_to_bytes[(size_t)id];
+            }
+            return true;
+        };
+        auto encode_fn = [](void* ctx, const char* data, size_t len, std::vector<int32_t>& out) -> bool {
+            const auto* t = static_cast<const TekkenTokenizer*>(ctx);
+            if (!t || !data) return false;
+            std::vector<int> enc = t->encode_plain(std::string(data, len));
+            out.resize(enc.size());
+            for (size_t i = 0; i < enc.size(); ++i) out[i] = (int32_t)enc[i];
+            return true;
+        };
+        eng.set_suffix_shadow_codec(&tok, piece_fn, decode_fn, encode_fn);
+    }
+
     if (!load_state_path.empty()) {
         auto ts0 = std::chrono::steady_clock::now();
         if (!eng.load_state_snapshot(0, load_state_path, err)) {

@@ -565,6 +565,10 @@ public:
     void reset_stage_profile();
     void print_stage_profile(const char* label) const;
     void pin_host_thread() const noexcept;
+    void set_suffix_shadow_codec(void* ctx,
+                                 bool (*piece)(void*, int32_t, const char**, size_t*),
+                                 bool (*decode)(void*, const int32_t*, size_t, std::string&),
+                                 bool (*encode)(void*, const char*, size_t, std::vector<int32_t>&));
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }

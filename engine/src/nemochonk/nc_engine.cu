@@ -2989,12 +2989,17 @@ struct NcEngine::Impl {
             sd->reset();
             synced_len = 0;
         }
+        const bool initial_sync = (synced_len == 0);
         size_t start_i = synced_len;
-        if (start_i == 0 && committed.size() > 16384u) {
-            start_i = committed.size() - 16384u;
+        const size_t max_prompt_feed = sd->v3_enabled() ? 65536u : 16384u;
+        if (start_i == 0 && committed.size() > max_prompt_feed) {
+            start_i = committed.size() - max_prompt_feed;
         }
         for (size_t i = start_i; i < committed.size(); ++i) {
             if (committed[i] >= 0 && committed[i] < vocab_size) sd->append((int32_t)committed[i]);
+        }
+        if (initial_sync && sd->size() > 0) {
+            sd->set_prompt_len(sd->size());
         }
         synced_len = committed.size();
         if (pending_token >= 0 && pending_token < vocab_size) {
@@ -6993,6 +6998,27 @@ void NcEngine::print_stage_profile(const char* label) const {
 
 void NcEngine::pin_host_thread() const noexcept {
     if (impl_ && impl_->cpu_pool) impl_->cpu_pool->pin_current_thread_as_host();
+}
+
+void NcEngine::set_suffix_shadow_codec(void* ctx,
+                                       bool (*piece)(void*, int32_t, const char**, size_t*),
+                                       bool (*decode)(void*, const int32_t*, size_t, std::string&),
+                                       bool (*encode)(void*, const char*, size_t, std::vector<int32_t>&)) {
+    if (!impl_) return;
+    const char* es = std::getenv("STRATA_SUFFIX_SHADOW");
+    if (es && es[0] == '0' && es[1] == '\0') return;
+    const char* ev3 = std::getenv("STRATA_SUFFIX_V3");
+    const bool enable_v3 = !(ev3 && ev3[0] == '0' && ev3[1] == '\0');
+    strata::spec::ShadowCodec codec{};
+    codec.ctx = ctx;
+    codec.piece = piece;
+    codec.decode = decode;
+    codec.encode = encode;
+    for (auto& sd : impl_->slot_suffix_drafters) {
+        if (!sd) continue;
+        sd->set_shadow_codec(codec);
+        if (enable_v3) sd->set_v3(true);
+    }
 }
 
 void NcEngine::unload() {
