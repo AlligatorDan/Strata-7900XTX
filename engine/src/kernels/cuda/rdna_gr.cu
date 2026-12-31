@@ -143,7 +143,8 @@ __device__ __forceinline__ void ld_q8_8(const uint8_t* __restrict__ row, int j, 
     wq.y = (uint32_t) q16[2] | ((uint32_t) q16[3] << 16);
 }
 
-template <int T, int RW>
+// #9039 piece 1 (STRATA_GR_LOADS=1, opt-in): issue all tokens' global/LDS loads side-by-side instead of serially per token.
+template <int T, int RW, bool PAR_LOADS = false>
 __global__ void __launch_bounds__(TH) rdna_gr_down(RdnaGr m) {
     __shared__ __align__(16) float xs[T][H];
     __shared__ float sq[WV][T];
@@ -200,6 +201,51 @@ __global__ void __launch_bounds__(TH) rdna_gr_down(RdnaGr m) {
         for (int w = 0; w < WV; ++w) s += sq[w][t];
         m.ss[t * 2 * HC + slice] = s;
     }
+    if constexpr (PAR_LOADS) {
+#pragma unroll 1
+        for (int k0 = 0; k0 < T; k0 += 4) {
+            constexpr int KT = (T < 4) ? T : 4;
+            float acc[KT][RW];
+#pragma unroll
+            for (int kk = 0; kk < KT; ++kk)
+#pragma unroll
+                for (int r = 0; r < RW; ++r) acc[kk][r] = 0.0f;
+#pragma unroll
+            for (int q = 0; q < HQ; ++q) {
+                const int j = (lane + 32 * q) * 8;
+                float4 a0[KT], a1[KT];
+#pragma unroll
+                for (int kk = 0; kk < KT; ++kk) {
+                    const int k = k0 + kk;
+                    if (k < T) {
+                        a0[kk] = *reinterpret_cast<const float4*>(&xs[k][j]);
+                        a1[kk] = *reinterpret_cast<const float4*>(&xs[k][j + 4]);
+                    } else {
+                        a0[kk] = make_float4(0.f, 0.f, 0.f, 0.f);
+                        a1[kk] = a0[kk];
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < RW; ++r) {
+#pragma unroll
+                    for (int kk = 0; kk < KT; ++kk)
+                        acc[kk][r] = dot8(wv4[r][q], a0[kk], a1[kk], acc[kk][r]);
+                }
+            }
+#pragma unroll
+            for (int kk = 0; kk < KT; ++kk) {
+                const int k = k0 + kk;
+                if (k < T) {
+#pragma unroll
+                    for (int r = 0; r < RW; ++r) {
+                        const int row = (rg * WV + wv) * RW + r;
+                        const float v = wsum(acc[kk][r]);
+                        if (act[r] && lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
+                    }
+                }
+            }
+        }
+    } else {
 #pragma unroll 1
     for (int k0 = 0; k0 < T; k0 += 2) {
         const bool two = k0 + 1 < T;
@@ -229,6 +275,7 @@ __global__ void __launch_bounds__(TH) rdna_gr_down(RdnaGr m) {
             if (act[r] && lane == 0) m.part[((size_t) k0 * 2 * HC + slice) * PR + row] = v0;
             if (act[r] && lane == 1 && two) m.part[((size_t) (k0 + 1) * 2 * HC + slice) * PR + row] = v1;
         }
+    }
     }
 }
 
@@ -742,6 +789,14 @@ int rdna_gr_q8_a8_mode() {
     return mode;
 }
 
+bool gr_loads_requested() {
+    static const bool req = [] {
+        const char* v = std::getenv("STRATA_GR_LOADS");
+        return v != nullptr && v[0] == '1';
+    }();
+    return req;
+}
+
 template <int T, bool Q8 = false, bool A8 = false>
 __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
@@ -939,7 +994,10 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m);
         return;
     }
-    rdna_gr_down<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
+    if (gr_loads_requested())
+        rdna_gr_down<T, 2, true><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
+    else
+        rdna_gr_down<T, 2, false><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
     if (sb) gpu_stamp(sb, si + 1, st);
     rdna_gr_up<T><<<UB, TH, 0, st>>>(m);
 }
@@ -947,11 +1005,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
 }  // namespace
 
 bool rdna_gr_q8_no_cnt() {
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
     return kRdnaGrShapeOk && (N % 32) == 0 && (LR % 32) == 0 && (rdna_gr_q8_a8_mode() & 2) != 0;
-#else
-    return false;
-#endif
 }
 
 bool rdna_gr_enabled() {
@@ -1019,14 +1073,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
 
 #else
 
-bool rdna_gr_q8_no_cnt() {
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-    return kRdnaGrShapeOk && (N % 32) == 0 && (LR % 32) == 0 && (rdna_gr_q8_a8_mode() & 2) != 0;
-#else
-    return false;
-#endif
-}
-
+bool rdna_gr_q8_no_cnt() { return false; }
 bool rdna_gr_enabled() { return false; }
 void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int) {}
 void rdna_gr_init() {}

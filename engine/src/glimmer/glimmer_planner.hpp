@@ -278,9 +278,17 @@ inline double kv_bytes_per_token_per_layer(GlimmerKvFormat fmt) noexcept {
 }
 
 // WDDM / Linux driver safety reserve for discrete GPUs.
-inline uint64_t glimmer_vram_safety_reserve(uint64_t vram_bytes, bool is_uma) noexcept {
+inline uint64_t glimmer_vram_safety_reserve(uint64_t vram_bytes, bool is_uma, bool is_windows = false) noexcept {
     if (is_uma) return 6ull * kGiB; // UMA uses MemAvailable - 6 GiB
     const double gib = static_cast<double>(vram_bytes) / static_cast<double>(kGiB);
+    if (is_windows) {
+        // Windows WDDM reserves DWM + VidMm + cuBLASLt/graph overhead; keeping extra headroom on
+        // 8-12 GB cards prevents 4+ GiB Shared GPU Memory spillover and VidMm stalls (#11509).
+        if (gib <= 8.5)  return 960ull * kMiB;
+        if (gib <= 10.5) return 1280ull * kMiB;
+        if (gib <= 12.5) return 1536ull * kMiB;
+        return 1280ull * kMiB; // 16-32 GB+
+    }
     if (gib <= 8.5)  return 640ull * kMiB;
     if (gib <= 10.5) return 920ull * kMiB;
     if (gib <= 12.5) return 960ull * kMiB;
@@ -410,16 +418,20 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
 
     // 1. Usable VRAM / UMA budget.
     if (req.is_uma) {
-        const uint64_t base = req.host_ram_available_bytes > 0
-                                  ? req.host_ram_available_bytes
-                                  : req.vram_bytes[0];
+        // On UMA systems with a large BIOS GPU carve-out (e.g. Strix Halo 96 GB GPU / 32 GB OS RAM, #11297),
+        // vram_bytes[0] reflects the dedicated carved-out GPU pool which is separate from Linux host RAM.
+        // On shared/uncarved UMA (e.g. GB10 128 GB), keep host_ram_available_bytes - 6 GiB for OS safety.
+        const bool has_bios_carveout = (req.vram_bytes[0] > req.host_ram_available_bytes + 6ull * kGiB);
+        const uint64_t base = (has_bios_carveout || req.host_ram_available_bytes == 0)
+                                  ? req.vram_bytes[0]
+                                  : req.host_ram_available_bytes;
         plan.vram_safety_reserve_bytes = 6ull * kGiB;
         plan.usable_vram_bytes[0] =
             (base > plan.vram_safety_reserve_bytes) ? (base - plan.vram_safety_reserve_bytes) : 0;
     } else {
-        plan.vram_safety_reserve_bytes = glimmer_vram_safety_reserve(req.vram_bytes[0], false);
+        plan.vram_safety_reserve_bytes = glimmer_vram_safety_reserve(req.vram_bytes[0], false, req.is_windows);
         for (int d = 0; d < n_gpus; ++d) {
-            const uint64_t res = glimmer_vram_safety_reserve(req.vram_bytes[d], false);
+            const uint64_t res = glimmer_vram_safety_reserve(req.vram_bytes[d], false, req.is_windows);
             plan.usable_vram_bytes[d] = (req.vram_bytes[d] > res) ? (req.vram_bytes[d] - res) : 0;
         }
     }
@@ -543,19 +555,14 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             wddm_chunk_cap = (plan.arch == GlimmerArchClass::Rdna4) ? 1024
                            : (plan.arch == GlimmerArchClass::Rdna2) ? 256
                                                                     : 512;
-            if (const char* env_cap = std::getenv("GLIMMER_WDDM_CHUNK_CAP"); env_cap && *env_cap) {
-                const int v = std::atoi(env_cap);
-                if (v == 256 || v == 512 || v == 1024 || v == 2048 || v == 4096) {
-                    wddm_chunk_cap = v;
-                }
-            }
         }
         int chosen_chunk = 256;
         for (int cand : kCandidates) {
             if (cand > wddm_chunk_cap) continue;
             const uint64_t min_headroom =
-                (cand == 4096) ? ((plan.arch == GlimmerArchClass::Ampere) ? (6ull * kGiB) : (10ull * kGiB)) :
-                (cand == 2048) ? (6ull * kGiB)  :
+                (cand == 4096) ? ((plan.arch == GlimmerArchClass::BwSmall) ? (2560ull * kMiB) :
+                                  (plan.arch == GlimmerArchClass::Ampere)  ? (6ull * kGiB) : (10ull * kGiB)) :
+                (cand == 2048) ? ((plan.arch == GlimmerArchClass::BwSmall) ? (1536ull * kMiB) : (6ull * kGiB)) :
                 (cand == 1024) ? (2560ull * kMiB) :
                 (cand == 512)  ? (1024ull * kMiB) : 0ull;
             if (base_headroom < min_headroom) continue;
@@ -579,8 +586,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     //    vs Tier-2 SSD, and compute minimum CPU FFN groups needed so everything fits without shrinking ctx/parallel.
     const uint64_t vram_after_fixed = (total_usable_vram > fixed_vram) ? (total_usable_vram - fixed_vram) : 0;
     const bool is_ampere_plus = glimmer_arch_is_ampere_plus(plan.arch);
-    // HIP backend does not allocate a bitplane LM head (use_bitplane_head=false); do not reserve 768 MiB on HIP.
-    const bool supports_bp_head = is_ampere_plus;
+    const bool supports_bp_head = is_ampere_plus || glimmer_arch_is_hip_wmma(plan.arch);
     const bool is_blackwell = glimmer_arch_is_blackwell(plan.arch);
     // Gate 4-bit bit-plane LM head on native output.weight > 4.5 bpw when qtype is known;
     // keep legacy auto behavior when output_weight_qtype < 0 (unknown).

@@ -304,7 +304,7 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
 #endif
 }
 
-// Unaligned loads for 256-value K-quant blocks whose byte size is not 16-byte aligned (Q3_K: 110 B, Q2_K: 84 B).
+// X2 (#11185): Unaligned loads for 256-value K-quant blocks (Q3_K: 110 B, Q2_K: 84 B).
 __device__ __forceinline__ uint32_t ld_u32(const uint8_t* p) {
     uint32_t v;
     __builtin_memcpy(&v, p, 4);
@@ -320,7 +320,6 @@ __device__ __forceinline__ uint4 ld_u4(const uint8_t* p) {
 }
 
 // Q2_K / Q3_K fused FP16 WMMA kernel for both gate/up (GU=true) and down (GU=false).
-// Each stage covers 64 K values (two 32-value K blocks = four 16-value sub-blocks); one 256-value block spans 4 stages.
 template <int WT, bool GU, int BN, bool D16 = false>
 __global__ void __launch_bounds__(THREADS) kq23_kernel(const Batch b, const NativeGeom geo, const int32_t* __restrict__ ts,
                                                        const int2* __restrict__ tiles, const int32_t* __restrict__ off,
