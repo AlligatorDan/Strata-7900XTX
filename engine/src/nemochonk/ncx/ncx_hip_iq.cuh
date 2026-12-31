@@ -2079,14 +2079,18 @@ inline void launch_w2_one(const ExpDesc* tab, const int* ids, const int* pl, int
 
 template <int CODE>
 inline void launch_w1_dedup_one(const ExpDesc* tab, int np, const __nv_bfloat16* z, int K10, float cs, float* hbuf, cudaStream_t st) {
+    hipdedup::VerifyScratch* vs = hipdedup::current_scratch();
+    if (!vs) return;
     k_expert_iq_w1_dedup_hip<CODE><<<dim3(4096 / 128, np), 256, 0, st>>>(
-        tab, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it, z, K10, cs, hbuf);
+        tab, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it, z, K10, cs, hbuf);
 }
 
 template <int CODE>
 inline void launch_w2_dedup_one(const ExpDesc* tab, int np, const float* hbuf, float* y, cudaStream_t st) {
+    hipdedup::VerifyScratch* vs = hipdedup::current_scratch();
+    if (!vs) return;
     k_expert_iq_w2_dedup_hip<CODE><<<dim3(768 / 16, np), 256, 0, st>>>(
-        tab, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it, hbuf, y);
+        tab, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it, hbuf, y);
 }
 
 template <int CODE>
@@ -2204,6 +2208,8 @@ inline void launch_w2_r2_one(const ExpDesc* tab, const int* order, const int* wl
     k_expert_iq_w2_r2_hip<CODE><<<dim3(768 / 16, need2), 256, 0, st>>>(tab, order, wl_e, wl_s, wl_c, ng, aq, as, y);
 }
 
+#include "ncx_hip_iq_wmma_gfx12.cuh"
+
 struct IqGrpBuf {
     int* order = nullptr;
     int* wl = nullptr;
@@ -2247,12 +2253,18 @@ inline bool try_launch_expert_pairs_iq_hip(
                 int* b_e = gs.wl;
                 int* b_s = gs.wl + 3 * stride;
                 int* b_c = gs.wl + 6 * stride;
-                k_group_pairs_iq_bkt2_hip<<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
-                NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.z, K10, sc.h, st);
-                if (g_probe) g_probe("x_w1");
-                k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
-                NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c2, launch_w2_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.aq, sc.as, sc.y, st);
-                if (g_probe) g_probe("x_w2");
+                static const int iq_gfx12 = std::getenv("NCX_IQ_GFX12") ? std::atoi(std::getenv("NCX_IQ_GFX12")) : 1;
+                if (iq_gfx12 != 0 && gen == 12 && is_iq_fast_gfx12_code(c1) && is_iq_fast_gfx12_code(c2)) {
+                    launch_iq_fast_w1_w2_gfx12(c1, c2, tab, d_ids, d_pairs, np, K10, clamp_scale, sc,
+                                               gs.order, b_e, b_s, b_c, stride, gs.ng, cur_T, st);
+                } else {
+                    k_group_pairs_iq_bkt2_hip<<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
+                    NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.z, K10, sc.h, st);
+                    if (g_probe) g_probe("x_w1");
+                    k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+                    NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c2, launch_w2_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.aq, sc.as, sc.y, st);
+                    if (g_probe) g_probe("x_w2");
+                }
                 return true;
             }
         } else if (gen == 10) {
@@ -2298,9 +2310,10 @@ inline bool try_launch_expert_pairs_iq_hip(
     // Default ON on RDNA2 (gen == 10), OFF on RDNA3/3.5/4 (override via NCX_HIP_IQ_DEDUP=0|1).
     static const int dedup_env = std::getenv("NCX_HIP_IQ_DEDUP") ? std::atoi(std::getenv("NCX_HIP_IQ_DEDUP")) : -1;
     const bool use_dedup = (dedup_env >= 0) ? (dedup_env != 0) : (hip_grouped_arch_gen() == 10);
-    if (use_dedup && cur_T >= 2 && cur_T <= 8 && np >= 2 && np <= hipdedup::MAX_VP && hipdedup::ensure_scratch()) {
+    hipdedup::VerifyScratch* vs = hipdedup::ensure_scratch();
+    if (use_dedup && cur_T >= 2 && cur_T <= 8 && np >= 2 && np <= hipdedup::MAX_VP && vs) {
         hipdedup::k_group_verify_hip<<<1, 128, 0, st>>>(
-            d_ids, d_pairs, np, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it);
+            d_ids, d_pairs, np, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it);
         if (mode != 2) {
             NCX_HIPIQ_SWITCH_ALL(c1, launch_w1_dedup_one, tab, np, sc.z, K10, clamp_scale, sc.h, st);
         }
