@@ -30,9 +30,13 @@
 #endif
 
 #ifdef _WIN32
+#include <malloc.h>
 extern "C" __declspec(dllimport) int __stdcall MoveFileExW(const wchar_t* lpExistingFileName,
                                                            const wchar_t* lpNewFileName,
                                                            unsigned long dwFlags);
+#else
+#include <cstdlib>
+#include <unistd.h>
 #endif
 
 namespace strata::nemochonk {
@@ -174,6 +178,32 @@ struct HostExpertSlice {
     size_t nbytes = 0;
 };
 
+// Variable-size page-aligned contiguous host RAM arena (4 KiB aligned so cudaHostRegister/hipHostRegister is always page-aligned).
+struct NcAlignedHostDeleter {
+    void operator()(uint8_t* p) const noexcept {
+        if (!p) return;
+#if defined(_WIN32)
+        _aligned_free(p);
+#else
+        std::free(p);
+#endif
+    }
+};
+using NcAlignedHostBuf = std::unique_ptr<uint8_t[], NcAlignedHostDeleter>;
+
+static NcAlignedHostBuf nc_alloc_page_aligned_host(size_t bytes) {
+    if (bytes == 0) return {};
+    const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
+#if defined(_WIN32)
+    void* p = _aligned_malloc(aligned, 4096u);
+#else
+    void* p = nullptr;
+    if (posix_memalign(&p, 4096u, aligned) != 0) p = nullptr;
+#endif
+    if (!p) throw std::bad_alloc();
+    return NcAlignedHostBuf(static_cast<uint8_t*>(p));
+}
+
 struct MoeLayerWeights {
     float*         d_shortcut_read_logit = nullptr;
     __nv_bfloat16* shortcut_pre_norm = nullptr;
@@ -195,8 +225,9 @@ struct MoeLayerWeights {
     const NcGgufDir* gguf_src = nullptr;
 
     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
-    std::unique_ptr<uint8_t[]> host_arena;
+    NcAlignedHostBuf host_arena;
     size_t host_arena_bytes = 0;
+    bool host_arena_pinned = false;      // true when registered via cudaHostRegister for zero-copy async DMA
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
     bool pinned_mxfp4_no_host = false;
@@ -681,7 +712,7 @@ static float nc_mtp_conf_cum_stop() {
     return val;
 }
 
-// Phase 13D: multi-swap async LRU decode promotion cap per step (STRATA_NC_DECODE_PROMO_CAP, 1..8).
+// Phase 13D/14: multi-swap async LRU decode promotion cap per step (STRATA_NC_DECODE_PROMO_CAP, 1..28).
 // When unset: auto-selects 1 for solo (B=1) to keep host memcpy overhead off short solo steps,
 // and 4 for batched (B>=2) where 4x routed lookups warm VRAM Hit% by +7 pts (+19.5% B=4 32K).
 static int nc_decode_promo_cap(bool is_batched) {
@@ -689,9 +720,45 @@ static int nc_decode_promo_cap(bool is_batched) {
         const char* v = std::getenv("STRATA_NC_DECODE_PROMO_CAP");
         if (!v || !v[0]) return 0;
         const int n = std::atoi(v);
-        return std::clamp(n, 1, 8);
+        return std::clamp(n, 1, 28);
     }();
     return (override_val > 0) ? override_val : (is_batched ? 4 : 1);
+}
+
+// Phase 14: zero-copy page-locked host expert DMA (STRATA_NC_PIN_EXPERTS: 0=off [opt-in], 1=auto safe cap).
+// STRATA_NC_PIN_EXPERTS_GIB overrides the GiB ceiling (0=auto: ~62% of total RAM on Windows, ~75% on Linux).
+static bool nc_pin_experts_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("STRATA_NC_PIN_EXPERTS");
+        return v && v[0] && v[0] != '0';
+    }();
+    return on;
+}
+
+static size_t nc_pin_experts_budget_bytes() {
+    const char* v = std::getenv("STRATA_NC_PIN_EXPERTS_GIB");
+    if (v && v[0]) {
+        const double gib = std::atof(v);
+        if (gib > 0.0) return static_cast<size_t>(gib * 1024.0 * 1024.0 * 1024.0);
+    }
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys >= (20ULL << 30)) {
+        const size_t pct_cap = static_cast<size_t>((ms.ullTotalPhys * 62ULL) / 100ULL);
+        const size_t margin_cap = (ms.ullTotalPhys > (18ULL << 30)) ? static_cast<size_t>(ms.ullTotalPhys - (18ULL << 30)) : 0u;
+        return std::min(pct_cap, margin_cap);
+    }
+    return 0u;
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long psize = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && psize > 0) {
+        const size_t tot = static_cast<size_t>(pages) * static_cast<size_t>(psize);
+        return (tot * 75ULL) / 100ULL;
+    }
+    return 0u;
+#endif
 }
 
 // WDDM kick cadence in mailbox mode (STRATA_NC_MB_KICK: 0=none until end, 1=kick once after MoE layer 0, N>1=every N MoE layers).
@@ -2447,9 +2514,13 @@ struct NcEngine::Impl {
 
             MoeLayerWeights* m = g.arena_moes[(size_t)mi];
             auto& op = g.arena_refill[ri];
-            std::memcpy(op.h_buf, m->host_w1_p(e), g.arena_slot_stride);
+            const uint8_t* h_src = m->host_w1_p(e);
+            if (!m->host_arena_pinned) {
+                std::memcpy(op.h_buf, h_src, g.arena_slot_stride);
+                h_src = op.h_buf;
+            }
             copy_expert_h2d_async(g, *m, g.d_arena + (size_t)gslot * g.arena_slot_stride,
-                                  op.h_buf, arena_repack_L, arena_repack_I, g.copy_stream);
+                                  h_src, arena_repack_L, arena_repack_I, g.copy_stream);
             cudaEventRecord(op.ev, g.copy_stream);
             op.in_flight = true;
             op.moe_idx   = mi;
@@ -2746,9 +2817,13 @@ struct NcEngine::Impl {
                 if (ub.count == NcSlotUpdateBatch::MAX_UPDATES) flush_batch((size_t)c.mi);
             }
             auto& op = g.arena_refill[ri];
-            std::memcpy(op.h_buf, m->host_w1_p(c.e), g.arena_slot_stride);
+            const uint8_t* h_src = m->host_w1_p(c.e);
+            if (!m->host_arena_pinned) {
+                std::memcpy(op.h_buf, h_src, g.arena_slot_stride);
+                h_src = op.h_buf;
+            }
             copy_expert_h2d_async(g, *m, g.d_arena + (size_t)best_sl * g.arena_slot_stride,
-                                  op.h_buf, arena_repack_L, arena_repack_I, g.copy_stream);
+                                  h_src, arena_repack_L, arena_repack_I, g.copy_stream);
             cudaEventRecord(op.ev, g.copy_stream);
             op.in_flight = true;
             m->expert_to_slot[(size_t)c.e] = best_sl;
@@ -3038,7 +3113,32 @@ struct NcEngine::Impl {
 
     std::unique_ptr<CpuMxfp4Pool> cpu_pool;
 
+    void unpin_all_moe_host_arenas() noexcept {
+        bool any_pinned = false;
+        for (auto& bw : blocks) {
+            if (bw.moe.host_arena_pinned) { any_pinned = true; break; }
+        }
+        if (!any_pinned && mtp.moe.host_arena_pinned) any_pinned = true;
+        if (!any_pinned) return;
+        for (auto& g : gpus) {
+            if (g.copy_stream) {
+                (void)cudaSetDevice(g.dev_id);
+                (void)cudaStreamSynchronize(g.copy_stream);
+            }
+        }
+        auto unpin_one = [](MoeLayerWeights& m) {
+            if (m.host_arena_pinned && m.host_arena) {
+                (void)cudaHostUnregister(m.host_arena.get());
+                (void)cudaGetLastError();
+                m.host_arena_pinned = false;
+            }
+        };
+        for (auto& bw : blocks) unpin_one(bw.moe);
+        unpin_one(mtp.moe);
+    }
+
     ~Impl() {
+        unpin_all_moe_host_arenas();
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
         if (h_streams_bridge) cudaFreeHost(h_streams_bridge);
     }
@@ -3469,7 +3569,7 @@ struct NcEngine::Impl {
             cur_off = (cur_off + sl.nbytes + 63u) & ~size_t(63);
         }
         m.host_arena_bytes = cur_off;
-        if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        if (cur_off > 0) m.host_arena = nc_alloc_page_aligned_host(cur_off);
 
         // Load host-resident experts in parallel
         const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
@@ -4087,7 +4187,7 @@ struct NcEngine::Impl {
             cur_off = (cur_off + m.eb.total() + 63u) & ~size_t(63);
         }
         m.host_arena_bytes = cur_off;
-        if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        if (cur_off > 0) m.host_arena = nc_alloc_page_aligned_host(cur_off);
 
         const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
         if (cur_off > 0) {
@@ -5220,7 +5320,7 @@ struct NcEngine::Impl {
             }
 
             const int cur_moe_idx = promo_layer_seen++;
-            const int promo_cap = std::clamp(step_promo_cap, 1, 8);
+            const int promo_cap = std::clamp(step_promo_cap, 1, 28);
             const int n_moe_tot = std::max(1, (int)mb_step_layers.size());
             const bool layer_turn_ok = (promo_cap >= n_moe_tot) ||
                                        (cur_moe_idx >= promo_layer_cursor) ||
@@ -5228,8 +5328,9 @@ struct NcEngine::Impl {
                                         cur_moe_idx < (promo_layer_cursor + promo_cap) - n_moe_tot);
             if (promote_thresh > 0 && decode_promos_this_step < promo_cap && layer_turn_ok &&
                 best_cand >= 0 && m.vram_slots > 0 && !m.promo_in_flight && m.promo_ev != nullptr) {
+                const bool zero_copy = m.host_arena_pinned;
                 const int ri = g.promo_ring_cur;
-                if (g.h_promo_ring[ri] != nullptr && cudaEventQuery(g.promo_ring_ev[ri]) == cudaSuccess) {
+                if (zero_copy || (g.h_promo_ring[ri] != nullptr && cudaEventQuery(g.promo_ring_ev[ri]) == cudaSuccess)) {
                     const uint64_t safe_ts_cap = std::min(pre_step_lru, m.lru_clock > 40 ? (m.lru_clock - 40) : 0);
                     const int victim_slot = find_promo_victim_slot(g, m, best_cand, safe_ts_cap, false, nullptr, 0);
                     if (victim_slot >= 0) {
@@ -5250,11 +5351,17 @@ struct NcEngine::Impl {
                         } else {
                             m.slot_to_expert[(size_t)victim_slot] = -1;
                         }
-                        std::memcpy(g.h_promo_ring[ri], m.host_w1_p(best_cand), m.eb.total());
+                        const uint8_t* h_src = m.host_w1_p(best_cand);
+                        if (!zero_copy) {
+                            std::memcpy(g.h_promo_ring[ri], h_src, m.eb.total());
+                            h_src = g.h_promo_ring[ri];
+                        }
                         copy_expert_h2d_async(g, m, m.gpu_slot_base(victim_slot, m.eb),
-                                              g.h_promo_ring[ri], arena_repack_L, arena_repack_I, g.copy_stream);
-                        cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
-                        g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
+                                              h_src, arena_repack_L, arena_repack_I, g.copy_stream);
+                        if (!zero_copy) {
+                            cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
+                            g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
+                        }
                         m.promo_cands[0] = best_cand;
                         m.promo_slots[0] = victim_slot;
                         m.expert_hits[(size_t)best_cand] = 0;
@@ -6501,7 +6608,7 @@ struct NcEngine::Impl {
         // than its victim unless the victim has been cold for > 128 clocks.
         const bool is_mtp_moe = (&m == &mtp.moe);
         const int cur_moe_idx = is_mtp_moe ? -1 : promo_layer_seen++;
-        const int promo_cap = std::clamp(step_promo_cap, 1, 8);
+        const int promo_cap = std::clamp(step_promo_cap, 1, 28);
         const int n_moe_tot = std::max(1, cfg.num_moe_layers);
         const bool layer_turn_ok = (T >= 32) || is_mtp_moe || (promo_cap >= n_moe_tot) ||
                                    (cur_moe_idx >= promo_layer_cursor) ||
@@ -6512,12 +6619,13 @@ struct NcEngine::Impl {
             const int max_b = (T >= 32) ? std::min<int>((int)plan.promote_candidates.size(), MoeLayerWeights::MAX_PROMO_BATCH) : 1;
             const uint64_t safe_ts_cap = (T >= 32) ? plan.pre_chunk_lru
                                                    : std::min(plan.pre_chunk_lru, m.lru_clock > 40 ? (m.lru_clock - 40) : 0);
+            const bool zero_copy = m.host_arena_pinned;
             int launched = 0;
             for (int ci = 0; ci < max_b; ++ci) {
                 int cand = plan.promote_candidates[(size_t)ci];
                 if (m.expert_to_slot[(size_t)cand] >= 0) continue;
                 int ri = g.promo_ring_cur;
-                if (g.h_promo_ring[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess) break;
+                if (!zero_copy && (g.h_promo_ring[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess)) break;
                 const int victim_slot = find_promo_victim_slot(g, m, cand, safe_ts_cap, T >= 32, m.promo_slots, launched);
                 if (victim_slot < 0) break;
                 const int old_e = g.arena_active ? (int)g.arena_slot_exp[(size_t)victim_slot]
@@ -6537,11 +6645,17 @@ struct NcEngine::Impl {
                 } else {
                     m.slot_to_expert[(size_t)victim_slot] = -1;
                 }
-                std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
+                const uint8_t* h_src = m.host_w1_p(cand);
+                if (!zero_copy) {
+                    std::memcpy(g.h_promo_ring[ri], h_src, m.eb.total());
+                    h_src = g.h_promo_ring[ri];
+                }
                 copy_expert_h2d_async(g, m, m.gpu_slot_base(victim_slot, m.eb),
-                                      g.h_promo_ring[ri], L, I, g.copy_stream);
-                cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
-                g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
+                                      h_src, L, I, g.copy_stream);
+                if (!zero_copy) {
+                    cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
+                    g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
+                }
                 m.promo_cands[launched] = cand;
                 m.promo_slots[launched] = victim_slot;
                 m.expert_hits[(size_t)cand] = 0;
@@ -8697,6 +8811,42 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.total_peer_experts = total_peer_exp;
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
+
+    // Phase 14: Optional safe page-locking of per-layer host expert arenas for zero-copy async DMA promotions.
+    // Stops gracefully on OS budget cap or first cudaHostRegister failure; unpinned layers transparently use h_promo_ring.
+    if (nc_pin_experts_enabled() && !impl_->gpus.empty()) {
+        const size_t pin_budget = nc_pin_experts_budget_bytes();
+        size_t pinned_bytes = 0;
+        int pinned_layers = 0, total_layers = 0;
+        bool reg_failed = false;
+        NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[0].dev_id));
+        auto try_pin_layer = [&](MoeLayerWeights& m) {
+            if (!m.host_arena || m.host_arena_bytes == 0 || m.pinned_mxfp4_no_host) return;
+            ++total_layers;
+            if (reg_failed) return;
+            if (pin_budget > 0 && pinned_bytes + m.host_arena_bytes > pin_budget) return;
+            const cudaError_t rc = cudaHostRegister(m.host_arena.get(), m.host_arena_bytes, 0u);
+            if (rc == cudaSuccess) {
+                m.host_arena_pinned = true;
+                pinned_bytes += m.host_arena_bytes;
+                ++pinned_layers;
+            } else {
+                (void)cudaGetLastError();
+                reg_failed = true;
+            }
+        };
+        for (auto& bw : impl_->blocks) {
+            if (bw.spec.ffn == FfnKind::MOE) try_pin_layer(bw.moe);
+        }
+        if (impl_->mtp.loaded) try_pin_layer(impl_->mtp.moe);
+        if (!opts.quiet) {
+            std::fprintf(stderr, "[nc]   Host expert zero-copy DMA pin: %d/%d MoE layers (%.2f GiB / %.2f GiB budget%s)\n",
+                         pinned_layers, total_layers,
+                         (double)pinned_bytes / (1024.0 * 1024.0 * 1024.0),
+                         (double)pin_budget / (1024.0 * 1024.0 * 1024.0),
+                         reg_failed ? ", stopped at OS limit" : "");
+        }
+    }
 
     // Opportunistic BF16 dense prefill cache in leftover VRAM (never steals expert/KV headroom or overrides an explicit cap).
     // Eliminates repeated per-chunk dequantization of quantized dense weights during long prefill.
